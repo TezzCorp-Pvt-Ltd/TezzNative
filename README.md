@@ -131,6 +131,8 @@ Not every module has the same maturity level. Stable applications should start
 with the core modules and opt into experimental modules deliberately. The
 stable-candidate stdlib contract, ownership rules, failure behavior, and
 verification commands are documented in `docs/STDLIB_CORE.md`.
+The native TTS/STT training workflow and model limitations are documented in
+[`TEZZ/docs/SPEECH_TRAINING.md`](TEZZ/docs/SPEECH_TRAINING.md).
 
 ## Tooling
 
