@@ -407,10 +407,10 @@ TezzNative's Tensor Engine architecture integrates with host NVIDIA GPUs via the
 
 | Test Suite | File Path | Scope | Result |
 |---|---|---|:---:|
-| **Phase 1** | `tests/test_tensor_phase1.tn` | N-D Allocations, Indexing, Transpose, Slicing, Permute, Squeeze, Contiguous Repack | **8/8 PASS** |
-| **Phase 2** | `tests/test_tensor_phase2.tn` | SIMD GEMM, 3D BMM, Broadcasting, Reductions, Axis Reductions | **7/7 PASS** |
-| **Phase 3** | `tests/test_tensor_phase3.tn` | Fused Activations, RMSNorm, LayerNorm, Stable Softmax, RoPE, Causal SDPA | **6/6 PASS** |
-| **Phase 4** | `tests/test_tensor_phase4.tn` | Dynamic Tape, VJPs, Gradient Accumulation, Bias Collapse, MSE & Cross-Entropy Loss | **6/6 PASS** |
-| **Phase 5** | `tests/test_tensor_phase5.tn` | Schedulers, Gradient Clipping, AdamW, SGD with Momentum, End-to-End MLP & Transformer | **6/6 PASS** |
-| **LLM Benchmark** | `tests/test_llm_transformer_benchmark.tn` | 10-step full Transformer block training with Cross-Entropy Loss & AdamW | **PASS** |
+| **Phase 1** | `TEZZ/tests/test_tensor_phase1.tn` | N-D Allocations, Indexing, Transpose, Slicing, Permute, Squeeze, Contiguous Repack | **8/8 PASS** |
+| **Phase 2** | `TEZZ/tests/test_tensor_phase2.tn` | SIMD GEMM, 3D BMM, Broadcasting, Reductions, Axis Reductions | **7/7 PASS** |
+| **Phase 3** | `TEZZ/tests/test_tensor_phase3.tn` | Fused Activations, RMSNorm, LayerNorm, Stable Softmax, RoPE, Causal SDPA | **6/6 PASS** |
+| **Phase 4** | `TEZZ/tests/test_tensor_phase4.tn` | Dynamic Tape, VJPs, Gradient Accumulation, Bias Collapse, MSE & Cross-Entropy Loss | **6/6 PASS** |
+| **Phase 5** | `TEZZ/tests/test_tensor_phase5.tn` | Schedulers, Gradient Clipping, AdamW, SGD with Momentum, End-to-End MLP & Transformer | **6/6 PASS** |
+| **LLM Benchmark** | `TEZZ/tests/test_llm_transformer_benchmark.tn` | 10-step full Transformer block training with Cross-Entropy Loss & AdamW | **PASS** |
 | **CUDA Benchmark** | `tools/test_cuda_tensor_llm.py` | GeForce GTX 1650 CUDA Driver API, Fused SiLU, Tiled GEMM, Attention Projections | **PASS** |

@@ -37,8 +37,8 @@ supported by the installed OpenVINO frontend, including IR and ONNX.
 
 ```sh
 python -m pip install --no-deps --target build/deps/openvino openvino==2025.4.1
-python tests/regression/npu/check_openvino.py
-python tests/regression/npu/check_openvino.py --require-device --out build/verification/intel-device
+python TEZZ/tests/regression/npu/check_openvino.py
+python TEZZ/tests/regression/npu/check_openvino.py --require-device --out build/verification/intel-device
 ```
 
 The last command fails on a machine without an Intel NPU. A pass verifies the
@@ -71,8 +71,8 @@ for supported models, precision and platform requirements.
 
 ```sh
 python -m pip install --no-deps --target build/deps/onnxruntime onnxruntime==1.23.2
-python tests/regression/npu/check_ort.py --provider AMD --fetch-headers --out build/verification/npu-amd
-python tests/regression/npu/check_ort.py --provider QNN --out build/verification/npu-qnn
+python TEZZ/tests/regression/npu/check_ort.py --provider AMD --fetch-headers --out build/verification/npu-amd
+python TEZZ/tests/regression/npu/check_ort.py --provider QNN --out build/verification/npu-qnn
 ```
 
 Add `--require-device` on a vendor-equipped runner to require actual execution.
@@ -104,7 +104,7 @@ zero devices and rejects initialization, model loading and inference without
 changing caller output. Vendor/source hashes and dependency revisions are
 recorded in the verification artifacts.
 
-The gate is `tests/regression/npu/check_hailo.py --fetch-headers --cross-aarch64`.
+The gate is `TEZZ/tests/regression/npu/check_hailo.py --fetch-headers --cross-aarch64`.
 Supply `--library /path/to/libhailort.so.4.20.0` to include real-library absence
 verification. No Hailo device, driver execution or HEF compatibility is
 verified. `--require-device` fails because this gate cannot certify inference.

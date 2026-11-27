@@ -66,7 +66,7 @@ The curated first examples live under `examples/dx`:
 
 | Example | Purpose | Gate |
 | --- | --- | --- |
-| `hello.tn` | Basic run flow | check + run |
+| `TEZZ/examples/hello.tn` | Basic run flow | check + run |
 | `cli_flags.tn` | CLI-style flag handling | check |
 | `file_read_write.tn` | Stable-candidate file wrapper flow | check |
 | `http_request_parse.tn` | Deterministic HTTP response parsing | check |

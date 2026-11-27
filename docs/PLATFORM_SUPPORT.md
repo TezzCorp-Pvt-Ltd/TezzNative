@@ -105,15 +105,15 @@ The PC ISO additionally needs GRUB's `grub-mkrescue`/`grub-file` and
 `xorriso`. These tools are not supplied as an installed-SDK executable release.
 
 ```bash
-python3 tests/run.py --build --suite core --backend bc \
+python3 TEZZ/tests/run.py --build --suite core --backend bc \
   --out build/verification/hardware-compiler
 python3 tools/tezz_hw.py list
-python3 tools/tezz_hw.py build tests/hardware/pi3_gpio.tn \
+python3 tools/tezz_hw.py build TEZZ/tests/hardware/pi3_gpio.tn \
   --target raspi3b \
   --compiler build/verification/hardware-compiler/compiler/tezzc \
   --out build/hardware/pi3-gpio
 python3 tools/tezz_hw.py run --target raspi3b --out build/hardware/pi3-gpio
-python3 tests/hardware/run.py \
+python3 TEZZ/tests/hardware/run.py \
   --compiler build/verification/hardware-compiler/compiler/tezzc \
   --out build/verification/hardware
 ```
@@ -212,7 +212,7 @@ On Debian/Ubuntu, install `gcc-aarch64-linux-gnu`, `gcc-riscv64-linux-gnu`,
 `libc6-dev-arm64-cross`, `libc6-dev-riscv64-cross` and `qemu-user`, then run:
 
 ```bash
-python3 tests/regression/platform/check_hosted.py
+python3 TEZZ/tests/regression/platform/check_hosted.py
 ```
 
 Missing tools, build failures, wrong ELF machine IDs, guest nonzero status,

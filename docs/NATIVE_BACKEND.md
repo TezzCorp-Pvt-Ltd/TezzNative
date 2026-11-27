@@ -30,7 +30,7 @@ Native backend reliability is checked by:
 The native reliability runner currently checks deterministic executable output
 for focused host-safe fixtures:
 
-- `hello.tn`
+- `TEZZ/examples/hello.tn`
 - `loop_math.tn`
 - `many_args.tn`
 - `many_args_nested.tn`

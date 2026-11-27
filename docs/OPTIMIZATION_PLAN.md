@@ -128,7 +128,7 @@ Immediate tasks:
 
 Delivered:
 
-- Added the public `tests/conformance` corpus with stable-core valid and invalid
+- Added the public `TEZZ/tests/conformance` corpus with stable-core valid and invalid
   cases for arithmetic, control flow, structs, type mismatches, and unknown
   names.
 - Added diagnostic snippet checks for the first invalid conformance cases.
@@ -500,7 +500,7 @@ Adoption gate:
 Completed exit gate:
 
 - `DX_SUMMARY passed=19 failed=0` on Windows and Linux for the current SDK.
-- Public examples are checkable, `hello.tn` runs, and `native_build.tn` builds
+- Public examples are checkable, `TEZZ/examples/hello.tn` runs, and `native_build.tn` builds
   and executes through `buildexe --verify`.
 - Editor snippets, LSP source, formatter, linter, and actionable diagnostics
   are part of the public conformance story.

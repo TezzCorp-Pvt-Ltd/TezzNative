@@ -1,9 +1,9 @@
 """Build from source and run deterministic compiler/runtime regressions.
 
 Examples:
-  python tests/run.py --build --suite regression
-  python tests/run.py --compiler path/to/tezzc --suite all
-  python tests/run.py --suite regression --filter floats --backend bc
+  python TEZZ/tests/run.py --build --suite regression
+  python TEZZ/tests/run.py --compiler path/to/tezzc --suite all
+  python TEZZ/tests/run.py --suite regression --filter floats --backend bc
 
 Artifacts and complete subprocess output stay in build/verification by default.
 Regression programs must return nonzero on failure. Diagnostic fixtures have a
@@ -26,7 +26,9 @@ import struct
 import wave
 
 ROOT = Path(__file__).resolve().parents[1]
-SDK = ROOT / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"
+SDK = ROOT.parent / "TEZZC"
+if not (SDK / "runtime/speech").is_dir():
+    SDK = ROOT if (ROOT / "runtime/speech").is_dir() else ROOT / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"
 FAILURE = re.compile(r"^\s*(?:FAIL\b|ASSERTION_FAILURES\s*[=:]?\s*[1-9]\d*)", re.M)
 SANITIZER_FAILURE = re.compile(r"ERROR: (?:AddressSanitizer|LeakSanitizer)|runtime error:|UndefinedBehaviorSanitizer")
 

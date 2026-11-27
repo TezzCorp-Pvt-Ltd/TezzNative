@@ -102,10 +102,10 @@ fn main() -> int:
 Typical commands:
 
 ```bash
-tezzc check hello.tn
-tezzc run hello.tn
-tezzc buildexe hello.tn hello.exe
-tezzc buildexe hello.tn ./hello --target linux
+tezzc check TEZZ/examples/hello.tn
+tezzc run TEZZ/examples/hello.tn
+tezzc buildexe TEZZ/examples/hello.tn hello.exe
+tezzc buildexe TEZZ/examples/hello.tn ./hello --target linux
 ```
 
 ## Language Snapshot

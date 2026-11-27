@@ -10,7 +10,7 @@ The unified runner builds the checked-out compiler and its native runtime, then
 runs the new regression suite and the existing compatibility fixtures:
 
 ```powershell
-python tests/run.py --build --suite all --out build/verification
+python TEZZ/tests/run.py --build --suite all --out build/verification
 ```
 
 Use `--cc C:/msys64/mingw64/bin/gcc.exe` when GCC is not on the Windows PATH.
@@ -27,7 +27,7 @@ the compiler SHA-256 and command output. An empty selection is an error.
 On Linux, run the instrumented VM/compiler gate with:
 
 ```sh
-python3 tests/run.py --build --sanitize --backend bc --out build/verification/sanitizers
+python3 TEZZ/tests/run.py --build --sanitize --backend bc --out build/verification/sanitizers
 ```
 
 ASan and UBSan diagnostics fail this gate even if a process returns zero.
@@ -56,7 +56,7 @@ TTS text checks exercise the shared native normalizer and transactional manifest
 CLI. Formatter regressions preserve every else-if branch and prove that
 `fmt --check` and rejected arguments never modify input files.
 
-`tests/regression/cuda/check_device.py` builds the complete CUDA source and
+`TEZZ/tests/regression/cuda/check_device.py` builds the complete CUDA source and
 executes independent real-device numerical/gradient/error checks through host
 or native Tezz ABI (`--native-abi`). Missing toolkit/device fails. The 46-group
 GTX 1650 run covers all 64 exports and a 200-step GPU linear fit. Separate
@@ -76,7 +76,7 @@ The hosted CPU job separately source-builds and runs ARM64/RISC-V64 under
 QEMU user emulation. Linux native termination also has a worker-thread fixture
 that rejects the former main-thread-only exit behavior without requiring a GPU.
 
-Existing compatibility fixtures remain under `tests/conformance` so that the
+Existing compatibility fixtures remain under `TEZZ/tests/conformance` so that the
 replacement runner preserves their coverage. Developer tooling, ABI, package
 trust, Python bridge, reproducibility, and benchmark-check gates remain active.
 Do not delete a legacy fixture without migrating its distinct contract.
@@ -214,11 +214,11 @@ handling.
 
 ## Hardware Emulator Gate
 
-`tests/hardware/run.py` builds firmware from the checked-out compiler and runs
+`TEZZ/tests/hardware/run.py` builds firmware from the checked-out compiler and runs
 the explicit Uno, Pi 3B, PC x86-64 and RISC-V64 profiles. Run it on Linux/WSL:
 
 ```bash
-python3 tests/hardware/run.py --compiler /path/to/source-built/tezzc \
+python3 TEZZ/tests/hardware/run.py --compiler /path/to/source-built/tezzc \
   --out build/verification/hardware
 ```
 

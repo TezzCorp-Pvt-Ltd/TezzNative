@@ -34,8 +34,8 @@ allocations valid.
 
 Verification includes independent Python IEEE bit cases and real CPU
 bytecode/native execution, plus 200 SGD updates with analytic gradients after
-f64 input conversion. Run `tests/run.py --filter tensor_bridge --compiler PATH`
-and `tests/regression/tensor_bridge/check_numeric.py --compiler PATH`.
+f64 input conversion. Run `TEZZ/tests/run.py --filter tensor_bridge --compiler PATH`
+and `TEZZ/tests/regression/tensor_bridge/check_numeric.py --compiler PATH`.
 
 ## Tensor ownership and autodiff
 
@@ -99,5 +99,5 @@ The TNX decimal parser uses a host runtime conversion primitive with a 1 MiB lim
 
 `tensor_save_tnxb` writes schema `tezz_tensor_v2` with the current f64 dtype identifier and binary64 TNX-B data. Loading requires exact rank, shape, and data counts with numeric entries. Legacy `tezz_tensor_v1` files with floating dtype zero are promoted to f64; legacy integer/boolean storage formats are rejected. Dense model files keep schema `tezz_dense_v1`.
 
-Run `python tests/run.py --compiler PATH --suite regression --filter sdk_legacy_ai --backend both` for deterministic numeric, ownership, serialization, and unsupported-backend checks.
+Run `python TEZZ/tests/run.py --compiler PATH --suite regression --filter sdk_legacy_ai --backend both` for deterministic numeric, ownership, serialization, and unsupported-backend checks.
 

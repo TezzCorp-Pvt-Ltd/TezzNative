@@ -25,8 +25,8 @@ missing library is a build error.
 
 ## Verification
 
-Run the deterministic policy assertions with `python tests/run.py --build
---filter /net/`. Run `python tests/regression/net/check_tls.py --compiler
+Run the deterministic policy assertions with `python TEZZ/tests/run.py --build
+--filter /net/`. Run `python TEZZ/tests/regression/net/check_tls.py --compiler
 path/to/tezzc --backend both` for the local network checks. The latter creates
 temporary self-signed certificates and uses loopback sockets only. Linux tests
 trust rejection, trusted success, DNS/IP mismatches, fingerprint pins, minimum

@@ -23,7 +23,7 @@ fn main() -> int:
 Build from a checkout with the target toolchain available:
 
 ```bash
-python3 tools/tezz_hw.py build tests/hardware/uno_gpio.tn \
+python3 tools/tezz_hw.py build TEZZ/tests/hardware/uno_gpio.tn \
   --target arduino-uno --compiler /path/to/source-built/tezzc \
   --out build/hardware/uno-gpio
 ```
@@ -54,7 +54,7 @@ Runtime floating-point operations/storage are rejected because this toolchain
 uses 32-bit `double`; there is no silent downgrade of Tezz `float`.
 
 ```bash
-python3 tests/hardware/check_uno.py --compiler /path/to/source-built/tezzc \
+python3 TEZZ/tests/hardware/check_uno.py --compiler /path/to/source-built/tezzc \
   --out build/verification/uno-hardware
 ```
 

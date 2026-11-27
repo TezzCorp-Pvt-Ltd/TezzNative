@@ -37,5 +37,5 @@ query errors instead of returning partial successful results.
 
 Query results and extracted strings are owned by the caller. Free results with
 `db_result_free` and strings with `free`. The deterministic fixtures in
-`tests/regression/database/ql_*.tn` cover query semantics, syntax boundaries,
+`TEZZ/tests/regression/database/ql_*.tn` cover query semantics, syntax boundaries,
 parameter handling, JSON escaping, integer limits, and cursor errors.
