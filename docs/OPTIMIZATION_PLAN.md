@@ -119,11 +119,11 @@ Acceptance gates:
 
 Immediate tasks:
 
-1. Create `tests/conformance/parser`.
-2. Create `tests/conformance/typecheck`.
-3. Create `tests/conformance/diagnostics`.
+1. Create `TEZZ/tests/conformance/parser`.
+2. Create `TEZZ/tests/conformance/typecheck`.
+3. Create `TEZZ/tests/conformance/diagnostics`.
 4. Add a small test runner command that returns non-zero on failure. Done:
-   `tests/conformance/run.ps1`.
+   `TEZZ/tests/conformance/run.ps1`.
 5. Add CI jobs for stable-core checks.
 
 Delivered:
@@ -198,9 +198,9 @@ Release gate:
 Started:
 
 - Added the first native smoke runner:
-  `tests/conformance/run-native-smoke.ps1`.
+  `TEZZ/tests/conformance/run-native-smoke.ps1`.
 - Added the POSIX native smoke runner:
-  `tests/conformance/run-native-smoke.sh`.
+  `TEZZ/tests/conformance/run-native-smoke.sh`.
 - Added native executable smoke cases for hello output, loop/math lowering,
   deterministic `math` module helpers, string utilities and transforms, file
   read/write and line wrappers, portable path helpers, vector/arena allocation,
@@ -460,7 +460,7 @@ Started:
 - Added deterministic `help:` lines for common unknown-name, unknown-module,
   wrong-arity, type-mismatch, unsafe, and missing-block-marker errors.
 - Added the public Windows/Linux DX runner:
-  `tests/conformance/run-dx.ps1` and `tests/conformance/run-dx.sh`.
+  `TEZZ/tests/conformance/run-dx.ps1` and `TEZZ/tests/conformance/run-dx.sh`.
 - Added DX fixtures for actionable diagnostics, formatter idempotence, lint
   rule IDs, and lint suppression behavior.
 - Added curated first examples under `examples/dx` for hello, CLI-style flags,
@@ -562,8 +562,8 @@ Delivered:
 - Migrated first-party package metadata from `0.1` to `0.1.0` SemVer pins and
   regenerated `tezz.lock` plus `registry.tnx` through the tool path.
 - Added Windows and POSIX package-trust conformance runners:
-  `tests/conformance/run-package-trust.ps1` and
-  `tests/conformance/run-package-trust.sh`.
+  `TEZZ/tests/conformance/run-package-trust.ps1` and
+  `TEZZ/tests/conformance/run-package-trust.sh`.
 - Added `docs/PACKAGE_TRUST.md` as the public package trust contract.
 - Added package-trust checks to hosted Windows and Linux conformance CI.
 - Included package trust docs, launchers, tool source, registry, and package
@@ -615,7 +615,7 @@ Delivered:
 - Added deterministic `pyext_manifest.tnx` output with wrapped/skipped
   function status and skip reasons.
 - Added generated `setup.py`, ABI header, and ownership README output.
-- Added `tests/conformance/python_bridge/hot_math.tn`.
+- Added `TEZZ/tests/conformance/python_bridge/hot_math.tn`.
 - Added Windows and POSIX Python bridge conformance runners.
 - Added the Python bridge gate to GitHub Actions.
 - Added `docs/PYTHON_BRIDGE.md` as the public bridge contract.
@@ -660,8 +660,8 @@ Success metric:
 
 Started:
 
-- Added `tests/conformance/run-abi.ps1`.
-- Added `tests/conformance/run-abi.sh`.
+- Added `TEZZ/tests/conformance/run-abi.ps1`.
+- Added `TEZZ/tests/conformance/run-abi.sh`.
 - Added starter ABI fixtures for struct layout, pointer fields, fixed arrays,
   nested structs, mixed scalar fields, and extern C signatures.
 - Added ABI conformance to GitHub Actions through `cheader` and `abidump`, with
@@ -686,8 +686,8 @@ Started:
   field offsets, sizes, alignments, extern return types, and parameter types.
 - Added native/check conformance for integer-width truncation, signed
   extension, unsigned extension, struct field loads, array loads, and `u32`
-  indexing in `tests/conformance/native/int_widths.tn` and
-  `tests/conformance/valid/integer_widths.tn`.
+  indexing in `TEZZ/tests/conformance/native/int_widths.tn` and
+  `TEZZ/tests/conformance/valid/integer_widths.tn`.
 
 ## Milestone 8: Benchmarks And Performance Proof
 
@@ -823,16 +823,16 @@ Delivered:
   builtin outputs reload as floating-point values in bytecode paths.
 - Added Windows/Linux x64 native fallback mapping for the new runtime calls.
 - Promoted `llm_core` into first-party package metadata and registry locks.
-- Added `tests/conformance/stdlib/llm_core_f64.tn` for small matmul, softmax,
+- Added `TEZZ/tests/conformance/stdlib/llm_core_f64.tn` for small matmul, softmax,
   RMSNorm, and RoPE correctness.
-- Added `tests/conformance/stdlib/llm_core_quant_i8.tn` for scaled,
+- Added `TEZZ/tests/conformance/stdlib/llm_core_quant_i8.tn` for scaled,
   unscaled, runtime, and scalar fallback int8 matmul correctness.
 - Added `docs/LLM_PRODUCTION_PATH.md` to keep the public claim boundary honest.
 - Hardened TezzMind core generation and verification with model validity
   checks, deterministic weight/logit checksums, safe empty-prompt generation,
   allocation guards, trainer telemetry getters, and clearer final-loss return
   behavior.
-- Added `tests/conformance/native/tezzmind_verify_output.tn` for native
+- Added `TEZZ/tests/conformance/native/tezzmind_verify_output.tn` for native
   forward/generation/training/save-load output proof.
 - Added `projects/tezzmind/verify.tn` as the standalone on-device AI project
   verifier with visible checksum, top-token, loss, trainer-step, and checkpoint
@@ -899,7 +899,7 @@ Delivered:
   authenticated transport exists.
 - Added version tags, `set_module`, and `hot_reload` as the first source-level
   hot-version contract. This is version metadata, not live code replacement.
-- Added `tests/conformance/native/actor_runtime.tn` so the local actor
+- Added `TEZZ/tests/conformance/native/actor_runtime.tn` so the local actor
   contract is built and executed in the native smoke lane.
 - Added installer download/self-contained metadata APIs and a compile-gated
   installer contract. SHA-256 verification fails closed until runtime file
@@ -965,14 +965,14 @@ A change is done when:
 3. Add type-checker success/failure tests.
 4. Add diagnostic snapshots for common mistakes.
 5. Add a stable stdlib module inventory. Done for the initial public inventory;
-   smoke coverage started with `tests/conformance/stdlib/stable_modules.tn`.
+   smoke coverage started with `TEZZ/tests/conformance/stdlib/stable_modules.tn`.
 6. Add native smoke tests for hello, math, strings, loops, structs, file IO,
    portable path helpers, vectors, arenas, and time. Done for the initial gate:
    deterministic math/string/io wrapper/path/time/vec/arena workflows are now
    execution-gated on Windows and Linux.
 7. Add an ABI layout test document and starter cases. Started with
-   `tests/conformance/run-abi.ps1`, `tests/conformance/run-abi.sh`, and
-   `tests/conformance/abi/starter_abi.tn`.
+   `TEZZ/tests/conformance/run-abi.ps1`, `TEZZ/tests/conformance/run-abi.sh`, and
+   `TEZZ/tests/conformance/abi/starter_abi.tn`.
 8. Add a platform support matrix.
 9. Add a benchmark harness skeleton. Done: `benchmarks/run.ps1` with TezzNative,
    Python, and C starter fixtures.

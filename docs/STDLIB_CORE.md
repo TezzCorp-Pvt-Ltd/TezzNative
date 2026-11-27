@@ -57,17 +57,16 @@ outside this stable-candidate contract unless their own docs say otherwise.
 Windows:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tests\conformance\run-native-smoke.ps1
+powershell -ExecutionPolicy Bypass -File .\TEZZ\tests\conformance\run-native-smoke.ps1
 ```
 
 Linux or WSL:
 
 ```bash
-bash tests/conformance/run-native-smoke.sh ./TezzNative-language/bin/tezzc-linux-x64
+bash TEZZ/tests/conformance/run-native-smoke.sh ./TEZZC/tezzc-linux-x64
 ```
 
 The stdlib edge fixtures are:
 
-- `tests/conformance/native/stdlib_math_edges.tn`
-- `tests/conformance/native/stdlib_collections_edges.tn`
-
+- `TEZZ/tests/conformance/native/stdlib_math_edges.tn`
+- `TEZZ/tests/conformance/native/stdlib_collections_edges.tn`

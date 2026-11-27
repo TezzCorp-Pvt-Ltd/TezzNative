@@ -13,7 +13,7 @@ functions. It is meant for the adoption path:
 
 ## Generated Files
 
-`tezzc pyext tests/conformance/python_bridge/hot_math.tn build/pyext --module tn_hot_math`
+`tezzc pyext TEZZ/tests/conformance/python_bridge/hot_math.tn build/pyext --module tn_hot_math`
 generates:
 
 - `tn_hot_math_pyext.c`: CPython wrapper source.
@@ -63,11 +63,11 @@ contents, buffer release behavior, header declarations, setup metadata,
 ownership docs, and the manifest:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tests\conformance\run-python-bridge.ps1 -Tezzc .\TezzNative-language\build\tezzc.exe
+powershell -ExecutionPolicy Bypass -File .\TEZZ\tests\conformance\run-python-bridge.ps1 -Tezzc .\TEZZC\tezzc.exe
 ```
 
 ```bash
-bash tests/conformance/run-python-bridge.sh ./TezzNative-language/bin/tezzc-linux-x64
+bash TEZZ/tests/conformance/run-python-bridge.sh ./TEZZC/tezzc-linux-x64
 ```
 
 Expected summary:

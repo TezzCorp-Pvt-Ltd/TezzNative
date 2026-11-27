@@ -22,8 +22,8 @@ Native backend reliability is checked by:
 
 | Gate | Command | Purpose |
 | --- | --- | --- |
-| Native smoke | `tests/conformance/run-native-smoke.*` | Build, verify, execute, and compare output for native feature coverage. |
-| Native reliability | `tests/conformance/run-native-reliability.*` | Build deterministic native artifacts twice and compare SHA-256 output. |
+| Native smoke | `TEZZ/tests/conformance/run-native-smoke.*` | Build, verify, execute, and compare output for native feature coverage. |
+| Native reliability | `TEZZ/tests/conformance/run-native-reliability.*` | Build deterministic native artifacts twice and compare SHA-256 output. |
 | Unsupported target check | Included in native reliability | Ensure unknown targets fail closed and do not emit an artifact. |
 | Release manifest | `tools/release/verify_release_manifest.ps1` | Verify published SDK artifacts and checksums. |
 

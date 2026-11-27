@@ -50,7 +50,7 @@ Those items are tracked in `docs/OPTIMIZATION_PLAN.md` under Milestone 11.
 The native smoke fixture is:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tests\conformance\run-native-smoke.ps1
+powershell -ExecutionPolicy Bypass -File .\TEZZ\tests\conformance\run-native-smoke.ps1
 ```
 
 The focused actor fixture is:

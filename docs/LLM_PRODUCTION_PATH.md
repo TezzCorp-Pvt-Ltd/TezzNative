@@ -50,7 +50,7 @@ made.
 
 The current gate checks:
 
-- module import and type checking through `tests/conformance/stdlib`
+- module import and type checking through `TEZZ/tests/conformance/stdlib`
 - bytecode execution of the f64 kernel fixture
 - bytecode execution of the signed int8 quantized matmul fixture
 - native executable build/run for f32, f16, bf16, uint8, q4, tensor
@@ -72,12 +72,12 @@ The TezzMind prototype now has a deterministic on-device AI verification path:
 - `lib/trainer.tn` provides AdamW training with gradient clipping, trainer
   telemetry getters, deterministic loss evaluation, and clearer final-loss
   behavior.
-- `tests/conformance/native/tezzmind_verify_output.tn` builds and runs a
+- `TEZZ/tests/conformance/native/tezzmind_verify_output.tn` builds and runs a
   source-visible Windows-native fixture for forward logits, generation,
   training loss decrease, checkpoint save/load, and checksum preservation.
-- `tests/conformance/native/tezzmind_frozen_checkpoint.tn` validates a tiny
+- `TEZZ/tests/conformance/native/tezzmind_frozen_checkpoint.tn` validates a tiny
   frozen checkpoint shape/checksum/load path on the Windows native lane.
-- `tests/conformance/native/tezzmind_trained_checkpoint_eval.tn` validates
+- `TEZZ/tests/conformance/native/tezzmind_trained_checkpoint_eval.tn` validates
   training loss decrease, checkpoint save/load, and post-load evaluation loss
   on the Windows native lane before any stronger behavior claim.
 - `projects/tezzmind/verify.tn` is the standalone project verifier for local
@@ -97,18 +97,18 @@ Use TezzNative for a small CPU-oriented inference prototype:
 7. Validate with:
 
 ```bash
-tezzc check tests/conformance/stdlib/llm_core_f64.tn
-tezzc run tests/conformance/stdlib/llm_core_f64.tn --bc
-tezzc buildexe tests/conformance/stdlib/llm_core_f64.tn ./llm_core_f64 --verify
-tezzc run tests/conformance/stdlib/llm_core_quant_i8.tn --bc
-tezzc buildexe tests/conformance/stdlib/llm_core_quant_i8.tn ./llm_core_quant_i8 --verify
-tezzc buildexe tests/conformance/native/llm_core_dtype_lanes.tn ./llm_core_dtype_lanes --verify
-tezzc buildexe tests/conformance/native/tensor_descriptor.tn ./tensor_descriptor --verify
-tezzc buildexe tests/conformance/native/tokenizer_known_answers.tn ./tokenizer_known_answers --verify
-tezzc buildexe tests/conformance/native/llm_decode_memory_rules.tn ./llm_decode_memory_rules --verify
-tezzc buildexe tests/conformance/native/tezzmind_verify_output.tn ./tezzmind_verify --verify
-tezzc buildexe tests/conformance/native/tezzmind_frozen_checkpoint.tn ./tezzmind_frozen_checkpoint --verify
-tezzc buildexe tests/conformance/native/tezzmind_trained_checkpoint_eval.tn ./tezzmind_trained_checkpoint_eval --verify
+tezzc check TEZZ/tests/conformance/stdlib/llm_core_f64.tn
+tezzc run TEZZ/tests/conformance/stdlib/llm_core_f64.tn --bc
+tezzc buildexe TEZZ/tests/conformance/stdlib/llm_core_f64.tn ./llm_core_f64 --verify
+tezzc run TEZZ/tests/conformance/stdlib/llm_core_quant_i8.tn --bc
+tezzc buildexe TEZZ/tests/conformance/stdlib/llm_core_quant_i8.tn ./llm_core_quant_i8 --verify
+tezzc buildexe TEZZ/tests/conformance/native/llm_core_dtype_lanes.tn ./llm_core_dtype_lanes --verify
+tezzc buildexe TEZZ/tests/conformance/native/tensor_descriptor.tn ./tensor_descriptor --verify
+tezzc buildexe TEZZ/tests/conformance/native/tokenizer_known_answers.tn ./tokenizer_known_answers --verify
+tezzc buildexe TEZZ/tests/conformance/native/llm_decode_memory_rules.tn ./llm_decode_memory_rules --verify
+tezzc buildexe TEZZ/tests/conformance/native/tezzmind_verify_output.tn ./tezzmind_verify --verify
+tezzc buildexe TEZZ/tests/conformance/native/tezzmind_frozen_checkpoint.tn ./tezzmind_frozen_checkpoint --verify
+tezzc buildexe TEZZ/tests/conformance/native/tezzmind_trained_checkpoint_eval.tn ./tezzmind_trained_checkpoint_eval --verify
 ./tezzmind_verify
 tezzc buildexe projects/tezzmind/verify.tn ./tezzmind_project_verify --verify
 ./tezzmind_project_verify

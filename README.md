@@ -13,12 +13,32 @@ manual low-level control when needed, and a bundled standard library.
 
 This repository is the public TezzNative distribution surface. It contains:
 
-- The TezzNative standard library in `lib/`
+- The C compiler project in `TEZZC/` (a submodule of the dedicated TEZZC repository)
+- The TezzNative standard library, conformance tests, examples, projects, and `.tn` tooling in `TEZZ/`
 - The package metadata in `tezz.mod`, `tezz.lock`, and `version.json`
 - The official VS Code language extension in `tezznative-vscode/`
 - Public project documentation
 
-Current language metadata: **TezzNative 1.0.0**, release channel, API `v1`.
+## Compiler Projects And Build Output
+
+The repository has two compiler projects with separate roles:
+
+- `TEZZC/` is the C implementation of the native TezzNative compiler and its
+  runtime, maintained in the separate `TezzCorp-Pvt-Ltd/TEZZC` repository.
+  Clone this repository with `--recurse-submodules` to initialize it. Build it
+  with `cmake -S TEZZC -B TEZZC/build` followed by
+  `cmake --build TEZZC/build --config Release`. On Windows, the canonical
+  compiler output is `TEZZC/tezzc.exe`; Linux builds place `tezzc` and the
+  `tezzc-linux-x64` alias in `TEZZC/`.
+- `TEZZ/` contains the self-hosted compiler source, standard library, examples,
+  projects, and conformance suites. The self-hosted compiler source is
+  `TEZZ/tools/tezz.tn` and is launched through the repository `tezz` wrapper.
+
+Build products stay with their owning compiler project. `TEZZC/bin/` keeps
+compatibility copies used by SDK packaging; `TEZZC/tezzc.exe` is the primary
+Windows compiler path used by local workflows.
+
+Current language metadata: **TezzNative 1.1.0**, release channel, API `v1`.
 
 ## Project Goal
 
@@ -104,7 +124,7 @@ TezzNative currently supports:
 
 ## Standard Library
 
-The public `lib/` directory includes modules for:
+The standard library in `TEZZ/lib/` includes modules for:
 
 - Core utilities: `std`, `io`, `str`, `math`, `vec`, `arena`, `time`
 - Systems work: `sys`, `mmap`, `os`, `kernel`, `arduino`, `raspi`
@@ -118,6 +138,8 @@ Not every module has the same maturity level. Stable applications should start
 with the core modules and opt into experimental modules deliberately. The
 stable-candidate stdlib contract, ownership rules, failure behavior, and
 verification commands are documented in `docs/STDLIB_CORE.md`.
+The native TTS/STT training workflow and model limitations are documented in
+[`TEZZ/docs/SPEECH_TRAINING.md`](TEZZ/docs/SPEECH_TRAINING.md).
 
 ## Tooling
 
@@ -138,21 +160,21 @@ The VS Code extension provides syntax highlighting, snippets, and editor
 integration for TezzNative files.
 
 The first public stable-core conformance corpus is available in
-`tests/conformance/`. Run it with:
+`TEZZ/tests/conformance/`. Run it with:
 
 ```powershell
-.\tests\conformance\run.ps1
+.\TEZZ\tests\conformance\run.ps1
 ```
 
 On Linux or WSL:
 
 ```bash
-bash tests/conformance/run.sh ./TezzNative-language/bin/tezzc-linux-x64
+bash TEZZ/tests/conformance/run.sh ./ci/bootstrap/tezzc-linux-x64
 ```
 
 The current gate covers flat stable-core, parser, typecheck, diagnostics, and
 stdlib-import suites. Invalid conformance tests may also have diagnostic
-snippets under `tests/conformance/diagnostics/`, including parser and typecheck
+snippets under `TEZZ/tests/conformance/diagnostics/`, including parser and typecheck
 subdirectories. GitHub Actions runs the same stable-core corpus against the
 published Windows and Linux SDK packages. See `docs/CONFORMANCE.md` for the
 suite contract.
@@ -162,13 +184,13 @@ idempotence, lint rule IDs, curated examples, VS Code snippets, LSP source
 health, and the first run/build path:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tests\conformance\run-dx.ps1
+powershell -ExecutionPolicy Bypass -File .\TEZZ\tests\conformance\run-dx.ps1
 ```
 
 On Linux or WSL:
 
 ```bash
-bash tests/conformance/run-dx.sh ./TezzNative-language/bin/tezzc-linux-x64
+bash TEZZ/tests/conformance/run-dx.sh ./ci/bootstrap/tezzc-linux-x64
 ```
 
 The package trust lane checks the public `tezz` tool, launchers, SemVer package
@@ -176,13 +198,13 @@ metadata, lock/registry parity, package checksums, and generated package
 inventory docs:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tests\conformance\run-package-trust.ps1 -Tezzc .\TezzNative-language\build\tezzc.exe
+powershell -ExecutionPolicy Bypass -File .\TEZZ\tests\conformance\run-package-trust.ps1 -Tezzc .\ci\bootstrap\tezzc-windows-x64.exe
 ```
 
 On Linux or WSL:
 
 ```bash
-bash tests/conformance/run-package-trust.sh ./TezzNative-language/bin/tezzc-linux-x64
+bash TEZZ/tests/conformance/run-package-trust.sh ./ci/bootstrap/tezzc-linux-x64
 ```
 
 The native backend smoke lane builds and runs small executable programs for
@@ -197,7 +219,7 @@ wrappers, keep-alive HTTP response reads, and local HTTP client/server route
 helpers, local actor/mailbox/supervision helpers, plus IPv4 literal socket bind host handling:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tests\conformance\run-native-smoke.ps1
+powershell -ExecutionPolicy Bypass -File .\TEZZ\tests\conformance\run-native-smoke.ps1
 ```
 
 CI runs the same lane as a hosted Windows and Linux execution gate. Local runs
@@ -207,14 +229,14 @@ backend verification.
 On Linux or WSL:
 
 ```bash
-bash tests/conformance/run-native-smoke.sh ./TezzNative-language/bin/tezzc-linux-x64
+bash TEZZ/tests/conformance/run-native-smoke.sh ./ci/bootstrap/tezzc-linux-x64
 ```
 
 The first ABI starter lane checks C header layout assertions plus structured
 ABI dump and verify behavior:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tests\conformance\run-abi.ps1
+powershell -ExecutionPolicy Bypass -File .\TEZZ\tests\conformance\run-abi.ps1
 ```
 
 Windows and Linux CI both run this lane with full `abiverify` against the
@@ -245,7 +267,7 @@ Installers must verify archive SHA-256 files before extraction.
 On Linux or WSL:
 
 ```bash
-bash benchmarks/run.sh ./TezzNative-language/bin/tezzc-linux-x64 --check-only
+bash benchmarks/run.sh ./TEZZC/tezzc-linux-x64 --check-only
 ```
 
 ## Optimization Roadmap
