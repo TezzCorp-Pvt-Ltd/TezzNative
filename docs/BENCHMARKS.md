@@ -79,13 +79,13 @@ powershell -ExecutionPolicy Bypass -File .\benchmarks\run.ps1 -IncludeExternal
 On Linux or WSL:
 
 ```bash
-bash benchmarks/run.sh ./TezzNative-language/bin/tezzc-linux-x64 --iterations 3 --include-external
+bash benchmarks/run.sh ./TEZZC/tezzc-linux-x64 --iterations 3 --include-external
 ```
 
 For CI fixture validation:
 
 ```bash
-bash benchmarks/run.sh ./TezzNative-language/bin/tezzc-linux-x64 --check-only
+bash benchmarks/run.sh ./TEZZC/tezzc-linux-x64 --check-only
 ```
 
 ## Publishing Rule

@@ -16,20 +16,20 @@ if defined TEZZC_ENV if exist "%TEZZC_ENV%" (
     set "TEZZC=%TEZZC_ENV%"
   )
 )
-if not defined TEZZC if exist "%ROOT%\TEZZC\bin\tezzc.exe" (
+if not defined TEZZC if exist "%ROOT%\TEZZC\tezzc.exe" (
   if exist "%PROBE%" (
-    "%ROOT%\TEZZC\bin\tezzc.exe" check "%PROBE%" >nul 2>nul
-    if not errorlevel 1 set "TEZZC=%ROOT%\TEZZC\bin\tezzc.exe"
+    "%ROOT%\TEZZC\tezzc.exe" check "%PROBE%" >nul 2>nul
+    if not errorlevel 1 set "TEZZC=%ROOT%\TEZZC\tezzc.exe"
   ) else (
-    set "TEZZC=%ROOT%\TEZZC\bin\tezzc.exe"
+    set "TEZZC=%ROOT%\TEZZC\tezzc.exe"
   )
 )
-if not defined TEZZC if exist "%ROOT%\TEZZC\bin\tezzc-windows-x64.exe" (
+if not defined TEZZC if exist "%ROOT%\TEZZC\tezzc.exe" (
   if exist "%PROBE%" (
-    "%ROOT%\TEZZC\bin\tezzc-windows-x64.exe" check "%PROBE%" >nul 2>nul
-    if not errorlevel 1 set "TEZZC=%ROOT%\TEZZC\bin\tezzc-windows-x64.exe"
+    "%ROOT%\TEZZC\tezzc.exe" check "%PROBE%" >nul 2>nul
+    if not errorlevel 1 set "TEZZC=%ROOT%\TEZZC\tezzc.exe"
   ) else (
-    set "TEZZC=%ROOT%\TEZZC\bin\tezzc-windows-x64.exe"
+    set "TEZZC=%ROOT%\TEZZC\tezzc.exe"
   )
 )
 if not defined TEZZC if exist "%ROOT%\TEZZC\build\tezzc.exe" (
@@ -98,12 +98,12 @@ if not defined TEZZC for /f "delims=" %%P in ('where tezzc-windows-x64.exe 2^>nu
 )
 if not defined TEZZC if exist "%ROOT%\TEZZC\tools\build_core_strict.ps1" (
   powershell -ExecutionPolicy Bypass -File "%ROOT%\TEZZC\tools\build_core_strict.ps1" >nul 2>nul
-  if not defined TEZZC if exist "%ROOT%\TEZZC\bin\tezzc.exe" (
+  if not defined TEZZC if exist "%ROOT%\TEZZC\tezzc.exe" (
     if exist "%PROBE%" (
-      "%ROOT%\TEZZC\bin\tezzc.exe" check "%PROBE%" >nul 2>nul
-      if not errorlevel 1 set "TEZZC=%ROOT%\TEZZC\bin\tezzc.exe"
+      "%ROOT%\TEZZC\tezzc.exe" check "%PROBE%" >nul 2>nul
+      if not errorlevel 1 set "TEZZC=%ROOT%\TEZZC\tezzc.exe"
     ) else (
-      set "TEZZC=%ROOT%\TEZZC\bin\tezzc.exe"
+      set "TEZZC=%ROOT%\TEZZC\tezzc.exe"
     )
   )
   if not defined TEZZC if exist "%ROOT%\TEZZC\build\tezzc.exe" (
@@ -117,8 +117,7 @@ if not defined TEZZC if exist "%ROOT%\TEZZC\tools\build_core_strict.ps1" (
 )
 
 if not defined TEZZC if defined TEZZC_ENV if exist "%TEZZC_ENV%" set "TEZZC=%TEZZC_ENV%"
-if not defined TEZZC if exist "%ROOT%\TEZZC\bin\tezzc.exe" set "TEZZC=%ROOT%\TEZZC\bin\tezzc.exe"
-if not defined TEZZC if exist "%ROOT%\TEZZC\bin\tezzc-windows-x64.exe" set "TEZZC=%ROOT%\TEZZC\bin\tezzc-windows-x64.exe"
+if not defined TEZZC if exist "%ROOT%\TEZZC\tezzc.exe" set "TEZZC=%ROOT%\TEZZC\tezzc.exe"
 if not defined TEZZC if exist "%ROOT%\TEZZC\build\tezzc.exe" set "TEZZC=%ROOT%\TEZZC\build\tezzc.exe"
 if not defined TEZZC if exist "%ROOT%\ci\bootstrap\tezzc-windows-x64.exe" set "TEZZC=%ROOT%\ci\bootstrap\tezzc-windows-x64.exe"
 if not defined TEZZC if exist "%ROOT%\bin\tezzc.exe" set "TEZZC=%ROOT%\bin\tezzc.exe"
@@ -129,7 +128,7 @@ if not defined TEZZC for /f "delims=" %%P in ('where tezzc.exe 2^>nul') do if no
 if not defined TEZZC for /f "delims=" %%P in ('where tezzc-windows-x64.exe 2^>nul') do if not defined TEZZC set "TEZZC=%%P"
 
 if not defined TEZZC (
-  echo tezz: compiler not found ^(expected TEZZC\bin\tezzc.exe, a source build via TEZZC\tools\build_core_strict.ps1, or PATH tezzc.exe^).
+  echo tezz: compiler not found ^(expected TEZZC\tezzc.exe, a source build via TEZZC\tools\build_core_strict.ps1, or PATH tezzc.exe^).
   exit /b 1
 )
 
@@ -139,7 +138,7 @@ if not exist "%TOOL%" (
   exit /b 1
 )
 
-set "PATH=%ROOT%\TEZZC\bin;%ROOT%\TEZZC\build;%ROOT%\bin;%ROOT%\build;%ROOT%;%PATH%"
+set "PATH=%ROOT%\TEZZC;%ROOT%\TEZZC\bin;%ROOT%\TEZZC\build;%ROOT%\bin;%ROOT%\build;%ROOT%;%PATH%"
 set "TEZZ_SDK_ROOT=%ROOT%"
 
 "%TEZZC%" run --bc "%TOOL%" -- %* --tezzc "%TEZZC%" --sdk-root "%ROOT%"

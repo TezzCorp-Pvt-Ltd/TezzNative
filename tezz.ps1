@@ -4,6 +4,7 @@ $tezzcEnv = $env:TEZZC
 $candidates = @()
 if ($tezzcEnv) { $candidates += $tezzcEnv }
 $candidates += @(
+  (Join-Path $root "TEZZC\tezzc.exe"),
   (Join-Path $root "TEZZC\bin\tezzc.exe"),
   (Join-Path $root "TEZZC\bin\tezzc-windows-x64.exe"),
   (Join-Path $root "TEZZC\build\tezzc.exe"),
@@ -67,7 +68,7 @@ if (-not $tezzc) {
   if ($cmd) { $tezzc = $cmd.Source }
 }
 if (-not $tezzc) {
-  Write-Error "tezz: compiler not found (expected TEZZC\bin\tezzc.exe, a source build via TEZZC\tools\build_core_strict.ps1, or PATH tezzc.exe)."
+  Write-Error "tezz: compiler not found (expected TEZZC\tezzc.exe, a source build via TEZZC\tools\build_core_strict.ps1, or PATH tezzc.exe)."
   exit 1
 }
 $tool = Join-Path $root "TEZZ\tools\tezz.tn"

@@ -8,9 +8,9 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\..')).Path
 if ([string]::IsNullOrWhiteSpace($Tezzc)) {
   $candidates = @(
-    (Join-Path $repoRoot 'TEZZC\bin\tezzc.exe'),
+    (Join-Path $repoRoot 'TEZZC\tezzc.exe'),
     (Join-Path $repoRoot 'ci\bootstrap\tezzc-windows-x64.exe'),
-    (Join-Path $repoRoot 'TezzNative-language\bin\tezzc.exe')
+    (Join-Path $repoRoot 'TEZZC\bin\tezzc.exe')
   )
   $found = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
   if ($found) {

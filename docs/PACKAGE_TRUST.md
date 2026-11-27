@@ -93,13 +93,13 @@ metadata, and documented failure behavior.
 Windows:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tests\conformance\run-package-trust.ps1 -Tezzc .\TezzNative-language\build\tezzc.exe
+powershell -ExecutionPolicy Bypass -File .\TEZZ\tests\conformance\run-package-trust.ps1 -Tezzc .\TEZZC\tezzc.exe
 ```
 
 Linux or WSL:
 
 ```bash
-bash tests/conformance/run-package-trust.sh ./TezzNative-language/bin/tezzc-linux-x64
+bash TEZZ/tests/conformance/run-package-trust.sh ./TEZZC/tezzc-linux-x64
 ```
 
 Expected:

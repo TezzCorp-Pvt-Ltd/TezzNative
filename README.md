@@ -6,11 +6,30 @@ manual low-level control when needed, and a bundled standard library.
 
 This repository is the public TezzNative distribution surface. It contains:
 
-- The compiler, runtime, and C build tooling in `TEZZC/`
+- The C compiler project in `TEZZC/` (a submodule of the dedicated TEZZC repository)
 - The TezzNative standard library, conformance tests, examples, projects, and `.tn` tooling in `TEZZ/`
 - The package metadata in `tezz.mod`, `tezz.lock`, and `version.json`
 - The official VS Code language extension in `tezznative-vscode/`
 - Public project documentation
+
+## Compiler Projects And Build Output
+
+The repository has two compiler projects with separate roles:
+
+- `TEZZC/` is the C implementation of the native TezzNative compiler and its
+  runtime, maintained in the separate `TezzCorp-Pvt-Ltd/TEZZC` repository.
+  Clone this repository with `--recurse-submodules` to initialize it. Build it
+  with `cmake -S TEZZC -B TEZZC/build` followed by
+  `cmake --build TEZZC/build --config Release`. On Windows, the canonical
+  compiler output is `TEZZC/tezzc.exe`; Linux builds place `tezzc` and the
+  `tezzc-linux-x64` alias in `TEZZC/`.
+- `TEZZ/` contains the self-hosted compiler source, standard library, examples,
+  projects, and conformance suites. The self-hosted compiler source is
+  `TEZZ/tools/tezz.tn` and is launched through the repository `tezz` wrapper.
+
+Build products stay with their owning compiler project. `TEZZC/bin/` keeps
+compatibility copies used by SDK packaging; `TEZZC/tezzc.exe` is the primary
+Windows compiler path used by local workflows.
 
 Current language metadata: **TezzNative 1.1.0**, release channel, API `v1`.
 
@@ -98,7 +117,7 @@ TezzNative currently supports:
 
 ## Standard Library
 
-The public `lib/` directory includes modules for:
+The standard library in `TEZZ/lib/` includes modules for:
 
 - Core utilities: `std`, `io`, `str`, `math`, `vec`, `arena`, `time`
 - Systems work: `sys`, `mmap`, `os`, `kernel`, `arduino`, `raspi`
@@ -239,7 +258,7 @@ Installers must verify archive SHA-256 files before extraction.
 On Linux or WSL:
 
 ```bash
-bash benchmarks/run.sh ./TezzNative-language/bin/tezzc-linux-x64 --check-only
+bash benchmarks/run.sh ./TEZZC/tezzc-linux-x64 --check-only
 ```
 
 ## Optimization Roadmap

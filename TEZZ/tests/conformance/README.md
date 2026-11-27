@@ -30,20 +30,20 @@ parser errors, and unsafe diagnostics.
 From a development checkout:
 
 ```powershell
-.\tests\conformance\run.ps1
+.\TEZZ\tests\conformance\run.ps1
 ```
 
-The runner uses `.\TezzNative-language\bin\tezzc.exe` when it exists, then
+The runner uses `.\TEZZC\tezzc.exe` when it exists, then
 falls back to `tezzc` on `PATH`. A custom compiler can be passed explicitly:
 
 ```powershell
-.\tests\conformance\run.ps1 -Tezzc C:\tools\tezzc.exe
+.\TEZZ\tests\conformance\run.ps1 -Tezzc C:\tools\tezzc.exe
 ```
 
 On Linux or WSL:
 
 ```bash
-bash tests/conformance/run.sh ./TezzNative-language/bin/tezzc-linux-x64
+bash TEZZ/tests/conformance/run.sh ./TEZZC/tezzc-linux-x64
 ```
 
 The runner checks diagnostic snippets when a matching `.diag.txt` file exists.
@@ -59,13 +59,13 @@ empty-replace behavior, vector reserve/fill guards, and arena alignment/release
 guards.
 
 ```powershell
-.\tests\conformance\run-native-smoke.ps1
+.\TEZZ\tests\conformance\run-native-smoke.ps1
 ```
 
 On Linux or WSL:
 
 ```bash
-bash tests/conformance/run-native-smoke.sh ./TezzNative-language/bin/tezzc-linux-x64
+bash TEZZ/tests/conformance/run-native-smoke.sh ./TEZZC/tezzc-linux-x64
 ```
 
 Native reliability tests build focused fixtures twice, compare executable
@@ -73,25 +73,25 @@ SHA-256 hashes, run host-safe outputs, and prove unknown native targets fail
 closed without producing an artifact:
 
 ```powershell
-.\tests\conformance\run-native-reliability.ps1
+.\TEZZ\tests\conformance\run-native-reliability.ps1
 ```
 
 On Linux or WSL:
 
 ```bash
-bash tests/conformance/run-native-reliability.sh ./TezzNative-language/bin/tezzc-linux-x64
+bash TEZZ/tests/conformance/run-native-reliability.sh ./TEZZC/tezzc-linux-x64
 ```
 
 ABI starter tests:
 
 ```powershell
-.\tests\conformance\run-abi.ps1
+.\TEZZ\tests\conformance\run-abi.ps1
 ```
 
 On Linux or WSL:
 
 ```bash
-bash tests/conformance/run-abi.sh ./TezzNative-language/bin/tezzc-linux-x64
+bash TEZZ/tests/conformance/run-abi.sh ./TEZZC/tezzc-linux-x64
 ```
 
 The ABI runner checks generated C header layout assertions, strict JSON

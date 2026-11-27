@@ -8,19 +8,19 @@ compiler regressions can be diagnosed quickly.
 
 | Suite | Path | Purpose |
 | --- | --- | --- |
-| Stable core | `tests/conformance/valid` | Arithmetic, control flow, structs, arrays, indexing, fixed-width integers, `sizeof`, `alignof`, and unsafe pointer basics. |
-| Parser valid | `tests/conformance/parser/valid` | Comments, literals, nested blocks, struct syntax, and fixed-array syntax. |
-| Parser invalid | `tests/conformance/parser/invalid` | Bad indentation, missing block markers, and unterminated strings. |
-| Typecheck valid | `tests/conformance/typecheck/valid` | Function calls/returns, pointer-array roundtrip, and struct value flow. |
-| Typecheck invalid | `tests/conformance/typecheck/invalid` | Array index type errors, return value mismatch, and struct field assignment mismatch. |
-| Diagnostics | `tests/conformance/invalid` plus `tests/conformance/diagnostics` | Named unknown symbols, wrong arity, unsafe address-of, field errors, and stable diagnostic snippets. |
-| Stdlib import | `tests/conformance/stdlib` | Stable-candidate module import smoke plus focused `llm_core` f64 and int8-quantized primitive checking. |
-| Developer experience | `tests/conformance/run-dx.*` plus `tests/conformance/dx` | Actionable diagnostics, formatter idempotence, lint rule IDs, examples, LSP source health, and VS Code snippet drift checks. |
-| Package trust | `tests/conformance/run-package-trust.*` | Public `tezz` launchers/tool source, SemVer package metadata, lock/registry parity, package checksums, generated package docs, and first-party package target docs. |
-| Python bridge | `tests/conformance/run-python-bridge.*` plus `tests/conformance/python_bridge` | `tezzc pyext` command generation, CPython wrapper contents, primitive/buffer mapping, ownership docs, and wrapped/skipped manifests. |
-| C ABI | `tests/conformance/run-abi.*` plus `tests/conformance/abi` | C header emission, structured ABI dump/verify, struct layout, fixed-width integer mappings, and extern signatures. |
-| Native smoke | `tests/conformance/run-native-smoke.*` | Native build, verify, run, and stdout comparison on Windows/Linux x64. |
-| Native reliability | `tests/conformance/run-native-reliability.*` | Byte-reproducible native output and fail-closed unsupported-target behavior. |
+| Stable core | `TEZZ/tests/conformance/valid` | Arithmetic, control flow, structs, arrays, indexing, fixed-width integers, `sizeof`, `alignof`, and unsafe pointer basics. |
+| Parser valid | `TEZZ/tests/conformance/parser/valid` | Comments, literals, nested blocks, struct syntax, and fixed-array syntax. |
+| Parser invalid | `TEZZ/tests/conformance/parser/invalid` | Bad indentation, missing block markers, and unterminated strings. |
+| Typecheck valid | `TEZZ/tests/conformance/typecheck/valid` | Function calls/returns, pointer-array roundtrip, and struct value flow. |
+| Typecheck invalid | `TEZZ/tests/conformance/typecheck/invalid` | Array index type errors, return value mismatch, and struct field assignment mismatch. |
+| Diagnostics | `TEZZ/tests/conformance/invalid` plus `TEZZ/tests/conformance/diagnostics` | Named unknown symbols, wrong arity, unsafe address-of, field errors, and stable diagnostic snippets. |
+| Stdlib import | `TEZZ/tests/conformance/stdlib` | Stable-candidate module import smoke plus focused `llm_core` f64 and int8-quantized primitive checking. |
+| Developer experience | `TEZZ/tests/conformance/run-dx.*` plus `TEZZ/tests/conformance/dx` | Actionable diagnostics, formatter idempotence, lint rule IDs, examples, LSP source health, and VS Code snippet drift checks. |
+| Package trust | `TEZZ/tests/conformance/run-package-trust.*` | Public `tezz` launchers/tool source, SemVer package metadata, lock/registry parity, package checksums, generated package docs, and first-party package target docs. |
+| Python bridge | `TEZZ/tests/conformance/run-python-bridge.*` plus `TEZZ/tests/conformance/python_bridge` | `tezzc pyext` command generation, CPython wrapper contents, primitive/buffer mapping, ownership docs, and wrapped/skipped manifests. |
+| C ABI | `TEZZ/tests/conformance/run-abi.*` plus `TEZZ/tests/conformance/abi` | C header emission, structured ABI dump/verify, struct layout, fixed-width integer mappings, and extern signatures. |
+| Native smoke | `TEZZ/tests/conformance/run-native-smoke.*` | Native build, verify, run, and stdout comparison on Windows/Linux x64. |
+| Native reliability | `TEZZ/tests/conformance/run-native-reliability.*` | Byte-reproducible native output and fail-closed unsupported-target behavior. |
 
 The current stable-core runner gates 29 checks across Windows and Linux:
 
@@ -32,13 +32,13 @@ The current stable-core runner gates 29 checks across Windows and Linux:
 Windows:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tests\conformance\run.ps1
+powershell -ExecutionPolicy Bypass -File .\TEZZ\tests\conformance\run.ps1
 ```
 
 Linux or WSL:
 
 ```bash
-bash tests/conformance/run.sh ./TezzNative-language/bin/tezzc-linux-x64
+bash TEZZ/tests/conformance/run.sh ./TEZZC/tezzc-linux-x64
 ```
 
 Both runners print suite-qualified result names and end with:
@@ -50,13 +50,13 @@ CONFORMANCE_SUMMARY passed=29 failed=0
 Run the developer experience gate:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tests\conformance\run-dx.ps1
+powershell -ExecutionPolicy Bypass -File .\TEZZ\tests\conformance\run-dx.ps1
 ```
 
 On Linux or WSL:
 
 ```bash
-bash tests/conformance/run-dx.sh ./TezzNative-language/bin/tezzc-linux-x64
+bash TEZZ/tests/conformance/run-dx.sh ./TEZZC/tezzc-linux-x64
 ```
 
 The DX runner ends with:
@@ -68,13 +68,13 @@ DX_SUMMARY passed=19 failed=0
 Run the package trust gate:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tests\conformance\run-package-trust.ps1 -Tezzc .\TezzNative-language\build\tezzc.exe
+powershell -ExecutionPolicy Bypass -File .\TEZZ\tests\conformance\run-package-trust.ps1 -Tezzc .\TEZZC\tezzc.exe
 ```
 
 On Linux or WSL:
 
 ```bash
-bash tests/conformance/run-package-trust.sh ./TezzNative-language/bin/tezzc-linux-x64
+bash TEZZ/tests/conformance/run-package-trust.sh ./TEZZC/tezzc-linux-x64
 ```
 
 The package trust runner ends with:
@@ -86,13 +86,13 @@ PACKAGE_TRUST_SUMMARY passed=12 failed=0
 Run the Python bridge gate:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tests\conformance\run-python-bridge.ps1 -Tezzc .\TezzNative-language\build\tezzc.exe
+powershell -ExecutionPolicy Bypass -File .\TEZZ\tests\conformance\run-python-bridge.ps1 -Tezzc .\TEZZC\tezzc.exe
 ```
 
 On Linux or WSL:
 
 ```bash
-bash tests/conformance/run-python-bridge.sh ./TezzNative-language/bin/tezzc-linux-x64
+bash TEZZ/tests/conformance/run-python-bridge.sh ./TEZZC/tezzc-linux-x64
 ```
 
 The Python bridge runner ends with:
@@ -117,7 +117,7 @@ PYBRIDGE_SUMMARY passed=8 failed=0
 
 ## Native Backend Gates
 
-Native smoke cases live under `tests/conformance/native`. They build native
+Native smoke cases live under `TEZZ/tests/conformance/native`. They build native
 executables with `buildexe`, verify the output format where supported, run the
 executable, and compare stdout when a `.stdout.txt` file exists.
 

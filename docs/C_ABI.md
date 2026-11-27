@@ -30,19 +30,19 @@ layout.
 Generate a C header:
 
 ```bash
-tezzc cheader tests/conformance/abi/starter_abi.tn build/starter_abi.h
+tezzc cheader TEZZ/tests/conformance/abi/starter_abi.tn build/starter_abi.h
 ```
 
 Generate a structured ABI manifest:
 
 ```bash
-tezzc abidump tests/conformance/abi/starter_abi.tn build/starter_abi.tnx
+tezzc abidump TEZZ/tests/conformance/abi/starter_abi.tn build/starter_abi.tnx
 ```
 
 Verify a program against a saved manifest:
 
 ```bash
-tezzc abiverify tests/conformance/abi/starter_abi.tn build/starter_abi.tnx
+tezzc abiverify TEZZ/tests/conformance/abi/starter_abi.tn build/starter_abi.tnx
 ```
 
 The manifest uses schema `tezznative.abi.v1` and records:
@@ -93,8 +93,8 @@ Generated C callers should use the emitted `AbiPair` definition from
 
 Before a C ABI surface is treated as release-ready:
 
-- `tests/conformance/run-abi.ps1` must pass on Windows.
-- `tests/conformance/run-abi.sh` must pass on Linux.
+- `TEZZ/tests/conformance/run-abi.ps1` must pass on Windows.
+- `TEZZ/tests/conformance/run-abi.sh` must pass on Linux.
 - GitHub Actions must run both lanes with full `abiverify`.
 - The public SDK archive must include the matching compiler, tests, docs, and
   source used to generate the ABI manifest.

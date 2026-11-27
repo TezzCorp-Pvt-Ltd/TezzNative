@@ -9,13 +9,13 @@ private knowledge of the repository.
 Run the gate on Windows:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tests\conformance\run-dx.ps1
+powershell -ExecutionPolicy Bypass -File .\TEZZ\tests\conformance\run-dx.ps1
 ```
 
 Run the gate on Linux or WSL:
 
 ```bash
-bash tests/conformance/run-dx.sh ./TezzNative-language/bin/tezzc-linux-x64
+bash TEZZ/tests/conformance/run-dx.sh ./TEZZC/tezzc-linux-x64
 ```
 
 The gate covers:
@@ -51,7 +51,7 @@ Snapshot tests should match stable substrings instead of absolute local paths.
 ## Formatter Contract
 
 `tezzc fmt` must be idempotent. Running it twice on the same file should produce
-the same bytes. Formatter fixtures live under `tests/conformance/dx/fmt`.
+the same bytes. Formatter fixtures live under `TEZZ/tests/conformance/dx/fmt`.
 
 ## Lint Contract
 

@@ -6,12 +6,10 @@ TEZZC="${1:-}"
 MODE="${2:-run}"
 TARGET="${TN_NATIVE_TARGET:-}"
 if [[ -z "$TEZZC" ]]; then
-  if [[ -x "$ROOT/TEZZC/bin/tezzc-linux-x64" ]]; then
-    TEZZC="$ROOT/TEZZC/bin/tezzc-linux-x64"
+  if [[ -x "$ROOT/TEZZC/tezzc-linux-x64" ]]; then
+    TEZZC="$ROOT/TEZZC/tezzc-linux-x64"
   elif [[ -x "$ROOT/ci/bootstrap/tezzc-linux-x64" ]]; then
     TEZZC="$ROOT/ci/bootstrap/tezzc-linux-x64"
-  elif [[ -x "$ROOT/TezzNative-language/bin/tezzc-linux-x64" ]]; then
-    TEZZC="$ROOT/TezzNative-language/bin/tezzc-linux-x64"
   elif command -v tezzc >/dev/null 2>&1; then
     TEZZC="$(command -v tezzc)"
   else
