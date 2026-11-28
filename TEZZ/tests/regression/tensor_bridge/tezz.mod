@@ -1,6 +1,6 @@
 name = tensor_bridge_regression
 version = 1.0.0
-module_root = ../../../TezzCorp_WebSites/tn_tezzcorp_com/download/sdk/lib
+module_root = ../../../../TezzCorp_WebSites/tn_tezzcorp_com/download/sdk/lib
 dep.cyber = 0.1.0
 dep.data = 0.1.0
 dep.event = 0.1.0
