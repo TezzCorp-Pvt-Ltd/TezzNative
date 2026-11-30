@@ -73,6 +73,41 @@ The modern protocols use the SDK's C listener provider. Enable it in a
 source build with `-DTN_BUILD_HTTP_SERVER=ON` and the OpenSSL 3.5 or later,
 nghttp2, and nghttp3 development libraries.
 
+### Stream HTTP/1.1 request and response bodies
+
+Import `"net.http1"` to stream binary bodies on a connected TCP socket. Use
+`net.tcp_connect_timeout` for a client or `net.accept_timeout` for a server.
+`net.http1.stream_open` takes ownership on success and
+`net.http1.stream_close` releases the connection. Each stream serves one
+request and response.
+
+| Operation | Contract |
+| --- | --- |
+| `stream_read_head(stream, text, capacity, max_body_bytes, timeout_ms)` | Reads a complete, NUL-terminated message head into a caller buffer. The byte count excludes the terminator. Use up to 65,537 bytes of storage and set the maximum body size separately. Call again after an informational response to read the final head. |
+| `stream_read(stream, buffer, capacity, timeout_ms)` | Reads up to 64 KiB into the supplied buffer. The return value is the number of bytes read, zero at the end of the body, or a negative error. |
+| `stream_write_head(stream, text, timeout_ms)` | Sends an HTTP/1.1 head ending in `\r\n\r\n`. Include `Host` in requests. Use `Content-Length` for a known length or `Transfer-Encoding: chunked` for an unknown length. |
+| `stream_write(stream, buffer, length, timeout_ms)` | Sends a chunk of up to 64 KiB. It waits for socket capacity and returns the number of bytes sent or a negative error. |
+| `stream_finish(stream, timeout_ms)` | Ends the write side of the exchange. It checks the fixed length, writes the terminating chunk, or half-closes a close-delimited response. |
+
+A server can read the request head, select a route, write its response head,
+then read and write body chunks in turn. The runtime keeps one 4 KiB receive
+buffer per connection. It handles fixed-length, chunked, and close-delimited
+body framing. Incoming trailers are validated and consumed. Applications
+receive the body bytes directly, including embedded NUL bytes.
+[HTTP/1.1 message framing](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3)
+
+The I/O operations have `_async` forms. Keep the stream and buffers alive
+until the operation is awaited. The read and write forms return
+`Task<int>`. Await `stream_finish_async` for a raw integer result. One
+operation at a time may use a stream. Timeouts are per call, and `-1` waits
+without a deadline. A failed transfer requires closing the stream. An
+incomplete fixed-length write can be completed and finished again.
+
+Status codes include `-1` for invalid use or transport failure, `-2` for
+timeout, `-3` for malformed framing, `-4` for premature end or an unfinished
+fixed-length write, `-5` for a limit, `-8` for a busy stream, and `-125` for
+cancellation.
+
 ## Public DX Gate
 
 Run the gate on Windows:

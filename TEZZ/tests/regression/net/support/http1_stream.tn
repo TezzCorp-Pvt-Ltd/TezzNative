@@ -1,0 +1,137 @@
+import "net"
+import "net.http1"
+import "task"
+
+extern fn get_env(name:str) -> str
+
+async fn marker() -> int:
+  ret 42
+
+async fn stalled_io(stream:*Http1Stream, mode:str, timeout:int) -> int:
+  if strcmp(mode, "cancel-read") == 0:
+    byte:[char;1]
+    unsafe:
+      ret net.http1.stream_read(stream, &byte[0], 1, timeout)
+  if net.http1.stream_write_head(stream, "HTTP/1.1 200 OK\r\nContent-Length: 67108864\r\n\r\n", timeout) != 0: ret 1
+  data:[char;65536]
+  unsafe:
+    written:int = 0
+    while written < 1024:
+      if net.http1.stream_write(stream, &data[0], 65536, timeout) != 65536: ret 2
+      written = written + 1
+  ret 0
+
+fn cancel_io(stream:*Http1Stream, mode:str) -> int:
+  pending:Task<int> = stalled_io(stream, mode, -1)
+  while pending.status() == 0:
+    task.yield()
+  if (await marker()) != 42: ret 10
+  if net.http1.stream_close(stream) != -8: ret 11
+  if pending.cancel() != 1: ret 12
+  cancelled:Result<int,int> = await pending
+  if result_is_ok(cancelled) || result_error(cancelled) != -125: ret 13
+  ret 0
+
+fn relay(stream:*Http1Stream, mode:str) -> int:
+  head:[char;1024]
+  data:[char;13]
+  unsafe:
+    capacity:int = 1024
+    if strcmp(mode, "head-size") == 0: capacity = 8
+    length:int = net.http1.stream_read_head(stream, &head[0], capacity, 32, 3000)
+    if strcmp(mode, "head-size") == 0 || strcmp(mode, "head-limit") == 0:
+      if length != -5: ret 20
+      ret 0
+    if strcmp(mode, "bad-head") == 0:
+      if length != -3: ret 21
+      ret 0
+    if length <= 0: ret 22
+    method:str = net.http_method((&head[0]) as str)
+    if strcmp(method, "POST") != 0: ret 23
+    free(method)
+    if strcmp(mode, "cancel-read") == 0 || strcmp(mode, "cancel-write") == 0:
+      ret cancel_io(stream, mode)
+    if strcmp(mode, "relay-fixed") == 0 || strcmp(mode, "relay-chunked") == 0:
+      response:str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+      if strcmp(mode, "relay-fixed") == 0:
+        response = "HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n"
+      sent:Result<int,int> = await net.http1.stream_write_head_async(stream, response, 3000)
+      if !result_is_ok(sent) || result_value(sent) != 0: ret 24
+      if strcmp(mode, "relay-fixed") == 0:
+        if net.http1.stream_finish(stream, 3000) != -4: ret 25
+        if net.http1.stream_write(stream, &data[0], 13, 3000) != -5: ret 26
+      while true:
+        received:Result<int,int> = await net.http1.stream_read_async(stream, &data[0], 3, 3000)
+        if !result_is_ok(received): ret 27
+        count:int = result_value(received)
+        if count == 0: break
+        if count < 0 || count > 3: ret 28
+        part:Result<int,int> = await net.http1.stream_write_async(stream, &data[0], count, 3000)
+        if !result_is_ok(part) || result_value(part) != count: ret 29
+      if (await net.http1.stream_finish_async(stream, 3000)) != 0: ret 30
+      ret 0
+    timeout:int = 3000
+    if strcmp(mode, "timeout") == 0: timeout = 30
+    count:int = net.http1.stream_read(stream, &data[0], 3, timeout)
+    while count > 0:
+      count = net.http1.stream_read(stream, &data[0], 3, timeout)
+    expected:int = -3
+    if strcmp(mode, "body-limit") == 0: expected = -5
+    if strcmp(mode, "truncated") == 0: expected = -4
+    if strcmp(mode, "timeout") == 0: expected = -2
+    if count != expected: ret 31
+    if net.http1.stream_read(stream, &data[0], 3, 100) != -1: ret 32
+  ret 0
+
+fn client(stream:*Http1Stream, mode:str) -> int:
+  request:str = "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+  if strcmp(mode, "client-head") == 0:
+    request = "HEAD /echo HTTP/1.1\r\nHost: localhost\r\n\r\n"
+  head:[char;1024]
+  data:[char;4] = ['A', 0 as char, 255 as char, 'B']
+  unsafe:
+    if net.http1.stream_write_head(stream, request, 3000) != 0: ret 40
+    if strcmp(mode, "client-head") != 0:
+      if net.http1.stream_write(stream, &data[0], 4, 3000) != 4: ret 41
+    if net.http1.stream_finish(stream, 3000) != 0: ret 42
+    limit:int = 4
+    if strcmp(mode, "client-head") == 0: limit = 0
+    start:Result<int,int> = await net.http1.stream_read_head_async(stream, &head[0], 1024, limit, 3000)
+    if !result_is_ok(start) || result_value(start) <= 0: ret 43
+    if net.http_status_code((&head[0]) as str) != 103: ret 44
+    if net.http1.stream_read_head(stream, &head[0], 1024, limit, 3000) <= 0: ret 45
+    if net.http_status_code((&head[0]) as str) != 200: ret 46
+    if limit == 0:
+      if net.http1.stream_read(stream, &data[0], 4, 3000) != 0: ret 47
+      ret 0
+    length:int = 0
+    while length < 4:
+      count:int = net.http1.stream_read(stream, &data[length], 4 - length, 3000)
+      if count <= 0: ret 48
+      length = length + count
+    if data[0] != 'B' || data[1] != 255 as char || data[2] != 0 as char || data[3] != 'A': ret 49
+    ended:int = net.http1.stream_read(stream, &data[0], 4, 3000)
+    if strcmp(mode, "client-over-limit") == 0:
+      if ended != -5: ret 50
+    else if ended != 0:
+      ret 51
+  ret 0
+
+fn main() -> int:
+  mode:str = get_env("TN_HTTP1_MODE")
+  if mode == 0: ret 59
+  udp:int = net.udp_socket()
+  if udp < 0: ret 62
+  rejected:bool = net.http1.stream_open(udp) == 0
+  net.close(udp)
+  if !rejected: ret 63
+  port:int = net._parse_int_dec(get_env("TN_HTTP1_PORT"))
+  sock:int = net.tcp_connect_timeout("127.0.0.1", port, 3000)
+  if sock < 0: ret 60
+  stream:*Http1Stream = net.http1.stream_open(sock)
+  if stream == 0:
+    net.close(sock)
+    ret 61
+  defer net.http1.stream_close(stream)
+  if net._starts_with(mode, "client-") != 0: ret client(stream, mode)
+  ret relay(stream, mode)

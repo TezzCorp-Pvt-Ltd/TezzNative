@@ -105,6 +105,11 @@ def exercise(install, scratch, out, platform, arch, revision, require_http3_clie
          "--out", out / "serve", "--sdk", install, "--launcher", tezz], scratch, env)
     run([sys.executable, NET / "check_http_listeners.py", "--compiler", compiler,
          "--out", out / "http-listeners", "--sdk", install, "--fixture", fixture, "--launcher", tezz], scratch, env)
+    if "lib/net/http1.tn" in manifest["files"]:
+        stream = scratch / "http1_stream.tn"
+        shutil.copyfile(NET / "support/http1_stream.tn", stream)
+        run([sys.executable, NET / "check_http1_stream.py", "--compiler", compiler,
+             "--out", out / "http1-stream", "--sdk", install, "--fixture", stream], scratch, env)
     if bundled_client:
         client = scratch / "versioned_client.tn"
         shutil.copyfile(NET / "support/versioned_client.tn", client)
