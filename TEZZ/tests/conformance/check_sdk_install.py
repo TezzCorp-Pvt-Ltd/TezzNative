@@ -83,7 +83,11 @@ def exercise(install, scratch, out, platform, arch, revision):
         encoding="utf-8",
     )
     for launcher in (compiler, tezz):
-        located = shutil.which(launcher.name, path=env["PATH"])
+        if platform == "windows":
+            locations = subprocess.check_output(["where.exe", launcher.name], cwd=scratch, env=env, text=True)
+            located = locations.splitlines()[0]
+        else:
+            located = shutil.which(launcher.name, path=env["PATH"])
         if located is None or Path(located).resolve() != launcher.resolve():
             raise ValueError(f"{launcher.name} does not resolve to the installed SDK")
         run([launcher, "run", probe], scratch, env)
