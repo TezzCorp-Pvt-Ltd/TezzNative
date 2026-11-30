@@ -20,6 +20,10 @@ The source and clean-install gates run locally on Windows and Linux. The SDK
 build reads library sources from `TEZZ/lib` and native sources from the pinned
 TEZZC submodule. See the [local release checks](RELEASE_ENGINEERING.md#local-release-checks).
 
+Verified on Windows ARM64 and Linux ARM64. Both packages passed the HTTP/2
+and HTTP/3 listener checks. The Windows MSI was verified by administrative
+extraction.
+
 - Run stable-core, regression, ABI, and developer-experience checks on source-built Windows and Linux compilers.
 - Package architecture-matched C HTTP/2 and HTTP/3 providers and dependencies in the Windows MSI and Linux SDK. Verify payload hashes, architecture, compiler revision, both CLI names, and HTTP listeners from a clean SDK directory.
 

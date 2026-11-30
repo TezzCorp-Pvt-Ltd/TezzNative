@@ -12,9 +12,6 @@ import wave
 import zlib
 
 ROOT = Path(__file__).resolve().parents[3]
-SDK = ROOT.parent / "TEZZC"
-if (ROOT / "runtime/speech").is_dir():
-    SDK = ROOT
 SOURCE = ROOT / "tools/speech_temporal_train.tn"
 TRANSCRIBE = ROOT / "tools/speech_transcribe.tn"
 

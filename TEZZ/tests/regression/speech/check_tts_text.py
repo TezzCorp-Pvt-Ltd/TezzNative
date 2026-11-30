@@ -7,9 +7,6 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
-SDK = ROOT.parent / "TEZZC"
-if (ROOT / "runtime/speech").is_dir():
-    SDK = ROOT
 
 
 def main():
