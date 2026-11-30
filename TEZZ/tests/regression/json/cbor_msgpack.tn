@@ -1,0 +1,53 @@
+import "json"
+
+fn main() -> int:
+  root:*JsonVal = json.json_parse("{\"zero\":-0.0,\"float\":3.141592653589793,\"low\":-9223372036854775808,\"high\":18446744073709551615,\"a\\u0000b\":[true,false,null,1,\"é\"]}")
+  if root == 0: ret 1
+  defer json.json_free(root)
+  error:JsonError
+  unsafe:
+    cbor:JsonBytes = json.to_cbor(root)
+    defer free(cbor.data)
+    message:JsonBytes = json.to_msgpack(root)
+    defer free(message.data)
+    if cbor.data == 0 || message.data == 0: ret 2
+    a:*JsonVal = json.from_cbor(cbor.data, cbor.size, &error)
+    defer json.json_free(a)
+    if error.code != 0 || !json.json_equal(a, root): ret 3
+    b:*JsonVal = json.from_msgpack(message.data, message.size, &error)
+    defer json.json_free(b)
+    if error.code != 0 || !json.json_equal(b, root): ret 4
+    if json.from_cbor(cbor.data, cbor.size - 1, &error) != 0 || error.code == 0: ret 5
+    if json.from_msgpack(message.data, message.size - 1, &error) != 0 || error.code == 0: ret 6
+    // CBOR indefinite map and array with a half float and an indefinite text string.
+    fixed_cbor:[u8;16] = [191,97,97,159,249,62,0,127,97,120,98,195,169,255,255,255]
+    c:*JsonVal = json.from_cbor((&fixed_cbor[0]) as *char, 16, &error)
+    defer json.json_free(c)
+    expected:*JsonVal = json.json_parse("{\"a\":[1.5,\"xé\"]}")
+    defer json.json_free(expected)
+    if error.code != 0 || !json.json_equal(c, expected): ret 7
+    // MessagePack fixed map with float32, negative fixint and extension type 42.
+    fixed_message:[u8;18] = [131,161,102,202,63,192,0,0,161,105,255,161,120,213,42,0,255,0]
+    if json.from_msgpack((&fixed_message[0]) as *char, 18, &error) != 0 || error.code != JSON_ERROR_BINARY: ret 8
+    d:*JsonVal = json.from_msgpack((&fixed_message[0]) as *char, 17, &error)
+    defer json.json_free(d)
+    if d == 0 || json.json_float(json.json_get(d, "f")) != 1.5 || json.json_int(json.json_get(d, "i")) != -1: ret 9
+    extension:*JsonVal = json.json_get(d, "x")
+    payload:JsonBytes = json.json_binary_data(extension)
+    if json.json_kind(extension) != JSON_BINARY || json.json_binary_subtype(extension) != 42 || payload.size != 2: ret 10
+    if payload.data[0] != 0 as char || payload.data[1] as u8 != 255 as u8: ret 11
+    buffer:JsonBytes = json.to_msgpack(extension)
+    defer free(buffer.data)
+    decoded:*JsonVal = json.from_msgpack(buffer.data, buffer.size, &error)
+    defer json.json_free(decoded)
+    if !json.json_equal(extension, decoded): ret 12
+    naked:*JsonVal = json.json_binary_val(payload.data as str, payload.size, -1)
+    defer json.json_free(naked)
+    encoded:JsonBytes = json.to_cbor(naked)
+    defer free(encoded.data)
+    if encoded.size != 3 || encoded.data[0] as u8 != 66 as u8: ret 13
+    recovered:*JsonVal = json.from_cbor(encoded.data, encoded.size, &error)
+    defer json.json_free(recovered)
+    if !json.json_equal(naked, recovered): ret 14
+    if json.json_stringify(naked) != 0: ret 15
+  ret 0

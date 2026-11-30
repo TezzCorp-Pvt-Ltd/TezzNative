@@ -52,3 +52,23 @@ The text and patch formats follow [RFC 8259](https://www.rfc-editor.org/rfc/rfc8
 - `json_sax_bytes` and `json_sax_stream` emit begin and end events for arrays and objects, plus key and scalar events, through `fn(*char,int,*JsonVal)->int`. Begin and end events carry a null pointer. Key and value pointers are borrowed only during the callback. Return a nonzero value to stop with `JSON_ERROR_CANCELLED`. Events already delivered remain visible if parsing fails later. Duplicate keys each produce an event.
 - `json_write(value, spaces, writer, context)` writes compact or indented text in chunks and returns the bytes delivered or `-1` on error. The writer receives a context, borrowed input bytes, and byte count. It can accept a partial positive count, or return a nonpositive value to fail. A failed output can contain a partial document.
 - The streaming reader and writer each buffer at most 4 KiB at a time. Event parsing holds the active nesting and current scalar without materializing the document tree. The normal input, output, depth, and value limits apply. Individual numeric tokens are capped at 1 MiB.
+
+## Binary codecs
+
+`to_cbor` and `to_msgpack` return an owned `JsonBytes` buffer. A null `data`
+pointer means encoding failed. Free a successful result with `free(bytes.data)`.
+`from_cbor` and `from_msgpack` take a readable byte span and optional
+`*JsonError`. They require exactly one complete value and return an owned tree.
+The input and output byte, depth, and node limits match the text API.
+
+`JSON_BINARY` represents a byte string created by `json_binary_val`. Its byte
+span from `json_binary_data` is borrowed. The subtype is `-1` for ordinary
+binary data and 0–255 for a MessagePack extension tag. Text serialization
+rejects binary values. CBOR also rejects binary values with a subtype.
+
+CBOR accepts definite and indefinite lengths. MessagePack accepts both
+ordinary byte strings and extension records. These codecs preserve JSON
+values, binary64 values, and integral values within the signed or unsigned
+64-bit range. Decoding rejects non-string object keys, CBOR semantic tags,
+and non-finite floating-point values. [CBOR](https://www.rfc-editor.org/rfc/rfc8949.html) ·
+[MessagePack](https://github.com/msgpack/msgpack/blob/master/spec.md)

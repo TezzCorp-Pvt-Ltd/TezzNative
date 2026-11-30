@@ -1,0 +1,104 @@
+import "json.value"
+import "json.text"
+import "json.binary"
+
+fn read_ext(reader:*JsonBinaryReader, length:int) -> *JsonVal:
+  if length < 0: ret 0 as *JsonVal
+  subtype:int = json.binary.read_byte(reader)
+  if subtype < 0: ret 0 as *JsonVal
+  ret json.binary.read_blob(reader, length, subtype)
+
+fn read_value(reader:*JsonBinaryReader, depth:int) -> *JsonVal:
+  if !json.binary.node(reader, depth): ret 0 as *JsonVal
+  tag:int = json.binary.read_byte(reader)
+  if tag < 0: ret 0 as *JsonVal
+  if tag < 128: ret json.value.json_int_val(tag)
+  if tag < 144: ret json.binary.read_container(reader, true, tag - 128, depth, read_value)
+  if tag < 160: ret json.binary.read_container(reader, false, tag - 144, depth, read_value)
+  if tag < 192: ret json.binary.read_string(reader, tag - 160)
+  if tag >= 224: ret json.value.json_int_val(tag - 256)
+  if tag == 192: ret json.value.json_null_val()
+  if tag == 194 || tag == 195: ret json.value.json_bool_val(tag == 195)
+  if tag >= 196 && tag <= 198: ret json.binary.read_blob(reader, json.binary.read_size(reader, 1 << (tag - 196)), -1)
+  if tag >= 199 && tag <= 201: ret read_ext(reader, json.binary.read_size(reader, 1 << (tag - 199)))
+  if tag == 202 || tag == 203: ret json.binary.read_float(reader, 4 << (tag - 202))
+  if tag >= 204 && tag <= 207: ret json.binary.positive(json.binary.read_uint(reader, 1 << (tag - 204)))
+  if tag >= 208 && tag <= 211: ret json.value.json_int_val(json.binary.read_signed(reader, 1 << (tag - 208)))
+  if tag >= 212 && tag <= 216: ret read_ext(reader, 1 << (tag - 212))
+  if tag >= 217 && tag <= 219: ret json.binary.read_string(reader, json.binary.read_size(reader, 1 << (tag - 217)))
+  if tag >= 220 && tag <= 223:
+    count:int = json.binary.read_size(reader, 2 << (tag & 1))
+    if count < 0: ret 0 as *JsonVal
+    ret json.binary.read_container(reader, tag >= 222, count, depth, read_value)
+  ret json.binary.reject(reader)
+
+fn tagged(buffer:*JsonBuffer, tag:int, value:u64, width:int) -> bool:
+  ret json.text.write_byte(buffer, tag) && json.binary.write_uint(buffer, value, width, false)
+
+fn write_positive(buffer:*JsonBuffer, value:u64) -> bool:
+  if value < 128 as u64: ret json.text.write_byte(buffer, value as int)
+  if value <= 255 as u64: ret tagged(buffer, 204, value, 1)
+  if value <= 65535 as u64: ret tagged(buffer, 205, value, 2)
+  if value <= 4294967295 as u64: ret tagged(buffer, 206, value, 4)
+  ret tagged(buffer, 207, value, 8)
+
+fn write_integer(buffer:*JsonBuffer, value:int) -> bool:
+  if value >= 0: ret write_positive(buffer, value as u64)
+  if value >= -32: ret json.text.write_byte(buffer, value + 256)
+  if value >= -128: ret tagged(buffer, 208, value as u64, 1)
+  if value >= -32768: ret tagged(buffer, 209, value as u64, 2)
+  if value >= -2147483648: ret tagged(buffer, 210, value as u64, 4)
+  ret tagged(buffer, 211, value as u64, 8)
+
+fn write_size(buffer:*JsonBuffer, tag:int, size:int) -> bool:
+  if size <= 255: ret tagged(buffer, tag, size as u64, 1)
+  if size <= 65535: ret tagged(buffer, tag + 1, size as u64, 2)
+  ret tagged(buffer, tag + 2, size as u64, 4)
+
+fn write_string(buffer:*JsonBuffer, data:str, size:int) -> bool:
+  if size < 32:
+    if !json.text.write_byte(buffer, 160 + size): ret false
+  else if !write_size(buffer, 217, size):
+    ret false
+  ret json.text.write_bytes(buffer, data, size)
+
+fn write_blob(buffer:*JsonBuffer, value:*JsonVal) -> bool:
+  if value.subtype < 0:
+    if !write_size(buffer, 196, value.size): ret false
+  else:
+    if !write_size(buffer, 199, value.size) || !json.text.write_byte(buffer, value.subtype): ret false
+  ret json.text.write_bytes(buffer, value.sval, value.size)
+
+fn write_container_header(buffer:*JsonBuffer, value:*JsonVal) -> bool:
+  tag:int = 144
+  extended:int = 220
+  if value.kind == JSON_OBJECT:
+    tag = 128
+    extended = 222
+  if value.count < 16: ret json.text.write_byte(buffer, tag + value.count)
+  if value.count <= 65535: ret tagged(buffer, extended, value.count as u64, 2)
+  ret tagged(buffer, extended + 1, value.count as u64, 4)
+
+fn write_value(buffer:*JsonBuffer, value:*JsonVal) -> bool:
+  kind:int = value.kind
+  if kind == JSON_NULL: ret json.text.write_byte(buffer, 192)
+  if kind == JSON_BOOL: ret json.text.write_byte(buffer, 194 + value.bval)
+  if kind == JSON_INT: ret write_integer(buffer, value.ival)
+  if kind == JSON_UINT: ret write_positive(buffer, value.uval)
+  if kind == JSON_FLOAT: ret tagged(buffer, 203, json.binary.float_bits(value.fval), 8)
+  if kind == JSON_STRING: ret write_string(buffer, value.sval, value.size)
+  if kind == JSON_BINARY: ret write_blob(buffer, value)
+  if !write_container_header(buffer, value): ret false
+  index:int = 0
+  while index < value.count:
+    if kind == JSON_OBJECT:
+      if !write_string(buffer, json.value.json_key_at(value, index), json.value.json_key_bytes(value, index)): ret false
+    if !write_value(buffer, json.value.json_at(value, index)): ret false
+    index = index + 1
+  ret true
+
+fn from_msgpack(data:*char, size:int, error:*JsonError) -> *JsonVal:
+  ret json.binary.decode(data, size, error, false, read_value)
+
+fn to_msgpack(value:*JsonVal) -> JsonBytes:
+  ret json.binary.encode(value, write_value)
