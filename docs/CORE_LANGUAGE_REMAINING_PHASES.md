@@ -1,0 +1,48 @@
+# TezzNative remaining implementation phases
+
+This roadmap follows the core language audit. TEZZC remains the C bootstrap compiler and runtime. TEZZ contains the TezzNative standard library, tooling, and future self-hosted compiler.
+
+## Before Phase 1: JSON
+
+- Provide a standard `import "json"` module with strict UTF-8 text parsing and serialization, a typed value tree, byte-offset errors, explicit ownership, and limits for untrusted input.
+- Cover every JSON value kind, signed and unsigned 64-bit integers, finite binary64 values, escaped Unicode, embedded NUL bytes, duplicate-key policy, object and array mutation, iteration, cloning, and equality.
+- Add JSON Pointer, JSON Patch and Merge Patch, then cover diff, event-based I/O, and binary codecs separately. Use `nlohmann/json` 3.12.0 as an API reference and keep the TezzNative API consistent with the standard library.
+- Verify malformed input, numeric boundaries, compatibility with the existing SDK functions, and execution on the hosted bytecode VM, IR VM, and native backends.
+
+Standards: [JSON](https://www.rfc-editor.org/rfc/rfc8259), [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901), [JSON Patch](https://www.rfc-editor.org/rfc/rfc6902), and [JSON Merge Patch](https://www.rfc-editor.org/rfc/rfc7396).
+
+## Phase 1: Conformance CI and SDK distribution
+
+- Repair and validate the conformance workflow. Run the stable-core, regression, ABI, and developer-experience gates on source-built Windows and Linux compilers.
+- Package architecture-matched C HTTP/2 and HTTP/3 providers and dependencies in the Windows MSI and Linux SDK. Exercise both CLI names and HTTP listeners from clean installs. Validate package contents, hashes, and runtime version matching in CI.
+
+## Phase 2: Networking and local web development
+
+- Introduce bounded streaming request and response APIs with backpressure and cancellation. Extend WebSocket transport to HTTP/2 and HTTP/3 where supported. Add explicit HTTP/3 client interop gates and expand packaged provider coverage.
+- Add byte-range responses and conditional caching to static serving. Document application-owned routing and logging, and verify `tezz serve` and `tezzc serve` from a fresh project directory.
+
+## Phase 3: Async, cleanup, and classes
+
+- Define cancellation cleanup, captured closure lifetimes, and worker behavior for blocking operations. Exercise typed tasks, async methods, and resource cleanup under cancellation and shutdown.
+- Specify compiler-checked construction and deterministic resource ownership for classes. Keep single-inheritance layout, virtual dispatch, and concrete C ABI contracts covered by regressions.
+
+## Phase 4: Generics, collections, and text
+
+- Extend traits with associated types and runtime dispatch where needed. Specify ownership and invalidation rules for borrowed collection views.
+- Add a hash-based map with a clear equality and hashing contract. Add Unicode-aware text operations with explicit byte and character semantics.
+
+## Phase 5: Backend and release parity
+
+- Build and package macOS shared runtime imports. Complete Windows x86 unsigned 64-bit operations and decide its runtime import support. Verify advertised generated-C and GPU subsets with positive and rejection tests.
+- Keep the support matrix tied to actual execution and fresh installation tests on each supported release target.
+
+## Phase 6: Language server
+
+- Reuse compiler symbol and type information for contextual completion, hover, diagnostics, and navigation across modules. Add end-to-end LSP checks through the installed VS Code extension.
+
+## Phase 7: Self-hosting in TEZZ
+
+- Build the TezzNative compiler front end, IR, and initial backend under `TEZZ/`. Use TEZZC to compile the first stage and have that stage compile the next stage.
+- Run the same language conformance corpus against both stages and document the remaining C runtime and bootstrap dependencies. Require repeatable bootstrap builds before advertising self-hosting.
+
+Each phase closes with documented contracts, positive and negative tests, and passing gates for the backends and packages it advertises.
