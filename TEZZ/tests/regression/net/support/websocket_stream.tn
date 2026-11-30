@@ -1,0 +1,57 @@
+import "io"
+import "net"
+import "net.http_stream"
+
+extern fn get_env(name:str) -> str
+
+fn serve(request:*HttpIncoming) -> int:
+  if !net.http_stream.is_websocket(request): ret 10
+  options:WebSocketOptions
+  options.origin = "https://chat.test"
+  options.subprotocol = "tezz.chat"
+  mode:str = get_env("TN_WS_MODE")
+  unsafe:
+    ws:int = net.http_stream.accept_websocket(request, 4000, &options)
+    if strcmp(mode, "origin") == 0 || strcmp(mode, "version") == 0:
+      if ws != -3: ret 11
+      ret 0
+    if ws < 0 || (*request)._request != 0: ret 12
+    defer net.ws_disconnect(ws)
+    message:WebSocketMessage
+    if strcmp(mode, "mask") == 0:
+      if net.ws_receive(ws, 65536, &message) != -3: ret 13
+      ret 0
+    while true:
+      if net.ws_receive(ws, 65536, &message) != 0: ret 14
+      if message.opcode == 8:
+        if message.close_status != 1000: ret 15
+        net.ws_message_free(&message)
+        ret 0
+      transfer:int = net.ws_send(ws, message.opcode, message.data, message.length)
+      net.ws_message_free(&message)
+      if transfer != 0: ret 16
+  ret 0
+
+fn main() -> int:
+  options:HttpListenerOptions
+  options.host = "127.0.0.1"
+  options.certificate = get_env("TN_HTTP_CERT")
+  options.key = get_env("TN_HTTP_KEY")
+  options.port = 0
+  options.protocols = net._parse_int_dec(get_env("TN_HTTP_PROTOCOLS"))
+  options.timeout_ms = 6000
+  options.max_request_bytes = 1
+  error:[char;256]
+  request:HttpIncoming
+  unsafe:
+    listener:*HttpListener = net.http_stream.open_websocket(&options, &error[0], 256)
+    if listener == 0:
+      say((&error[0]) as str)
+      ret 1
+    defer net.http_listener_close(listener)
+    port:str = to_str(net.http_listener_port(listener))
+    defer free(port)
+    if io.write_all(get_env("TN_HTTP_READY"), port) < 0: ret 2
+    if net.http_listener_accept(listener, 6000, &request) != 1: ret 3
+    defer net.http_listener_release(&request)
+    ret serve(&request)

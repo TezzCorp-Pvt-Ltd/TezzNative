@@ -117,11 +117,15 @@ def exercise(install, scratch, out, platform, arch, revision, require_http3_clie
             run([sys.executable, NET / "check_http1_tls.py", "--compiler", compiler,
                  "--out", out / "http1-tls", "--sdk", install, "--fixture", tls_fixture], scratch, env)
     if "lib/net/http_stream.tn" in manifest["files"]:
-        response_fixture = scratch / "http_response_stream.tn"
-        shutil.copyfile(NET / "support/http_response_stream.tn", response_fixture)
-        run([sys.executable, NET / "check_http_response_stream.py", "--compiler", compiler,
-             "--out", out / "http-response-stream", "--sdk", install, "--fixture", response_fixture],
-            scratch, env)
+        module = (install / "lib/net/http_stream.tn").read_text(encoding="utf-8")
+        for name, feature in (("http_response_stream", "respond"), ("http_request_stream", "open"),
+                              ("websocket_stream", "open_websocket")):
+            if f"fn {feature}(" not in module:
+                continue
+            stream_fixture = scratch / f"{name}.tn"
+            shutil.copyfile(NET / "support" / stream_fixture.name, stream_fixture)
+            run([sys.executable, NET / f"check_{name}.py", "--compiler", compiler,
+                 "--out", out / name, "--sdk", install, "--fixture", stream_fixture], scratch, env)
     if bundled_client:
         client = scratch / "versioned_client.tn"
         shutil.copyfile(NET / "support/versioned_client.tn", client)

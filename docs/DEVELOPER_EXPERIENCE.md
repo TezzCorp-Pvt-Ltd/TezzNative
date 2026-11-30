@@ -117,19 +117,42 @@ timeout, `-3` for malformed framing, `-4` for premature end or an unfinished
 fixed-length write, `-5` for a limit, `-8` for a busy stream, and `-125` for
 cancellation.
 
-### Stream HTTP/2 and HTTP/3 responses
+### Stream HTTP/2 and HTTP/3 bodies
 
-Import `"net.http_stream"` and use a request accepted through
-`net.http_listener_accept`. Call `net.http_stream.respond` with the status,
-response headers, and the body length. Pass `-1` when the length is unknown.
+Import `"net.http_stream"`. Open a streaming listener with
+`net.http_stream.open` and call `net.http_listener_accept` when ready to
+handle a request. Accept returns when the request head arrives.
+`net.http_stream.read` and `read_async` copy up to 16 KiB of binary data
+into the supplied buffer and return zero at the end of the request.
+The receive queue holds up to 64 KiB per accepted request. The listener's
+`max_request_bytes` option separately limits the total body. Read the
+body through the stream API. `HttpIncoming.body` and `trailers` carry the
+buffered listener's materialized data.
+
+Call `net.http_stream.respond` with the status, response headers, and the
+body length. Pass `-1` when the length is unknown.
 Write binary chunks of up to 16 KiB using `write` or `write_async`, then call
-`finish` and release the request.
+`finish` and release the request. You can also stream a response on a
+request accepted through the buffered listener.
 
 The provider retains one queued chunk per response. A write waits for capacity
 when the previous chunk is still pending. A zero timeout attempts the write
-immediately and returns `-11` when the queue is full. Timeout or cancellation
-while writing resets the response stream. Call `abort` to reset it
-explicitly. The listener continues to serve other requests.
+immediately and returns `-11` when the queue is full. A read with a zero
+timeout also returns `-11` when no bytes are ready. Timeout or cancellation
+resets the affected stream. Call `abort` to reset a response explicitly.
+The listener continues to serve other requests. Keep the accepted request
+and buffers live until any outstanding operation has been awaited.
+
+### WebSockets over HTTP/2 and HTTP/3
+
+Open an application listener with `net.http_stream.open_websocket` to
+advertise extended CONNECT. Identify an accepted WebSocket request with
+`net.http_stream.is_websocket` and call `accept_websocket` after routing it.
+`WebSocketOptions` specifies the required Origin and selected subprotocol.
+On success the WebSocket takes ownership of the request. Use the existing
+`net.ws_send`, `net.ws_receive`, and `net.ws_disconnect` APIs.
+[HTTP/2 extended CONNECT](https://www.rfc-editor.org/rfc/rfc8441.html)
+[HTTP/3 extended CONNECT](https://www.rfc-editor.org/rfc/rfc9220.html)
 
 ## Public DX Gate
 

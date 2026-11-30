@@ -1,0 +1,59 @@
+import "io"
+import "net"
+import "net.http_stream"
+import "task"
+
+extern fn get_env(name:str) -> str
+
+async fn marker() -> int:
+  ret 42
+
+fn receive(request:*HttpIncoming) -> int:
+  buffer:[char;16384]
+  unsafe:
+    if (*request).body != 0 || (*request).body_length != -1: ret 10
+    if strcmp((*request).path, "/cancel") == 0:
+      waiting:Task<int> = net.http_stream.read_async(request, &buffer[0], 16384, -1)
+      while waiting.status() == 0:
+        task.yield()
+      if (await marker()) != 42 || waiting.cancel() != 1: ret 11
+      stopped:Result<int,int> = await waiting
+      if result_is_ok(stopped) || result_error(stopped) != -125: ret 12
+      ret 0
+    if net.http_stream.respond(request, 200, "content-type: application/octet-stream", -1) != 0: ret 13
+    count:int = 0
+    while true:
+      checked:Result<int,int> = await net.http_stream.read_async(request, &buffer[0], 16384, 4000)
+      if !result_is_ok(checked): ret 14
+      chunk:int = result_value(checked)
+      if chunk == 0: break
+      if chunk < 0: ret 15
+      if net.http_stream.write(request, &buffer[0], chunk, 4000) != chunk: ret 16
+      count = count + chunk
+    if count != 98308: ret 17
+    if net.http_stream.finish(request) != 0: ret 18
+  ret 0
+
+fn main() -> int:
+  options:HttpListenerOptions
+  options.host = "127.0.0.1"
+  options.certificate = get_env("TN_HTTP_CERT")
+  options.key = get_env("TN_HTTP_KEY")
+  options.port = 0
+  options.protocols = net._parse_int_dec(get_env("TN_HTTP_PROTOCOLS"))
+  options.timeout_ms = 6000
+  options.max_request_bytes = 98308
+  error:[char;256]
+  request:HttpIncoming
+  unsafe:
+    listener:*HttpListener = net.http_stream.open(&options, &error[0], 256)
+    if listener == 0:
+      say((&error[0]) as str)
+      ret 1
+    defer net.http_listener_close(listener)
+    port:str = to_str(net.http_listener_port(listener))
+    defer free(port)
+    if io.write_all(get_env("TN_HTTP_READY"), port) < 0: ret 2
+    if net.http_listener_accept(listener, 6000, &request) != 1: ret 3
+    defer net.http_listener_release(&request)
+    ret receive(&request)
