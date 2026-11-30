@@ -293,7 +293,8 @@ See `docs/OPTIMIZATION_PLAN.md` for the working roadmap.
 The C compiler sources live in the TEZZC submodule. The `ci/bootstrap/` compilers
 support conformance checks without relying on download availability. Generated
 packages go under `build/`. Keep the website in the ignored
-`TezzCorp_WebSites/` directory and deploy it from the local workstation.
+`tezznative.org/` directory and deploy it to Hostinger over SSH from the
+local workstation.
 
 ## License
 

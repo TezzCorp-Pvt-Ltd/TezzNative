@@ -1,6 +1,6 @@
 param(
   [string]$ManifestPath = "",
-  [string]$SiteRoot = "TezzCorp_WebSites/tn_tezzcorp_com"
+  [string]$SiteRoot = "tezznative.org"
 )
 
 $ErrorActionPreference = "Stop"

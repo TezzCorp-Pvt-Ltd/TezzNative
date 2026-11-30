@@ -1,5 +1,5 @@
 param(
-  [string]$SiteRoot = "TezzCorp_WebSites/tn_tezzcorp_com",
+  [string]$SiteRoot = "tezznative.org",
   [string]$OutFile = "",
   [string]$BaseUrl = "https://tezznative.org",
   [string[]]$Include = @()

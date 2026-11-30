@@ -4,7 +4,7 @@ from pathlib import Path
 from library_package import verified_library_sources
 
 root = Path(__file__).resolve().parent.parent
-site_dl = root / "TezzCorp_WebSites" / "tn_tezzcorp_com" / "download"
+site_dl = root / "tezznative.org" / "download"
 sdk_src = site_dl / "sdk"
 
 

@@ -89,11 +89,12 @@ Results from the regression and clean-install runners go in
 
 ## Local website deployment
 
-Keep the website and its staged downloads in the ignored
-`TezzCorp_WebSites/tn_tezzcorp_com/` directory. The SDK build uses `TEZZ/lib`
-and runs from a checkout without that directory. To verify a deployment
-staged on a workstation, run the manifest tools below. Use `-SiteRoot` if the
-site is stored in a different local directory.
+Keep the website and its staged downloads in the ignored `tezznative.org/`
+directory at the repository root. Deploy to Hostinger over SSH from the local
+workstation using the connection details in the ignored `SSH.txt` file. The
+SDK build uses `TEZZ/lib` and runs from a checkout without the portal. To verify
+staged downloads, run the manifest tools below. Use `-SiteRoot` for a different
+local staging directory.
 
 Build a manifest:
 
@@ -123,5 +124,6 @@ match.
 - Generate and verify `release_manifest.json`.
 - Run local conformance, native smoke, ABI, and release-security checks.
 - Deploy the staged archives, checksums, manifest, registry, install scripts,
-  and SDK mirror files from the local website directory to `tezznative.org`.
+  and SDK mirror files from the local `tezznative.org/` directory to Hostinger
+  over SSH.
 - Verify public HTTPS downloads and API redirects against local hashes.

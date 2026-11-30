@@ -16,9 +16,10 @@ Standards: [JSON](https://www.rfc-editor.org/rfc/rfc8259), [JSON Pointer](https:
 
 ## Phase 1: Local conformance and SDK distribution
 
-The source and clean-install gates run locally on Windows and Linux. The SDK
-build reads library sources from `TEZZ/lib` and native sources from the pinned
-TEZZC submodule. See the [local release checks](RELEASE_ENGINEERING.md#local-release-checks).
+Phase 1 is complete. The source and clean-install gates run locally on Windows
+and Linux. The SDK build reads library sources from `TEZZ/lib` and native sources
+from the pinned TEZZC submodule. See the
+[local release checks](RELEASE_ENGINEERING.md#local-release-checks).
 
 Verified on Windows ARM64 and Linux ARM64. Both packages passed the HTTP/2
 and HTTP/3 listener checks. The Windows MSI was verified by administrative

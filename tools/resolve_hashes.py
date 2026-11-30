@@ -28,7 +28,7 @@ from library_package import manifest_source, source_checksum
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 LIB_DIR = os.path.join(REPO_ROOT, "TEZZ", "lib")
-SITE_ROOT = os.path.join(REPO_ROOT, "TezzCorp_WebSites", "tn_tezzcorp_com")
+SITE_ROOT = os.path.join(REPO_ROOT, "tezznative.org")
 SITE_LIB_DIR = os.path.join(SITE_ROOT, "download", "sdk", "lib")
 SITE_BIN_DIR = os.path.join(SITE_ROOT, "download", "sdk", "bin")
 MOD_PATH = os.path.join(REPO_ROOT, "tezz.mod")
