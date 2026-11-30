@@ -31,11 +31,29 @@ listing automatically. Files such as PDF, DOCX, ZIP, and CSV have direct links.
 The terminal prints the request method, path, HTTP version, status, and
 response size as requests arrive.
 
+Static files support one byte range per `GET` over HTTP/1.1, HTTP/2, and HTTP/3.
+For example, `Range: bytes=0-1023` returns `206 Partial Content` with the
+selected bytes. An unsatisfiable range returns `416` with the total file size.
+Open-ended ranges and suffix ranges also work. Multi-range requests receive
+the full file. `HEAD` reports the full file length and sends an empty body.
+
+Files use `Cache-Control: private, no-cache` with `ETag` and `Last-Modified`.
+Send `If-None-Match` or `If-Modified-Since` to revalidate a cached response.
+An unchanged file returns `304 Not Modified`. File metadata provides weak
+validators, so a request with `If-Range` receives the full representation
+when its other preconditions permit a response. Directory listings retain
+`Cache-Control: no-store`. [HTTP semantics](https://www.rfc-editor.org/rfc/rfc9110.html#section-13)
+
 In a TezzNative project, the command runs `server.tn` or `src/server.tn`
 if present. Use `--script FILE` to select the script explicitly and `--`
 to pass its arguments. The script receives the requested bind configuration
 through `TEZZ_HOST`, `TEZZ_PORT`, and `PORT`. Use `--static` to serve files
 when the project also has a server script.
+
+The server script opens its own listener, chooses routes, and writes its own
+request logs. For HTTP/1.1, a script can use `net.http_server_listen` with
+`TEZZ_HOST` and `TEZZ_PORT`, then dispatch requests and log the status it sends.
+The static server's request logging applies when `--static` selects file serving.
 
 To serve static files over HTTPS with HTTP/2 and HTTP/3 on the same port,
 put the PEM certificate chain and unencrypted private key outside the web

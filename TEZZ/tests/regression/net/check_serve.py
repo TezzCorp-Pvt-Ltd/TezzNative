@@ -25,6 +25,55 @@ def request(port, path, method="GET", headers=None, host="127.0.0.1"):
         connection.close()
 
 
+def check_static_validators(fetch, path, content):
+    def get(method="GET", **fields):
+        status, headers, body = fetch(path, method, {name.replace("_", "-"): value for name, value in fields.items()})
+        return status, {name.lower(): value for name, value in headers.items()}, body
+
+    status, headers, body = get()
+    assert status == 200 and body == content
+    etag, modified = headers["etag"], headers["last-modified"]
+    assert etag.startswith('W/"') and headers["accept-ranges"] == "bytes"
+    assert headers["cache-control"] == "private, no-cache"
+    size = len(content)
+    for spec, first, last in (
+        ("bytes=19-34", 19, 34),
+        (f"bytes={size - 4}-", size - 4, size - 1),
+        ("bytes=-17000", size - 17000, size - 1),
+        ("bytes=2-99999999999999999999999999", 2, size - 1),
+    ):
+        status, headers, body = get(Range=spec)
+        assert status == 206 and body == content[first:last + 1], spec
+        assert headers["content-range"] == f"bytes {first}-{last}/{size}"
+        assert int(headers["content-length"]) == len(body)
+    for spec in (f"bytes={size}-", "bytes=-0", "bytes=99999999999999999999999999-"):
+        status, headers, body = get(Range=spec)
+        assert status == 416 and headers["content-range"] == f"bytes */{size}" and not body
+    for fields in (
+        {"Range": "unknown=0-1"},
+        {"Range": "bytes=9-1"},
+        {"Range": "bytes=0-1,4-7"},
+        {"Range": "bytes=0-1", "If_Range": etag},
+        {"Range": "bytes=0-1", "If_Range": modified},
+        {"If_None_Match": '"different"', "If_Modified_Since": modified},
+    ):
+        status, headers, body = get(**fields)
+        assert status == 200 and "content-range" not in headers and body == content, fields
+    for method, fields in (
+        ("GET", {"If_None_Match": f'"old,tag", {etag[2:]}', "Range": "bytes=0-1"}),
+        ("GET", {"If_None_Match": "*"}),
+        ("GET", {"If_Modified_Since": modified}),
+        ("HEAD", {"If_None_Match": etag}),
+    ):
+        status, headers, body = get(method, **fields)
+        assert status == 304 and headers["etag"] == etag and not body, fields
+        assert "content-length" not in headers and "content-range" not in headers
+    status, headers, body = get("HEAD", Range="bytes=0-1")
+    assert status == 200 and int(headers["content-length"]) == size and not body
+    assert "content-range" not in headers
+    return etag
+
+
 @contextlib.contextmanager
 def server(command, directory, env, address="127.0.0.1", scheme="http", log=None):
     process = subprocess.Popen(command, cwd=directory, env=env, stdout=subprocess.PIPE,
@@ -71,6 +120,7 @@ def main():
     shutil.copy2(compiler, alone)
     (directory / "index.html").write_text("<title>Standalone</title>", encoding="ascii")
     (directory / "asset.bin").write_bytes(b"\x00\xff" * 32768)
+    (directory / "empty.bin").write_bytes(b"")
     (directory / "space name.js").write_text("export const value = 42;", encoding="ascii")
     (directory / "sample.pdf").write_bytes(b"%PDF fixture")
     (directory / "Letter & notes.docx").write_bytes(b"document")
@@ -105,6 +155,8 @@ def main():
         assert status == 200 and b"sample.pdf" in listing and b"sample.zip" in listing
         assert b"Letter%20%26%20notes.docx" in listing and b"Letter &amp; notes.docx" in listing
         assert b".env" not in listing
+        status, headers, _ = request(port, "/?list", headers={"If-None-Match": "*", "Range": "bytes=0-1"})
+        assert status == 200 and headers["Cache-Control"] == "no-store" and "ETag" not in headers
         assert request(port, "/files/")[0] == 200 and b"sample.csv" in request(port, "/files/")[2]
         for name, mime, body in (
             ("sample.pdf", "application/pdf", b"%PDF fixture"),
@@ -120,6 +172,18 @@ def main():
             assert all(status == 200 and body == b"\x00\xff" * 32768 for status, _, body in responses)
         status, headers, body = request(port, "/asset.bin?cache=0", "HEAD")
         assert status == 200 and headers["Content-Length"] == "65536" and not body
+        etag = check_static_validators(
+            lambda path, method, headers: request(port, path, method, headers),
+            "/asset.bin?range=1", b"\x00\xff" * 32768,
+        )
+        asset = directory / "asset.bin"
+        modified_ns = asset.stat().st_mtime_ns
+        asset.write_bytes(b"\xff\x00" * 32768)
+        os.utime(asset, ns=(modified_ns + 1_000_000_000, modified_ns + 1_000_000_000))
+        status, headers, body = request(port, "/asset.bin", headers={"If-None-Match": etag})
+        assert status == 200 and headers["ETag"] != etag and body == asset.read_bytes()
+        status, headers, body = request(port, "/empty.bin", headers={"Range": "bytes=0-1"})
+        assert status == 416 and headers["Content-Range"] == "bytes */0" and not body
         assert request(port, "/space%20name.js")[1]["Content-Type"].startswith("text/javascript")
         assert request(port, "/nested/")[2] == b"nested"
         status, headers, body = request(port, "/nested?mode=dev")
@@ -141,6 +205,7 @@ def main():
     print("PASS binary-only serve, assets, SPA, concurrency and root boundaries")
     assert "GET /sample.pdf HTTP/1.1 200 12 bytes" in log[0], log
     assert "POST / HTTP/1.1 405" in log[0], log
+    assert "GET /asset.bin HTTP/1.1 206 16 bytes" in log[0], log
     with server([alone, "serve", "0", "--list"], directory, env) as port:
         assert b"sample.pdf" in request(port, "/")[2]
     print("PASS directory listings, document downloads and request logs")
@@ -177,7 +242,7 @@ def main():
                       '  listener:int = net.http_server_listen(get_env("TEZZ_HOST"), net._parse_int_dec(get_env("TEZZ_PORT")), 4)\n'
                       '  if listener < 0: ret 1\n  defer net.close(listener)\n'
                       '  result:int = net.http_server_serve_route_once(listener, 4000, 4096, "GET", "/health", 200, "text/plain", "healthy")\n'
-                      '  if result != 1: ret 2\n  ret 0\n',
+                      '  if result != 1: ret 2\n  say("app GET /health 200")\n  ret 0\n',
                       encoding="ascii")
     with subprocess.Popen([compiler, "serve", str(port)], cwd=directory, env=env,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as app:
@@ -194,15 +259,19 @@ def main():
                         raise AssertionError(app.communicate(timeout=3)) from None
                     time.sleep(0.025)
             assert status == 200 and body == b"healthy"
-            assert app.wait(timeout=5) == 0, app.communicate()
+            stdout, stderr = app.communicate(timeout=5)
+            assert app.returncode == 0 and "app GET /health 200" in stdout, (stdout, stderr)
         finally:
             if app.poll() is None:
                 app.kill()
     print("PASS TezzNative app route from a standalone project")
     if args.launcher:
-        with server([*args.launcher, "server", "--port", "0", "--static"], directory, os.environ.copy()) as port:
-            assert request(port, "/")[2] == b"<title>Standalone</title>"
-        print("PASS tezz server alias from a standalone project")
+        for command in ("serve", "server"):
+            with server([*args.launcher, command, "--port", "0", "--static"], directory, os.environ.copy()) as port:
+                assert request(port, "/")[2] == b"<title>Standalone</title>"
+                status, headers, body = request(port, "/asset.bin", headers={"Range": "bytes=1-3"})
+                assert status == 206 and headers["Content-Range"] == "bytes 1-3/65536" and body == b"\x00\xff\x00"
+        print("PASS tezz serve and server from a standalone project")
 
 
 if __name__ == "__main__":

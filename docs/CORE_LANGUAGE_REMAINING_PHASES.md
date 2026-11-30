@@ -30,8 +30,12 @@ extraction.
 
 ## Phase 2: Networking and local web development
 
+Phase 2 is in progress. Standalone serving supports single byte ranges and
+conditional caching over HTTP/1.1, HTTP/2, and HTTP/3. The
+[local web development guide](DEVELOPER_EXPERIENCE.md#local-web-development)
+describes application-owned routing and logging.
+
 - Introduce bounded streaming request and response APIs with backpressure and cancellation. Extend WebSocket transport to HTTP/2 and HTTP/3 where supported. Add explicit HTTP/3 client interop gates and expand packaged provider coverage.
-- Add byte-range responses and conditional caching to static serving. Document application-owned routing and logging, and verify `tezz serve` and `tezzc serve` from a fresh project directory.
 
 ## Phase 3: Async, cleanup, and classes
 

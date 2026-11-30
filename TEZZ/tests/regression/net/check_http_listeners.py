@@ -19,7 +19,7 @@ from h2.config import H2Configuration
 from h2.connection import H2Connection
 from h2.events import DataReceived, ResponseReceived, StreamEnded, StreamReset
 
-from check_serve import server
+from check_serve import check_static_validators, server
 from check_tls import ROOT, certificate, run
 
 
@@ -219,6 +219,7 @@ def check_cli(command, out, env, cert, key):
     asset = bytes(range(256)) * 8192
     (site / "index.html").write_bytes(index)
     (site / "asset.bin").write_bytes(asset)
+    (site / "range.bin").write_bytes(asset[:65536])
     nested = site / "nested"
     nested.mkdir(exist_ok=True)
     (nested / "index.html").write_bytes(b"nested")
@@ -262,12 +263,21 @@ def check_cli(command, out, env, cert, key):
             assert b"asset.bin" in results[6][1] and b"credential-link.txt" not in results[6][1]
             if version == 2:
                 assert results[2][0][b"alt-svc"].startswith(f'h3=":{port}"'.encode())
-            print(f"PASS standalone HTTP/{version} static streaming, HEAD, SPA and key protection", flush=True)
+
+            def fetch(path, method, fields):
+                extra = [(name.lower().encode(), value.encode()) for name, value in fields.items()]
+                (headers, body), = exchange(version, port, cert, [query(path.encode(), method.encode(), extra=extra)])
+                return int(headers[b":status"]), {name.decode(): value.decode() for name, value in headers.items()}, body
+
+            check_static_validators(fetch, "/range.bin", asset[:65536])
+            print(f"PASS standalone HTTP/{version} static streaming, ranges, caching, HEAD, SPA and key protection", flush=True)
     for version in (2, 3):
         assert f"GET /asset.bin HTTP/{version} 200 {len(asset)} bytes" in log[0], log
     with server([*common, "--h2c"], out, env) as port:
-        result, = h2_exchange(port, cert, [query(b"/")], cleartext=True)
+        result, partial = h2_exchange(port, cert, [query(b"/"), query(b"/range.bin", extra=[(b"range", b"bytes=1-4")])],
+                                      cleartext=True)
         assert result[0][b":status"] == b"200" and result[1] == index
+        assert partial[0][b":status"] == b"206" and partial[1] == asset[1:5]
     print("PASS standalone HTTP/2 prior knowledge", flush=True)
 
 
