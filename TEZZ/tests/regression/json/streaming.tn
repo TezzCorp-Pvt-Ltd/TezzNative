@@ -1,0 +1,90 @@
+import "json"
+
+struct Source:
+  data:str
+  size:int
+  offset:int
+  broken:bool
+
+struct Sink:
+  data:*char
+  size:int
+  capacity:int
+  broken:bool
+
+struct Events:
+  count:int
+  order:int
+  last:int
+  stop:int
+
+fn read_one(ctx:*char, destination:*char, count:int) -> int:
+  unsafe:
+    source:*Source = ctx as *Source
+    if source.offset == source.size:
+      if source.broken: ret -1
+      ret 0
+    destination[0] = source.data[source.offset]
+    source.offset = source.offset + 1
+    ret 1
+
+fn write_partial(ctx:*char, input:*char, count:int) -> int:
+  unsafe:
+    sink:*Sink = ctx as *Sink
+    if sink.broken || sink.size == sink.capacity: ret -1
+    size:int = count
+    if size > 17: size = 17
+    if size > sink.capacity - sink.size: ret -1
+    memcpy(sink.data + sink.size, input, size)
+    sink.size = sink.size + size
+    ret size
+
+fn event(ctx:*char, kind:int, data:*JsonVal) -> int:
+  unsafe:
+    events:*Events = ctx as *Events
+    events.count = events.count + 1
+    events.order = events.order * 10 + kind
+    if kind == JSON_EVENT_KEY && json.json_string_bytes(data) != 2: ret -2
+    if kind == JSON_EVENT_VALUE && json.json_kind(data) == JSON_INT:
+      events.last = json.json_int(data)
+    if events.stop == events.count: ret -1
+  ret 0
+
+fn main() -> int:
+  input:str = "{\"é\":[\"😃\\u0000\",42,1.25e+5]}"
+  source:Source = Source{data:input, size:len(input)}
+  events:Events = Events{}
+  error:JsonError
+  unsafe:
+    if !json.json_sax_stream(read_one, (&source) as *char, event, (&events) as *char, JSON_MAX_DEPTH, &error): ret 1
+    if events.count != 8 || events.last != 42 || events.order != 52311146 || error.code != 0: ret 2
+    events = Events{stop:2}
+    if json.json_sax_bytes(input, len(input), JSON_MAX_DEPTH, event, (&events) as *char, &error): ret 3
+    if error.code != JSON_ERROR_CANCELLED || events.count != 2: ret 4
+    source.offset = 0
+    streamed:*JsonVal = json.json_parse_stream(read_one, (&source) as *char, JSON_MAX_DEPTH, true, &error)
+    defer json.json_free(streamed)
+    parsed:*JsonVal = json.json_parse(input)
+    defer json.json_free(parsed)
+    if streamed == 0 || !json.json_equal(streamed, parsed): ret 5
+    source.offset = 0
+    source.broken = true
+    if json.json_parse_stream(read_one, (&source) as *char, JSON_MAX_DEPTH, false, &error) != 0 || error.code != JSON_ERROR_IO: ret 6
+    data:*char = malloc(5000)
+    defer free(data)
+    index:int = 0
+    while index < 5000:
+      data[index] = 97 as char
+      index = index + 1
+    root:*JsonVal = json.json_str_bytes_val(data as str, 5000)
+    defer json.json_free(root)
+    dest:*char = malloc(5002)
+    defer free(dest)
+    sink:Sink = Sink{data:dest, capacity:5002}
+    if json.json_write(root, -1, write_partial, (&sink) as *char) != 5002 || sink.size != 5002: ret 7
+    result:*JsonVal = json.json_parse_bytes(dest as str, sink.size, 1, false, &error)
+    defer json.json_free(result)
+    if !json.json_equal(root, result): ret 8
+    sink.broken = true
+    if json.json_write(root, 2, write_partial, (&sink) as *char) != -1: ret 9
+  ret 0

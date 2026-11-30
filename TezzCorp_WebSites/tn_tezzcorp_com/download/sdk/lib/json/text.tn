@@ -6,6 +6,9 @@ struct JsonBuffer:
   data:*char
   size:int
   capacity:int
+  sink:fn(*char,*char,int)->int
+  context:*char
+  written:int
 
 struct JsonParser:
   text:str
@@ -15,11 +18,44 @@ struct JsonParser:
   max_depth:int
   nodes:int
   reject_duplicates:bool
+  reader:fn(*char,*char,int)->int
+  handler:fn(*char,int,*JsonVal)->int
+  source_context:*char
+  event_context:*char
+  buffer:*char
+  first:int
+  available:int
+  eof:bool
+
+fn flush_output(buffer:*JsonBuffer) -> bool:
+  write:fn(*char,*char,int)->int = buffer.sink
+  offset:int = 0
+  while offset < buffer.size:
+    count:int = 0
+    unsafe:
+      count = write(buffer.context, buffer.data + offset, buffer.size - offset)
+    if count <= 0 || count > buffer.size - offset: ret false
+    offset = offset + count
+  buffer.written = buffer.written + buffer.size
+  buffer.size = 0
+  ret true
 
 fn write_bytes(buffer:*JsonBuffer, bytes:str, size:int) -> bool:
-  if size > JSON_MAX_BYTES - buffer.size: ret false
+  if size > JSON_MAX_BYTES - buffer.written - buffer.size: ret false
+  if buffer.sink != 0 && size > buffer.capacity - buffer.size:
+    offset:int = 0
+    while offset < size:
+      room:int = buffer.capacity - buffer.size
+      count:int = size - offset
+      if count > room: count = room
+      unsafe:
+        memcpy(buffer.data + buffer.size, bytes as *char + offset, count)
+      buffer.size = buffer.size + count
+      offset = offset + count
+      if buffer.size == buffer.capacity && !flush_output(buffer): ret false
+    ret true
   needed:int = buffer.size + size + 1
-  if needed > buffer.capacity:
+  if buffer.sink == 0 && needed > buffer.capacity:
     capacity:int = 32
     if buffer.capacity != 0: capacity = buffer.capacity
     while capacity < needed: capacity = capacity * 2
@@ -34,7 +70,7 @@ fn write_bytes(buffer:*JsonBuffer, bytes:str, size:int) -> bool:
   unsafe:
     memcpy(buffer.data + buffer.size, bytes as *char, size)
     buffer.size = buffer.size + size
-    buffer.data[buffer.size] = 0 as char
+    if buffer.sink == 0: buffer.data[buffer.size] = 0 as char
   ret true
 
 fn write_byte(buffer:*JsonBuffer, byte:int) -> bool:
@@ -57,9 +93,42 @@ fn write_codepoint(buffer:*JsonBuffer, code:int) -> bool:
 fn fail(parser:*JsonParser, code:int) -> void:
   if parser.error.code == 0: parser.error = JsonError{code:code, offset:parser.pos}
 
+fn peek_at(parser:*JsonParser, ahead:int) -> int:
+  position:int = parser.pos + ahead
+  if parser.reader == 0:
+    if position >= parser.size: ret -1
+    ret parser.text[position] as u8 as int
+  offset:int = position - parser.first
+  if offset >= parser.available && !parser.eof:
+    read:fn(*char,*char,int)->int = parser.reader
+    used:int = parser.pos - parser.first
+    parser.available = parser.available - used
+    parser.first = parser.pos
+    offset = ahead
+    unsafe:
+      memmove(parser.buffer, parser.buffer + used, parser.available)
+      while offset >= parser.available && !parser.eof:
+        requested:int = 4096 - parser.available
+        consumed:int = parser.first + parser.available
+        if requested > JSON_MAX_BYTES + 1 - consumed: requested = JSON_MAX_BYTES + 1 - consumed
+        if requested == 0: ret -1
+        count:int = read(parser.source_context, parser.buffer + parser.available, requested)
+        if count < 0 || count > requested:
+          fail(parser, JSON_ERROR_IO)
+          parser.eof = true
+        else if count == 0:
+          parser.eof = true
+        else if count > JSON_MAX_BYTES - consumed:
+          fail(parser, JSON_ERROR_LIMIT)
+          parser.eof = true
+        else:
+          parser.available = parser.available + count
+  if offset >= parser.available: ret -1
+  unsafe:
+    ret parser.buffer[offset] as u8 as int
+
 fn peek(parser:*JsonParser) -> int:
-  if parser.pos == parser.size: ret -1
-  ret parser.text[parser.pos] as u8 as int
+  ret peek_at(parser, 0)
 
 fn consume(parser:*JsonParser, byte:int) -> bool:
   if peek(parser) != byte: ret false
@@ -118,6 +187,27 @@ fn read_escape(parser:*JsonParser) -> int:
   fail(parser, JSON_ERROR_SYNTAX)
   ret -1
 
+fn read_utf8(parser:*JsonParser, output:*JsonBuffer, first:int) -> bool:
+  if first < 128:
+    parser.pos = parser.pos + 1
+    ret write_byte(output, first)
+  bytes:[char;4]
+  bytes[0] = first as char
+  count:int = 1
+  while count < 4:
+    next:int = peek_at(parser, count)
+    if next < 0: break
+    bytes[count] = next as char
+    count = count + 1
+  unsafe:
+    span:str = (&bytes[0]) as str
+    width:int = json.value.utf8_width(span, count)
+    if width == 0:
+      fail(parser, JSON_ERROR_UTF8)
+      ret false
+    parser.pos = parser.pos + width
+    ret write_bytes(output, span, width)
+
 fn read_string(parser:*JsonParser, buffer:*JsonBuffer) -> bool:
   if !consume(parser, 34):
     fail(parser, JSON_ERROR_SYNTAX)
@@ -133,14 +223,7 @@ fn read_string(parser:*JsonParser, buffer:*JsonBuffer) -> bool:
       if code < 0: ret false
       wrote = write_codepoint(buffer, code)
     else:
-      unsafe:
-        tail:str = (parser.text as *char + parser.pos) as str
-        width:int = json.value.utf8_width(tail, parser.size - parser.pos)
-        if width == 0:
-          fail(parser, JSON_ERROR_UTF8)
-          ret false
-        wrote = write_bytes(buffer, tail, width)
-        parser.pos = parser.pos + width
+      wrote = read_utf8(parser, buffer, byte)
     if !wrote:
       fail(parser, JSON_ERROR_MEMORY)
       ret false
@@ -158,105 +241,165 @@ fn match_literal(parser:*JsonParser, text:str) -> bool:
     index = index + 1
   ret true
 
-fn scan_digits(parser:*JsonParser) -> bool:
-  if !digit(peek(parser)): ret false
-  while digit(peek(parser)): parser.pos = parser.pos + 1
+fn number_byte(parser:*JsonParser, token:*JsonBuffer) -> bool:
+  if token.size == 1048576:
+    fail(parser, JSON_ERROR_LIMIT)
+    ret false
+  if !write_byte(token, peek(parser)):
+    fail(parser, JSON_ERROR_MEMORY)
+    ret false
+  parser.pos = parser.pos + 1
   ret true
 
-fn read_number(parser:*JsonParser) -> *JsonVal:
-  start:int = parser.pos
-  negative:bool = consume(parser, 45)
-  digits:int = parser.pos
-  if !consume(parser, 48) && !scan_digits(parser):
-    fail(parser, JSON_ERROR_SYNTAX)
-    ret 0 as *JsonVal
-  integral:bool = true
-  if consume(parser, 46):
-    integral = false
-    if !scan_digits(parser):
-      fail(parser, JSON_ERROR_SYNTAX)
-      ret 0 as *JsonVal
-  if consume(parser, 101) || consume(parser, 69):
-    integral = false
-    if !consume(parser, 43): consume(parser, 45)
-    if !scan_digits(parser):
-      fail(parser, JSON_ERROR_SYNTAX)
-      ret 0 as *JsonVal
+fn scan_digits(parser:*JsonParser, token:*JsonBuffer) -> bool:
+  if !digit(peek(parser)): ret false
+  while digit(peek(parser)):
+    if !number_byte(parser, token): ret false
+  ret true
+
+fn scan_number(parser:*JsonParser, token:*JsonBuffer, integral:*bool) -> bool:
+  if peek(parser) == 45 && !number_byte(parser, token): ret false
+  if peek(parser) == 48:
+    if !number_byte(parser, token): ret false
+  else if !scan_digits(parser, token):
+    ret false
+  if peek(parser) == 46:
+    *integral = false
+    if !number_byte(parser, token) || !scan_digits(parser, token): ret false
+  byte:int = peek(parser)
+  if byte == 101 || byte == 69:
+    *integral = false
+    if !number_byte(parser, token): ret false
+    byte = peek(parser)
+    if (byte == 43 || byte == 45) && !number_byte(parser, token): ret false
+    if !scan_digits(parser, token): ret false
+  ret true
+
+fn number_value(text:str, size:int, integral:bool, output:**JsonVal) -> bool:
+  negative:bool = text[0] as int == 45
   if integral:
     magnitude:u64 = 0 as u64
-    cursor:int = digits
-    while cursor < parser.pos:
-      next:u64 = (parser.text[cursor] as int - 48) as u64
+    cursor:int = negative as int
+    while cursor < size:
+      next:u64 = (text[cursor] as int - 48) as u64
       if magnitude > 1844674407370955161 as u64 || (magnitude == 1844674407370955161 as u64 && next > 5 as u64): break
       magnitude = magnitude * 10 as u64 + next
       cursor = cursor + 1
-    if cursor == parser.pos:
+    if cursor == size:
       if negative && magnitude <= 9223372036854775808 as u64:
-        if magnitude == 9223372036854775808 as u64: ret json.value.json_int_val(-9223372036854775807 - 1)
-        ret json.value.json_int_val(-(magnitude as int))
+        if magnitude == 9223372036854775808 as u64:
+          *output = json.value.json_int_val(-9223372036854775807 - 1)
+        else:
+          *output = json.value.json_int_val(-(magnitude as int))
+        ret true
       if !negative:
-        if magnitude <= 9223372036854775807 as u64: ret json.value.json_int_val(magnitude as int)
-        ret json.value.json_uint_val(magnitude)
+        if magnitude <= 9223372036854775807 as u64:
+          *output = json.value.json_int_val(magnitude as int)
+        else:
+          *output = json.value.json_uint_val(magnitude)
+        ret true
   number:float = 0.0
   unsafe:
-    token:str = (parser.text as *char + start) as str
-    if tn_decimal_f64(token, parser.pos - start, &number) == 0: ret json.value.json_float_val(number)
-  parser.pos = start
-  fail(parser, JSON_ERROR_NUMBER)
-  ret 0 as *JsonVal
+    if tn_decimal_f64(text, size, &number) != 0: ret false
+  *output = json.value.json_float_val(number)
+  ret true
 
-fn read_container(parser:*JsonParser, is_object:bool, depth:int) -> *JsonVal:
+fn read_number(parser:*JsonParser) -> *JsonVal:
+  token:JsonBuffer = JsonBuffer{}
+  result:*JsonVal = 0 as *JsonVal
+  integral:bool = true
+  start:int = parser.pos
+  unsafe:
+    if !scan_number(parser, &token, &integral):
+      fail(parser, JSON_ERROR_SYNTAX)
+    else if !number_value(token.data as str, token.size, integral, &result):
+      parser.pos = start
+      fail(parser, JSON_ERROR_NUMBER)
+  free(token.data)
+  ret result
+
+fn emit(parser:*JsonParser, event:int, data:*JsonVal) -> bool:
+  if parser.handler == 0: ret true
+  handle:fn(*char,int,*JsonVal)->int = parser.handler
+  if handle(parser.event_context, event, data) == 0: ret true
+  fail(parser, JSON_ERROR_CANCELLED)
+  ret false
+
+fn emit_boundary(parser:*JsonParser, is_object:bool, opening:bool) -> bool:
+  event:int = JSON_EVENT_ARRAY_BEGIN
+  if is_object: event = JSON_EVENT_OBJECT_BEGIN
+  if !opening: event = event + 1
+  ret emit(parser, event, 0 as *JsonVal)
+
+fn object_key(parser:*JsonParser, root:*JsonVal, key:*JsonBuffer) -> bool:
+  start:int = parser.pos
+  if !read_string(parser, key): ret false
+  whitespace(parser)
+  if !consume(parser, 58):
+    fail(parser, JSON_ERROR_SYNTAX)
+    ret false
+  if parser.reject_duplicates && json.value.json_get_bytes(root, key.data as str, key.size) != 0:
+    parser.pos = start
+    fail(parser, JSON_ERROR_DUPLICATE)
+    ret false
+  if parser.handler != 0:
+    name:JsonVal = JsonVal{kind:JSON_STRING, sval:key.data as str, size:key.size}
+    unsafe:
+      ret emit(parser, JSON_EVENT_KEY, &name)
+  ret true
+
+fn read_container(parser:*JsonParser, is_object:bool, depth:int, output:**JsonVal) -> bool:
   parser.pos = parser.pos + 1
   end:int = 93
   kind:int = JSON_ARRAY
   if is_object:
     end = 125
     kind = JSON_OBJECT
-  root:*JsonVal = json.value.new_value(kind)
-  if root == 0: ret root
+  root:*JsonVal = 0 as *JsonVal
+  if parser.handler == 0:
+    root = json.value.new_value(kind)
+    if root == 0:
+      fail(parser, JSON_ERROR_MEMORY)
+      ret false
+  if !emit_boundary(parser, is_object, true): ret false
   whitespace(parser)
-  if consume(parser, end): ret root
-  while parser.error.code == 0:
-    key:JsonBuffer = JsonBuffer{}
-    child:*JsonVal = 0 as *JsonVal
-    key_start:int = parser.pos
-    unsafe:
-      if is_object && read_string(parser, &key):
-        whitespace(parser)
-        if !consume(parser, 58): fail(parser, JSON_ERROR_SYNTAX)
-      if parser.error.code == 0 && is_object && parser.reject_duplicates && json.value.json_get_bytes(root, key.data as str, key.size) != 0:
-        parser.pos = key_start
-        fail(parser, JSON_ERROR_DUPLICATE)
-      if parser.error.code == 0: child = read_value(parser, depth + 1)
-    if child != 0:
-      status:int = -1
-      if is_object:
-        status = json.value.json_object_set_bytes(root, key.data as str, key.size, child)
-      else:
-        status = json.value.json_array_push(root, child)
-      if status != 0:
-        json.value.json_free(child)
-        fail(parser, JSON_ERROR_MEMORY)
-    free(key.data)
-    if parser.error.code != 0: break
-    whitespace(parser)
-    if consume(parser, end): ret root
-    if !consume(parser, 44): fail(parser, JSON_ERROR_SYNTAX)
-    whitespace(parser)
-  json.value.json_free(root)
-  ret 0 as *JsonVal
+  if !consume(parser, end):
+    while parser.error.code == 0:
+      key:JsonBuffer = JsonBuffer{}
+      child:*JsonVal = 0 as *JsonVal
+      unsafe:
+        if (!is_object || object_key(parser, root, &key)) && read_value(parser, depth + 1, &child) && child != 0:
+          status:int = -1
+          if is_object:
+            status = json.value.json_object_set_bytes(root, key.data as str, key.size, child)
+          else:
+            status = json.value.json_array_push(root, child)
+          if status != 0:
+            json.value.json_free(child)
+            fail(parser, JSON_ERROR_MEMORY)
+      free(key.data)
+      if parser.error.code != 0: break
+      whitespace(parser)
+      if consume(parser, end): break
+      if !consume(parser, 44): fail(parser, JSON_ERROR_SYNTAX)
+      whitespace(parser)
+  if parser.error.code != 0 || !emit_boundary(parser, is_object, false):
+    json.value.json_free(root)
+    ret false
+  *output = root
+  ret true
 
-fn read_value(parser:*JsonParser, depth:int) -> *JsonVal:
+fn read_value(parser:*JsonParser, depth:int, output:**JsonVal) -> bool:
   whitespace(parser)
+  if parser.error.code != 0: ret false
   if depth > parser.max_depth || parser.nodes >= JSON_MAX_NODES:
     fail(parser, JSON_ERROR_LIMIT)
-    ret 0 as *JsonVal
+    ret false
   parser.nodes = parser.nodes + 1
   byte:int = peek(parser)
   result:*JsonVal = 0 as *JsonVal
-  if byte == 91 || byte == 123:
-    result = read_container(parser, byte == 123, depth)
-  else if byte == 34:
+  if byte == 91 || byte == 123: ret read_container(parser, byte == 123, depth, output)
+  if byte == 34:
     buffer:JsonBuffer = JsonBuffer{}
     unsafe:
       if read_string(parser, &buffer):
@@ -272,8 +415,34 @@ fn read_value(parser:*JsonParser, depth:int) -> *JsonVal:
     result = read_number(parser)
   else:
     fail(parser, JSON_ERROR_SYNTAX)
-  if result == 0: fail(parser, JSON_ERROR_MEMORY)
-  ret result
+  if result == 0:
+    fail(parser, JSON_ERROR_MEMORY)
+    ret false
+  if parser.error.code != 0:
+    json.value.json_free(result)
+    ret false
+  if parser.handler != 0:
+    ok:bool = emit(parser, JSON_EVENT_VALUE, result)
+    json.value.json_free(result)
+    ret ok
+  *output = result
+  ret true
+
+fn read_document(parser:*JsonParser, output:**JsonVal, error:*JsonError) -> bool:
+  if parser.max_depth < 0 || parser.max_depth > JSON_MAX_DEPTH:
+    fail(parser, JSON_ERROR_LIMIT)
+  if parser.error.code == 0:
+    if peek_at(parser, 0) == 239 && peek_at(parser, 1) == 187 && peek_at(parser, 2) == 191:
+      parser.pos = 3
+    if read_value(parser, 0, output):
+      whitespace(parser)
+      if peek(parser) >= 0: fail(parser, JSON_ERROR_SYNTAX)
+  free(parser.buffer)
+  if error != 0: *error = parser.error
+  if parser.error.code == 0: ret true
+  json.value.json_free(*output)
+  *output = 0 as *JsonVal
+  ret false
 
 fn json_parse_bytes(text:str, size:int, max_depth:int, reject_duplicates:bool, error:*JsonError) -> *JsonVal:
   parser:JsonParser = JsonParser{text:text, size:size, max_depth:max_depth, reject_duplicates:reject_duplicates}
@@ -281,18 +450,45 @@ fn json_parse_bytes(text:str, size:int, max_depth:int, reject_duplicates:bool, e
   unsafe:
     if text == 0 || size < 0:
       fail(&parser, JSON_ERROR_SYNTAX)
-    else if size > JSON_MAX_BYTES || max_depth < 0 || max_depth > JSON_MAX_DEPTH:
+    else if size > JSON_MAX_BYTES:
       fail(&parser, JSON_ERROR_LIMIT)
+    read_document(&parser, &root, error)
+  ret root
+
+fn json_parse_stream(reader:fn(*char,*char,int)->int, context:*char, max_depth:int, reject_duplicates:bool, error:*JsonError) -> *JsonVal:
+  parser:JsonParser = JsonParser{reader:reader, source_context:context, max_depth:max_depth, reject_duplicates:reject_duplicates}
+  root:*JsonVal = 0 as *JsonVal
+  unsafe:
+    open_stream(&parser)
+    read_document(&parser, &root, error)
+  ret root
+
+fn open_stream(parser:*JsonParser) -> void:
+  if parser.reader == 0:
+    fail(parser, JSON_ERROR_IO)
+    ret
+  parser.buffer = malloc(4096) as *char
+  if parser.buffer == 0: fail(parser, JSON_ERROR_MEMORY)
+
+fn json_sax_bytes(text:str, size:int, max_depth:int, handler:fn(*char,int,*JsonVal)->int, context:*char, error:*JsonError) -> bool:
+  parser:JsonParser = JsonParser{text:text, size:size, max_depth:max_depth, handler:handler, event_context:context}
+  root:*JsonVal = 0 as *JsonVal
+  unsafe:
+    if text == 0 || size < 0 || handler == 0:
+      fail(&parser, JSON_ERROR_SYNTAX)
+    else if size > JSON_MAX_BYTES:
+      fail(&parser, JSON_ERROR_LIMIT)
+    ret read_document(&parser, &root, error)
+
+fn json_sax_stream(reader:fn(*char,*char,int)->int, source:*char, handler:fn(*char,int,*JsonVal)->int, context:*char, max_depth:int, error:*JsonError) -> bool:
+  parser:JsonParser = JsonParser{reader:reader, source_context:source, max_depth:max_depth, handler:handler, event_context:context}
+  root:*JsonVal = 0 as *JsonVal
+  unsafe:
+    if handler == 0:
+      fail(&parser, JSON_ERROR_SYNTAX)
     else:
-      if size >= 3 && text[0] as u8 as int == 239 && text[1] as u8 as int == 187 && text[2] as u8 as int == 191:
-        parser.pos = 3
-      root = read_value(&parser, 0)
-      whitespace(&parser)
-      if parser.pos != size: fail(&parser, JSON_ERROR_SYNTAX)
-    if error != 0: *error = parser.error
-  if parser.error.code == 0: ret root
-  json.value.json_free(root)
-  ret 0 as *JsonVal
+      open_stream(&parser)
+    ret read_document(&parser, &root, error)
 
 fn json_parse_ex(text:str, error:*JsonError) -> *JsonVal:
   if text == 0: ret json_parse_bytes(text, 0, JSON_MAX_DEPTH, false, error)
@@ -381,3 +577,15 @@ fn json_dump(root:*JsonVal, spaces:int) -> str:
 
 fn json_stringify(root:*JsonVal) -> str:
   ret json_dump(root, -1)
+
+fn json_write(root:*JsonVal, spaces:int, sink:fn(*char,*char,int)->int, context:*char) -> int:
+  if spaces < -1 || spaces > 16 || sink == 0: ret -1
+  buffer:JsonBuffer = JsonBuffer{sink:sink, context:context, capacity:4096}
+  buffer.data = malloc(buffer.capacity) as *char
+  if buffer.data == 0: ret -1
+  result:int = -1
+  unsafe:
+    if write_value(&buffer, root, spaces, 0) && flush_output(&buffer):
+      result = buffer.written
+  free(buffer.data)
+  ret result

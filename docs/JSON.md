@@ -44,4 +44,11 @@ fn main() -> int:
 - `json_patch` applies `add`, `remove`, `replace`, `move`, `copy`, and `test` to a copy of the document. Inputs stay valid on success and failure. A failed patch returns a null pointer with `JSON_ERROR_PATCH` and the operation index in `JsonError.offset`. Removing the document root yields JSON null.
 - `json_merge_patch` recursively merges objects and removes members whose patch value is null. Scalars and arrays replace the target. `json_diff` returns an owned JSON Patch document that transforms the source into an equivalent target.
 
-The text and patch formats follow [RFC 8259](https://www.rfc-editor.org/rfc/rfc8259), [RFC 6901](https://www.rfc-editor.org/rfc/rfc6901), [RFC 6902](https://www.rfc-editor.org/rfc/rfc6902), and [RFC 7396](https://www.rfc-editor.org/rfc/rfc7396). Event-based I/O and binary codecs are tracked in the [implementation roadmap](CORE_LANGUAGE_REMAINING_PHASES.md).
+The text and patch formats follow [RFC 8259](https://www.rfc-editor.org/rfc/rfc8259), [RFC 6901](https://www.rfc-editor.org/rfc/rfc6901), [RFC 6902](https://www.rfc-editor.org/rfc/rfc6902), and [RFC 7396](https://www.rfc-editor.org/rfc/rfc7396).
+
+## Streaming and events
+
+- `json_parse_stream(reader, context, max_depth, reject_duplicates, error)` reads a single document from a callback and returns an owned tree. The callback `fn(*char,*char,int)->int` receives the context, destination buffer, and capacity. Return a positive byte count, zero at end of input, or a negative result for `JSON_ERROR_IO`.
+- `json_sax_bytes` and `json_sax_stream` emit begin and end events for arrays and objects, plus key and scalar events, through `fn(*char,int,*JsonVal)->int`. Begin and end events carry a null pointer. Key and value pointers are borrowed only during the callback. Return a nonzero value to stop with `JSON_ERROR_CANCELLED`. Events already delivered remain visible if parsing fails later. Duplicate keys each produce an event.
+- `json_write(value, spaces, writer, context)` writes compact or indented text in chunks and returns the bytes delivered or `-1` on error. The writer receives a context, borrowed input bytes, and byte count. It can accept a partial positive count, or return a nonpositive value to fail. A failed output can contain a partial document.
+- The streaming reader and writer each buffer at most 4 KiB at a time. Event parsing holds the active nesting and current scalar without materializing the document tree. The normal input, output, depth, and value limits apply. Individual numeric tokens are capped at 1 MiB.
