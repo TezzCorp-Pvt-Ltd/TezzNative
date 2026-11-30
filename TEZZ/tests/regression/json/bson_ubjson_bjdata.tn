@@ -1,0 +1,96 @@
+import "json"
+
+fn bson() -> int:
+  error:JsonError
+  unsafe:
+    hello:[u8;22] = [22,0,0,0,2,104,101,108,108,111,0,6,0,0,0,119,111,114,108,100,0,0]
+    example:*JsonVal = json.from_bson((&hello[0]) as *char, 22, &error)
+    defer json.json_free(example)
+    if example == 0 || strcmp(json.json_str(json.json_get(example, "hello")) as *char, "world" as *char) != 0: ret 1
+    hello[0] = 21 as u8
+    if json.from_bson((&hello[0]) as *char, 22, &error) != 0 || error.code != JSON_ERROR_BINARY: ret 2
+    root:*JsonVal = json.json_parse("{\"a\":[null,true,false,-2147483649,3.141592653589793,\"a\\u0000é\"],\"o\":{\"x\":1}}")
+    defer json.json_free(root)
+    bytes:[u8;3] = [0,255,7]
+    blob:*JsonVal = json.json_binary_val((&bytes[0]) as str, 3, 2)
+    if json.json_object_set(root, "binary", blob) != 0: ret 3
+    encoded:JsonBytes = json.to_bson(root)
+    defer free(encoded.data)
+    copy:*JsonVal = json.from_bson(encoded.data, encoded.size, &error)
+    defer json.json_free(copy)
+    if copy == 0 || error.code != 0 || !json.json_equal(copy, root): ret 4
+    unsupported:*JsonVal = json.json_parse("{\"u\":18446744073709551615}")
+    defer json.json_free(unsupported)
+    rejected:JsonBytes = json.to_bson(unsupported)
+    if rejected.data != 0: ret 5
+  ret 0
+
+fn ubjson() -> int:
+  error:JsonError
+  unsafe:
+    root:*JsonVal = json.json_parse("{\"a\\u0000b\":[-9223372036854775808,18446744073709551615,32768,true,\"€\",null,0.5],\"empty\":[]}")
+    defer json.json_free(root)
+    encoded:JsonBytes = json.to_ubjson(root)
+    defer free(encoded.data)
+    copy:*JsonVal = json.from_ubjson(encoded.data, encoded.size, &error)
+    defer json.json_free(copy)
+    if copy == 0 || !json.json_equal(copy, root): ret 11
+    typed:[u8;12] = [91,36,73,35,85,3,0,1,255,254,1,0]
+    typed_array:*JsonVal = json.from_ubjson((&typed[0]) as *char, 12, &error)
+    defer json.json_free(typed_array)
+    if typed_array == 0 || json.json_len(typed_array) != 3 || json.json_int(json.json_at(typed_array, 1)) != -2: ret 12
+    bare:[u8;8] = [91,78,85,1,84,90,93,78]
+    value:*JsonVal = json.from_ubjson((&bare[0]) as *char, 8, &error)
+    defer json.json_free(value)
+    if value == 0 || json.json_len(value) != 3: ret 13
+    if json.from_ubjson((&typed[0]) as *char, 11, &error) != 0 || error.code == 0: ret 14
+  ret 0
+
+fn bjdata() -> int:
+  error:JsonError
+  unsafe:
+    shaped:[u8;18] = [91,36,73,35,91,85,2,85,2,93,1,0,2,0,253,255,252,255]
+    value:*JsonVal = json.from_bjdata((&shaped[0]) as *char, 18, &error)
+    defer json.json_free(value)
+    expected:*JsonVal = json.json_parse("{\"_ArrayType_\":\"int16\",\"_ArraySize_\":[2,2],\"_ArrayData_\":[1,2,-3,-4]}")
+    defer json.json_free(expected)
+    if value == 0 || error.code != 0 || !json.json_equal(value, expected): ret 21
+    encoded:JsonBytes = json.to_bjdata(expected)
+    defer free(encoded.data)
+    if encoded.data == 0 || encoded.data[1] as int != 36: ret 22
+    copy:*JsonVal = json.from_bjdata(encoded.data, encoded.size, &error)
+    defer json.json_free(copy)
+    if !json.json_equal(copy, expected): ret 23
+    invalid:*JsonVal = json.json_parse("{\"_ArrayType_\":\"uint8\",\"_ArraySize_\":[1],\"_ArrayData_\":[256]}")
+    defer json.json_free(invalid)
+    rejected:JsonBytes = json.to_bjdata(invalid)
+    if rejected.data != 0: ret 24
+    half:[u8;3] = [104,0,62]
+    scalar:*JsonVal = json.from_bjdata((&half[0]) as *char, 3, &error)
+    defer json.json_free(scalar)
+    if scalar == 0 || json.json_float(scalar) != 1.5: ret 25
+    binary:[u8;9] = [91,36,66,35,85,3,0,255,1]
+    blob:*JsonVal = json.from_bjdata((&binary[0]) as *char, 9, &error)
+    defer json.json_free(blob)
+    payload:JsonBytes = json.json_binary_data(blob)
+    if json.json_kind(blob) != JSON_BINARY || payload.size != 3: ret 26
+    binary_doc:JsonBytes = json.to_bjdata(blob)
+    defer free(binary_doc.data)
+    decoded:*JsonVal = json.from_bjdata(binary_doc.data, binary_doc.size, &error)
+    defer json.json_free(decoded)
+    if !json.json_equal(blob, decoded): ret 27
+    high:*JsonVal = json.json_parse("18446744073709551615")
+    defer json.json_free(high)
+    unsigned:JsonBytes = json.to_bjdata(high)
+    defer free(unsigned.data)
+    high_copy:*JsonVal = json.from_bjdata(unsigned.data, unsigned.size, &error)
+    defer json.json_free(high_copy)
+    if !json.json_equal(high, high_copy): ret 28
+  ret 0
+
+fn main() -> int:
+  result:int = bson()
+  if result != 0: ret result
+  result = ubjson()
+  if result != 0: ret result
+  ret bjdata()

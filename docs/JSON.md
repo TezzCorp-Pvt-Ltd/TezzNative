@@ -55,20 +55,25 @@ The text and patch formats follow [RFC 8259](https://www.rfc-editor.org/rfc/rfc8
 
 ## Binary codecs
 
-`to_cbor` and `to_msgpack` return an owned `JsonBytes` buffer. A null `data`
+The `to_*` functions return an owned `JsonBytes` buffer. A null `data`
 pointer means encoding failed. Free a successful result with `free(bytes.data)`.
-`from_cbor` and `from_msgpack` take a readable byte span and optional
-`*JsonError`. They require exactly one complete value and return an owned tree.
+The `from_*` functions take a readable byte span and optional `*JsonError`.
+They require one complete document and return an owned tree. Invalid wire
+format or a wire type outside the JSON model reports `JSON_ERROR_BINARY`.
 The input and output byte, depth, and node limits match the text API.
 
 `JSON_BINARY` represents a byte string created by `json_binary_val`. Its byte
 span from `json_binary_data` is borrowed. The subtype is `-1` for ordinary
-binary data and 0–255 for a MessagePack extension tag. Text serialization
-rejects binary values. CBOR also rejects binary values with a subtype.
+binary data and 0–255 for a MessagePack extension tag or BSON binary subtype.
+Text serialization rejects binary values.
 
-CBOR accepts definite and indefinite lengths. MessagePack accepts both
-ordinary byte strings and extension records. These codecs preserve JSON
-values, binary64 values, and integral values within the signed or unsigned
-64-bit range. Decoding rejects non-string object keys, CBOR semantic tags,
-and non-finite floating-point values. [CBOR](https://www.rfc-editor.org/rfc/rfc8949.html) ·
-[MessagePack](https://github.com/msgpack/msgpack/blob/master/spec.md)
+| API suffix | Interchange behavior |
+| --- | --- |
+| `cbor` | Accepts definite and indefinite containers and byte or text strings. Rejects semantic tags, non-string map keys, and binary values with a subtype. [CBOR](https://www.rfc-editor.org/rfc/rfc8949.html) |
+| `msgpack` | Supports ordinary binary data and extensions. Extension tags are preserved as octets. Object keys must be strings. [MessagePack](https://github.com/msgpack/msgpack/blob/master/spec.md) |
+| `bson` | Requires an object at the root. Supports BSON representations of JSON values and binary subtypes, including the old subtype 2 wire layout. An unspecified subtype encodes as 0. BSON keys cannot contain NUL and integers must fit signed 64-bit storage. [BSON](https://bsonspec.org/spec.html) |
+| `ubjson` | Accepts delimited and counted containers, including homogeneous optimized forms. Unsigned integers outside signed 64-bit range use the high-precision numeric marker. Ordinary byte strings encode as optimized arrays of unsigned bytes and decode as arrays. [UBJSON](https://ubjson.org/type-reference/) |
+| `bjdata` | Supports little-endian signed and unsigned integers, half floats, binary byte arrays, and typed multidimensional arrays. A multidimensional value uses the JData keys `_ArrayType_`, `_ArraySize_`, and `_ArrayData_`. Its shape and element ranges are checked before encoding. [BJData](https://neurojson.org/bjdata/draft2) |
+
+The codecs use finite binary64 values in the document model. Formats with
+native values outside that model can report a number or wire-format error.

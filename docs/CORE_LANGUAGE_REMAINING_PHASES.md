@@ -4,9 +4,12 @@ This roadmap follows the core language audit. TEZZC remains the C bootstrap comp
 
 ## Before Phase 1: JSON
 
+Status: implemented and covered by Windows and Linux bytecode, IR, and native
+regressions. See the [JSON API and format limits](JSON.md).
+
 - Provide a standard `import "json"` module with strict UTF-8 text parsing and serialization, a typed value tree, byte-offset errors, explicit ownership, and limits for untrusted input.
 - Cover every JSON value kind, signed and unsigned 64-bit integers, finite binary64 values, escaped Unicode, embedded NUL bytes, duplicate-key policy, object and array mutation, iteration, cloning, and equality.
-- Add JSON Pointer, JSON Patch and Merge Patch, then cover diff, event-based I/O, and binary codecs separately. Use `nlohmann/json` 3.12.0 as an API reference and keep the TezzNative API consistent with the standard library.
+- Add JSON Pointer, JSON Patch, Merge Patch, diff, streaming and event-based I/O, and CBOR, MessagePack, BSON, UBJSON, and BJData codecs. Use `nlohmann/json` 3.12.0 as an API reference and keep the TezzNative API consistent with the standard library.
 - Verify malformed input, numeric boundaries, compatibility with the existing SDK functions, and execution on the hosted bytecode VM, IR VM, and native backends.
 
 Standards: [JSON](https://www.rfc-editor.org/rfc/rfc8259), [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901), [JSON Patch](https://www.rfc-editor.org/rfc/rfc6902), and [JSON Merge Patch](https://www.rfc-editor.org/rfc/rfc7396).
