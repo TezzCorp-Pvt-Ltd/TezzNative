@@ -11,7 +11,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tools/release"))
-from sdk_payload import BINARIES, DEPENDENCIES, LAUNCHERS, MANIFEST, verify_checksum, verify_payload
+from sdk_payload import (
+    BINARIES, CURL_LIBRARY, DEPENDENCIES, LAUNCHERS, MANIFEST,
+    check_client_provider, verify_checksum, verify_payload,
+)
 
 NET = ROOT / "TEZZ/tests/regression/net"
 
@@ -68,7 +71,7 @@ def verify_linux_linkage(install, env):
                     raise ValueError(f"{name} used {path} instead of its packaged {dependency}")
 
 
-def exercise(install, scratch, out, platform, arch, revision):
+def exercise(install, scratch, out, platform, arch, revision, require_http3_client=False):
     manifest = verify_payload(install, platform, arch)
     if revision and manifest["compiler_revision"] != revision:
         raise ValueError("Installed SDK compiler revision does not match the checked-out TEZZC commit")
@@ -77,6 +80,11 @@ def exercise(install, scratch, out, platform, arch, revision):
     tezz = install / "bin" / LAUNCHERS[platform]
     if platform == "linux":
         verify_linux_linkage(install, env)
+    bundled_client = (install / "bin" / CURL_LIBRARY[platform]).is_file()
+    if require_http3_client and not bundled_client:
+        raise ValueError("This SDK must include the HTTP/3 client provider")
+    if bundled_client:
+        check_client_provider(install, compiler, platform, env)
     probe = scratch / "probe.tn"
     probe.write_text(
         'import "net"\n\nfn main() -> int:\n  if net.http_listener_protocols() != 7: ret 1\n  ret 0\n',
@@ -97,6 +105,12 @@ def exercise(install, scratch, out, platform, arch, revision):
          "--out", out / "serve", "--sdk", install, "--launcher", tezz], scratch, env)
     run([sys.executable, NET / "check_http_listeners.py", "--compiler", compiler,
          "--out", out / "http-listeners", "--sdk", install, "--fixture", fixture, "--launcher", tezz], scratch, env)
+    if bundled_client:
+        client = scratch / "versioned_client.tn"
+        shutil.copyfile(NET / "support/versioned_client.tn", client)
+        run([sys.executable, NET / "check_http_versions.py", "--compiler", compiler,
+             "--out", out / "http-client", "--sdk", install, "--fixture", client, "--require-bundled"],
+            scratch, env)
     print(f"PASS installed {platform}-{arch} SDK {manifest['version']} ({manifest['compiler_revision']})")
 
 
@@ -106,6 +120,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--arch", choices=("x64", "arm64"), required=True)
     parser.add_argument("--revision")
+    parser.add_argument("--require-http3-client", action="store_true", help="require the bundled HTTP/2 and HTTP/3 client")
     parser.add_argument("--install-msi", action="store_true", help="Install and uninstall the product on an isolated Windows runner")
     args = parser.parse_args()
     artifact, out = args.package.resolve(), args.out.resolve()
@@ -119,7 +134,7 @@ def main():
                 msi("i", artifact, out, ("INSTALLFOLDER", install))
                 try:
                     verify_msi_environment(install)
-                    exercise(install, scratch, out, "windows", args.arch, args.revision)
+                    exercise(install, scratch, out, "windows", args.arch, args.revision, args.require_http3_client)
                 finally:
                     msi("x", artifact, out)
             else:
@@ -127,11 +142,11 @@ def main():
                 roots = list(install.rglob(MANIFEST))
                 if len(roots) != 1:
                     raise ValueError(f"Expected one SDK manifest in the MSI payload, found {len(roots)}")
-                exercise(roots[0].parent, scratch, out, "windows", args.arch, args.revision)
+                exercise(roots[0].parent, scratch, out, "windows", args.arch, args.revision, args.require_http3_client)
         else:
             with tarfile.open(artifact, "r:gz") as stream:
                 stream.extractall(install, filter="data")
-            exercise(install / "sdk", scratch, out, "linux", args.arch, args.revision)
+            exercise(install / "sdk", scratch, out, "linux", args.arch, args.revision, args.require_http3_client)
 
 
 if __name__ == "__main__":

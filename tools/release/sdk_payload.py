@@ -30,6 +30,11 @@ OPTIONAL = {
     "windows": ("zlib1.dll", "libzstd.dll", "libwinpthread-1.dll"),
     "linux": ("libz.so.1", "libzstd.so.1"),
 }
+CURL_LIBRARY = {"windows": "libcurl.dll", "linux": "libcurl.so.4"}
+CURL_DEPENDENCIES = {
+    "windows": (),
+    "linux": ("libngtcp2.so.16", "libngtcp2_crypto_ossl.so.0", "libz.so.1"),
+}
 ARCHITECTURES = {
     "windows": {0x8664: "x64", 0xAA64: "arm64"},
     "linux": {62: "x64", 183: "arm64"},
@@ -83,7 +88,9 @@ def stage_notices(platform, parts, target):
                     "nghttp3": "libnghttp3-9.dll", "zlib": "zlib1.dll",
                     "zstd": "libzstd.dll", "libwinpthread": "libwinpthread-1.dll"},
         "linux": {"libssl3*": "libssl.so.3", "libnghttp2-14": "libnghttp2.so.14",
-                  "libnghttp3-9": "libnghttp3.so.9", "zlib1g": "libz.so.1", "libzstd1": "libzstd.so.1"},
+                  "libnghttp3-9": "libnghttp3.so.9", "zlib1g": "libz.so.1", "libzstd1": "libzstd.so.1",
+                  "libngtcp2-16": "libngtcp2.so.16",
+                  "libngtcp2-crypto-ossl0": "libngtcp2_crypto_ossl.so.0"},
     }
     for package, binary in groups[platform].items():
         if binary not in parts:
@@ -146,9 +153,15 @@ def stage_sources(target):
         stage_registry(target, name)
 
 
-def stage_payload(target, native, platform, arch, dependencies):
+def stage_payload(target, native, platform, arch, dependencies, curl_library=None, curl_notices=None):
     if target.exists() and any(target.iterdir()):
         raise ValueError(f"Stage into an empty directory: {target}")
+    if (curl_library is None) != (curl_notices is None):
+        raise ValueError("Supply the curl client library and its notices together")
+    if curl_library:
+        require_architecture(curl_library, platform, arch)
+        if not curl_notices.is_dir() or not any(path.is_file() for path in curl_notices.rglob("*")):
+            raise ValueError(f"Missing libcurl redistribution notices: {curl_notices}")
     output_bin = target / "bin"
     output_bin.mkdir(parents=True, exist_ok=True)
     for name in BINARIES[platform]:
@@ -158,9 +171,10 @@ def stage_payload(target, native, platform, arch, dependencies):
 
     system = platform_libraries() if platform == "linux" else {}
     parts = {}
-    for name in (*DEPENDENCIES[platform], *OPTIONAL[platform]):
+    required = (*DEPENDENCIES[platform], *(CURL_DEPENDENCIES[platform] if curl_library else ()))
+    for name in dict.fromkeys((*required, *OPTIONAL[platform])):
         origin = library_path(name, dependencies, system)
-        if origin is None and name in OPTIONAL[platform]:
+        if origin is None and name not in required:
             continue
         if origin is None:
             raise ValueError(f"Missing SDK dependency: {name}. Supply its directory with --dependency-dir")
@@ -168,6 +182,9 @@ def stage_payload(target, native, platform, arch, dependencies):
         shutil.copy2(origin, output_bin / name)
         parts[name] = origin
     stage_notices(platform, parts, target / "licenses")
+    if curl_library:
+        shutil.copyfile(curl_library, output_bin / CURL_LIBRARY[platform])
+        shutil.copytree(curl_notices, target / "licenses/curl-client")
     shutil.copyfile(ROOT / "TEZZC/LICENSE", target / "TEZZC-LICENSE.txt")
     stage_sources(target)
     launcher = output_bin / LAUNCHERS[platform]
@@ -182,6 +199,8 @@ def stage_payload(target, native, platform, arch, dependencies):
     env = dict(os.environ, TEZZ_SDK_ROOT=str(target))
     subprocess.run([compiler, "buildexe", target / "tools/tezz_lsp.tn", lsp, "--verify"], check=True, cwd=target, env=env)
     require_architecture(lsp, platform, arch)
+    if curl_library:
+        check_client_provider(target, compiler, platform)
     manifest = {
         "schema": 1,
         "version": json.loads((target / "version.json").read_text(encoding="utf-8"))["version"],
@@ -209,10 +228,39 @@ def verify_payload(target, platform, arch):
         optional = target / "bin" / name
         if optional.exists():
             require_architecture(optional, platform, arch)
+    curl = target / "bin" / CURL_LIBRARY[platform]
+    if curl.exists():
+        require_architecture(curl, platform, arch)
+        for name in CURL_DEPENDENCIES[platform]:
+            require_architecture(target / "bin" / name, platform, arch)
+        if not any(path.is_file() for path in (target / "licenses/curl-client").rglob("*")):
+            raise ValueError("SDK is missing libcurl redistribution notices")
     require_architecture(target / "bin" / ("tezz_lsp.exe" if platform == "windows" else "tezz_lsp"), platform, arch)
     if not (target / "bin" / LAUNCHERS[platform]).is_file():
         raise ValueError("SDK is missing the tezz launcher")
     return manifest
+
+
+def check_client_provider(target, compiler, platform, environment=None):
+    env = dict(os.environ if environment is None else environment, TEZZ_SDK_ROOT=str(target))
+    for name in ("TN_LIBCURL_PATH", "LD_LIBRARY_PATH", "LD_PRELOAD"):
+        env.pop(name, None)
+    if platform == "linux":
+        curl = target / "bin" / CURL_LIBRARY[platform]
+        resolved = subprocess.check_output(["ldd", curl], env=env, text=True)
+        if "not found" in resolved:
+            raise ValueError(f"Missing SDK dependencies for {curl}:\n{resolved}")
+        neighbors = DEPENDENCIES[platform] + CURL_DEPENDENCIES[platform]
+        for line in resolved.splitlines():
+            name, _, location = line.strip().partition(" => ")
+            if name in neighbors and Path(location.rsplit(" (", 1)[0]).parent != curl.parent:
+                raise ValueError(f"libcurl did not use the packaged {name}: {line.strip()}")
+    with tempfile.TemporaryDirectory(prefix="tezz-curl-probe-") as directory:
+        probe = Path(directory) / "probe.tn"
+        probe.write_text('import "net"\n\nfn main() -> int:\n  say(net.http_versions())\n  ret 0\n', encoding="utf-8")
+        mask = subprocess.check_output([compiler, "run", "--bc", probe], cwd=directory, env=env, text=True)
+        if mask.strip() != "3":
+            raise ValueError(f"Packaged libcurl must provide HTTP/2 and HTTP/3, got protocol mask {mask.strip()!r}")
 
 
 def checksum(artifact):
@@ -232,7 +280,7 @@ def linux_archive(target, args):
     with tempfile.TemporaryDirectory(prefix="tezz-sdk-", dir=target.parent) as directory:
         work = Path(directory).resolve()
         payload = work / "sdk"
-        stage_payload(payload, args.native_dir, "linux", args.arch, args.dependency_dir)
+        stage_payload(payload, args.native_dir, "linux", args.arch, args.dependency_dir, args.curl_library, args.curl_notices)
         archive = work / target.name
         with tarfile.open(archive, "w:gz") as stream:
             stream.add(payload, arcname=payload.name)
@@ -248,14 +296,19 @@ def main():
     parser.add_argument("--arch", choices=("x64", "arm64"), required=True)
     parser.add_argument("--native-dir", type=Path, required=True)
     parser.add_argument("--dependency-dir", type=Path, action="append", default=[])
+    parser.add_argument("--curl-library", type=Path, help="bundle a native HTTP/2 and HTTP/3 libcurl")
+    parser.add_argument("--curl-notices", type=Path, help="directory of libcurl and its embedded dependencies' licenses")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if bool(args.curl_library) != bool(args.curl_notices):
+        parser.error("--curl-library and --curl-notices must be supplied together")
     if args.mode == "linux-archive":
         if args.platform != "linux":
             parser.error("linux-archive requires --platform linux")
         linux_archive(args.output.resolve(), args)
     else:
-        stage_payload(args.output.resolve(), args.native_dir, args.platform, args.arch, args.dependency_dir)
+        stage_payload(args.output.resolve(), args.native_dir, args.platform, args.arch, args.dependency_dir,
+                      args.curl_library, args.curl_notices)
     print(f"Verified SDK payload for {args.platform}-{args.arch}: {args.output}")
 
 

@@ -35,7 +35,13 @@ conditional caching over HTTP/1.1, HTTP/2, and HTTP/3. The
 [local web development guide](DEVELOPER_EXPERIENCE.md#local-web-development)
 describes application-owned routing and logging.
 
-- Introduce bounded streaming request and response APIs with backpressure and cancellation. Extend WebSocket transport to HTTP/2 and HTTP/3 where supported. Add explicit HTTP/3 client interop gates and expand packaged provider coverage.
+The Windows MSI and Linux archive can bundle the HTTP/2 and HTTP/3 client.
+The clean-SDK interop gate was verified on Windows and Linux ARM64 for
+bytecode, IR, and native execution. See the
+[HTTP/3 client release instructions](RELEASE_ENGINEERING.md#bundle-the-http3-client).
+
+- Introduce bounded streaming request and response APIs with backpressure and cancellation.
+- Extend WebSocket transport to HTTP/2 and HTTP/3 where supported.
 
 ## Phase 3: Async, cleanup, and classes
 

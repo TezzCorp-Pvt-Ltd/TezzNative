@@ -212,6 +212,22 @@ def check_app(command, protocols, env, directory, cert, key):
         raise
 
 
+@contextlib.contextmanager
+def reserve_udp_with_free_tcp():
+    for _ in range(16):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.bind(("127.0.0.1", 0))
+            port = udp.getsockname()[1]
+            try:
+                probe = socket.create_server(("127.0.0.1", port))
+            except OSError:
+                continue
+            probe.close()
+            yield port
+            return
+    raise RuntimeError("Could not reserve an available UDP port with a free TCP port")
+
+
 def check_cli(command, out, env, cert, key):
     site = out / "static site"
     site.mkdir(exist_ok=True)
@@ -235,10 +251,7 @@ def check_cli(command, out, env, cert, key):
     rejected = run([*common, "--http2", "--cert", cert, "--key", inside_key], env, out)
     assert rejected["exit"] != 0 and "outside the served directory" in rejected["stderr"], rejected
     inside_key.unlink()
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reserved_udp:
-        with socket.create_server(("127.0.0.1", 0)) as reserved_tcp:
-            busy = reserved_tcp.getsockname()[1]
-            reserved_udp.bind(("127.0.0.1", busy))
+    with reserve_udp_with_free_tcp() as busy:
         conflict = run([*command, "serve", str(busy), "--root", site, "--http2", "--http3",
                         "--cert", cert, "--key", key], env, out)
         assert conflict["exit"] != 0 and "cannot start listener" in conflict["stderr"], conflict

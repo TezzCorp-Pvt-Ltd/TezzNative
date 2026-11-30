@@ -3,10 +3,12 @@
 import argparse
 import asyncio
 import contextlib
+import hashlib
 import os
 from pathlib import Path
 import socket
 import ssl
+import tempfile
 import threading
 
 from h2.config import H2Configuration
@@ -138,20 +140,45 @@ async def main():
     parser.add_argument("--compiler", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--versions", nargs="+", choices=[2, 3], default=[2, 3], type=int)
+    parser.add_argument("--sdk", type=Path, default=ROOT)
+    parser.add_argument("--fixture", type=Path)
+    parser.add_argument("--require-bundled", action="store_true")
     args = parser.parse_args()
-    source = Path(__file__).parent.resolve() / "support/versioned_client.tn"
-    compiler, out = args.compiler.resolve(), args.out.resolve()
+    source = (args.fixture or Path(__file__).parent / "support/versioned_client.tn").resolve()
+    compiler, out, sdk = args.compiler.resolve(), args.out.resolve(), args.sdk.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, TEZZ_SDK_ROOT=str(ROOT), TN_ASYNC_THREADS="1", NO_PROXY="localhost,127.0.0.1")
-    executable = out / ("versioned-client.exe" if os.name == "nt" else "versioned-client")
-    built = run([compiler, "buildexe", source, executable, "--verify"], env, out)
-    assert built["exit"] == 0, built
+    env = dict(os.environ, TEZZ_SDK_ROOT=str(sdk), TN_ASYNC_THREADS="1", NO_PROXY="localhost,127.0.0.1")
+    if args.require_bundled:
+        for name in ("TN_LIBCURL_PATH", "LD_LIBRARY_PATH", "LD_PRELOAD"):
+            env.pop(name, None)
+        provider_name = "libcurl.dll" if os.name == "nt" else "libcurl.so.4"
+        provider = sdk / "bin" / provider_name
+        assert provider.is_file(), f"Missing bundled client provider: {provider}"
+        assert compiler.parent == provider.parent, "Use the compiler next to the bundled provider"
+    with tempfile.TemporaryDirectory(prefix="native-client-", dir=out) as directory:
+        native = Path(directory)
+        executable = native / ("versioned-client.exe" if os.name == "nt" else "versioned-client")
+        built = run([compiler, "buildexe", source, executable, "--verify"], env, native)
+        assert built["exit"] == 0, built
+        if args.require_bundled:
+            sidecars = (provider_name,) if os.name == "nt" else (
+                provider_name, "libngtcp2.so.16", "libngtcp2_crypto_ossl.so.0",
+            )
+            for name in sidecars:
+                deployed = native / name
+                assert deployed.is_file(), f"buildexe did not deploy {name}"
+                with (provider.parent / name).open("rb") as original, deployed.open("rb") as copy:
+                    assert hashlib.file_digest(original, "sha256").digest() == hashlib.file_digest(copy, "sha256").digest()
+        await exercise_client(compiler, source, executable, out, env, args.versions)
+
+
+async def exercise_client(compiler, source, executable, out, env, versions):
     key, cert, _ = certificate(out, "localhost")
     _, untrusted, _ = certificate(out, "wrong.invalid")
     for backend in ("bc", "ir", "native"):
         command = [executable] if backend == "native" else [compiler, "run", source, f"--{backend}"]
-        for version in args.versions:
-            cases = ["async", "cancel", "limit", "timeout", "untrusted", "wrong-pin", "session", "session-async"]
+        for version in versions:
+            cases = ["sync", "async", "cancel", "limit", "timeout", "untrusted", "wrong-pin", "session", "session-async"]
             if version == 2:
                 cases.append("cleartext")
             for mode in cases:

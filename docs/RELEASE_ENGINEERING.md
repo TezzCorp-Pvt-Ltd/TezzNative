@@ -66,6 +66,44 @@ and run `python TEZZ/tests/conformance/check_sdk_install.py --package FILE --arc
 image by default. Use `--install-msi` on a disposable Windows machine to
 exercise installation and uninstall.
 
+### Bundle the HTTP/3 client
+
+The optional client bundle adds a matching libcurl with HTTP/2, HTTP/3, and
+asynchronous DNS. The listener provider is built independently. The package
+builder checks the client architecture and protocol mask. The clean-install
+gate runs the client against independent local HTTP/2 and HTTP/3 peers through
+the bytecode, IR, and native backends. It checks binary data, multiplexing,
+cancellation, timeouts, response limits, and certificate and key-pin failures.
+[libcurl runtime features](https://curl.se/libcurl/c/curl_version_info.html)
+
+On Windows, supply a matching libcurl DLL and a directory with its redistribution
+notices, including notices for dependencies embedded in the DLL.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools/installer/build_msi.ps1 -Architecture arm64 `
+  -NativeDir build/sdk-native/bin -CurlLibrary C:/providers/curl/bin/libcurl-arm64.dll `
+  -CurlNotices C:/providers/curl/notices
+```
+
+On Linux, use libcurl built with nghttp2, nghttp3, ngtcp2, and the OpenSSL
+QUIC backend. Install the shared libcurl with an `$ORIGIN` runtime search path
+so its dependencies resolve beside it. For a CMake build, use
+`-DCMAKE_INSTALL_RPATH='$ORIGIN'` and
+`-DCMAKE_SHARED_LINKER_FLAGS=-Wl,--disable-new-dtags`. Supply the directory
+containing `libngtcp2.so.16` and `libngtcp2_crypto_ossl.so.0` as a dependency
+directory. The packager also includes their distribution notices.
+
+```sh
+python3 tools/release/sdk_payload.py linux-archive --platform linux --arch arm64 \
+  --native-dir build/sdk-native/bin --dependency-dir /path/to/native-deps/lib \
+  --curl-library /path/to/curl/lib/libcurl.so.4 --curl-notices /path/to/curl/notices \
+  --output build/dist/tezznative-sdk-linux-arm64.tar.gz
+```
+
+Add `--require-http3-client` to `check_sdk_install.py` or `check_local.py`
+when the release must include client coverage. The gate rejects a package
+without the client provider and runs without external libcurl overrides.
+
 ### Local release checks
 
 Use your local Git credentials to initialize the private compiler submodule

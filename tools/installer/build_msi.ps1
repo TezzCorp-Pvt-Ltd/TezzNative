@@ -2,6 +2,8 @@ param(
   [string]$OutputPath = "",
   [string]$NativeDir = "",
   [string]$DependencyDir = "",
+  [string]$CurlLibrary = "",
+  [string]$CurlNotices = "",
   [ValidateSet("x64", "arm64")][string]$Architecture = "x64",
   [string]$WixBin = "",
   [switch]$NoDownload
@@ -11,6 +13,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
 if (-not $NativeDir) { $NativeDir = Join-Path $RepoRoot "TEZZC/bin" }
+if ([bool]$CurlLibrary -ne [bool]$CurlNotices) { throw "Supply -CurlLibrary and -CurlNotices together." }
 if (-not $DependencyDir) {
   $environment = if ($Architecture -eq "arm64") { "clangarm64" } else { "clang64" }
   $DependencyDir = Join-Path "C:/msys64" "$environment/bin"
@@ -56,7 +59,10 @@ try {
   $harvest = Join-Path $work "payload.wxs"
   $msi = Join-Path $work ([IO.Path]::GetFileName($OutputPath))
   $sdk = Join-Path $RepoRoot "tools/release/sdk_payload.py"
-  & python $sdk stage --platform windows --arch $Architecture --native-dir $NativeDir --dependency-dir $DependencyDir --output $payload
+  $sdkArgs = @("stage", "--platform", "windows", "--arch", $Architecture, "--native-dir", $NativeDir,
+               "--dependency-dir", $DependencyDir, "--output", $payload)
+  if ($CurlLibrary) { $sdkArgs += @("--curl-library", $CurlLibrary, "--curl-notices", $CurlNotices) }
+  & python $sdk @sdkArgs
   if ($LASTEXITCODE -ne 0) { throw "Staging the Windows SDK failed." }
 
   & (Join-Path $WixBin "heat.exe") dir $payload -cg TezzNativePayload -dr INSTALLFOLDER -srd -sfrag -sreg -ag -var var.PayloadRoot -out $harvest
