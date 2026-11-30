@@ -499,7 +499,7 @@ Adoption gate:
 
 Completed exit gate:
 
-- `DX_SUMMARY passed=19 failed=0` on Windows and Linux for the current SDK.
+- `DX_SUMMARY passed=25 failed=0` on Windows and Linux for the current SDK.
 - Public examples are checkable, `TEZZ/examples/hello.tn` runs, and `native_build.tn` builds
   and executes through `buildexe --verify`.
 - Editor snippets, LSP source, formatter, linter, and actionable diagnostics

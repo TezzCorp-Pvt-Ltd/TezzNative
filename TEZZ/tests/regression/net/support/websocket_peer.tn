@@ -1,0 +1,99 @@
+import "net"
+
+extern fn get_env(name:str) -> str
+
+async fn connect_options(url:str, options:*WebSocketOptions) -> int:
+  ret net.ws_connect_options(url, 2500, options)
+
+fn port() -> int:
+  text:str = get_env("TN_TEST_PORT")
+  out:int = 0
+  i:int = 0
+  while i < len(text):
+    unsafe:
+      out = out * 10 + (text[i] as int) - 48
+    i += 1
+  ret out
+
+fn main() -> int:
+  mode:str = get_env("TN_TEST_MODE")
+  options:WebSocketOptions
+  options.origin = "https://chat.invalid"
+  options.subprotocol = "tezz.chat"
+  connection:int = -1
+  if strcmp(mode, "client") == 0:
+    unsafe:
+      connection = await connect_options(get_env("TN_TEST_URL"), &options)
+  else if strcmp(mode, "client-deflate") == 0:
+    unsafe:
+      accepted:Result<int,int> = await net.ws_connect_deflate_async(get_env("TN_TEST_URL"), 2500, &options)
+      if !result_is_ok(accepted): ret 13
+      connection = result_value(accepted)
+  else:
+    listener:int = net.ws_listen("127.0.0.1", port(), 8)
+    if listener < 0: ret 1
+    defer net.close(listener)
+    tls:bool = strcmp(mode, "server-tls") == 0 || strcmp(mode, "server-deflate-tls") == 0
+    context:int = 0
+    if tls:
+      context = net.tls_server_open(get_env("TN_TEST_CERT"), get_env("TN_TEST_KEY"))
+      if context < 0:
+        say(context)
+        ret 11
+    defer net.tls_server_close(context)
+    if strcmp(mode, "server-deflate") == 0 || strcmp(mode, "server-deflate-tls") == 0 || strcmp(mode, "deflate-limit") == 0 || strcmp(mode, "deflate-invalid") == 0:
+      unsafe:
+        accepted:Result<int,int> = await net.ws_accept_deflate_async(listener, 2500, &options, context)
+        if !result_is_ok(accepted): ret 14
+        connection = result_value(accepted)
+    else if tls:
+      unsafe:
+        accepted:Result<int,int> = await net.ws_accept_tls_async(listener, 2500, &options, context)
+        if !result_is_ok(accepted):
+          say(result_error(accepted))
+          ret 12
+        connection = result_value(accepted)
+    else if strcmp(mode, "server-options") == 0 || strcmp(mode, "bad-origin") == 0:
+      unsafe:
+        connection = net.ws_accept_options(listener, 2500, &options)
+    else:
+      connection = await net.ws_accept_async(listener, 2500)
+  if strcmp(mode, "bad-upgrade") == 0 || strcmp(mode, "unsupported-version") == 0 || strcmp(mode, "bad-origin") == 0:
+    if connection != -3: ret 2
+    ret 0
+  if connection < 0: ret 3
+  defer net.ws_disconnect(connection)
+  message:WebSocketMessage
+  unsafe:
+    if strcmp(mode, "deflate-limit") == 0:
+      if net.ws_receive(connection, 80000, &message) != -4: ret 15
+      ret 0
+    if strcmp(mode, "deflate-invalid") == 0:
+      if net.ws_receive(connection, 80000, &message) != -3: ret 16
+      ret 0
+    if strcmp(mode, "bad-mask") == 0:
+      if net.ws_receive(connection, 80000, &message) != -3: ret 4
+      ret 0
+    if strcmp(mode, "invalid-text") == 0:
+      if net.ws_receive(connection, 80000, &message) != -5: ret 5
+      ret 0
+    remaining:int = 4
+    while remaining > 0:
+      pending:Task<int> = net.ws_receive_async(connection, 80000, &message)
+      got:Result<int,int> = await pending
+      if !result_is_ok(got):
+        say(result_error(got))
+        ret 6
+      if result_value(got) != 0:
+        say(result_value(got))
+        ret 6
+      if message.opcode != 1 && message.opcode != 2: ret 7
+      if net.ws_send(connection, message.opcode, message.data, message.length) != 0:
+        net.ws_message_free(&message)
+        ret 8
+      net.ws_message_free(&message)
+      remaining -= 1
+    if net.ws_receive(connection, 80000, &message) != 0: ret 9
+    defer net.ws_message_free(&message)
+    if message.opcode != 8 || message.close_status != 1000 || message.length != 4: ret 10
+  ret 0

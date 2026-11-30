@@ -1,0 +1,47 @@
+# JSON in TezzNative
+
+Import `"json"`. Projects with a `tezz.mod` declare `dep.json = 0.1.0`.
+
+```tezz
+import "json"
+
+fn main() -> int:
+  error:JsonError
+  root:*JsonVal
+  unsafe:
+    root = json.json_parse_ex("{\"teams\":[{\"name\":\"Tezz\"}]}", &error)
+  if root == 0:
+    say "JSON error ", error.code, " at byte ", error.offset
+    ret 1
+  defer json.json_free(root)
+  name:*JsonVal = json.json_pointer(root, "/teams/0/name")
+  if json.json_kind(name) != JSON_STRING: ret 1
+  say json.json_str(name)
+  ret 0
+```
+
+## Text and numeric rules
+
+- `json_parse_ex` returns an owned root for every document, including JSON `null`. A null pointer indicates failure. `json_accept` tests whether an entire document parses. Use `json_parse_bytes(text, size, max_depth, reject_duplicates, error)` for length-delimited input and a custom depth limit. Length-delimited APIs require a readable buffer of the stated size. The error pointer may be null.
+- Text input validates UTF-8 and Unicode escapes, including surrogate pairs. Length-delimited strings and keys preserve embedded NULs. Leading UTF-8 BOMs are accepted. Duplicate object members use the last value and keep the first insertion position. Set `reject_duplicates` to reject them instead.
+- Integer tokens use signed 64-bit storage where possible, then unsigned 64-bit storage for positive values through `18446744073709551615`. Larger integer tokens and decimal or exponent tokens use finite binary64. Finite subnormal values and signed floating-point zero are supported. Overflow, NaN, and infinity cannot be represented as JSON numbers.
+- `json_stringify` emits compact UTF-8, and `json_dump(value, spaces)` emits indented JSON for values of 0–16. Both return owned TezzNative strings that callers release with `free`. Serialization keeps the floating-point kind of whole values by emitting a decimal point or exponent.
+- The parser accepts up to 64 MiB of input and 1,048,576 value tokens. The default maximum depth is 256, with the root at zero. Output is limited to 64 MiB.
+
+`JsonError.offset` is a zero-based byte offset on text failure. `JsonError.code` is zero on success, or one of `JSON_ERROR_SYNTAX`, `JSON_ERROR_UTF8`, `JSON_ERROR_NUMBER`, `JSON_ERROR_LIMIT`, `JSON_ERROR_MEMORY`, and `JSON_ERROR_DUPLICATE`. The legacy `json_parse`, `json_ok`, and `json_error_pos` share last-error state. Use the per-call APIs when parsing concurrently.
+
+## Values and ownership
+
+- Use `json_kind` to distinguish null, boolean, signed integer, unsigned integer, float, string, array, and object. Test a lookup result against zero first to distinguish a missing entry from a JSON null value.
+- Use `json_len` and `json_at` to iterate arrays or object values in insertion order. `json_key_at` returns the matching object key. Use `json_string_bytes`, `json_key_bytes`, `json_get_bytes`, and `json_str_bytes_val` when data can include NULs.
+- Constructors and `json_clone` return owned values. Queries return borrowed pointers tied to the tree. Appending entries keeps existing child pointers valid. Replacing or freeing a value invalidates pointers into that value.
+- Array push, insert, and set and object set transfer ownership on success. The caller retains ownership on failure. A value has at most one parent and a document cannot contain a cycle. Array and object take remove a value and give ownership back to the caller. Release owned roots with `json_free`.
+- `json_equal` compares object contents regardless of member order and compares numeric values across signed, unsigned, and floating-point representations.
+
+## Pointer and patch operations
+
+- `json_pointer` resolves a JSON Pointer and returns a borrowed value. `json_pointer_bytes` accepts an explicit byte count. Use the empty pointer for the whole root, `~0` for a tilde, and `~1` for a slash in a key.
+- `json_patch` applies `add`, `remove`, `replace`, `move`, `copy`, and `test` to a copy of the document. Inputs stay valid on success and failure. A failed patch returns a null pointer with `JSON_ERROR_PATCH` and the operation index in `JsonError.offset`. Removing the document root yields JSON null.
+- `json_merge_patch` recursively merges objects and removes members whose patch value is null. Scalars and arrays replace the target. `json_diff` returns an owned JSON Patch document that transforms the source into an equivalent target.
+
+The text and patch formats follow [RFC 8259](https://www.rfc-editor.org/rfc/rfc8259), [RFC 6901](https://www.rfc-editor.org/rfc/rfc6901), [RFC 6902](https://www.rfc-editor.org/rfc/rfc6902), and [RFC 7396](https://www.rfc-editor.org/rfc/rfc7396). Event-based I/O and binary codecs are tracked in the [implementation roadmap](CORE_LANGUAGE_REMAINING_PHASES.md).

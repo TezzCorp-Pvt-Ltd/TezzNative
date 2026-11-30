@@ -87,7 +87,7 @@ function tn_nav(string $active = 'home'): void {
     <!-- Brand Logo -->
     <a href="/" class="brand-logo" aria-label="TezzNative Home">
       <div class="logo-symbol" style="display: flex; align-items: center; justify-content: center; width: 38px; height: 38px; border-radius: 10px; overflow: hidden; background: radial-gradient(circle at 30% 25%, #1e293b 0%, #0b1329 60%, #030712 100%); border: 1px solid rgba(56, 189, 248, 0.45); box-shadow: 0 4px 14px rgba(2, 6, 23, 0.28), inset 0 1px 1px rgba(255, 255, 255, 0.18); padding: 3px; flex-shrink: 0;">
-        <img src="/assets/logo.png" alt="TezzNative Official Logo" style="width: 100%; height: 100%; object-fit: contain;" />
+        <img src="/assets/tezznative-icon.png?v=2.0.6" alt="TezzNative Official Logo" style="width: 100%; height: 100%; object-fit: contain;" />
       </div>
       <div style="display: flex; flex-direction: column; line-height: 1.15;">
         <span class="brand-text">Tezz<span class="brand-accent">Native</span></span>
@@ -247,7 +247,7 @@ function tn_nav(string $active = 'home'): void {
   <div class="sidebar-header">
     <a href="/" class="brand-logo" aria-label="TezzNative Home">
       <div class="logo-symbol" style="display: flex; align-items: center; justify-content: center; width: 34px; height: 34px; border-radius: 9px; overflow: hidden; background: radial-gradient(circle at 30% 25%, #1e293b 0%, #0b1329 60%, #030712 100%); border: 1px solid rgba(56, 189, 248, 0.45); box-shadow: 0 4px 14px rgba(2, 6, 23, 0.28), inset 0 1px 1px rgba(255, 255, 255, 0.18); padding: 2px; flex-shrink: 0;">
-        <img src="/assets/logo.png" alt="TezzNative Official Logo" style="width: 100%; height: 100%; object-fit: contain;" />
+        <img src="/assets/tezznative-icon.png?v=2.0.6" alt="TezzNative Official Logo" style="width: 100%; height: 100%; object-fit: contain;" />
       </div>
       <div style="display: flex; flex-direction: column; line-height: 1.15;">
         <span class="brand-text" style="font-size: 1.15rem;">Tezz<span class="brand-accent">Native</span></span>

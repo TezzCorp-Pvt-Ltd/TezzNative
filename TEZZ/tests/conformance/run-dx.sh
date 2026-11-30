@@ -89,6 +89,7 @@ rc=$?
 if [[ "$rc" -eq 0 ]]; then
   dx_fail "diagnostic-help-unknown-name" "unexpected pass" "$diagnostic_unknown"
 elif require_contains "diagnostic-help-unknown-name" "$diagnostic_unknown" \
+  ":4:9: tezzc error: unknown name" \
   "unknown name 'missing_total'" \
   "ret missing_total" \
   "^" \
@@ -101,11 +102,34 @@ rc=$?
 if [[ "$rc" -eq 0 ]]; then
   dx_fail "diagnostic-help-wrong-arity" "unexpected pass" "$diagnostic_arity"
 elif require_contains "diagnostic-help-wrong-arity" "$diagnostic_arity" \
+  ":7:17: tezzc error: wrong number of arguments" \
   "wrong number of arguments in call to 'join_pair' (expected 2, got 1)" \
   "ret join_pair(\"left\")" \
   "^" \
   "help: check the function signature"; then
   dx_pass "diagnostic-help-wrong-arity"
+fi
+
+diagnostic_module="$(run_tezz check TEZZ/tests/conformance/invalid/unknown_module.tn)"
+rc=$?
+if [[ "$rc" -eq 0 ]]; then
+  dx_fail "diagnostic-help-unknown-module" "unexpected pass" "$diagnostic_module"
+elif require_contains "diagnostic-help-unknown-module" "$diagnostic_module" \
+  ":2:24: tezzc error: unknown module" \
+  "unknown module 'missing' in call" \
+  "help: add the module import"; then
+  dx_pass "diagnostic-help-unknown-module"
+fi
+
+diagnostic_moved="$(run_tezz check TEZZ/tests/regression/ownership/moved_read.tn)"
+rc=$?
+if [[ "$rc" -eq 0 ]]; then
+  dx_fail "diagnostic-ownership-moved-pointer" "unexpected pass" "$diagnostic_moved"
+elif require_contains "diagnostic-ownership-moved-pointer" "$diagnostic_moved" \
+  ":6:6: tezzc error: use of moved pointer" \
+  "reassign before use or wrap in unsafe" \
+  "if pointer != 0: ret 1"; then
+  dx_pass "diagnostic-ownership-moved-pointer"
 fi
 
 tmp_root="$(mktemp -d)"

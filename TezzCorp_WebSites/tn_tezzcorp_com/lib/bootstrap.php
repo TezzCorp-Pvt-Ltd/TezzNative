@@ -112,11 +112,11 @@ function tezz_render_seo(
         "<meta property=\"og:type\" content=\"{$safeType}\">\n" .
         "<meta property=\"og:url\" content=\"{$safeCanonical}\">\n" .
         "<meta property=\"og:site_name\" content=\"TezzNative Language\">\n" .
-        "<meta property=\"og:image\" content=\"/assets/logo/tezz-logo.png\">\n" .
+        "<meta property=\"og:image\" content=\"/assets/tezznative-icon.png?v=2.0.6\">\n" .
         "<meta name=\"twitter:card\" content=\"summary_large_image\">\n" .
         "<meta name=\"twitter:title\" content=\"{$safeTitle}\">\n" .
         "<meta name=\"twitter:description\" content=\"{$safeDesc}\">\n" .
-        "<meta name=\"twitter:image\" content=\"/assets/logo/tezz-logo.png\">";
+        "<meta name=\"twitter:image\" content=\"/assets/tezznative-icon.png?v=2.0.6\">";
 }
 
 function tezz_pdo(array $config): ?PDO

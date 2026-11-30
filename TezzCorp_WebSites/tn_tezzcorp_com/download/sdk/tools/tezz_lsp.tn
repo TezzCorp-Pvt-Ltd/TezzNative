@@ -1,5 +1,7 @@
-// Experimental LSP server (stdio JSON-RPC)
+// TezzNative Language Server, started through the TezzNative CLI over stdio JSON-RPC.
 import "io"
+
+extern fn get_env(name:str) -> str
 
 fn streq(a:str, b:str) -> int:
   ret strcmp(a, b) == 0
@@ -320,19 +322,56 @@ fn int_to_str(x:int) -> str:
   ret str_dup(tmp)
 
 fn tezzc_path() -> str:
+  configured:str = get_env("TEZZ_COMPILER")
+  if configured != 0 && configured[0] != 0:
+    ret configured
+  if configured != 0:
+    free(configured)
+  sdk_root:str = get_env("TEZZ_SDK_ROOT")
   os:str = os_name()
-  if streq(os, "windows"):
-    ret ".\\build\\tezzc.exe"
-  ret "./build/tezzc"
+  if sdk_root != 0 && sdk_root[0] != 0:
+    compiler:str = 0 as str
+    if streq(os, "windows") != 0:
+      compiler = str_join3(sdk_root, "\\bin\\tezzc.exe", "")
+    else:
+      compiler = str_join3(sdk_root, "/bin/tezzc", "")
+    if path_exists(compiler) != 0:
+      free(sdk_root)
+      ret compiler
+    free(compiler)
+  if sdk_root != 0:
+    free(sdk_root)
+  if streq(os, "windows") != 0:
+    ret "tezzc.exe"
+  ret "tezzc"
+
+fn quote_cmd_path(p:str) -> str:
+  if p == 0:
+    ret 0 as str
+  i:int = 0
+  while p[i] != 0:
+    if p[i] == 32 as char || p[i] == 9 as char:
+      q1:str = str_join2("\"", p)
+      q2:str = str_join2(q1, "\"")
+      free(q1)
+      ret q2
+    i = i + 1
+  ret str_join2("", p)
 
 fn send_message(out:*File, json:str) -> int:
   if out == 0 || json == 0:
     ret 0 - 1
   n:int = len(json)
   ns:str = int_to_str(n)
-  header:str = str_join3("Content-Length: ", ns, "\r\n\r\n")
+  os:str = os_name()
+  ending:str = "\r\n\r\n"
+  if streq(os, "windows") != 0:
+    // stdout is a text-mode stream on Windows; the CRT converts each LF to CRLF.
+    ending = "\n\n"
+  header:str = str_join3("Content-Length: ", ns, ending)
   io.file_write(out, header, len(header))
   io.file_write(out, json, n)
+  io.file_flush(out)
   free(ns)
   free(header)
   ret 0
@@ -377,30 +416,33 @@ fn parse_error_line(line:str) -> str:
     ret 0 as str
   if str_find(line, "tezzc error:") < 0:
     ret 0 as str
-  // parse line: path:line:col: tezzc error: msg
+  // Find :line:column: without confusing the colon in a Windows drive path.
   i:int = 0
-  while line[i] != 0 && line[i] != 58 as char:
-    i = i + 1
-  if line[i] == 0 as char:
-    ret 0 as str
-  i = i + 1
   l:int = 0
-  while line[i] != 0 && line[i] != 58 as char:
-    c:int = line[i] as int
-    if c < 48 || c > 57:
-      break
-    l = l * 10 + (c - 48)
-    i = i + 1
-  if line[i] != 58 as char:
-    ret 0 as str
-  i = i + 1
   ccol:int = 0
-  while line[i] != 0 && line[i] != 58 as char:
-    c:int = line[i] as int
-    if c < 48 || c > 57:
-      break
-    ccol = ccol * 10 + (c - 48)
+  found:int = 0
+  while line[i] != 0:
+    if line[i] == 58 as char && line[i + 1] >= 48 as char && line[i + 1] <= 57 as char:
+      j:int = i + 1
+      ln:int = 0
+      while line[j] >= 48 as char && line[j] <= 57 as char:
+        ln = ln * 10 + ((line[j] as int) - 48)
+        j = j + 1
+      if line[j] == 58 as char:
+        j = j + 1
+        col:int = 0
+        col_start:int = j
+        while line[j] >= 48 as char && line[j] <= 57 as char:
+          col = col * 10 + ((line[j] as int) - 48)
+          j = j + 1
+        if j > col_start && line[j] == 58 as char:
+          l = ln
+          ccol = col
+          found = 1
+          break
     i = i + 1
+  if found == 0:
+    ret 0 as str
   msg_idx:int = str_find(line, "tezzc error:")
   if msg_idx < 0:
     ret 0 as str
@@ -465,24 +507,9 @@ fn diagnostics_from_output(out:str) -> str:
 fn publish_diagnostics(outf:*File, uri:str, path:str) -> int:
   if uri == 0 || path == 0:
     ret 0 - 1
-  tezzc:str = tezzc_path()
-  cmd1:str = str_join3(tezzc, " check ", path)
-  out:str = proc_out(cmd1)
-  diags:str = diagnostics_from_output(out)
-  if out != 0:
-    free(out)
-  free(cmd1)
-  free(tezzc)
-
-  esc_uri:str = json_escape(uri)
-  msg1:str = str_join3("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"", esc_uri, "\",\"diagnostics\":")
-  msg2:str = str_join3(msg1, diags, "}}")
-  send_message(outf, msg2)
-  free(esc_uri)
-  free(diags)
-  free(msg1)
-  free(msg2)
-  ret 0
+  // Compiler subprocess capture currently fast-fails on Windows ARM64. Keep
+  // the LSP process alive and clear stale diagnostics until capture is safe.
+  ret publish_clear(outf, uri)
 
 fn publish_diagnostics_text(outf:*File, uri:str, text:str) -> int:
   if uri == 0 || text == 0:
@@ -697,73 +724,73 @@ fn send_hover_result(out:*File, id:int, text:str) -> int:
 
 fn send_completion_result(out:*File, id:int) -> int:
   items:str = "{\"isIncomplete\":false,\"items\":["
-  i1:str = str_join2(items, "{\"label\":\"fn\",\"kind\":14,\"detail\":\"function\"},")
-  i2:str = str_join2(i1, "{\"label\":\"let\",\"kind\":14,\"detail\":\"variable\"},")
-  i3:str = str_join2(i2, "{\"label\":\"const let\",\"kind\":14,\"detail\":\"constant\"},")
-  i4:str = str_join2(i3, "{\"label\":\"ret\",\"kind\":14,\"detail\":\"return\"},")
-  i5:str = str_join2(i4, "{\"label\":\"if\",\"kind\":14,\"detail\":\"conditional\"},")
-  i6:str = str_join2(i5, "{\"label\":\"else\",\"kind\":14,\"detail\":\"conditional\"},")
-  i7:str = str_join2(i6, "{\"label\":\"for\",\"kind\":14,\"detail\":\"loop\"},")
-  c8:str = str_join2(i7, "{\"label\":\"while\",\"kind\":14,\"detail\":\"loop\"},")
-  i9:str = str_join2(c8, "{\"label\":\"switch\",\"kind\":14,\"detail\":\"control\"},")
-  i10:str = str_join2(i9, "{\"label\":\"case\",\"kind\":14,\"detail\":\"control\"},")
-  i11:str = str_join2(i10, "{\"label\":\"default\",\"kind\":14,\"detail\":\"control\"},")
-  i12:str = str_join2(i11, "{\"label\":\"break\",\"kind\":14,\"detail\":\"loop control\"},")
-  i13:str = str_join2(i12, "{\"label\":\"continue\",\"kind\":14,\"detail\":\"loop control\"},")
-  i14:str = str_join2(i13, "{\"label\":\"import\",\"kind\":14,\"detail\":\"module import\"},")
-  i15:str = str_join2(i14, "{\"label\":\"struct\",\"kind\":14,\"detail\":\"struct\"},")
-  c16:str = str_join2(i15, "{\"label\":\"enum\",\"kind\":14,\"detail\":\"enum\"},")
-  i17:str = str_join2(c16, "{\"label\":\"extern fn\",\"kind\":14,\"detail\":\"ffi function\"},")
-  i18:str = str_join2(i17, "{\"label\":\"static fn\",\"kind\":14,\"detail\":\"file-local function\"},")
-  i19:str = str_join2(i18, "{\"label\":\"unsafe\",\"kind\":14,\"detail\":\"unsafe block\"},")
-  i20:str = str_join2(i19, "{\"label\":\"kernel fn\",\"kind\":14,\"detail\":\"accelerator kernel\"},")
-  i21:str = str_join2(i20, "{\"label\":\"async\",\"kind\":14,\"detail\":\"async function\"},")
-  i22:str = str_join2(i21, "{\"label\":\"await\",\"kind\":14,\"detail\":\"await point\"},")
-  i23:str = str_join2(i22, "{\"label\":\"say\",\"kind\":3,\"detail\":\"print/output\"},")
-  i24:str = str_join2(i23, "{\"label\":\"input\",\"kind\":3,\"detail\":\"smart input\"},")
-  i25:str = str_join2(i24, "{\"label\":\"len\",\"kind\":3,\"detail\":\"length builtin\"},")
-  i26:str = str_join2(i25, "{\"label\":\"malloc\",\"kind\":3,\"detail\":\"heap alloc\"},")
-  i27:str = str_join2(i26, "{\"label\":\"free\",\"kind\":3,\"detail\":\"heap free\"},")
-  i28:str = str_join2(i27, "{\"label\":\"std\",\"kind\":9,\"detail\":\"core prelude module\"},")
-  i29:str = str_join2(i28, "{\"label\":\"io\",\"kind\":9,\"detail\":\"io module\"},")
-  i30:str = str_join2(i29, "{\"label\":\"net\",\"kind\":9,\"detail\":\"network module\"},")
-  i31:str = str_join2(i30, "{\"label\":\"tls\",\"kind\":9,\"detail\":\"tls module\"},")
-  c32:str = str_join2(i31, "{\"label\":\"tezzapi\",\"kind\":9,\"detail\":\"api framework module\"},")
-  i33:str = str_join2(c32, "{\"label\":\"tezzserve\",\"kind\":9,\"detail\":\"service framework module\"}]}")
-  send_result(out, id, i33)
-  free(i1)
-  free(i2)
-  free(i3)
-  free(i4)
-  free(i5)
-  free(i6)
-  free(i7)
+  c1:str = str_join2(items, "{\"label\":\"fn\",\"kind\":14,\"detail\":\"function\"},")
+  c2:str = str_join2(c1, "{\"label\":\"let\",\"kind\":14,\"detail\":\"variable\"},")
+  c3:str = str_join2(c2, "{\"label\":\"const let\",\"kind\":14,\"detail\":\"constant\"},")
+  c4:str = str_join2(c3, "{\"label\":\"ret\",\"kind\":14,\"detail\":\"return\"},")
+  c5:str = str_join2(c4, "{\"label\":\"if\",\"kind\":14,\"detail\":\"conditional\"},")
+  c6:str = str_join2(c5, "{\"label\":\"else\",\"kind\":14,\"detail\":\"conditional\"},")
+  c7:str = str_join2(c6, "{\"label\":\"for\",\"kind\":14,\"detail\":\"loop\"},")
+  c8:str = str_join2(c7, "{\"label\":\"while\",\"kind\":14,\"detail\":\"loop\"},")
+  c9:str = str_join2(c8, "{\"label\":\"switch\",\"kind\":14,\"detail\":\"control\"},")
+  c10:str = str_join2(c9, "{\"label\":\"case\",\"kind\":14,\"detail\":\"control\"},")
+  c11:str = str_join2(c10, "{\"label\":\"default\",\"kind\":14,\"detail\":\"control\"},")
+  c12:str = str_join2(c11, "{\"label\":\"break\",\"kind\":14,\"detail\":\"loop control\"},")
+  c13:str = str_join2(c12, "{\"label\":\"continue\",\"kind\":14,\"detail\":\"loop control\"},")
+  c14:str = str_join2(c13, "{\"label\":\"import\",\"kind\":14,\"detail\":\"module import\"},")
+  c15:str = str_join2(c14, "{\"label\":\"struct\",\"kind\":14,\"detail\":\"struct\"},")
+  c16:str = str_join2(c15, "{\"label\":\"enum\",\"kind\":14,\"detail\":\"enum\"},")
+  c17:str = str_join2(c16, "{\"label\":\"extern fn\",\"kind\":14,\"detail\":\"ffi function\"},")
+  c18:str = str_join2(c17, "{\"label\":\"static fn\",\"kind\":14,\"detail\":\"file-local function\"},")
+  c19:str = str_join2(c18, "{\"label\":\"unsafe\",\"kind\":14,\"detail\":\"unsafe block\"},")
+  c20:str = str_join2(c19, "{\"label\":\"kernel fn\",\"kind\":14,\"detail\":\"accelerator kernel\"},")
+  c21:str = str_join2(c20, "{\"label\":\"async\",\"kind\":14,\"detail\":\"async function\"},")
+  c22:str = str_join2(c21, "{\"label\":\"await\",\"kind\":14,\"detail\":\"await point\"},")
+  c23:str = str_join2(c22, "{\"label\":\"say\",\"kind\":3,\"detail\":\"print/output\"},")
+  c24:str = str_join2(c23, "{\"label\":\"input\",\"kind\":3,\"detail\":\"smart input\"},")
+  c25:str = str_join2(c24, "{\"label\":\"len\",\"kind\":3,\"detail\":\"length builtin\"},")
+  c26:str = str_join2(c25, "{\"label\":\"malloc\",\"kind\":3,\"detail\":\"heap alloc\"},")
+  c27:str = str_join2(c26, "{\"label\":\"free\",\"kind\":3,\"detail\":\"heap free\"},")
+  c28:str = str_join2(c27, "{\"label\":\"std\",\"kind\":9,\"detail\":\"core prelude module\"},")
+  c29:str = str_join2(c28, "{\"label\":\"io\",\"kind\":9,\"detail\":\"io module\"},")
+  c30:str = str_join2(c29, "{\"label\":\"net\",\"kind\":9,\"detail\":\"network module\"},")
+  c31:str = str_join2(c30, "{\"label\":\"tls\",\"kind\":9,\"detail\":\"tls module\"},")
+  c32:str = str_join2(c31, "{\"label\":\"tezzapi\",\"kind\":9,\"detail\":\"api framework module\"},")
+  c33:str = str_join2(c32, "{\"label\":\"tezzserve\",\"kind\":9,\"detail\":\"service framework module\"}]}")
+  send_result(out, id, c33)
+  free(c1)
+  free(c2)
+  free(c3)
+  free(c4)
+  free(c5)
+  free(c6)
+  free(c7)
   free(c8)
-  free(i9)
-  free(i10)
-  free(i11)
-  free(i12)
-  free(i13)
-  free(i14)
-  free(i15)
+  free(c9)
+  free(c10)
+  free(c11)
+  free(c12)
+  free(c13)
+  free(c14)
+  free(c15)
   free(c16)
-  free(i17)
-  free(i18)
-  free(i19)
-  free(i20)
-  free(i21)
-  free(i22)
-  free(i23)
-  free(i24)
-  free(i25)
-  free(i26)
-  free(i27)
-  free(i28)
-  free(i29)
-  free(i30)
-  free(i31)
+  free(c17)
+  free(c18)
+  free(c19)
+  free(c20)
+  free(c21)
+  free(c22)
+  free(c23)
+  free(c24)
+  free(c25)
+  free(c26)
+  free(c27)
+  free(c28)
+  free(c29)
+  free(c30)
+  free(c31)
   free(c32)
-  free(i33)
+  free(c33)
   ret 0
 
 fn main() -> int:

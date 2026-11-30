@@ -1,0 +1,114 @@
+// This compact implementation uses linear lookup over comparable keys and
+// owns both backing arrays. Values are copied as sized TezzNative values.
+struct Map<K:Comparable, T:Sized>:
+  keys:*K
+  values:*T
+  len:int
+  cap:int
+
+struct MapEntry<K:Comparable, T:Sized>:
+  key:K
+  value:T
+
+struct MapIter<K:Comparable, T:Sized>:
+  map:*Map<K,T>
+  index:int
+
+  fn next(self:*MapIter<K,T>) -> int:
+    if self.map == 0: ret 0
+    unsafe:
+      if self.index >= (*self.map).len: ret 0
+    self.index = self.index + 1
+    ret 1
+
+  fn current(self:*MapIter<K,T>) -> MapEntry<K,T>:
+    unsafe:
+      ret MapEntry<K,T>{key:(*self.map).keys[self.index - 1], value:(*self.map).values[self.index - 1]}
+
+fn map_new<K:Comparable, T:Sized>() -> *Map<K, T>:
+  unsafe:
+    map:*Map<K,T> = malloc(sizeof(Map<K,T>)) as *Map<K,T>
+    if map == 0: ret 0 as *Map<K,T>
+    (*map).keys = 0 as *K
+    (*map).values = 0 as *T
+    (*map).len = 0
+    (*map).cap = 0
+    ret map
+
+fn map_iter<K:Comparable, T:Sized>(map:*Map<K,T>) -> MapIter<K,T>:
+  ret MapIter<K,T>{map:map, index:0}
+
+fn map_free<K:Comparable, T:Sized>(map:*Map<K,T>):
+  if map == 0: ret
+  unsafe:
+    if (*map).keys != 0: free((*map).keys as *char)
+    if (*map).values != 0: free((*map).values as *char)
+    free(map as *char)
+
+fn map_reserve<K:Comparable, T:Sized>(map:*Map<K,T>, needed:int) -> int:
+  if map == 0 || needed < 0: ret 0 - 1
+  if needed <= (*map).cap: ret 0
+  cap:int = (*map).cap
+  if cap < 4: cap = 4
+  while cap < needed:
+    if cap > 1073741823: ret 0 - 1
+    cap = cap * 2
+  unsafe:
+    keys:*K = malloc(sizeof(K) * cap) as *K
+    values:*T = malloc(sizeof(T) * cap) as *T
+    if keys == 0 || values == 0:
+      if keys != 0: free(keys as *char)
+      if values != 0: free(values as *char)
+      ret 0 - 1
+    i:int = 0
+    while i < (*map).len:
+      keys[i] = (*map).keys[i]
+      values[i] = (*map).values[i]
+      i = i + 1
+    if (*map).keys != 0: free((*map).keys as *char)
+    if (*map).values != 0: free((*map).values as *char)
+    (*map).keys = keys
+    (*map).values = values
+    (*map).cap = cap
+  ret 0
+
+fn map_put<K:Comparable, T:Sized>(map:*Map<K,T>, key:K, value:*T) -> int:
+  if map == 0 || value == 0: ret 0 - 1
+  i:int = 0
+  while i < (*map).len:
+    unsafe:
+      if (*map).keys[i] == key:
+        (*map).values[i] = *value
+        ret 0
+    i = i + 1
+  if map_reserve<K,T>(map, (*map).len + 1) != 0: ret 0 - 1
+  unsafe:
+    (*map).keys[(*map).len] = key
+    (*map).values[(*map).len] = *value
+  (*map).len = (*map).len + 1
+  ret 0
+
+fn map_get<K:Comparable, T:Sized>(map:*Map<K,T>, key:K) -> *T:
+  if map == 0: ret 0 as *T
+  i:int = 0
+  while i < (*map).len:
+    unsafe:
+      if (*map).keys[i] == key: ret &(*map).values[i]
+    i = i + 1
+  ret 0 as *T
+
+// Returns 1 when removed, 0 when absent, and -1 for an invalid map.
+fn map_remove<K:Comparable, T:Sized>(map:*Map<K,T>, key:K) -> int:
+  if map == 0: ret 0 - 1
+  i:int = 0
+  while i < (*map).len:
+    unsafe:
+      if (*map).keys[i] == key:
+        last:int = (*map).len - 1
+        if i != last:
+          (*map).keys[i] = (*map).keys[last]
+          (*map).values[i] = (*map).values[last]
+        (*map).len = last
+        ret 1
+    i = i + 1
+  ret 0

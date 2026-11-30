@@ -224,7 +224,7 @@ include __DIR__ . '/../includes/header.php';
                 <div class="banner-glow-orb"></div>
                 <div class="banner-badge-tag"><?= htmlspecialchars($p['category'] ?? 'Engineering') ?></div>
                 <div class="banner-brand-watermark">
-                  <img src="/assets/logo.png" alt="TezzNative" class="banner-logo-img">
+                  <img src="/assets/tezznative-icon.png?v=2.0.6" alt="TezzNative" class="banner-logo-img">
                   <div class="banner-title-preview">TezzNative &bull; Architecture</div>
                 </div>
               </div>

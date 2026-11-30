@@ -4,6 +4,57 @@ Milestone 4 makes the first-user path measurable. A new user should be able to
 check, run, format, lint, build, inspect diagnostics, and open examples without
 private knowledge of the repository.
 
+## Local web development
+
+Open a web project directory in your terminal and run one of these commands.
+
+```sh
+tezz serve
+tezz server --port 3000
+tezzc serve --root dist --port 8080 --spa
+```
+
+Open the URL printed by the command. The default address is
+`http://127.0.0.1:8000/`. Use `--port 0` to select a free port,
+`--host ::1` for IPv6 loopback, or `--host 0.0.0.0` to allow other
+devices on your network to connect. Stop the server with Ctrl+C.
+
+The compiler executable can serve static files on its own. It serves
+`index.html` for directories and supports `--spa` for extensionless browser
+routes. Use `--root DIR` to select a directory such as `public`, `dist`, or
+`build`.
+
+The printed browse link ends in `/?list` and opens a directory listing
+even when the directory has an index page. Use `tezzc serve --list` to open
+the listing at the main address. Directories without an index page show the
+listing automatically. Files such as PDF, DOCX, ZIP, and CSV have direct links.
+The terminal prints the request method, path, HTTP version, status, and
+response size as requests arrive.
+
+In a TezzNative project, the command runs `server.tn` or `src/server.tn`
+if present. Use `--script FILE` to select the script explicitly and `--`
+to pass its arguments. The script receives the requested bind configuration
+through `TEZZ_HOST`, `TEZZ_PORT`, and `PORT`. Use `--static` to serve files
+when the project also has a server script.
+
+To serve static files over HTTPS with HTTP/2 and HTTP/3 on the same port,
+put the PEM certificate chain and unencrypted private key outside the web
+root and run:
+
+```sh
+tezz serve --root dist --port 8443 --http2 --http3 --cert localhost.pem --key localhost-key.pem
+```
+
+Open the printed HTTPS address using a client that trusts the certificate.
+Use just one protocol flag for a dedicated listener. HTTP/2 over TLS
+advertises HTTP/3 when both are enabled. Use `--h2c` for an HTTP/2 client
+configured for cleartext prior knowledge. For a TezzNative app, select its
+protocols with the `net.http_listener_open` API in the server script.
+
+The modern protocols use the SDK's C listener provider. Enable it in a
+source build with `-DTN_BUILD_HTTP_SERVER=ON` and the OpenSSL 3.5 or later,
+nghttp2, and nghttp3 development libraries.
+
 ## Public DX Gate
 
 Run the gate on Windows:
@@ -33,7 +84,7 @@ The gate covers:
 Expected summary:
 
 ```text
-DX_SUMMARY passed=19 failed=0
+DX_SUMMARY passed=25 failed=0
 ```
 
 ## Diagnostics Contract
@@ -52,6 +103,18 @@ Snapshot tests should match stable substrings instead of absolute local paths.
 
 `tezzc fmt` must be idempotent. Running it twice on the same file should produce
 the same bytes. Formatter fixtures live under `TEZZ/tests/conformance/dx/fmt`.
+
+The compiler accepts two or four spaces per block level, and it accepts
+consistently used literal tabs. Lines in the same block align at the same
+column, and a dedent matches an enclosing block. The VS Code extension uses
+the editor's indentation settings.
+
+Use `tezzc fmt file.tn --indent-size 2` or `--indent-size 4` to convert the
+indentation of code lines while preserving the rest of the source, including
+comments and literals. Add `--check` to report a needed change without writing
+the file. The `tezz fmt` command accepts the same flags. The default formatter
+uses two spaces and preserves source declarations with classes, methods,
+traits, generics, or async functions.
 
 ## Lint Contract
 

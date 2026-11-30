@@ -132,6 +132,9 @@ if not defined TEZZC (
   exit /b 1
 )
 
+set "TEZZ_SDK_ROOT=%ROOT%"
+if /i "%~1"=="serve" goto serve
+if /i "%~1"=="server" goto serve
 set "TOOL=%ROOT%\TEZZ\tools\tezz.tn"
 if not exist "%TOOL%" (
   echo tezz: TEZZ\tools\tezz.tn not found next to launcher.
@@ -139,9 +142,11 @@ if not exist "%TOOL%" (
 )
 
 set "PATH=%ROOT%\TEZZC;%ROOT%\TEZZC\bin;%ROOT%\TEZZC\build;%ROOT%\bin;%ROOT%\build;%ROOT%;%PATH%"
-set "TEZZ_SDK_ROOT=%ROOT%"
-
 "%TEZZC%" run --bc "%TOOL%" -- %* --tezzc "%TEZZC%" --sdk-root "%ROOT%"
+exit /b %ERRORLEVEL%
+
+:serve
+"%TEZZC%" %*
 exit /b %ERRORLEVEL%
 
 

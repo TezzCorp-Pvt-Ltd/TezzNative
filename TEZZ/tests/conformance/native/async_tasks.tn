@@ -1,0 +1,167 @@
+import "task"
+import "io"
+
+fn wait_for_cancel() -> int:
+  while task.cancelled() == 0:
+    sleep_ms(1)
+  ret 77
+
+fn add_seven(value:int) -> int:
+  ret value + 7
+
+fn weighted_sum(first:int, second:int) -> int:
+  task.yield()
+  ret first * 10 + second
+
+fn first_byte(context:*char) -> int:
+  unsafe:
+    ret (*context) as int
+
+fn result_success() -> Result<int,int>:
+  ret Ok<int,int>(73)
+
+fn result_failure() -> Result<int,int>:
+  ret Err<int,int>(29)
+
+fn main() -> int:
+  t:AsyncTask = task.spawn(wait_for_cancel)
+  if task.wait_timeout(t.handle, 0 - 1) != 0 - 1:
+    task.cancel(t.handle)
+    task.join(t.handle)
+    ret 28
+  if task.wait_timeout(t.handle, 2147483648) != 0 - 1:
+    task.cancel(t.handle)
+    task.join(t.handle)
+    ret 29
+  waited:int = 0
+  while task.status(t.handle) == 0 && waited < 3000:
+    sleep_ms(1)
+    waited = waited + 1
+  if task.status(t.handle) != 1:
+    task.cancel(t.handle)
+    task.join(t.handle)
+    ret 1
+  if task.workers() < 1 || task.pending() != 0:
+    task.cancel(t.handle)
+    task.join(t.handle)
+    ret 34
+  if task.wait_timeout(t.handle, 1) != 0:
+    task.cancel(t.handle)
+    task.join(t.handle)
+    ret 26
+  if task.cancel(t.handle) != 1:
+    task.join(t.handle)
+    ret 2
+  if task.wait_timeout(t.handle, 3000) != 1:
+    task.join(t.handle)
+    ret 27
+  cancelled_result:Result<int, int> = task.join_result(t.handle)
+  if result_is_err(cancelled_result) == 0:
+    ret 3
+  if result_error(cancelled_result) != 0 - 125:
+    ret 4
+  with_arg:AsyncTask = task.spawn1(add_seven, 35)
+  arg_result:Result<int, int> = task.join_result(with_arg.handle)
+  if result_is_err(arg_result) != 0:
+    ret 16
+  if result_value(arg_result) != 42:
+    ret 17
+  with_two_args:AsyncTask = task.spawn2(weighted_sum, 4, 2)
+  two_arg_result:Result<int, int> = task.join_result(with_two_args.handle)
+  if result_is_err(two_arg_result) != 0 || result_value(two_arg_result) != 42:
+    ret 24
+  with_pointer:AsyncTask = task.spawn_ptr(first_byte, "P")
+  pointer_result:Result<int, int> = task.join_result(with_pointer.handle)
+  if result_is_err(pointer_result) != 0 || result_value(pointer_result) != 80:
+    ret 25
+  result_job:*IntResultJob = task.spawn_result_int(result_success)
+  nested:Result<Result<int,int>,int> = task.join_result_int(result_job)
+  if result_is_err(nested) != 0:
+    ret 18
+  inner:Result<int,int> = result_value(nested)
+  if result_is_err(inner) != 0:
+    ret 19
+  if result_value(inner) != 73:
+    ret 20
+  error_job:*IntResultJob = task.spawn_result_int(result_failure)
+  error_nested:Result<Result<int,int>,int> = task.join_result_int(error_job)
+  if result_is_err(error_nested) != 0:
+    ret 21
+  inner_error:Result<int,int> = result_value(error_nested)
+  if result_is_err(inner_error) == 0:
+    ret 22
+  if result_error(inner_error) != 29:
+    ret 23
+
+  unsafe:
+    output:*char = malloc(4)
+    if output == 0 as *char:
+      ret 4
+    output[0] = 65
+    output[1] = 66
+    output[2] = 67
+    output[3] = 68
+    req:*AioReq = io.aio_write_req("native_async_io.tmp", output, 4, 0)
+    if req == 0:
+      ret 5
+    if io.aio_wait_timeout(req, 0 - 1) != 0 - 1:
+      ret 32
+    if io.aio_wait_timeout(req, 2147483648) != 0 - 1:
+      ret 33
+    if io.aio_wait_timeout(req, 3000) != 1:
+      ret 30
+    if io.aio_wait(req) != 4:
+      ret 6
+    if io.aio_wait(req) != 4:
+      ret 35
+    io.aio_free(req)
+    if io.aio_wait_timeout(0 as *AioReq, 0) != 0 - 1:
+      ret 31
+
+    req = io.aio_write_req("native_async_io.tmp", output, 4, 0)
+    if req == 0:
+      ret 36
+    if io.aio_free(req) != 0:
+      ret 37
+
+    large_offset:int = 2147483648
+    req = io.aio_write_req("native_async_io.tmp", output, 1, large_offset)
+    if req == 0 || io.aio_wait(req) != 1:
+      ret 38
+    io.aio_free(req)
+    if io.file_size_bytes("native_async_io.tmp") <= large_offset:
+      ret 39
+
+    input:*char = malloc(4)
+    if input == 0 as *char:
+      ret 7
+    req = io.aio_read_req("native_async_io.tmp", input, 1, large_offset)
+    if req == 0 || io.aio_wait(req) != 1 || input[0] != 65:
+      ret 40
+    io.aio_free(req)
+    req = io.aio_read_req("native_async_io.tmp", input, 4, 0)
+    if req == 0:
+      ret 8
+    if io.aio_wait(req) != 4:
+      ret 9
+    if input[0] != 65 || input[1] != 66 || input[2] != 67 || input[3] != 68:
+      ret 10
+    io.aio_free(req)
+    free(output)
+    free(input)
+    remove("native_async_io.tmp")
+
+  if task.shutdown() != 0:
+    ret 11
+  if task.workers() != 0 || task.pending() != 0:
+    ret 12
+  stopped:AsyncTask = task.spawn(wait_for_cancel)
+  unsafe:
+    if stopped.handle != 0 as *char:
+      ret 13
+    rejected:Result<int, int> = task.join_result(stopped.handle)
+    if result_is_err(rejected) == 0:
+      ret 14
+    if result_error(rejected) != 0 - 1:
+      ret 15
+  ret 0

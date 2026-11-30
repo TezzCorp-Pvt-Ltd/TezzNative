@@ -11,8 +11,7 @@ import shutil
 import struct
 import subprocess
 
-ROOT = Path(__file__).resolve().parents[3]
-SDK = ROOT / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"
+SDK = Path(__file__).resolve().parents[4] / "TEZZC"
 
 
 def main():

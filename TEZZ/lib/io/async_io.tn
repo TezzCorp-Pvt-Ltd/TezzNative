@@ -2,6 +2,10 @@
 
 import "io.state"
 
+extern fn tn_aio_read_start(path:str, buf:*char, n:int, off:int) -> *char
+extern fn tn_aio_write_start(path:str, buf:*char, n:int, off:int) -> *char
+extern fn tn_async_wait_timeout(handle:*char, timeout_ms:int) -> int
+
 fn aio_read_req(path:str, buf:*char, n:int, off:int) -> *AioReq:
   if path == 0 || buf == 0 || n <= 0:
     ret 0 as *AioReq
@@ -14,18 +18,10 @@ fn aio_read_req(path:str, buf:*char, n:int, off:int) -> *AioReq:
   (*req).kind = io.state._get_AIO_READ()
   (*req).done = 0
   (*req).result = 0
-  (*req).handle = 0 - 1
-  // Dispatch via runtime
-  h:*char = fopen(path, "rb")
-  if h == 0 as *char:
+  (*req).handle = tn_aio_read_start(path, buf, n, off)
+  if (*req).handle == 0 as *char:
     free(req)
     ret 0 as *AioReq
-  if off > 0:
-    fseek(h, off, io.state._get_SEEK_SET())
-  r:int = fread(buf, 1, n, h)
-  fclose(h)
-  (*req).result = r
-  (*req).done = 1
   ret req
 
 fn aio_write_req(path:str, buf:*char, n:int, off:int) -> *AioReq:
@@ -40,31 +36,39 @@ fn aio_write_req(path:str, buf:*char, n:int, off:int) -> *AioReq:
   (*req).kind = io.state._get_AIO_WRITE()
   (*req).done = 0
   (*req).result = 0
-  (*req).handle = 0 - 1
-  mode:str = "wb"
-  if off > 0:
-    mode = "r+b"
-  h:*char = fopen(path, mode)
-  if h == 0 as *char:
+  (*req).handle = tn_aio_write_start(path, buf, n, off)
+  if (*req).handle == 0 as *char:
     free(req)
     ret 0 as *AioReq
-  if off > 0:
-    fseek(h, off, io.state._get_SEEK_SET())
-  w:int = fwrite(buf, 1, n, h)
-  fclose(h)
-  (*req).result = w
-  (*req).done = 1
   ret req
 
 fn aio_wait(req:*AioReq) -> int:
   if req == 0:
     ret 0 - 1
-  // Sync fallback: already done
+  if (*req).done == 0:
+    if (*req).handle == 0 as *char:
+      ret 0 - 1
+    (*req).result = await((*req).handle)
+    (*req).handle = 0 as *char
+    (*req).done = 1
   ret (*req).result
+
+fn aio_wait_timeout(req:*AioReq, timeout_ms:int) -> int:
+  if req == 0 || timeout_ms < 0 || timeout_ms > 2147483647:
+    ret 0 - 1
+  if (*req).done != 0:
+    ret 1
+  if (*req).handle == 0 as *char:
+    ret 0 - 1
+  ret tn_async_wait_timeout((*req).handle, timeout_ms)
 
 fn aio_free(req:*AioReq) -> int:
   if req == 0:
     ret 0 - 1
+  if (*req).done == 0 && (*req).handle != 0 as *char:
+    (*req).result = await((*req).handle)
+    (*req).handle = 0 as *char
+    (*req).done = 1
   free(req)
   ret 0
 

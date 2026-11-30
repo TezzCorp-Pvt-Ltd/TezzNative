@@ -375,8 +375,8 @@ require_once __DIR__ . '/includes/nav.php';
   <span class="kw">unsafe</span>:
     actor.receive(sys, master, &amp;msg1)
     actor.receive(sys, master, &amp;msg2)
-    <span class="fn">say</span> <span class="str">"Worker 1 HTTP status: "</span>, msg1.arg2
-    <span class="fn">say</span> <span class="str">"Worker 2 HTTP status: "</span>, msg2.arg2
+    <span class="fn">say</span> <span class="str">"Worker 1 HTTP status: "</span>, msg1.a
+    <span class="fn">say</span> <span class="str">"Worker 2 HTTP status: "</span>, msg2.a
 
   actor.system_free(sys)
   <span class="kw">ret</span> <span class="num">0</span></pre>
@@ -494,10 +494,10 @@ require_once __DIR__ . '/includes/nav.php';
         </div>
         <h3 class="feature-title">Native Language Server (LSP)</h3>
         <p class="feature-desc">
-          Official LSP v3.17 daemon (<code>tezz_lsp.exe</code>) brings hover documentation, Go to Definition, auto-completion, and real-time syntax checking to VS Code, Neovim, Zed, and Cursor.
+          The native language server provides diagnostics, hover, definition lookup, and completion through the <code>tezz_lsp</code> executable for compatible editors.
         </p>
         <div class="feature-code-snippet">
-          <code>tezzc lsp # Starts standard stdio JSON-RPC daemon</code>
+          <code>tezz_lsp # Starts the stdio JSON-RPC server</code>
         </div>
       </div>
     </div>

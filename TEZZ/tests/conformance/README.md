@@ -17,8 +17,12 @@ easy to diagnose.
 - `stdlib/` contains stable standard-library import smoke programs.
 - `native/` contains native-backend smoke programs.
 - `abi/` contains starter C ABI layout and signature fixtures.
+- `backend_target_gates.py` checks target import boundaries and source-located
+  backend code-generation failures.
+- `run-package-trust.*` validates package metadata, template component
+  checksums, local install behavior, and complete registry generation.
 
-The stable-core runner currently gates 26 cases across flat stable-core,
+The stable-core runner currently gates 39 cases across flat stable-core,
 parser, typecheck, diagnostics, and stdlib-import suites. It covers
 arithmetic/control flow, comments/literals, nested blocks, structs, fixed
 arrays, indexing, `sizeof`/`alignof`, unsafe pointer operations, function

@@ -1,0 +1,53 @@
+import "task"
+
+struct Payload:
+  total:int
+  ready:bool
+
+fn produce_payload(out:*Payload) -> int:
+  out.total = 42
+  out.ready = true
+  ret 0
+
+fn produce_float(out:*f64) -> int:
+  unsafe:
+    *out = 3.125
+  ret 0
+
+fn produce_error(out:*Payload) -> int:
+  ret 28
+
+fn produce_array(out:*[int;2]) -> int:
+  unsafe:
+    (*out)[0] = 19
+    (*out)[1] = 23
+  ret 0
+
+fn produce_until_cancelled(out:*Payload) -> int:
+  while task.cancelled() == 0:
+    task.yield()
+  ret 0
+
+fn main() -> int:
+  pending:*Future<Payload> = task.spawn_future(produce_payload)
+  if task.wait_future_timeout(pending, 5000) != 1: ret 1
+  result:Result<Payload,int> = task.join_future(pending)
+  if !result_is_ok(result): ret 2
+  value:Payload = result_value(result)
+  if value.total != 42 || !value.ready: ret 3
+  float_result:Result<f64,int> = task.join_future(task.spawn_future<f64>(produce_float))
+  if !result_is_ok(float_result) || result_value(float_result) != 3.125: ret 4
+  failed:Result<Payload,int> = task.join_future(task.spawn_future(produce_error))
+  if result_is_ok(failed) || result_error(failed) != 28: ret 5
+  unsafe:
+    missing:Result<Payload,int> = task.join_future<Payload>(0 as *Future<Payload>)
+    if result_is_ok(missing) || result_error(missing) != -1: ret 6
+  cancelled:*Future<Payload> = task.spawn_future(produce_until_cancelled)
+  if task.cancel_future(cancelled) != 1: ret 7
+  cancelled_result:Result<Payload,int> = task.join_future(cancelled)
+  if result_is_ok(cancelled_result) || result_error(cancelled_result) != -125: ret 8
+  array_result:Result<[int;2],int> = task.join_future(task.spawn_future(produce_array))
+  if !result_is_ok(array_result): ret 9
+  pair:[int;2] = result_value(array_result)
+  if pair[0] != 19 || pair[1] != 23: ret 10
+  ret task.shutdown()

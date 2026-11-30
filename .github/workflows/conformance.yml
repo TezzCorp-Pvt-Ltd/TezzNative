@@ -41,6 +41,22 @@ jobs:
           path: build/verification/**/results.json
           if-no-files-found: error
 
+  windows-stable-core:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Locate the Windows compiler
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cacheKey = $env:GITHUB_SHA
+
           function Save-Url {
             param(
               [string]$Url,
@@ -130,7 +146,7 @@ jobs:
               -UseBasicParsing `
               -Headers @{ "User-Agent" = "TezzNative-GitHub-Actions" } `
               -TimeoutSec 45 `
-              -Uri "https://tn.tezzcorp.com/download/release_manifest.json?v=$cacheKey"
+              -Uri "https://tezznative.org/download/release_manifest.json?v=$cacheKey"
           } catch {
             Write-Warning "Release manifest download failed: $($_.Exception.Message)"
           }
@@ -159,8 +175,8 @@ jobs:
           }
 
           $compilerCandidates = @(
-            @{ Url = "https://tn.tezzcorp.com/download/sdk/bin/tezzc-windows-x64.exe?v=$cacheKey"; Path = "download/sdk/bin/tezzc-windows-x64.exe" },
-            @{ Url = "https://tn.tezzcorp.com/download/sdk/bin/tezzc.exe?v=$cacheKey"; Path = "download/sdk/bin/tezzc.exe" }
+            @{ Url = "https://tezznative.org/download/sdk/bin/tezzc-windows-x64.exe?v=$cacheKey"; Path = "download/sdk/bin/tezzc-windows-x64.exe" },
+            @{ Url = "https://tezznative.org/download/sdk/bin/tezzc.exe?v=$cacheKey"; Path = "download/sdk/bin/tezzc.exe" }
           )
           foreach ($candidate in $compilerCandidates) {
             if (Save-Url -Url $candidate.Url -OutFile "tezzc.exe" -TimeoutSec 75) {
@@ -175,8 +191,8 @@ jobs:
           }
 
           $sdkUrls = @(
-            "https://tn.tezzcorp.com/download/tezznative-sdk.zip?v=$cacheKey",
-            "https://tn.tezzcorp.com/api/download_request.php?artifact=windows-sdk&source=github-actions&v=$cacheKey"
+            "https://tezznative.org/download/tezznative-sdk.zip?v=$cacheKey",
+            "https://tezznative.org/api/download_request.php?artifact=windows-sdk&source=github-actions&v=$cacheKey"
           )
           $downloaded = $false
           foreach ($sdkUrl in $sdkUrls) {
@@ -197,7 +213,7 @@ jobs:
                 -UseBasicParsing `
                 -Headers @{ "User-Agent" = "TezzNative-GitHub-Actions" } `
                 -TimeoutSec 45 `
-                -Uri "https://tn.tezzcorp.com/download/tezznative-sdk.zip.sha256?v=$cacheKey"
+                -Uri "https://tezznative.org/download/tezznative-sdk.zip.sha256?v=$cacheKey"
               $expectedZip = (($shaText.Content.Trim() -split "\s+")[0]).ToUpperInvariant()
             } catch {
               Write-Warning "SDK checksum sidecar download failed: $($_.Exception.Message)"
@@ -266,6 +282,11 @@ jobs:
         run: |
           Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force
           & .\TEZZ\tests\conformance\run-abi.ps1 -Tezzc "$env:TEZZC"
+
+      - name: Verify backend target feature gates
+        shell: powershell
+        timeout-minutes: 5
+        run: python TEZZ/tests/conformance/backend_target_gates.py --compiler "$env:TEZZC"
 
       - name: Check benchmark fixtures
         shell: powershell
@@ -343,6 +364,14 @@ jobs:
 
       - name: Build the checked-out compiler and run all regressions
         run: python TEZZ/tests/run.py --build --suite all --out build/verification
+
+      - name: Run regressions in the IR interpreter
+        run: python TEZZ/tests/run.py --compiler build/verification/compiler/tezzc${{ runner.os == 'Windows' && '.exe' || '' }} --suite regression --backend ir --out build/verification/ir
+
+      - name: Verify socket readiness and timers with one worker
+        env:
+          TN_ASYNC_THREADS: 1
+        run: python TEZZ/tests/run.py --compiler build/verification/compiler/tezzc${{ runner.os == 'Windows' && '.exe' || '' }} --filter reactor_suspend --out build/verification/single-worker
 
       - name: Verify test harness failure handling
         run: python TEZZ/tests/regression/harness/check_runner.py
@@ -443,9 +472,61 @@ jobs:
       - name: Verify package installer rejects invalid components
         run: python TEZZ/tests/regression/package/check_install.py --compiler build/verification/compiler/tezzc${{ runner.os == 'Windows' && '.exe' || '' }} --out build/verification/package-install
 
-      - name: Verify TLS certificates, pins, versions, and timeouts
+      - name: Verify TLS policy, suspension, and persistent HTTPS framing
+        run: python TEZZ/tests/regression/net/check_tls.py --compiler build/verification/compiler/tezzc${{ runner.os == 'Windows' && '.exe' || '' }} --out build/verification/tls
+
+      - name: Verify WebSocket client and server interoperability
+        run: python TEZZ/tests/regression/net/check_websocket.py --compiler build/verification/compiler/tezzc${{ runner.os == 'Windows' && '.exe' || '' }} --out build/verification/websocket
+
+      - name: Verify HTTP/2 client interoperability and multiplexing
         if: runner.os == 'Linux'
-        run: python TEZZ/tests/regression/net/check_tls.py --compiler build/verification/compiler/tezzc --out build/verification/tls
+        run: |
+          python -m pip install 'h2>=4,<5'
+          python TEZZ/tests/regression/net/check_http_versions.py --compiler build/verification/compiler/tezzc --out build/verification/http2 --versions 2
+
+      - name: Verify standalone development server
+        run: python TEZZ/tests/regression/net/check_serve.py --compiler build/verification/compiler/tezzc${{ runner.os == 'Windows' && '.exe' || '' }} --out build/verification/dev-server --sdk TEZZ
+
+      - name: Install the Windows C listener dependencies
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          install: >-
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-openssl
+            mingw-w64-clang-x86_64-nghttp2
+            mingw-w64-clang-x86_64-nghttp3
+
+      - name: Build the Windows HTTP/2 and HTTP/3 listener provider
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          set -e
+          compiler=build/verification/compiler
+          clang -std=c11 -O2 -shared -I TEZZC/include TEZZC/runtime/http_server/server.c \
+            -lssl -lcrypto -lnghttp2 -lnghttp3 -lws2_32 -o "$compiler/tezzhttp.dll"
+          cp "$MINGW_PREFIX"/bin/{libssl-3,libcrypto-3,libnghttp2-14,libnghttp3-9}.dll "$compiler/"
+
+      - name: Verify Windows HTTP/2 and HTTP/3 listeners
+        if: runner.os == 'Windows'
+        run: |
+          python -m pip install 'h2>=4,<5' 'aioquic>=1,<2'
+          python TEZZ/tests/regression/net/check_http_listeners.py --compiler build/verification/compiler/tezzc.exe --out build/verification/http-listeners
+
+      - name: Verify Linux HTTP/2 and HTTP/3 listeners with QUIC-enabled OpenSSL
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$PWD:/checkout:ro" ubuntu:26.04 bash -euc '
+            apt-get update -qq
+            apt-get install -y --no-install-recommends build-essential cmake libssl-dev libnghttp2-dev libnghttp3-dev python3-venv ca-certificates openssl
+            cp -a /checkout/TEZZC /tmp/TEZZC
+            cmake -S /tmp/TEZZC -B /tmp/tezzc-build -DCMAKE_BUILD_TYPE=Release -DTN_BUILD_HTTP_SERVER=ON
+            cmake --build /tmp/tezzc-build --target tezzc --parallel 4
+            python3 -m venv /tmp/test-tools
+            /tmp/test-tools/bin/pip install "h2>=4,<5" "aioquic>=1,<2"
+            /tmp/test-tools/bin/python /checkout/TEZZ/tests/regression/net/check_http_listeners.py --compiler /tmp/TEZZC/tezzc --out /tmp/http-listeners
+          '
 
       - name: Verify VM memory accesses and undefined behavior
         if: runner.os == 'Linux'
@@ -546,7 +627,7 @@ jobs:
           fi
 
           compiler_gz_urls=(
-            "https://tn.tezzcorp.com/download/tezzc-linux-x64.gz?v=${cache_key}"
+            "https://tezznative.org/download/tezzc-linux-x64.gz?v=${cache_key}"
           )
           compiler=""
           for compiler_gz_url in "${compiler_gz_urls[@]}"; do
@@ -568,10 +649,8 @@ jobs:
               fi
             fi
           done
-          bash benchmarks/run.sh "$compiler" --check-only
-
           compiler_urls=(
-            "https://tn.tezzcorp.com/download/sdk/bin/tezzc-linux-x64?v=${cache_key}"
+            "https://tezznative.org/download/sdk/bin/tezzc-linux-x64?v=${cache_key}"
           )
           for compiler_url in "${compiler_urls[@]}"; do
             if fetch_artifact "$compiler_url" tezzc-linux-x64 "Linux compiler" 60; then
@@ -596,8 +675,8 @@ jobs:
           fi
 
           sdk_urls=(
-            "https://tn.tezzcorp.com/download/tezznative-sdk-linux.tar.gz?v=${cache_key}"
-            "https://tn.tezzcorp.com/api/download_request.php?artifact=linux-sdk&source=github-actions&v=${cache_key}"
+            "https://tezznative.org/download/tezznative-sdk-linux.tar.gz?v=${cache_key}"
+            "https://tezznative.org/api/download_request.php?artifact=linux-sdk&source=github-actions&v=${cache_key}"
           )
           downloaded=0
           for sdk_url in "${sdk_urls[@]}"; do
@@ -660,6 +739,11 @@ jobs:
         shell: bash
         timeout-minutes: 5
         run: bash TEZZ/tests/conformance/run-abi.sh "$TEZZC"
+
+      - name: Verify backend target feature gates
+        shell: bash
+        timeout-minutes: 5
+        run: python3 TEZZ/tests/conformance/backend_target_gates.py --compiler "$TEZZC"
 
       - name: Check benchmark fixtures
         shell: bash

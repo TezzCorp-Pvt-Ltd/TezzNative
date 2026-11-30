@@ -233,10 +233,10 @@ Check "tezz-mod-semver" {
   if ($script:metadata["module_root"] -ne "TEZZ/lib") {
     throw "module_root must be TEZZ/lib"
   }
-  if ($script:metadata["registry"] -ne "https://tezznative.org/registry.tnx" -and $script:metadata["registry"] -ne "https://tn.tezzcorp.com/registry.tnx") {
+  if ($script:metadata["registry"] -ne "https://tezznative.org/registry.tnx") {
     throw "unexpected registry URL"
   }
-  if ($script:metadata["registry_lib"] -ne "https://tezznative.org/download/sdk/lib/" -and $script:metadata["registry_lib"] -ne "https://tn.tezzcorp.com/download/sdk/lib/") {
+  if ($script:metadata["registry_lib"] -ne "https://tezznative.org/download/sdk/lib/") {
     throw "unexpected registry_lib URL"
   }
   foreach ($key in $script:metadata.Keys) {
@@ -408,11 +408,12 @@ if (-not [string]::IsNullOrWhiteSpace($Tezzc)) {
   Check "tool-command-workflow" {
     $compiler = (Resolve-Path -LiteralPath $Tezzc).Path
     $tool = (Resolve-Path -LiteralPath $toolPath).Path
+    $sdkRoot = Join-Path $RepoRoot "TEZZ"
     $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("tezz-package-trust-" + [guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Force -Path $tmp | Out-Null
     try {
       Push-Location $tmp
-      & $compiler run --bc $tool -- init . --name package_probe --template cli --tezzc $compiler --sdk-root $RepoRoot
+      & $compiler run --bc $tool -- init . --name package_probe --template cli --tezzc $compiler --sdk-root $sdkRoot
       if ($LASTEXITCODE -ne 0) {
         throw "tezz init failed with exit $LASTEXITCODE"
       }
@@ -420,7 +421,7 @@ if (-not [string]::IsNullOrWhiteSpace($Tezzc)) {
       foreach ($name in @("std", "time", "task", "io")) {
         Copy-Item -Force (Join-Path $RepoRoot ("TEZZ\lib\" + $name + ".tn")) (Join-Path "lib" ($name + ".tn"))
       }
-      & $compiler run --bc $tool -- remove io --tezzc $compiler --sdk-root $RepoRoot
+      & $compiler run --bc $tool -- remove io --tezzc $compiler --sdk-root $sdkRoot
       if ($LASTEXITCODE -ne 0) {
         throw "tezz remove failed with exit $LASTEXITCODE"
       }
@@ -433,14 +434,14 @@ if (-not [string]::IsNullOrWhiteSpace($Tezzc)) {
       }
       New-Item -ItemType Directory -Force -Path ".tezz\cache" | Out-Null
       Copy-Item -Force (Join-Path $RepoRoot "TEZZ\lib\io.tn") ".tezz\cache\io-0.1.0.tn"
-      & $compiler run --bc $tool -- add io@0.1.0 $ioEntry.Url $ioEntry.Checksum --tezzc $compiler --sdk-root $RepoRoot
+      & $compiler run --bc $tool -- add io@0.1.0 $ioEntry.Url $ioEntry.Checksum --tezzc $compiler --sdk-root $sdkRoot
       if ($LASTEXITCODE -ne 0) {
         throw "tezz add failed with exit $LASTEXITCODE"
       }
       if (-not (Test-Path -LiteralPath "lib\io.tn")) {
         throw "tezz add did not restore lib/io.tn"
       }
-      & $compiler run --bc $tool -- publish build\registry_probe.tnx --tezzc $compiler --sdk-root $RepoRoot
+      & $compiler run --bc $tool -- publish build\registry_probe.tnx --tezzc $compiler --sdk-root $sdkRoot
       if ($LASTEXITCODE -ne 0) {
         throw "tezz publish failed with exit $LASTEXITCODE"
       }
@@ -452,6 +453,17 @@ if (-not [string]::IsNullOrWhiteSpace($Tezzc)) {
         if (-not $published.Contains($token)) {
           throw "published registry missing $token"
         }
+      }
+
+      Copy-Item -Force (Join-Path $RepoRoot "tezz.mod") "tezz.mod"
+      Copy-Item -Force (Join-Path $RepoRoot "tezz.lock") "tezz.lock"
+      & $compiler run --bc $tool -- registry build\registry_full_probe.tnx --tezzc $compiler --sdk-root $sdkRoot
+      if ($LASTEXITCODE -ne 0) {
+        throw "tezz registry failed with exit $LASTEXITCODE"
+      }
+      $fullRegistry = Get-Content -LiteralPath "build\registry_full_probe.tnx" -Raw
+      if (-not $fullRegistry.Contains("tzwindow@1.0.0")) {
+        throw "registry generation truncated dependencies after the first 16 entries"
       }
     } finally {
       Pop-Location

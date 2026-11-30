@@ -4,6 +4,7 @@ module_root = lib
 registry = https://tezznative.org/registry.tnx
 registry_lib = https://tezznative.org/download/sdk/lib/
 dep.io = 0.1.0
+dep.json = 0.1.0
 dep.net = 0.1.0
 dep.time = 0.1.0
 dep.event = 0.1.0

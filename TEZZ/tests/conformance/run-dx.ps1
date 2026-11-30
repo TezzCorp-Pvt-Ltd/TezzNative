@@ -113,6 +113,7 @@ try {
       Name = 'diagnostic-help-unknown-name'
       Path = 'TEZZ/tests/conformance/dx/diagnostics/actionable_unknown_name.tn'
       Needles = @(
+        ':4:9: tezzc error: unknown name',
         "unknown name 'missing_total'",
         'ret missing_total',
         '^',
@@ -123,6 +124,7 @@ try {
       Name = 'diagnostic-help-wrong-arity'
       Path = 'TEZZ/tests/conformance/dx/diagnostics/wrong_arity_help.tn'
       Needles = @(
+        ':7:17: tezzc error: wrong number of arguments',
         "wrong number of arguments in call to 'join_pair' (expected 2, got 1)",
         'ret join_pair("left")',
         '^',
@@ -140,6 +142,29 @@ try {
     if (Test-Contains -Name $case.Name -Text $result.Output -Needles $case.Needles) {
       Add-Pass -Name $case.Name
     }
+  }
+
+  $moduleDiagnostic = Invoke-Tezz -TezzArgs @('check', 'TEZZ/tests/conformance/invalid/unknown_module.tn')
+  if ($moduleDiagnostic.ExitCode -eq 0) {
+    Add-Fail -Name 'diagnostic-help-unknown-module' -Reason 'unexpected pass' -Output $moduleDiagnostic.Output
+  } elseif (Test-Contains -Name 'diagnostic-help-unknown-module' -Text $moduleDiagnostic.Output -Needles @(
+    ':2:24: tezzc error: unknown module',
+    "unknown module 'missing' in call",
+    'help: add the module import'
+  )) {
+    Add-Pass -Name 'diagnostic-help-unknown-module'
+  }
+
+  $ownershipDiagnostic = Invoke-Tezz -TezzArgs @('check', 'TEZZ/tests/regression/ownership/moved_read.tn')
+  if ($ownershipDiagnostic.ExitCode -eq 0) {
+    Add-Fail -Name 'diagnostic-ownership-moved-pointer' -Reason 'unexpected pass' -Output $ownershipDiagnostic.Output
+  } elseif (Test-Contains -Name 'diagnostic-ownership-moved-pointer' -Text $ownershipDiagnostic.Output -Needles @(
+    ':6:6: tezzc error: use of moved pointer',
+    'use of moved pointer',
+    'reassign before use or wrap in unsafe',
+    'if pointer != 0: ret 1'
+  )) {
+    Add-Pass -Name 'diagnostic-ownership-moved-pointer'
   }
 
   $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('tezznative-dx-' + [guid]::NewGuid().ToString('N'))

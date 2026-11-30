@@ -294,19 +294,19 @@ require_once __DIR__ . '/includes/header.php';
       <div class="ch-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></div>
       <h3 class="ch-title">GitHub Discussions</h3>
       <p class="ch-desc">Ask questions, share projects, post ideas, and get answers from the core TezzCorp team and community members.</p>
-      <a href="https://github.com/TezzCorp/TezzNative/discussions" class="ch-link" target="_blank" rel="noopener">Open Discussions →</a>
+      <a href="https://github.com/TezzCorp-Pvt-Ltd/TezzNative/discussions" class="ch-link" target="_blank" rel="noopener">Open Discussions →</a>
     </div>
     <div class="ch-card">
       <div class="ch-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="8" y="6" width="8" height="14" rx="4"/><path d="m19 7-3 2"/><path d="m5 7 3 2"/><path d="m19 19-3-2"/><path d="m5 19 3-2"/><path d="M20 13h-4"/><path d="M4 13h4"/><path d="m10 4 1 2"/><path d="m14 4-1 2"/></svg></div>
       <h3 class="ch-title">GitHub Issues</h3>
       <p class="ch-desc">Found a bug? Want a new stdlib module or language feature? Open an issue and the core team will triage it promptly.</p>
-      <a href="https://github.com/TezzCorp/TezzNative/issues" class="ch-link" target="_blank" rel="noopener">Report a Bug →</a>
+      <a href="https://github.com/TezzCorp-Pvt-Ltd/TezzNative/issues" class="ch-link" target="_blank" rel="noopener">Report a Bug →</a>
     </div>
     <div class="ch-card">
       <div class="ch-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg></div>
       <h3 class="ch-title">GitHub Repository</h3>
       <p class="ch-desc">Browse the TezzNative compiler source, standard library, examples, and contribute pull requests to improve the language.</p>
-      <a href="https://github.com/TezzCorp/TezzNative" class="ch-link" target="_blank" rel="noopener">View on GitHub →</a>
+      <a href="https://github.com/TezzCorp-Pvt-Ltd/TezzNative" class="ch-link" target="_blank" rel="noopener">View on GitHub →</a>
     </div>
     <div class="ch-card">
       <div class="ch-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg></div>
@@ -448,7 +448,7 @@ require_once __DIR__ . '/includes/header.php';
       <div style="margin-top:20px;padding:14px;background:var(--bg-surface-raised);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);">
         <p style="font-size:.84rem;color:var(--text-secondary);margin:0;line-height:1.6;">
           <strong style="color:var(--text-primary);">Want to join the team?</strong> TezzNative is open source. Contribute on
-          <a href="https://github.com/TezzCorp/TezzNative" target="_blank" rel="noopener" style="color:var(--text-accent);">GitHub</a> and register to appear in the community registry.
+          <a href="https://github.com/TezzCorp-Pvt-Ltd/TezzNative" target="_blank" rel="noopener" style="color:var(--text-accent);">GitHub</a> and register to appear in the community registry.
         </p>
       </div>
     </article>

@@ -297,13 +297,77 @@ try {
       '_Static_assert(_Alignof(AbiWidths) == 8, "ABI align mismatch for AbiWidths");'
     )
 
-    foreach ($snippet in $headerSnippets) {
-      if (-not (Assert-Contains -Text $header -Needle $snippet -Label "abi/$($file.Name) cheader")) {
-        $ok = $false
+    if ($file.Name -eq 'starter_abi.tn') {
+      foreach ($snippet in $headerSnippets) {
+        if (-not (Assert-Contains -Text $header -Needle $snippet -Label "abi/$($file.Name) cheader")) {
+          $ok = $false
+        }
       }
     }
 
     if (-not (Assert-Equal -Actual $abi.schema -Expected "tezznative.abi.v1" -Label "abi/$($file.Name) schema")) { $ok = $false }
+
+    if ($file.Name -eq 'generic_specialization.tn') {
+      $boxTypes = @($abi.structs | Where-Object { $_.name -like 'Box__tezz_t_*' })
+      $identityFns = @($abi.fns | Where-Object { $_.name -like 'identity__tezz_g_*' })
+      if ($boxTypes.Count -ne 1) {
+        Write-Host 'FAIL generic ABI concrete Box specialization missing or duplicated'
+        $ok = $false
+      } elseif (-not (Assert-Equal -Actual $boxTypes[0].fields.Count -Expected 1 -Label 'generic ABI Box field count')) {
+        $ok = $false
+      } elseif (-not (Assert-Equal -Actual $boxTypes[0].fields[0].name -Expected 'value' -Label 'generic ABI Box field')) {
+        $ok = $false
+      } elseif (-not (Assert-Equal -Actual (Get-TypeShape -Type $boxTypes[0].fields[0].type) -Expected 'i64' -Label 'generic ABI Box field type')) {
+        $ok = $false
+      }
+      if ($identityFns.Count -ne 1) {
+        Write-Host 'FAIL generic ABI concrete identity specialization missing or duplicated'
+        $ok = $false
+      } else {
+        if (-not (Assert-Equal -Actual (Get-TypeShape -Type $identityFns[0].ret) -Expected 'i64' -Label 'generic ABI identity return')) { $ok = $false }
+        if (-not (Assert-Equal -Actual (Get-TypeShape -Type $identityFns[0].params[0]) -Expected 'i64' -Label 'generic ABI identity parameter')) { $ok = $false }
+        if (-not $header.Contains($identityFns[0].name)) {
+          Write-Host 'FAIL generic ABI concrete identity declaration missing from C header'
+          $ok = $false
+        }
+      }
+      if (@($abi.structs | Where-Object { $_.name -eq 'Box<T>' }).Count -ne 0 -or
+          @($abi.fns | Where-Object { $_.name -eq 'identity' }).Count -ne 0 -or
+          $header.Contains('Box<T>')) {
+        Write-Host 'FAIL generic ABI emitted an uninstantiated template'
+        $ok = $false
+      }
+      if (-not $ok) { $failed++; continue }
+      Write-Host "ABI_OK $($file.Name)"
+      continue
+    }
+
+    if ($file.Name -eq 'class_layout.tn') {
+      $base = Assert-AbiStruct -Abi $abi -Name 'AbiBase' -Size 16 -Align 8
+      if (-not $base) { $ok = $false } else {
+        if (-not (Assert-AbiField -Struct $base -FieldName 'id' -Offset 0 -Size 8 -Align 8 -TypeShape 'i64' -Label 'AbiBase')) { $ok = $false }
+        if (-not (Assert-AbiField -Struct $base -FieldName '__tezz_vslot__measure' -Offset 8 -Size 8 -Align 8 -TypeShape 'ptr(i64)' -Label 'AbiBase')) { $ok = $false }
+      }
+      $child = Assert-AbiStruct -Abi $abi -Name 'AbiChild' -Size 24 -Align 8
+      if (-not $child) { $ok = $false } else {
+        if (-not (Assert-AbiField -Struct $child -FieldName 'base' -Offset 0 -Size 16 -Align 8 -TypeShape 'struct:AbiBase' -Label 'AbiChild')) { $ok = $false }
+        if (-not (Assert-AbiField -Struct $child -FieldName 'ratio' -Offset 16 -Size 8 -Align 8 -TypeShape 'f64' -Label 'AbiChild')) { $ok = $false }
+      }
+      if (-not (Assert-AbiFunction -Abi $abi -Name 'AbiChild__new' -Ret 'struct:AbiChild' -Params @('i64', 'f64') -Extern:$false)) { $ok = $false }
+      foreach ($snippet in @(
+        'int64_t * __tezz_vslot__measure;',
+        '_Static_assert(sizeof(AbiBase) == 16, "ABI size mismatch for AbiBase");',
+        'AbiBase base;',
+        'double ratio;',
+        '_Static_assert(sizeof(AbiChild) == 24, "ABI size mismatch for AbiChild");',
+        'AbiChild AbiChild__new(int64_t id, double ratio);'
+      )) {
+        if (-not (Assert-Contains -Text $header -Needle $snippet -Label 'class ABI header')) { $ok = $false }
+      }
+      if (-not $ok) { $failed++; continue }
+      Write-Host "ABI_OK $($file.Name)"
+      continue
+    }
 
     $pair = Assert-AbiStruct -Abi $abi -Name "AbiPair" -Size 16 -Align 8
     if (-not $pair) { $ok = $false } else {

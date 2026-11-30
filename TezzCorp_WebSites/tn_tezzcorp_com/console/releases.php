@@ -44,7 +44,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             'tezzc-linux-x64.gz',
             'tezznative-sdk.zip',
             'tezznative-sdk-linux.tar.gz',
-            'tezz_lsp.exe',
             'tzgui.dll',
             'tzgguf.dll',
             'tzgpu.dll',
@@ -181,7 +180,6 @@ $tracked_files = [
             ['name' => 'tezzc-windows-arm64.exe', 'desc' => 'TezzNative Native Compiler for Windows ARM64 (PE64)', 'os' => 'Windows ARM64', 'badge' => 'ARM64'],
             ['name' => 'tezzc.exe', 'desc' => 'Primary Compiler Dispatcher (x64 Default)', 'os' => 'Windows x64', 'badge' => 'CLI'],
             ['name' => 'tezzc-linux-x64', 'desc' => 'TezzNative Native ELF Compiler for Linux x86_64', 'os' => 'Linux x64', 'badge' => 'ELF64'],
-            ['name' => 'tezz_lsp.exe', 'desc' => 'Language Server Protocol Daemon (LSP v3.17)', 'os' => 'Windows x64', 'badge' => 'LSP Daemon'],
         ]
     ],
     [
@@ -195,6 +193,7 @@ $tracked_files = [
         'category' => 'Native Hardware & Runtime Modules',
         'items' => [
             ['name' => 'tzgui.dll', 'desc' => 'Hardware-Accelerated Native GUI Module (DirectX / Win32)', 'os' => 'Windows x64', 'badge' => 'GUI Core'],
+            ['name' => 'tnrt.dll', 'desc' => 'TezzNative runtime required by native CLI and language-server executables', 'os' => 'Windows x64', 'badge' => 'Runtime'],
             ['name' => 'tzgguf.dll', 'desc' => 'Native GGUF LLM Inference Engine with Quantization Support', 'os' => 'Windows x64', 'badge' => 'AI Core'],
             ['name' => 'tzgpu_rtx3060.dll', 'desc' => 'NVIDIA CUDA Optimized Kernel Driver (RTX Series)', 'os' => 'Windows x64', 'badge' => 'CUDA Driver'],
             ['name' => 'tzgpu.dll', 'desc' => 'Generic GPU Dispatch Driver', 'os' => 'Windows x64', 'badge' => 'Vulkan/GPU'],
@@ -206,6 +205,8 @@ $tracked_files = [
     [
         'category' => 'Installers & Scripts',
         'items' => [
+            ['name' => 'tezznative-x64.msi', 'desc' => 'TezzNative CLI and SDK package for Windows x64', 'os' => 'Windows x64', 'badge' => 'MSI'],
+            ['name' => 'tezznative-vscode-2.0.6.vsix', 'desc' => 'TezzNative VS Code language support extension', 'os' => 'VS Code', 'badge' => 'VSIX'],
             ['name' => 'install.ps1', 'desc' => 'PowerShell One-Line Installer Script for Windows', 'os' => 'Windows', 'badge' => 'PowerShell'],
             ['name' => 'install.sh', 'desc' => 'POSIX Shell Automated Installer for Linux / macOS', 'os' => 'Linux / macOS', 'badge' => 'Shell'],
             ['name' => 'install.cmd', 'desc' => 'Legacy Command Prompt Bootstrap', 'os' => 'Windows', 'badge' => 'Batch'],
@@ -362,7 +363,7 @@ require_once __DIR__ . '/includes/header.php';
         <div class="form-group">
           <label class="form-label" for="artifact_file">Select Binary / Script / Archive *</label>
           <input type="file" id="artifact_file" name="artifact_file" class="form-control" required style="padding: 8px;">
-          <small style="color: #94a3b8; display: block; margin-top: 4px;">Supported: .exe, .zip, .tar.gz, .dll, .ps1, .sh, .cmd. The file will overwrite any existing file of the same name in <code style="color: #38bdf8;">/download/</code> and update its SHA-256 hash.</small>
+          <small style="color: #94a3b8; display: block; margin-top: 4px;">Supported: .exe, .msi, .zip, .tar.gz, .dll, .ps1, .sh, .cmd. The file will overwrite any existing file of the same name in <code style="color: #38bdf8;">/download/</code> and update its SHA-256 hash.</small>
         </div>
       </div>
       <div class="modal-footer">

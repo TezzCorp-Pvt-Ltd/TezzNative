@@ -12,7 +12,7 @@ require_once __DIR__ . '/../includes/nav.php';
   <meta name="robots" content="index, follow">
   <link rel="canonical" href="https://tezznative.org/docs/">
   <meta property="og:title" content="TezzNative Documentation">
-  <meta property="og:image" content="https://tezznative.org/assets/logo.png">
+  <meta property="og:image" content="https://tezznative.org/assets/tezznative-icon.png?v=2.0.6">
   <style>
   .docs-layout{display:flex;min-height:calc(100vh - 64px)}
   .sidebar{width:250px;flex-shrink:0;border-right:1px solid var(--border);padding:24px 0;position:sticky;top:64px;height:calc(100vh - 64px);overflow-y:auto;background:var(--bg4)}
@@ -76,7 +76,7 @@ require_once __DIR__ . '/../includes/nav.php';
     <p>Complete reference for TezzNative v1.0. All examples are verified working code from the language test suite.</p>
 
     <h2 id="install">Installation</h2>
-    <p>Download <a href="/download/">TezzNativeSetup.exe</a> and run it. It will:</p>
+    <p>Install the CLI toolchain with the <a href="/install.ps1">PowerShell CLI installer</a>, or use the <a href="/download/tezznative-x64.msi">Windows x64 MSI package</a> for managed deployment.</p>
     <ul>
       <li>Request administrator privileges (UAC prompt)</li>
       <li>Extract the compiler to <code>C:\Program Files\TezzNative\</code></li>

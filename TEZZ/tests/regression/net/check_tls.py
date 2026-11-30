@@ -14,7 +14,7 @@ import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[3]
-SDK = ROOT / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"
+SDK = ROOT
 CLIENT = Path(__file__).resolve().parent / "support/client.tn"
 
 
@@ -49,7 +49,7 @@ def certificate(out, name):
     return key, cert, hashlib.sha256(der).hexdigest()
 
 
-def serve(key, cert, maximum, stalled):
+def serve(key, cert, maximum, stalled, mode):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     if maximum == 12:
@@ -80,7 +80,25 @@ def serve(key, cert, maximum, stalled):
                         return
                     try:
                         with context.wrap_socket(raw, server_side=True) as secured:
-                            secured.sendall(b"okay")
+                            if mode in (4, 9):
+                                request = b""
+                                while b"\r\n\r\n" not in request and len(request) < 8192:
+                                    segment = secured.recv(4096)
+                                    if not segment:
+                                        return
+                                    request += segment
+                                if mode == 9:
+                                    time.sleep(0.6)
+                                secured.sendall(b"HTTP/1.1 103 Early Hints\r\n\r\n"
+                                                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+                                                b"Connection: keep-alive\r\n\r\n3\r\nrea\r\n")
+                                secured.sendall(b"4\r\nctor\r\n0\r\nX-Test: yes\r\n\r\n")
+                            else:
+                                if mode == 7:
+                                    if secured.recv(5) != b"start":
+                                        return
+                                    time.sleep(0.6)
+                                secured.sendall(b"okay")
                             secured.recv(1)
                     except (ssl.SSLError, OSError):
                         pass  # Expected when the client rejects certificate or policy.
@@ -95,13 +113,14 @@ def serve(key, cert, maximum, stalled):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", type=Path, required=True)
-    parser.add_argument("--backend", choices=("bc", "native", "both"), default="both")
+    parser.add_argument("--backend", choices=("bc", "ir", "native", "both", "all"), default="all")
     parser.add_argument("--out", type=Path, default=ROOT / "build/verification/tls")
     args = parser.parse_args()
     compiler, out = args.compiler.resolve(), args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env["TEZZ_SDK_ROOT"] = str(SDK)
+    env["TN_ASYNC_THREADS"] = "1"
     checked = run([compiler, "check", CLIENT], env, out)
     if checked["exit"] != 0:
         raise RuntimeError("TLS client type check failed:\n" + checked["stdout"] + checked["stderr"])
@@ -109,7 +128,9 @@ def main():
     wrong_key, wrong_cert, _ = certificate(out, "wrong.invalid")
     empty = out / "empty-trust"
     empty.mkdir(exist_ok=True)
-    backends = ("bc", "native") if args.backend == "both" else (args.backend,)
+    backends = {"both": ("bc", "native"), "all": ("bc", "ir", "native")}.get(
+        args.backend, (args.backend,)
+    )
     executable = out / ("client.exe" if os.name == "nt" else "client")
     if "native" in backends:
         result = run([compiler, "buildexe", CLIENT, executable, "--verify"], env, out)
@@ -127,25 +148,32 @@ def main():
         ("global_minimum", True, "localhost", 2, 13, 500, "", 0, 12, False),
         ("request_minimum", True, "localhost", 1, 13, 500, "", 0, 12, False),
         ("request_overrides", True, "localhost", 3, 12, 500, pin, 1, 12, False),
-        ("global_timeout", True, "localhost", 2, 12, 100, "", 0, 0, True),
-        ("request_timeout", True, "localhost", 1, 12, 100, "", 0, 0, True),
+        ("global_timeout", True, "127.0.0.1", 2, 12, 100, "", 0, 0, True),
+        ("request_timeout", True, "127.0.0.1", 1, 12, 100, "", 0, 0, True),
+        ("https_framed", True, "localhost", 4, 12, 500, pin, 1, 0, False),
+        ("https_rejects_wrong_pin", True, "localhost", 4, 12, 500, "0" * 64, 0, 0, False),
+        ("async_handshake_timeout", True, "127.0.0.1", 5, 12, 600, "", 0, 0, True),
+        ("async_handshake_cancel", True, "127.0.0.1", 6, 12, 0, "", 0, 0, True),
+        ("async_receive", True, "localhost", 7, 12, 1500, pin, 1, 0, False),
+        ("https_timeout", True, "127.0.0.1", 8, 12, 100, "", 0, 0, True),
+        ("async_https", True, "localhost", 9, 12, 1500, pin, 1, 0, False),
     ]
     results = []
     for backend in backends:
         for name, trusted, host, mode, minimum, timeout, fingerprint, expected, maximum, stalled in cases:
-            if os.name == "nt" and name != "untrusted":
+            if os.name == "nt" and name != "untrusted" and not stalled:
                 results.append({"backend": backend, "case": name, "status": "skip",
                                 "reason": "isolated CA trust is OpenSSL-only; system trust store stays unchanged"})
                 continue
             server_key, server_cert = (wrong_key, wrong_cert) if name == "wrong_dns" else (key, cert)
-            port, thread, timing = serve(server_key, server_cert, maximum, stalled)
+            port, thread, timing = serve(server_key, server_cert, maximum, stalled, mode)
             config = env.copy()
             config.update(SSL_CERT_FILE=str(server_cert if trusted else empty / "missing.pem"),
                           SSL_CERT_DIR=str(empty), TEZZ_TLS_HOST=host, TEZZ_TLS_PORT=str(port),
                           TEZZ_TLS_MODE=str(mode), TEZZ_TLS_MIN=str(minimum),
                           TEZZ_TLS_TIMEOUT=str(timeout), TEZZ_TLS_PIN=fingerprint,
                           TEZZ_TLS_EXPECT=str(expected))
-            command = [compiler, "run", CLIENT, "--bc"] if backend == "bc" else [executable]
+            command = [executable] if backend == "native" else [compiler, "run", CLIENT, f"--{backend}"]
             result = run(command, config, out, timeout=8)
             thread.join(timeout=1.5)
             result.update(timing)

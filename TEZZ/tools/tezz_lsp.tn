@@ -1,5 +1,7 @@
-// Experimental LSP server (stdio JSON-RPC)
+// TezzNative Language Server, started through the TezzNative CLI over stdio JSON-RPC.
 import "io"
+
+extern fn get_env(name:str) -> str
 
 fn streq(a:str, b:str) -> int:
   ret strcmp(a, b) == 0
@@ -320,19 +322,56 @@ fn int_to_str(x:int) -> str:
   ret str_dup(tmp)
 
 fn tezzc_path() -> str:
+  configured:str = get_env("TEZZ_COMPILER")
+  if configured != 0 && configured[0] != 0:
+    ret configured
+  if configured != 0:
+    free(configured)
+  sdk_root:str = get_env("TEZZ_SDK_ROOT")
   os:str = os_name()
-  if streq(os, "windows"):
-    ret ".\\build\\tezzc.exe"
-  ret "./build/tezzc"
+  if sdk_root != 0 && sdk_root[0] != 0:
+    compiler:str = 0 as str
+    if streq(os, "windows") != 0:
+      compiler = str_join3(sdk_root, "\\bin\\tezzc.exe", "")
+    else:
+      compiler = str_join3(sdk_root, "/bin/tezzc", "")
+    if path_exists(compiler) != 0:
+      free(sdk_root)
+      ret compiler
+    free(compiler)
+  if sdk_root != 0:
+    free(sdk_root)
+  if streq(os, "windows") != 0:
+    ret "tezzc.exe"
+  ret "tezzc"
+
+fn quote_cmd_path(p:str) -> str:
+  if p == 0:
+    ret 0 as str
+  i:int = 0
+  while p[i] != 0:
+    if p[i] == 32 as char || p[i] == 9 as char:
+      q1:str = str_join2("\"", p)
+      q2:str = str_join2(q1, "\"")
+      free(q1)
+      ret q2
+    i = i + 1
+  ret str_join2("", p)
 
 fn send_message(out:*File, json:str) -> int:
   if out == 0 || json == 0:
     ret 0 - 1
   n:int = len(json)
   ns:str = int_to_str(n)
-  header:str = str_join3("Content-Length: ", ns, "\r\n\r\n")
+  os:str = os_name()
+  ending:str = "\r\n\r\n"
+  if streq(os, "windows") != 0:
+    // stdout is a text-mode stream on Windows; the CRT converts each LF to CRLF.
+    ending = "\n\n"
+  header:str = str_join3("Content-Length: ", ns, ending)
   io.file_write(out, header, len(header))
   io.file_write(out, json, n)
+  io.file_flush(out)
   free(ns)
   free(header)
   ret 0
@@ -375,34 +414,37 @@ fn read_message(inp:*File) -> str:
 fn parse_error_line(line:str) -> str:
   if line == 0:
     ret 0 as str
-  if str_find(line, "tezzc error:") < 0:
+  if line[0] == 32 as char && line[1] == 32 as char:
     ret 0 as str
-  // parse line: path:line:col: tezzc error: msg
-  i:int = 0
-  while line[i] != 0 && line[i] != 58 as char:
-    i = i + 1
-  if line[i] == 0 as char:
-    ret 0 as str
-  i = i + 1
-  l:int = 0
-  while line[i] != 0 && line[i] != 58 as char:
-    c:int = line[i] as int
-    if c < 48 || c > 57:
-      break
-    l = l * 10 + (c - 48)
-    i = i + 1
-  if line[i] != 58 as char:
-    ret 0 as str
-  i = i + 1
-  ccol:int = 0
-  while line[i] != 0 && line[i] != 58 as char:
-    c:int = line[i] as int
-    if c < 48 || c > 57:
-      break
-    ccol = ccol * 10 + (c - 48)
-    i = i + 1
   msg_idx:int = str_find(line, "tezzc error:")
   if msg_idx < 0:
+    ret 0 as str
+  // Find :line:column: without confusing the colon in a Windows drive path.
+  i:int = 0
+  l:int = 0
+  ccol:int = 0
+  found:int = 0
+  while line[i] != 0:
+    if line[i] == 58 as char && line[i + 1] >= 48 as char && line[i + 1] <= 57 as char:
+      j:int = i + 1
+      ln:int = 0
+      while line[j] >= 48 as char && line[j] <= 57 as char:
+        ln = ln * 10 + ((line[j] as int) - 48)
+        j = j + 1
+      if line[j] == 58 as char:
+        j = j + 1
+        col:int = 0
+        col_start:int = j
+        while line[j] >= 48 as char && line[j] <= 57 as char:
+          col = col * 10 + ((line[j] as int) - 48)
+          j = j + 1
+        if j > col_start && line[j] == 58 as char && j + 2 == msg_idx && ln > 0 && col > 0:
+          l = ln
+          ccol = col
+          found = 1
+          break
+    i = i + 1
+  if found == 0:
     ret 0 as str
   msg_idx = msg_idx + 12
   while line[msg_idx] == 32 as char:
@@ -432,15 +474,16 @@ fn parse_error_line(line:str) -> str:
 fn diagnostics_from_output(out:str) -> str:
   if out == 0:
     ret str_dup("[]")
-  if str_find(out, "OK:") >= 0:
-    ret str_dup("[]")
   list:str = out
   i:int = 0
   start:*char = list
   first:int = 1
   arr:str = str_dup("[")
   while 1:
-    if list[i] == 0 || list[i] == 10:
+    at_end:bool = list[i] == 0
+    if at_end || list[i] == 10:
+      if list[i] == 10 && i > 0 && list[i - 1] == 13:
+        list[i - 1] = 0 as char
       list[i] = 0 as char
       if start[0] != 0:
         diag:str = parse_error_line(start)
@@ -454,7 +497,7 @@ fn diagnostics_from_output(out:str) -> str:
           free(arr)
           free(diag)
           arr = tmp2
-      if list[i] == 0:
+      if at_end:
         break
       start = list + i + 1
     i = i + 1
@@ -466,22 +509,30 @@ fn publish_diagnostics(outf:*File, uri:str, path:str) -> int:
   if uri == 0 || path == 0:
     ret 0 - 1
   tezzc:str = tezzc_path()
-  cmd1:str = str_join3(tezzc, " check ", path)
-  out:str = proc_out(cmd1)
+  tezzc_q:str = quote_cmd_path(tezzc)
+  path_q:str = quote_cmd_path(path)
+  cmd0:str = str_join3(tezzc_q, " check ", path_q)
+  cmd:str = str_join2(cmd0, " 2>&1")
+  out:str = proc_out(cmd)
   diags:str = diagnostics_from_output(out)
   if out != 0:
     free(out)
-  free(cmd1)
+  free(cmd)
+  free(cmd0)
+  free(tezzc_q)
+  free(path_q)
   free(tezzc)
 
   esc_uri:str = json_escape(uri)
   msg1:str = str_join3("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"", esc_uri, "\",\"diagnostics\":")
-  msg2:str = str_join3(msg1, diags, "}}")
-  send_message(outf, msg2)
+  msg2:str = str_join2(msg1, diags)
+  msg3:str = str_join2(msg2, "}}")
+  send_message(outf, msg3)
   free(esc_uri)
   free(diags)
   free(msg1)
   free(msg2)
+  free(msg3)
   ret 0
 
 fn publish_diagnostics_text(outf:*File, uri:str, text:str) -> int:

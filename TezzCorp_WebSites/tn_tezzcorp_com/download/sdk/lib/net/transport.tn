@@ -134,9 +134,7 @@ fn _byte_at(s:str, i:int) -> int:
   ret c
 
 fn _socket_host(host:str) -> str:
-  if host == 0:
-    ret host
-  if host[0] == 0 as char:
+  if host == 0 || host[0] == 0 as char:
     ret host
   if _streq_nocase(host, "localhost") != 0:
     ret "127.0.0.1"
@@ -172,15 +170,33 @@ fn ipproto_tcp() -> int:
 fn ipproto_udp() -> int:
   ret net_ipproto_udp()
 
+fn poll_readable() -> int:
+  ret 1
+
+fn poll_writable() -> int:
+  ret 2
+
+fn poll_exception() -> int:
+  ret 4
+
+fn shutdown_receive() -> int:
+  ret 0
+
+fn shutdown_send() -> int:
+  ret 1
+
+fn shutdown_both() -> int:
+  ret 2
+
 // Initialize network runtime.
 
 fn init() -> int:
-  ret net_init()
+  ret net_init_ex()
 
 // Cleanup network runtime.
 
 fn cleanup() -> int:
-  ret net_cleanup()
+  ret net_cleanup_ex()
 
 // Return last platform/network error code.
 
@@ -190,7 +206,7 @@ fn last_error() -> int:
 // Create socket from explicit family/type/protocol.
 
 fn socket(fam:int, typ:int, proto:int) -> int:
-  ret net_socket(fam, typ, proto)
+  ret net_socket_ex(fam, typ, proto)
 
 // Close socket descriptor.
 
@@ -200,12 +216,12 @@ fn close(sock:int) -> int:
 // Connect socket to host:port.
 
 fn connect(sock:int, host:str, port:int) -> int:
-  ret net_connect(sock, _socket_host(host), port)
+  ret net_connect_ex(sock, _socket_host(host), port)
 
 // Bind socket to host:port.
 
 fn bind(sock:int, host:str, port:int) -> int:
-  ret net_bind(sock, _socket_host(host), port)
+  ret net_bind_ex(sock, _socket_host(host), port)
 
 // Mark TCP socket as listening.
 
@@ -227,6 +243,14 @@ fn send(sock:int, buf:*char, n:int) -> int:
 fn recv(sock:int, buf:*char, n:int) -> int:
   ret net_recv(sock, buf, n)
 
+// Send a datagram to a peer without connecting the socket first.
+fn send_to(sock:int, host:str, port:int, buf:*char, n:int) -> int:
+  ret net_sendto_ex(sock, host, port, buf, n)
+
+// Receive one datagram and return its numeric source host and port in caller buffers.
+fn recv_from(sock:int, buf:*char, n:int, source_host:*char, source_host_cap:int, source_port:*int) -> int:
+  ret net_recvfrom_ex(sock, buf, n, source_host, source_host_cap, source_port)
+
 // Enable (1) or disable (0) blocking mode.
 
 fn set_blocking(sock:int, on:int) -> int:
@@ -236,6 +260,28 @@ fn set_blocking(sock:int, on:int) -> int:
 
 fn set_timeout(sock:int, ms:int) -> int:
   ret net_set_timeout(sock, ms)
+
+// Wait for read/write readiness. Returns the ready event mask, 0 on timeout,
+// and -1 for invalid arguments or an operating-system wait error.
+fn poll(sock:int, events:int, timeout_ms:int) -> int:
+  ret net_poll(sock, events, timeout_ms)
+
+// Apply one event mask to a socket array; ready_events receives one mask per socket.
+fn poll_many(sockets:*int, count:int, events:int, timeout_ms:int, ready_events:*int) -> int:
+  ret net_poll_many(sockets, count, events, timeout_ms, ready_events)
+
+// Half-close or fully close the socket's read/write direction.
+fn shutdown(sock:int, how:int) -> int:
+  ret net_shutdown(sock, how)
+
+fn set_reuse_address(sock:int, on:int) -> int:
+  ret net_set_reuseaddr(sock, on)
+
+fn set_nodelay(sock:int, on:int) -> int:
+  ret net_set_nodelay(sock, on)
+
+fn set_keepalive(sock:int, on:int) -> int:
+  ret net_set_keepalive(sock, on)
 
 // Resolve host+port to textual endpoint.
 
@@ -291,40 +337,34 @@ fn is_https_url(url:str) -> int:
 fn tcp_socket() -> int:
   ret net_socket(af_inet(), sock_stream(), ipproto_tcp())
 
+fn tcp_socket6() -> int:
+  ret net_socket(af_inet6(), sock_stream(), ipproto_tcp())
+
 // Connect TCP socket and return descriptor.
 
 fn tcp_connect(host:str, port:int) -> int:
-  s:int = tcp_socket()
-  if s < 0:
-    ret net.state._get_NET_ERR()
-  if net_connect(s, _socket_host(host), port) != 0:
-    net_close(s)
-    ret net.state._get_NET_ERR()
-  ret s
+  ret net_tcp_connect(host, port, 0 - 1)
 
 // Connect TCP socket with timeout.
 
 fn tcp_connect_timeout(host:str, port:int, timeout_ms:int) -> int:
-  s:int = tcp_connect(host, port)
-  if s < 0:
+  if timeout_ms < 0 || timeout_ms > 2147483647:
     ret net.state._get_NET_ERR()
-  if timeout_ms > 0:
-    net_set_timeout(s, timeout_ms)
-  ret s
+  ret net_tcp_connect(host, port, timeout_ms)
 
 // Start TCP listener.
 
 fn tcp_listen(host:str, port:int, backlog:int) -> int:
-  s:int = tcp_socket()
-  if s < 0:
-    ret net.state._get_NET_ERR()
-  if net_bind(s, _socket_host(host), port) != 0:
-    net_close(s)
-    ret net.state._get_NET_ERR()
-  if net_listen(s, backlog) != 0:
-    net_close(s)
-    ret net.state._get_NET_ERR()
-  ret s
+  ret net_tcp_listen(_socket_host(host), port, backlog)
+
+// Waits before accepting; returns -2 on timeout and -1 on error.
+fn accept_timeout(sock:int, timeout_ms:int) -> int:
+  ready:int = net_poll(sock, poll_readable(), timeout_ms)
+  if ready == 0:
+    ret 0 - 2
+  if ready < 0:
+    ret 0 - 1
+  ret net_accept(sock)
 
 // Send all requested bytes; returns bytes sent or <0 on error.
 
@@ -341,7 +381,9 @@ fn tcp_send_all(sock:int, buf:*char, n:int) -> int:
     while i < chunk:
       chunk_buf[i] = buf[sent + i]
       i = i + 1
-    w:int = net_send(sock, &chunk_buf[0], chunk)
+    w:int = 0
+    unsafe:
+      w = net_send(sock, &chunk_buf[0], chunk)
     if w <= 0:
       ret net.state._get_NET_ERR()
     sent = sent + w
@@ -364,18 +406,15 @@ fn tcp_recv_all(sock:int, max_bytes:int) -> str:
   if out == 0:
     ret 0 as str
   got:int = 0
-  chunk_buf:[char;2048]
   while got < max_bytes:
     chunk:int = max_bytes - got
     if chunk > 2048:
       chunk = 2048
-    r:int = net_recv(sock, &chunk_buf[0], chunk)
+    r:int = 0
+    unsafe:
+      r = net_recv(sock, &out[got], chunk)
     if r <= 0:
       break
-    i:int = 0
-    while i < r:
-      out[got + i] = chunk_buf[i]
-      i = i + 1
     got = got + r
   out[got] = 0 as char
   ret out as str
@@ -479,13 +518,28 @@ fn http_post(host:str, path:str, body:str, content_type:str, timeout_ms:int, max
 fn udp_socket() -> int:
   ret net_socket(af_inet(), sock_dgram(), ipproto_udp())
 
+fn udp_socket6() -> int:
+  ret net_socket(af_inet6(), sock_dgram(), ipproto_udp())
+
+fn udp_bind(host:str, port:int) -> int:
+  ret net_udp_bind(_socket_host(host), port)
+
 // Connect UDP peer.
 
 fn udp_connect(host:str, port:int) -> int:
   s:int = udp_socket()
   if s < 0:
     ret net.state._get_NET_ERR()
-  if net_connect(s, _socket_host(host), port) != 0:
+  if net_connect_ex(s, _socket_host(host), port) != 0:
+    net_close(s)
+    ret net.state._get_NET_ERR()
+  ret s
+
+fn udp_connect6(host:str, port:int) -> int:
+  s:int = udp_socket6()
+  if s < 0:
+    ret net.state._get_NET_ERR()
+  if net_connect_ex(s, host, port) != 0:
     net_close(s)
     ret net.state._get_NET_ERR()
   ret s
@@ -569,6 +623,12 @@ fn tls_send_all(h:int, buf:*char, n:int) -> int:
       ret net.state._get_NET_ERR()
     sent = sent + w
   ret sent
+
+// Receive one TLS chunk into caller-owned storage.
+fn tls_recv_chunk(h:int, buf:*char, n:int) -> int:
+  if h < 0 || buf == 0 || n < 0:
+    ret net.state._get_NET_ERR()
+  ret tls_recv(h, buf, n)
 
 // Receive all TLS bytes up to max_bytes.
 

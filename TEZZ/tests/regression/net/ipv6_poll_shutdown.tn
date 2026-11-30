@@ -1,0 +1,201 @@
+import "net"
+
+fn main() -> int:
+  port:int = 20000 + (time_now_ns() % 10000)
+  listener:int = -1
+  tcp_attempt:int = 0
+  while tcp_attempt < 32 && listener < 0:
+    port = 20000 + ((time_now_ns() + tcp_attempt * 251) % 10000)
+    listener = net.tcp_listen("::1", port, 8)
+    tcp_attempt += 1
+  if listener < 0:
+    ret 1
+  if net.set_reuse_address(listener, 1) != 0:
+    net.close(listener)
+    ret 2
+  if net.set_reuse_address(listener, 2) != (0 - 1):
+    net.close(listener)
+    ret 3
+  if net.set_blocking(listener, 0) != 0:
+    net.close(listener)
+    ret 33
+  if net.accept(listener) != (0 - 1):
+    net.close(listener)
+    ret 34
+  if net.set_blocking(listener, 1) != 0:
+    net.close(listener)
+    ret 35
+  if net.accept_timeout(listener, 0) != (0 - 2):
+    net.close(listener)
+    ret 4
+  if net.accept_timeout(listener, 0 - 2) != (0 - 1):
+    net.close(listener)
+    ret 26
+  if net.tcp_connect_timeout("::1", port, 0 - 1) != (0 - 1):
+    net.close(listener)
+    ret 27
+
+  client:int = net.tcp_connect_timeout("::1", port, 2000)
+  if client < 0:
+    net.close(listener)
+    ret 5
+  if net.set_nodelay(client, 1) != 0 || net.set_keepalive(client, 1) != 0:
+    net.close(client)
+    net.close(listener)
+    ret 6
+  if (net.poll(client, net.poll_writable(), 2000) & net.poll_writable()) == 0:
+    net.close(client)
+    net.close(listener)
+    ret 36
+  if net.poll(listener, net.poll_readable(), 2000) <= 0:
+    net.close(client)
+    net.close(listener)
+    ret 7
+  accepted:int = net.accept_timeout(listener, 2000)
+  if accepted < 0:
+    net.close(client)
+    net.close(listener)
+    ret 8
+  if net.poll(client, net.poll_readable(), 0) != 0:
+    net.close(accepted)
+    net.close(client)
+    net.close(listener)
+    ret 9
+
+  unsafe:
+    if net.send(client, "ok" as *char, 2) != 2:
+      net.close(accepted)
+      net.close(client)
+      net.close(listener)
+      ret 10
+    data:[char;2]
+    if net.poll(accepted, net.poll_readable(), 2000) <= 0:
+      net.close(accepted)
+      net.close(client)
+      net.close(listener)
+      ret 11
+    if net.recv(accepted, data, 2) != 2 || data[0] != 111 as char || data[1] != 107 as char:
+      net.close(accepted)
+      net.close(client)
+      net.close(listener)
+      ret 12
+
+  if net.shutdown(client, net.shutdown_send()) != 0:
+    net.close(accepted)
+    net.close(client)
+    net.close(listener)
+    ret 13
+  if net.poll(accepted, net.poll_readable(), 2000) <= 0:
+    net.close(accepted)
+    net.close(client)
+    net.close(listener)
+    ret 14
+  unsafe:
+    byte:[char;1]
+    if net.recv(accepted, byte, 1) != 0:
+      net.close(accepted)
+      net.close(client)
+      net.close(listener)
+      ret 15
+  if net.shutdown(accepted, 3) != (0 - 1):
+    net.close(accepted)
+    net.close(client)
+    net.close(listener)
+    ret 16
+  if net.poll(-1, net.poll_readable(), 0) != (0 - 1):
+    net.close(accepted)
+    net.close(client)
+    net.close(listener)
+    ret 17
+  if net.poll(client, 0, 0) != (0 - 1) || net.poll(client, net.poll_readable(), 0 - 2) != (0 - 1):
+    net.close(accepted)
+    net.close(client)
+    net.close(listener)
+    ret 28
+  raw_client:int = net.tcp_socket6()
+  if raw_client < 0 || net.connect(raw_client, "::1", port) != 0:
+    if raw_client >= 0: net.close(raw_client)
+    net.close(accepted)
+    net.close(client)
+    net.close(listener)
+    ret 30
+  raw_accepted:int = net.accept_timeout(listener, 2000)
+  if raw_accepted < 0:
+    net.close(raw_client)
+    net.close(accepted)
+    net.close(client)
+    net.close(listener)
+    ret 31
+  net.close(raw_accepted)
+  net.close(raw_client)
+  net.close(accepted)
+  net.close(client)
+  net.close(listener)
+
+  udp_server:int = -1
+  udp_client:int = net.udp_socket6()
+  udp_other:int = net.udp_socket6()
+  udp_port:int = 20000 + (time_now_ns() % 10000)
+  udp_attempt:int = 0
+  while udp_attempt < 32 && udp_server < 0 && udp_client >= 0 && udp_other >= 0:
+    udp_port = 20000 + ((time_now_ns() + udp_attempt * 251) % 10000)
+    udp_server = net.udp_bind("::1", udp_port)
+    if udp_server >= 0:
+      if net.bind(udp_other, "::1", udp_port + 1) != 0:
+        net.close(udp_server)
+        udp_server = -1
+    udp_attempt += 1
+  if udp_server < 0 || udp_client < 0 || udp_other < 0:
+    if udp_other >= 0: net.close(udp_other)
+    if udp_client >= 0: net.close(udp_client)
+    if udp_server >= 0: net.close(udp_server)
+    ret 18
+  if net.set_timeout(udp_server, 2000) != 0:
+    net.close(udp_other)
+    net.close(udp_client)
+    net.close(udp_server)
+    ret 23
+  unsafe:
+    sockets:[int;2]
+    ready_events:[int;2]
+    if net.poll_many(&sockets[0], -1, net.poll_readable(), 0, &ready_events[0]) != (0 - 1):
+      net.close(udp_other)
+      net.close(udp_client)
+      net.close(udp_server)
+      ret 29
+    sockets[0] = udp_server
+    sockets[1] = udp_other
+    if net.poll_many(&sockets[0], 2, net.poll_readable(), 0, &ready_events[0]) != 0:
+      net.close(udp_other)
+      net.close(udp_client)
+      net.close(udp_server)
+      ret 24
+    if net.send_to(udp_client, "::1", udp_port, "v6" as *char, 2) != 2:
+      net.close(udp_other)
+      net.close(udp_client)
+      net.close(udp_server)
+      ret 20
+    if net.poll_many(&sockets[0], 2, net.poll_readable(), 2000, &ready_events[0]) != 1 || (ready_events[0] & net.poll_readable()) == 0 || ready_events[1] != 0:
+      net.close(udp_other)
+      net.close(udp_client)
+      net.close(udp_server)
+      ret 25
+    packet:[char;8]
+    source:[char;64]
+    source_port:int = 0
+    count:int = net.recv_from(udp_server, packet, 8, source, 64, &source_port)
+    if count != 2 || source_port <= 0:
+      net.close(udp_other)
+      net.close(udp_client)
+      net.close(udp_server)
+      ret 21
+    packet[count] = 0 as char
+    if strcmp((&packet[0]) as *char, "v6" as *char) != 0 || strcmp((&source[0]) as *char, "::1" as *char) != 0:
+      net.close(udp_other)
+      net.close(udp_client)
+      net.close(udp_server)
+      ret 22
+  net.close(udp_other)
+  net.close(udp_client)
+  net.close(udp_server)
+  ret 0

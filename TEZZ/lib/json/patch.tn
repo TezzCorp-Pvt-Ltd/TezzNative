@@ -1,0 +1,205 @@
+import "json.value"
+
+struct JsonLocation:
+  parent:*JsonVal
+  target:*JsonVal
+  key:str
+  size:int
+  index:int
+
+fn array_index(token:str, size:int, count:int) -> int:
+  if size == 1 && token[0] as int == 45: ret count
+  if size == 0 || size > 8 || (size > 1 && token[0] as int == 48): ret -1
+  index:int = 0
+  pos:int = 0
+  while pos < size:
+    byte:int = token[pos] as int - 48
+    if byte < 0 || byte > 9: ret -1
+    index = index * 10 + byte
+    pos = pos + 1
+  ret index
+
+fn release_location(location:*JsonLocation) -> void:
+  free(location.key as *char)
+
+fn locate(root:*JsonVal, path:str, size:int, location:*JsonLocation) -> bool:
+  if root == 0 || path == 0 || size < 0 || size > JSON_MAX_BYTES: ret false
+  if size == 0:
+    location.target = root
+    ret true
+  if path[0] as int != 47: ret false
+  buffer:*char = malloc(size) as *char
+  if buffer == 0: ret false
+  location.key = buffer as str
+  current:*JsonVal = root
+  pos:int = 1
+  while current != 0:
+    length:int = 0
+    while pos < size && path[pos] as int != 47:
+      byte:int = path[pos] as u8 as int
+      pos = pos + 1
+      if byte == 126:
+        if pos >= size: ret false
+        escape:int = path[pos] as int
+        if escape == 48:
+          byte = 126
+        else if escape == 49:
+          byte = 47
+        else:
+          ret false
+        pos = pos + 1
+      unsafe:
+        buffer[length] = byte as char
+      length = length + 1
+    location.parent = current
+    location.size = length
+    if current.kind == JSON_OBJECT:
+      location.target = json.value.json_get_bytes(current, location.key, length)
+    else if current.kind == JSON_ARRAY:
+      slot:int = array_index(location.key, length, current.count)
+      if slot < 0 || slot > current.count: ret false
+      location.index = slot
+      location.target = json.value.json_at(current, slot)
+    else:
+      ret false
+    if pos == size: ret true
+    current = location.target
+    pos = pos + 1
+  ret false
+
+fn json_pointer_bytes(root:*JsonVal, path:str, size:int) -> *JsonVal:
+  location:JsonLocation = JsonLocation{}
+  unsafe:
+    defer release_location(&location)
+    if locate(root, path, size, &location): ret location.target
+  ret 0 as *JsonVal
+
+fn json_pointer(root:*JsonVal, path:str) -> *JsonVal:
+  if path == 0: ret 0 as *JsonVal
+  ret json_pointer_bytes(root, path, len(path))
+
+fn locate_node(root:*JsonVal, path:*JsonVal, location:*JsonLocation) -> bool:
+  if json.value.json_kind(path) != JSON_STRING: ret false
+  ret locate(root, path.sval, path.size, location)
+
+fn replace_root(root:**JsonVal, child:*JsonVal) -> bool:
+  unsafe:
+    json.value.json_free(*root)
+    *root = child
+  ret true
+
+fn put(root:**JsonVal, location:*JsonLocation, child:*JsonVal, replace:bool) -> bool:
+  if child == 0 || (replace && location.target == 0): ret false
+  parent:*JsonVal = location.parent
+  if parent == 0: ret replace_root(root, child)
+  if parent.kind == JSON_OBJECT:
+    ret json.value.json_object_set_bytes(parent, location.key, location.size, child) == 0
+  if replace: ret json.value.json_array_set(parent, location.index, child) == 0
+  ret json.value.json_array_insert(parent, location.index, child) == 0
+
+fn take(location:*JsonLocation) -> *JsonVal:
+  parent:*JsonVal = location.parent
+  if parent == 0 || location.target == 0: ret 0 as *JsonVal
+  if parent.kind == JSON_OBJECT: ret json.value.json_object_take_bytes(parent, location.key, location.size)
+  ret json.value.json_array_take(parent, location.index)
+
+fn copy_or_move(root:**JsonVal, path:*JsonVal, from:*JsonVal, moving:bool) -> bool:
+  source:JsonLocation = JsonLocation{}
+  destination:JsonLocation = JsonLocation{}
+  unsafe:
+    defer release_location(&source)
+    defer release_location(&destination)
+    if !locate_node(*root, from, &source) || source.target == 0: ret false
+    child:*JsonVal = 0 as *JsonVal
+    if moving:
+      if json.value.json_kind(path) != JSON_STRING: ret false
+      if source.parent == 0:
+        ret path.size == 0
+      if path.size > from.size && path.sval[from.size] as int == 47 && json.value.bytes_equal(path.sval, from.sval, from.size):
+        ret false
+      // Resolve the destination in the document after removing the source.
+      child = take(&source)
+    else:
+      child = json.value.json_clone(source.target)
+    if child == 0: ret false
+    if locate_node(*root, path, &destination) && put(root, &destination, child, false): ret true
+    json.value.json_free(child)
+  ret false
+
+fn is_tag(tag:str, expected:str) -> bool:
+  unsafe:
+    ret strcmp(tag as *char, expected as *char) == 0
+
+fn apply(root:**JsonVal, operation:*JsonVal) -> bool:
+  op:*JsonVal = json.value.json_get(operation, "op")
+  path:*JsonVal = json.value.json_get(operation, "path")
+  if json.value.json_kind(op) != JSON_STRING: ret false
+  tag:str = op.sval
+  if op.size != len(tag): ret false
+  if is_tag(tag, "copy") || is_tag(tag, "move"):
+    ret copy_or_move(root, path, json.value.json_get(operation, "from"), is_tag(tag, "move"))
+  location:JsonLocation = JsonLocation{}
+  unsafe:
+    defer release_location(&location)
+    if !locate_node(*root, path, &location): ret false
+    if is_tag(tag, "remove"):
+      if location.target == 0: ret false
+      if location.parent == 0:
+        null_value:*JsonVal = json.value.json_null_val()
+        ret null_value != 0 && replace_root(root, null_value)
+      ret json.value.json_free(take(&location)) == 0
+    value:*JsonVal = json.value.json_get(operation, "value")
+    if value == 0: ret false
+    if is_tag(tag, "test"): ret json.value.json_equal(location.target, value)
+    if is_tag(tag, "add") || is_tag(tag, "replace"):
+      child:*JsonVal = json.value.json_clone(value)
+      if put(root, &location, child, is_tag(tag, "replace")): ret true
+      json.value.json_free(child)
+  ret false
+
+fn json_patch(root:*JsonVal, operations:*JsonVal, error:*JsonError) -> *JsonVal:
+  index:int = 0
+  result:*JsonVal = 0 as *JsonVal
+  if json.value.json_kind(operations) == JSON_ARRAY:
+    result = json.value.json_clone(root)
+    if result != 0:
+      while index < operations.count:
+        ok:bool = false
+        unsafe:
+          ok = apply(&result, json.value.json_at(operations, index))
+        if !ok:
+          json.value.json_free(result)
+          result = 0 as *JsonVal
+          break
+        index = index + 1
+  if error != 0:
+    unsafe:
+      *error = JsonError{offset:index}
+      if result == 0: error.code = JSON_ERROR_PATCH
+  ret result
+
+fn json_merge_patch(root:*JsonVal, patch:*JsonVal) -> *JsonVal:
+  if patch == 0: ret 0 as *JsonVal
+  if patch.kind != JSON_OBJECT: ret json.value.json_clone(patch)
+  result:*JsonVal = 0 as *JsonVal
+  if json.value.json_kind(root) == JSON_OBJECT:
+    result = json.value.json_clone(root)
+  else:
+    result = json.value.json_object()
+  if result == 0: ret result
+  index:int = 0
+  while index < patch.count:
+    name:str = json.value.json_key_at(patch, index)
+    size:int = json.value.json_key_bytes(patch, index)
+    next:*JsonVal = json.value.json_at(patch, index)
+    if json.value.json_is_null(next):
+      json.value.json_free(json.value.json_object_take_bytes(result, name, size))
+    else:
+      old:*JsonVal = json.value.json_get_bytes(result, name, size)
+      replacement:*JsonVal = json_merge_patch(old, next)
+      if replacement == 0 || json.value.json_object_set_bytes(result, name, size, replacement) != 0:
+        json.value.json_free(replacement)
+        json.value.json_free(result)
+        ret 0 as *JsonVal
+    index = index + 1
+  ret result

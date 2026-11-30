@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="tezz-corp-logo.png" alt="TezzNative Logo" width="160" />
+  <img src="tezznative-icon.png" alt="TezzNative official language logo" width="160" />
 </p>
 
 # TezzNative
@@ -40,6 +40,13 @@ Windows compiler path used by local workflows.
 
 Current language metadata: **TezzNative 1.1.0**, release channel, API `v1`.
 
+## Run a web project locally
+
+From your web project directory, run `tezz serve` and open
+`http://127.0.0.1:8000/`. For a built frontend, run
+`tezzc serve --root dist --port 3000 --spa`. See the
+[local web development guide](docs/DEVELOPER_EXPERIENCE.md#local-web-development).
+
 ## Project Goal
 
 TezzNative is not trying to clone Python or C. The strongest target is:
@@ -65,7 +72,7 @@ than the full repository surface.
 | Python bridge | Beta (gated scaffold) | `tezzc pyext` generates CPython wrapper C, ABI declarations, setup metadata, ownership docs, and deterministic wrapped/skipped manifests for primitive and buffer hot paths |
 | Package trust | Stable/Beta (gated first-party set) | `tezz init/add/remove/update/lock/publish/test/build --release`, SemVer package pins, lock/registry parity, package checksums, generated package inventory docs, and first-party package promotion rules are gated |
 | Stable stdlib candidates | Stable/Beta (edge gated) | Core imports plus native math, string, raw/wrapped/line/stream file IO, directory lifecycle, direct `dir_list`, raw/public recursive listing and glob, portable path, vector, arena, process run/output capture, `time` clock/sleep/UTC/local-date smoke, and focused stdlib edge gates for math, strings, vectors, and arenas |
-| Networking/TLS/GUI/DB | Beta | `net` URL, DNS endpoint, HTTP parser, route, auth/cookie, chunked response helpers, keep-alive `Content-Length`/chunked response reads, Windows/Linux x64 TCP loopback send/recv, IPv4 literal bind hosts, localhost TCP/UDP connect wrappers, socket options, and local HTTP client/server route helpers are smoke gated; TLS, public-network HTTP, DNS-backed sockets, and wider backend matrix testing are still needed |
+| Networking and TLS | Beta | Windows and Linux checks cover TCP, UDP, TLS, HTTP/1.1, WebSocket clients and servers, and HTTP/2 and HTTP/3 clients and listeners. |
 | Actor runtime / OTP-like apps | Beta foundation | Local in-process `actor` module provides spawn/send/receive, mailbox matching, restart supervision, node metadata with fail-closed remote sends, hot version tags, and OTP-style app helpers; distributed scheduling and hot code replacement are planned gates, not production claims yet |
 | GPU/NPU/LLM/kernel modules | Experimental | `llm_core` now has gated CPU f64/f32 API lanes, f16/bf16 storage-lane matmul, int8/uint8/q4 quantized matmul, tensor/KV descriptors, tokenizer byte fixtures, fail-closed GPU/NPU gates, and an LLM benchmark source; TezzMind has Windows-native forward/training/checkpoint evaluation fixtures, while Linux native TezzMind lowering remains a tracked backend blocker. Production LLM training/serving and reasoning-AI claims still need real model formats, tokenizer compatibility, backend acceleration, held-out evaluation, and published benchmark results |
 

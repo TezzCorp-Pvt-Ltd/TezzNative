@@ -12,7 +12,7 @@ require_once __DIR__ . '/../includes/nav.php';
       <span class="section-pill">OFFICIAL RELEASES</span>
       <h1 class="section-title" style="font-size: 2.8rem; text-align: left; margin-bottom: 16px;">Install TezzNative v1.0.0</h1>
       <p class="section-desc" style="text-align: left; max-width: 760px;">
-        Install the complete toolchain via our fast CLI one-liners or download standalone compiler binaries, Language Server Protocol daemon, and SDK archives.
+        Install the complete toolchain with the TezzNative CLI installer, or use the Windows MSI package for managed deployment. The compiler, language server, and SDK are available as standalone downloads too.
       </p>
     </div>
 
@@ -43,35 +43,24 @@ require_once __DIR__ . '/../includes/nav.php';
       </div>
     </div>
 
-    <!-- Graphical Installer Ribbon -->
-    <div class="install-terminal-panel">
-      <h2>Prefer a graphical installer?</h2>
-      <p class="section-desc">Choose the install folder, download source, and PATH setup in the wizard. Linux desktop sessions need Zenity or YAD.</p>
-      <div class="terminal-comment"># Windows PowerShell:</div>
-      <div class="terminal-cmd" style="margin-bottom: 18px;"><code>irm https://tezznative.org/install-gui.ps1 | iex</code></div>
-      <div class="terminal-comment"># Linux desktop:</div>
-      <div class="terminal-cmd" style="margin-bottom: 18px;"><code>curl -fsSL https://tezznative.org/install-gui.sh | bash</code></div>
-      <div class="terminal-comment"># Windows Command Prompt:</div>
-      <div class="terminal-cmd" style="margin-bottom: 0;"><code>curl -fsSL https://tezznative.org/install.cmd -o install.cmd &amp;&amp; install.cmd --gui</code></div>
-    </div>
-
     <!-- Download Cards Grid -->
     <div class="download-grid" style="margin-bottom: 50px;">
-      <!-- Card 1: Windows SDK Archive -->
+      <!-- Card 1: Windows MSI Package -->
       <div class="download-card featured">
         <span class="featured-ribbon">Recommended</span>
         <div class="download-icon">
           <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"></polyline><line x1="12" y1="19" x2="20" y2="19"></line></svg>
         </div>
-        <h2 class="download-title">Windows SDK Package</h2>
-        <div class="download-meta">Windows 10 / 11 (x64) &bull; Complete SDK ZIP</div>
+        <h2 class="download-title">Windows Installer Package</h2>
+        <div class="download-meta">Windows 10 / 11 (x64) &bull; MSI</div>
         <p class="download-desc">
-          Complete standalone bundle with <code>tezzc.exe</code> compiler, <code>tezz</code> project manager, all 40+ standard library modules, AI kernels, and launch scripts.
+          Standard Windows Installer package for managed deployment of the TezzNative CLI, compiler, language server, and SDK files.
         </p>
-        <a href="/download/tezznative-sdk.zip" class="btn btn-primary btn-lg" style="width: 100%;">
+        <a href="/download/tezznative-x64.msi" class="btn btn-primary btn-lg" style="width: 100%;">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
-          <span>Download tezznative-sdk.zip</span>
+          <span>Download TezzNative x64 MSI</span>
         </a>
+        <a href="/download/tezznative-x64.msi.sha256" style="display: block; margin-top: 10px; text-align: center;">SHA-256 checksum</a>
       </div>
 
       <!-- Card 2: Linux SDK Archive -->
@@ -90,19 +79,22 @@ require_once __DIR__ . '/../includes/nav.php';
         </a>
       </div>
 
-      <!-- Card 3: Language Server Daemon -->
+      <!-- Card 3: Compiler Language Server -->
       <div class="download-card">
         <div class="download-icon">
           <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg>
         </div>
-        <h2 class="download-title">Language Server (tezz_lsp)</h2>
-        <div class="download-meta">LSP v3.17 &bull; Windows x64 Native</div>
+        <h2 class="download-title">Language Server (LSP)</h2>
+        <div class="download-meta">Included with the TezzNative compiler</div>
         <p class="download-desc">
-          Official JSON-RPC Language Server daemon for IDEs including Neovim, Zed, VS Code, and Cursor AI. Provides real-time syntax checking and hover type inspection.
+          Start the native language-server executable with <code>tezz_lsp</code>. Compatible editors can use it for diagnostics, hover, definition lookup, and completion.
         </p>
-        <a href="/download/tezz_lsp.exe" class="btn btn-secondary btn-lg" style="width: 100%;">
+        <a href="/docs/lsp" class="btn btn-secondary btn-lg" style="width: 100%;">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
-          <span>Download tezz_lsp.exe</span>
+          <span>Open LSP setup guide</span>
+        </a>
+        <a href="/download/tezznative-vscode-2.0.6.vsix" class="btn btn-primary btn-lg" style="width: 100%; margin-top: 12px;">
+          <span>Download VS Code Extension</span>
         </a>
       </div>
 

@@ -1,0 +1,65 @@
+import "json"
+
+fn same(a:str, b:str) -> bool:
+  unsafe:
+    ret a != 0 && strcmp(a as *char, b as *char) == 0
+
+fn invalid_input() -> int:
+  text:[str;16] = ["", "null false", "-", "01", "1.", "1e+", "1e400", "[1,]", "[,]", "{\"x\":}", "{\"x\":1,}", "\"\\q\"", "\"\\uD800\"", "\"\\u00k1\"", "\"one", "\"a\nb\""]
+  for item in text:
+    if json.json_accept(item): ret 1
+  error:JsonError
+  unsafe:
+    bytes:[u8;4] = [34 as u8, 192 as u8, 128 as u8, 34 as u8]
+    if json.json_parse_bytes((&bytes[0]) as str, 4, 5, false, &error) != 0: ret 2
+    if error.code != JSON_ERROR_UTF8 || error.offset != 1: ret 3
+    if json.json_parse_bytes("[[1]]", 5, 1, false, &error) != 0 || error.code != JSON_ERROR_LIMIT: ret 4
+    duplicate:str = "{\"a\":1,\"\\u0061\":2}"
+    if json.json_parse_bytes(duplicate, len(duplicate), 5, true, &error) != 0 || error.code != JSON_ERROR_DUPLICATE: ret 5
+  ret 0
+
+fn main() -> int:
+  invalid:int = invalid_input()
+  if invalid != 0: ret invalid
+  root:*JsonVal = json.json_parse("{\"a\\n\\u0000\": \"\\uD83D\\uDE00\\u0000Z\", \"bool\":false, \"numbers\":[-9223372036854775808,18446744073709551615,3.141592653589793,-0.0,1e-300],\"bool\":true}")
+  if root == 0 || json.json_ok() == 0: ret 10
+  defer json.json_free(root)
+  if json.json_len(root) != 3 || json.json_bool(json.json_get(root, "bool")) != 1: ret 11
+  key:str = json.json_key_at(root, 0)
+  unsafe:
+    if json.json_key_bytes(root, 0) != 3 || key[1] as int != 10 || key[2] as int != 0: ret 12
+  value:*JsonVal = json.json_get_bytes(root, key, 3)
+  bytes:str = json.json_str(value)
+  unsafe:
+    if json.json_string_bytes(value) != 6 || bytes[0] as u8 as int != 240 || bytes[3] as u8 as int != 128 || bytes[4] != 0 as char || bytes[5] as int != 90: ret 13
+  numbers:*JsonVal = json.json_get(root, "numbers")
+  if json.json_int(json.json_at(numbers, 0)) != -9223372036854775807 - 1: ret 14
+  maximum:*JsonVal = json.json_at(numbers, 1)
+  if json.json_kind(maximum) != JSON_UINT || json.json_uint(maximum) != 18446744073709551615 as u64: ret 15
+  if json.json_float(json.json_at(numbers, 2)) != 3.141592653589793: ret 16
+  negative_zero:str = json.json_stringify(json.json_at(numbers, 3))
+  if !same(negative_zero, "-0.0"): ret 17
+  unsafe:
+    free(negative_zero as *char)
+  pretty:str = json.json_dump(root, 2)
+  unsafe:
+    if pretty == 0 || pretty[1] as int != 10: ret 18
+  clone:*JsonVal = json.json_parse(pretty)
+  unsafe:
+    free(pretty as *char)
+  if !json.json_equal(root, clone): ret 19
+  defer json.json_free(clone)
+  retained:*JsonVal = json.json_at(numbers, 0)
+  index:int = 0
+  while index < 12:
+    if json.json_array_push(numbers, json.json_null_val()) != 0: ret 20
+    index = index + 1
+  if retained != json.json_at(numbers, 0): ret 21
+  if json.json_array_push(numbers, root) == 0 || json.json_array_push(numbers, retained) == 0: ret 22
+  detached:*JsonVal = json.json_array_take(numbers, 0)
+  if detached != retained || json.json_object_set(root, "detached", detached) != 0: ret 23
+  if json.json_free(detached) == 0 || json.json_equal(root, clone): ret 24
+  duplicate:*JsonVal = json.json_clone(root)
+  if !json.json_equal(root, duplicate): ret 25
+  json.json_free(duplicate)
+  ret 0

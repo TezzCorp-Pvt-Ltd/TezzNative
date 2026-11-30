@@ -92,6 +92,9 @@ if [ ! -x "$TEZZC" ]; then
   echo "tezz: compiler not found (expected TEZZC/bin/tezzc, a source build via TEZZC/tools/build_core_strict.sh, or PATH tezzc)."
   exit 1
 fi
+case "$1" in
+  serve|server) TEZZ_SDK_ROOT="$ROOT" exec "$TEZZC" "$@" ;;
+esac
 TOOL="$ROOT/TEZZ/tools/tezz.tn"
 if [ ! -f "$TOOL" ]; then
   echo "tezz: TEZZ/tools/tezz.tn not found next to launcher."

@@ -7,7 +7,8 @@ Examples:
 
 Artifacts and complete subprocess output stay in build/verification by default.
 Regression programs must return nonzero on failure. Diagnostic fixtures have a
-matching .diag.txt file; helper modules belong in a support/ directory.
+matching .diag.txt file. Fixtures with a .trap.txt file must pass checking but
+trap at runtime. Helper modules belong in a support/ directory.
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -143,6 +145,9 @@ def run_case(source, mode, diag, backend, compiler, out, env, timeout):
     ):
         result.update(status="skip", reason="fixture requires another operating system")
         return result
+    if source.name.startswith("vm_") and backend == "native":
+        result.update(status="skip", reason="fixture specifically exercises synchronous VM task semantics")
+        return result
 
     def step(command):
         record = execute(command, case_dir, env, timeout)
@@ -178,6 +183,8 @@ def run_case(source, mode, diag, backend, compiler, out, env, timeout):
             return result
     if backend == "bc":
         runtime = step([compiler, "run", source, "--bc"])
+    elif backend == "ir":
+        runtime = step([compiler, "run", source, "--ir"])
     else:
         executable = case_dir / ("program.exe" if os.name == "nt" else "program")
         # A stale executable must never make a failed build appear successful.
@@ -187,8 +194,22 @@ def run_case(source, mode, diag, backend, compiler, out, env, timeout):
             result["reason"] = "native build/verification failed or timed out"
             return result
         runtime = step([executable])
+    trap_file = source.with_suffix(".trap.txt")
     if runtime.get("sanitizer_failure"):
         result["reason"] = "sanitizer reported invalid memory access or undefined behavior"
+    elif trap_file.is_file():
+        code = runtime["exit"]
+        if backend != "native":
+            expected = trap_file.read_text(encoding="utf-8").strip()
+            trapped = code == 1 and expected and expected in runtime["stderr"]
+        elif os.name == "nt":
+            trapped = code is not None and (code & 0xffffffff) in (0x80000003, 0xc000001d)
+        else:
+            trapped = code in (-signal.SIGTRAP, -signal.SIGILL)
+        if trapped:
+            result["status"] = "pass"
+        else:
+            result["reason"] = "expected checked runtime trap"
     elif runtime["exit"] != 0:
         result["reason"] = "program failed, crashed, or timed out"
     elif FAILURE.search(runtime["stdout"] + runtime["stderr"]):
@@ -222,7 +243,7 @@ def main():
     parser.add_argument("--cc", help="C11 compiler for --build")
     parser.add_argument("--sanitize", action="store_true", help="instrument Linux source builds with ASan and UBSan")
     parser.add_argument("--suite", choices=("regression", "core", "native", "all"), default="regression")
-    parser.add_argument("--backend", choices=("both", "bc", "native"), default="both")
+    parser.add_argument("--backend", choices=("both", "bc", "ir", "native"), default="both")
     parser.add_argument("--filter", default="", help="run only cases whose path contains this text")
     parser.add_argument("--timeout", type=float, default=45)
     parser.add_argument("--out", type=Path, default=ROOT / "build/verification")

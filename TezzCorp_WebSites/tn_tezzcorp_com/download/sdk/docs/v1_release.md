@@ -15,7 +15,7 @@
 - `.github/workflows/tezz-production-gates.yml` must validate Linux, Windows, and macOS lanes and publish native SDK artifacts.
 - `.github/workflows/tezz-production-gates.yml` must also run the GUI lane (`tezz test --gui`) on Linux, Windows, and macOS.
 - `.github/workflows/tezz-runtime-io-gate.yml` must validate runtime IO and simple-mode smoke coverage on Linux, Windows, and macOS.
-- `.github/workflows/tezz-deploy.yml` must stage a download bundle (`tools/publish_download_bundle.sh`) before syncing `web/tn_site/public` to `tn.tezzcorp.com`.
+- `.github/workflows/tezz-deploy.yml` must stage a download bundle (`tools/publish_download_bundle.sh`) before syncing `web/tn_site/public` to `tezznative.org`.
 - `tezz release-policy-check` must pass, including manifest non-emptiness, CI matrix checks, and required release docs.
 - Conformance, stdlib-v1, tooling, runtime-hardening, buildexe, ABI, IR, and freestanding manifests must all execute from repo fixtures rather than placeholder references.
 - GUI lane manifests (`tests/gui_manifest.tnx` and `tests/gui_check_manifest.tnx`) must stay non-empty and runnable in headless CI.

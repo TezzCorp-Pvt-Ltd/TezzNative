@@ -1,0 +1,83 @@
+import "net"
+import "task"
+
+async fn serve_one(listener:int) -> int:
+  client:int = net.http_server_accept(listener, 3000)
+  if client < 0:
+    net.close(listener)
+    ret 1
+  request:str = net.http_read_request(client, 4096)
+  if request == 0:
+    net.close(client)
+    net.close(listener)
+    ret 2
+  unsafe:
+    free(request)
+  result:int = net.http_respond_text(client, 200, "async-ok")
+  net.close(client)
+  net.close(listener)
+  if result < 0:
+    ret 3
+  ret 0
+
+fn main() -> int:
+  port:int = 39600 + (time_now_ns() % 3000)
+  listener:int = net.http_server_listen("127.0.0.1", port, 8)
+  if listener < 0:
+    ret 1
+  server:*char = serve_one(listener)
+
+  port_text:str = net._itoa(port)
+  url:str = net._join3("http://127.0.0.1:", port_text, "/async")
+  unsafe:
+    free(port_text)
+  if url == 0:
+    await server
+    task.shutdown()
+    ret 2
+
+  request:AsyncHttpRequest
+  request.method = "GET"
+  request.url = url
+  unsafe:
+    request.body = 0 as str
+    request.content_type = 0 as str
+    request.extra_headers = 0 as str
+  request.timeout_ms = 3000
+  request.max_bytes = 4096
+
+  pending:*char
+  unsafe:
+    pending = net.http_request_async(&request)
+  response_bytes:int = await pending
+  server_result:int = await server
+  unsafe:
+    free(url)
+  if task.shutdown() != 0:
+    ret 3
+  if server_result != 0:
+    unsafe:
+      if request.response != 0:
+        free(request.response)
+    ret 42
+  if response_bytes <= 0:
+    if request.response != 0:
+      unsafe:
+        free(request.response)
+    ret 40
+  if request.response == 0:
+    ret 41
+
+  status:int = net.http_status_code(request.response)
+  body:str = net.http_response_body(request.response)
+  if body == 0:
+    unsafe:
+      free(request.response)
+    ret 5
+  body_matches:int = strcmp(body, "async-ok") == 0
+  unsafe:
+    free(body)
+    free(request.response)
+  if status != 200 || body_matches == 0:
+    ret 6
+  ret 0

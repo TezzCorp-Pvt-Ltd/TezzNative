@@ -1,0 +1,94 @@
+import "net"
+import "task"
+
+fn main() -> int:
+  port:int = 30000 + (time_now_ns() % 9000)
+  listener:int = net.tcp_listen("127.0.0.1", port, 8)
+  if listener < 0:
+    ret 1
+  connect_task:*char = net.tcp_connect_async("127.0.0.1", port)
+  client:int = await connect_task
+  if client < 0:
+    net.close(listener)
+    ret 2
+  accept_task:*char = net.tcp_accept_async(listener, 3000)
+  accepted:int = await accept_task
+  if accepted < 0:
+    net.close(client)
+    net.close(listener)
+    ret 3
+
+  send_task:*char = net.tcp_send_text_async(client, "x")
+  sent:int = await send_task
+  if sent != 1:
+    net.close(accepted)
+    net.close(client)
+    net.close(listener)
+    task.shutdown()
+    ret 4
+
+  request:*char
+  unsafe:
+    request = malloc(2048)
+  if request == 0:
+    net.close(accepted)
+    net.close(client)
+    net.close(listener)
+    task.shutdown()
+    ret 5
+  count:int = net.recv(accepted, request, 2048)
+  request_ok:int = 0
+  if count > 0:
+    unsafe:
+      if request[0] == 120 as char:
+        request_ok = 1
+      free(request)
+  else:
+    unsafe:
+      free(request)
+  if count < 1 || request_ok == 0:
+    net.close(accepted)
+    net.close(client)
+    net.close(listener)
+    task.shutdown()
+    ret 20
+
+  server_sent:int = 0
+  unsafe:
+    server_sent = net.send(accepted, "y" as *char, 1)
+  if server_sent != 1:
+    net.close(accepted)
+    net.close(client)
+    net.close(listener)
+    task.shutdown()
+    ret 6
+
+  response:*char
+  unsafe:
+    response = malloc(2048)
+  if response == 0:
+    net.close(accepted)
+    net.close(client)
+    net.close(listener)
+    task.shutdown()
+    ret 7
+  receive_task:*char = net.tcp_recv_chunk_async(client, response)
+  received:int = await receive_task
+  response_ok:int = 0
+  if received > 0:
+    unsafe:
+      if response[0] == 121 as char:
+        response_ok = 1
+      free(response)
+  else:
+    unsafe:
+      free(response)
+
+  net.close(accepted)
+  net.close(client)
+  net.close(listener)
+  if task.shutdown() != 0:
+    ret 8
+  if request_ok == 0 || received < 1 || response_ok == 0:
+    ret 9
+  ret 0

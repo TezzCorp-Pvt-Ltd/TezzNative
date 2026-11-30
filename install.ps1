@@ -357,9 +357,9 @@ function Install-Shims {
   }
 
   $cmdShim = "@echo off`r`nset `"TEZZ_SDK_ROOT=$SdkDir`"`r`nset `"TEZZC=$tezzcExe`"`r`n`"$SdkDir\tezz.cmd`" %*`r`n"
-  $psShim = "`$env:TEZZ_SDK_ROOT = `"$SdkDir`"`r`n`$env:TEZZC = `"$tezzcExe`"`r`n& `"$SdkDir\tezz.ps1`" @args`r`n"
+  $psShim = "`$env:TEZZ_SDK_ROOT = `"$SdkDir`"`r`n`$env:TEZZC = `"$tezzcExe`"`r`n& `"$SdkDir\tezz.ps1`" @args`r`nexit `$LASTEXITCODE`r`n"
   $tezzcShim = "@echo off`r`n`"$tezzcExe`" %*`r`n"
-  $tezzcPsShim = "& `"$tezzcExe`" @args`r`n"
+  $tezzcPsShim = "& `"$tezzcExe`" @args`r`nexit `$LASTEXITCODE`r`n"
 
   foreach ($dir in @($primaryBin, $userBin)) {
     Set-Content -Path (Join-Path $dir "tezz.cmd") -Value $cmdShim -Encoding ASCII

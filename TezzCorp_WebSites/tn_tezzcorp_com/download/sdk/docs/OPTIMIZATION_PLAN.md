@@ -119,16 +119,16 @@ Acceptance gates:
 
 Immediate tasks:
 
-1. Create `tests/conformance/parser`.
-2. Create `tests/conformance/typecheck`.
-3. Create `tests/conformance/diagnostics`.
+1. Create `TEZZ/tests/conformance/parser`.
+2. Create `TEZZ/tests/conformance/typecheck`.
+3. Create `TEZZ/tests/conformance/diagnostics`.
 4. Add a small test runner command that returns non-zero on failure. Done:
-   `tests/conformance/run.ps1`.
+   `TEZZ/tests/conformance/run.ps1`.
 5. Add CI jobs for stable-core checks.
 
 Delivered:
 
-- Added the public `tests/conformance` corpus with stable-core valid and invalid
+- Added the public `TEZZ/tests/conformance` corpus with stable-core valid and invalid
   cases for arithmetic, control flow, structs, type mismatches, and unknown
   names.
 - Added diagnostic snippet checks for the first invalid conformance cases.
@@ -198,9 +198,9 @@ Release gate:
 Started:
 
 - Added the first native smoke runner:
-  `tests/conformance/run-native-smoke.ps1`.
+  `TEZZ/tests/conformance/run-native-smoke.ps1`.
 - Added the POSIX native smoke runner:
-  `tests/conformance/run-native-smoke.sh`.
+  `TEZZ/tests/conformance/run-native-smoke.sh`.
 - Added native executable smoke cases for hello output, loop/math lowering,
   deterministic `math` module helpers, string utilities and transforms, file
   read/write and line wrappers, portable path helpers, vector/arena allocation,
@@ -460,7 +460,7 @@ Started:
 - Added deterministic `help:` lines for common unknown-name, unknown-module,
   wrong-arity, type-mismatch, unsafe, and missing-block-marker errors.
 - Added the public Windows/Linux DX runner:
-  `tests/conformance/run-dx.ps1` and `tests/conformance/run-dx.sh`.
+  `TEZZ/tests/conformance/run-dx.ps1` and `TEZZ/tests/conformance/run-dx.sh`.
 - Added DX fixtures for actionable diagnostics, formatter idempotence, lint
   rule IDs, and lint suppression behavior.
 - Added curated first examples under `examples/dx` for hello, CLI-style flags,
@@ -499,8 +499,8 @@ Adoption gate:
 
 Completed exit gate:
 
-- `DX_SUMMARY passed=19 failed=0` on Windows and Linux for the current SDK.
-- Public examples are checkable, `hello.tn` runs, and `native_build.tn` builds
+- `DX_SUMMARY passed=25 failed=0` on Windows and Linux for the current SDK.
+- Public examples are checkable, `TEZZ/examples/hello.tn` runs, and `native_build.tn` builds
   and executes through `buildexe --verify`.
 - Editor snippets, LSP source, formatter, linter, and actionable diagnostics
   are part of the public conformance story.
@@ -562,8 +562,8 @@ Delivered:
 - Migrated first-party package metadata from `0.1` to `0.1.0` SemVer pins and
   regenerated `tezz.lock` plus `registry.tnx` through the tool path.
 - Added Windows and POSIX package-trust conformance runners:
-  `tests/conformance/run-package-trust.ps1` and
-  `tests/conformance/run-package-trust.sh`.
+  `TEZZ/tests/conformance/run-package-trust.ps1` and
+  `TEZZ/tests/conformance/run-package-trust.sh`.
 - Added `docs/PACKAGE_TRUST.md` as the public package trust contract.
 - Added package-trust checks to hosted Windows and Linux conformance CI.
 - Included package trust docs, launchers, tool source, registry, and package
@@ -615,7 +615,7 @@ Delivered:
 - Added deterministic `pyext_manifest.tnx` output with wrapped/skipped
   function status and skip reasons.
 - Added generated `setup.py`, ABI header, and ownership README output.
-- Added `tests/conformance/python_bridge/hot_math.tn`.
+- Added `TEZZ/tests/conformance/python_bridge/hot_math.tn`.
 - Added Windows and POSIX Python bridge conformance runners.
 - Added the Python bridge gate to GitHub Actions.
 - Added `docs/PYTHON_BRIDGE.md` as the public bridge contract.
@@ -660,8 +660,8 @@ Success metric:
 
 Started:
 
-- Added `tests/conformance/run-abi.ps1`.
-- Added `tests/conformance/run-abi.sh`.
+- Added `TEZZ/tests/conformance/run-abi.ps1`.
+- Added `TEZZ/tests/conformance/run-abi.sh`.
 - Added starter ABI fixtures for struct layout, pointer fields, fixed arrays,
   nested structs, mixed scalar fields, and extern C signatures.
 - Added ABI conformance to GitHub Actions through `cheader` and `abidump`, with
@@ -686,8 +686,8 @@ Started:
   field offsets, sizes, alignments, extern return types, and parameter types.
 - Added native/check conformance for integer-width truncation, signed
   extension, unsigned extension, struct field loads, array loads, and `u32`
-  indexing in `tests/conformance/native/int_widths.tn` and
-  `tests/conformance/valid/integer_widths.tn`.
+  indexing in `TEZZ/tests/conformance/native/int_widths.tn` and
+  `TEZZ/tests/conformance/valid/integer_widths.tn`.
 
 ## Milestone 8: Benchmarks And Performance Proof
 
@@ -789,14 +789,15 @@ Delivered:
   and proves tampered artifacts fail verification.
 - Hardened the Windows GitHub conformance download path to use bounded
   PowerShell HTTPS downloads and manifest/sidecar SHA-256 verification.
-- Hardened Windows and Linux install scripts on `tn.tezzcorp.com` so SDK
+- Hardened Windows and Linux install scripts on `tezznative.org` so SDK
   archives are checked against published `.sha256` files before extraction.
 - Published `download/release_manifest.json` and
   `download/release_manifest.json.sha256` beside the SDK archives.
 
 ## Milestone 10: LLM Production Path
 
-Status: started for the first dtype-explicit kernel foundation.
+Status: started for the dtype, tensor, checkpoint, decode, and benchmark
+foundation.
 
 Goal: make TezzNative capable of honest small-model inference experiments first,
 then grow toward production LLM workloads only through tested dtype, tensor,
@@ -806,9 +807,9 @@ Current answer:
 
 - TezzNative cannot yet build, train, and serve a production-scale LLM from
   scratch.
-- TezzNative can now host the first f64 CPU transformer primitive lane and a
-  signed int8-weight matmul lane for correctness experiments and backend
-  validation.
+- TezzNative can now host a dtype-explicit CPU LLM kernel foundation for
+  correctness experiments, tiny decoder fixtures, and backend validation, but
+  it still cannot claim production-scale LLM training/serving.
 
 Delivered:
 
@@ -822,25 +823,53 @@ Delivered:
   builtin outputs reload as floating-point values in bytecode paths.
 - Added Windows/Linux x64 native fallback mapping for the new runtime calls.
 - Promoted `llm_core` into first-party package metadata and registry locks.
-- Added `tests/conformance/stdlib/llm_core_f64.tn` for small matmul, softmax,
+- Added `TEZZ/tests/conformance/stdlib/llm_core_f64.tn` for small matmul, softmax,
   RMSNorm, and RoPE correctness.
-- Added `tests/conformance/stdlib/llm_core_quant_i8.tn` for scaled,
+- Added `TEZZ/tests/conformance/stdlib/llm_core_quant_i8.tn` for scaled,
   unscaled, runtime, and scalar fallback int8 matmul correctness.
 - Added `docs/LLM_PRODUCTION_PATH.md` to keep the public claim boundary honest.
+- Hardened TezzMind core generation and verification with model validity
+  checks, deterministic weight/logit checksums, safe empty-prompt generation,
+  allocation guards, trainer telemetry getters, and clearer final-loss return
+  behavior.
+- Added `TEZZ/tests/conformance/native/tezzmind_verify_output.tn` for native
+  forward/generation/training/save-load output proof.
+- Added `projects/tezzmind/verify.tn` as the standalone on-device AI project
+  verifier with visible checksum, top-token, loss, trainer-step, and checkpoint
+  results.
+- Added f32 API-shape transformer primitives and f16/bf16 storage-lane matmul
+  with f32-style accumulation into TezzNative float outputs.
+- Added uint8 and q4 quantized matmul fallback paths plus calibration metadata
+  helpers.
+- Added tensor descriptors for dtype, shape, stride, device, alignment,
+  element bytes, logical size, and byte size, with pointer-fill APIs for
+  native-safe descriptor use.
+- Added KV-cache descriptors, streaming decode fit/window helpers, tiny decoder
+  argmax, numerical accuracy helpers, and fail-closed CPU/GPU/NPU backend
+  gates.
+- Added tokenizer byte known-answer helpers and fixtures.
+- Added native smoke fixtures for dtype lanes, tensor descriptors, tokenizer
+  known answers, and decode/KV memory rules on Windows/Linux x64; tiny frozen
+  checkpoint and trained checkpoint evaluation are Windows-native gated while
+  Linux `mind` native lowering remains a backend blocker.
+- Added `benchmarks/tezz/llm_core_matmul.tn` so latency, throughput, memory,
+  binary-size, and output-hash measurement is source-visible through the public
+  benchmark harness.
 
 Next production gaps:
 
-1. Add f32 kernels with the same API shape.
-2. Add f16/bf16 storage lanes with f32 accumulation.
-3. Extend quantized matmul to uint8, lower-bit packing, and calibration
-   metadata.
-4. Add tensor descriptors for dtype, shape, stride, device, and alignment.
-5. Add mmap/model-load fixtures for a tiny frozen checkpoint.
-6. Add tokenizer known-answer fixtures.
-7. Add KV-cache and streaming decode memory rules.
-8. Add GPU/NPU backend gates only where a real backend executes the kernels.
-9. Add latency, throughput, memory, and numerical accuracy benchmarks.
-10. Add a tiny end-to-end decoder fixture before claiming LLM inference support.
+1. Add true packed f32 storage/backends and accelerated f16/bf16 kernels.
+2. Add a stable mmap-capable model container with descriptor-checked tensors.
+3. Add tokenizer compatibility fixtures for real vocab/merge files.
+4. Add an end-to-end decoder fixture that combines tokenizer, checkpoint,
+   KV-cache, logits, and decode output in one test.
+5. Publish benchmark result baselines for latency, throughput, memory, and
+   numerical accuracy on named hardware.
+6. Fix Linux native lowering for `mind` so TezzMind checkpoint gates can run on
+   both primary x64 targets.
+7. Add GPU/NPU backend gates only when a real backend executes the kernels.
+8. Add held-out trained checkpoint quality metrics before claiming reasoning AI
+   behavior.
 
 Promotion rule:
 
@@ -848,6 +877,60 @@ Promotion rule:
   tokenizer, backend fallback policy, and benchmark gates are source-visible.
 - Broad production LLM claims must remain blocked until the promotion rule is
   satisfied.
+
+## Milestone 11: Actor Runtime And OTP-Like Apps
+
+Status: started for the local deterministic actor foundation.
+
+Goal: give TezzNative a believable service-runtime path without claiming
+Erlang/OTP-scale behavior before the scheduler, distribution, and benchmark
+gates exist.
+
+Delivered:
+
+- Added `lib/actor.tn` with local actor systems, `spawn`, `send`,
+  `send_text`, FIFO `receive`, selective `receive_match`, mailbox capacity
+  and dropped-message accounting.
+- Added restart policies, parent links, `supervise`, `mark_failed`, restart
+  counters, and an `OtpApp` wrapper with app start, worker spawn, worker stop,
+  and app supervision helpers.
+- Added node metadata and `node_send`; local nodes route through the mailbox,
+  remote nodes fail closed with `actor.remote_unsupported()` until a real
+  authenticated transport exists.
+- Added version tags, `set_module`, and `hot_reload` as the first source-level
+  hot-version contract. This is version metadata, not live code replacement.
+- Added `TEZZ/tests/conformance/native/actor_runtime.tn` so the local actor
+  contract is built and executed in the native smoke lane.
+- Added installer download/self-contained metadata APIs and a compile-gated
+  installer contract. SHA-256 verification fails closed until runtime file
+  hashing is available.
+
+Production gates still required:
+
+1. Add a scheduler-backed actor runtime with per-actor stacks/state,
+   backpressure, bounded mailbox policies, and cooperative/preemptive yield
+   points.
+2. Add native message serialization with stable type tags, ownership rules, and
+   zero-copy paths for buffers.
+3. Add node-to-node messaging over authenticated TCP/TLS with reconnect,
+   heartbeats, delivery errors, and version negotiation.
+4. Add supervisor tree strategies: one-for-one, one-for-all, rest-for-one,
+   intensity windows, shutdown timeouts, and child specs.
+5. Add versioned module replacement with two-version compatibility, safe
+   quiescence points, rollback, and migration callbacks.
+6. Add an OTP-like standard app framework with app specs, env config, lifecycle
+   hooks, service registry, tracing, metrics, and crash reports.
+7. Add service-scale benchmarks for actors/sec, messages/sec, mailbox memory,
+   latency percentiles, TCP connection counts, restart storms, and hot upgrade
+   latency.
+
+Promotion rule:
+
+- TezzNative must not claim Erlang/OTP replacement, billion-connection
+  handling, or hot-code production support until the above gates are
+  source-visible, CI-backed, and benchmarked on named hardware.
+- The current claim is: local actor and OTP-like app foundation for native
+  service-runtime experiments.
 
 ## CI Matrix
 
@@ -882,18 +965,18 @@ A change is done when:
 3. Add type-checker success/failure tests.
 4. Add diagnostic snapshots for common mistakes.
 5. Add a stable stdlib module inventory. Done for the initial public inventory;
-   smoke coverage started with `tests/conformance/stdlib/stable_modules.tn`.
+   smoke coverage started with `TEZZ/tests/conformance/stdlib/stable_modules.tn`.
 6. Add native smoke tests for hello, math, strings, loops, structs, file IO,
    portable path helpers, vectors, arenas, and time. Done for the initial gate:
    deterministic math/string/io wrapper/path/time/vec/arena workflows are now
    execution-gated on Windows and Linux.
 7. Add an ABI layout test document and starter cases. Started with
-   `tests/conformance/run-abi.ps1`, `tests/conformance/run-abi.sh`, and
-   `tests/conformance/abi/starter_abi.tn`.
+   `TEZZ/tests/conformance/run-abi.ps1`, `TEZZ/tests/conformance/run-abi.sh`, and
+   `TEZZ/tests/conformance/abi/starter_abi.tn`.
 8. Add a platform support matrix.
 9. Add a benchmark harness skeleton. Done: `benchmarks/run.ps1` with TezzNative,
    Python, and C starter fixtures.
-10. Publish the roadmap and stability pages on GitHub and tn.tezzcorp.com.
+10. Publish the roadmap and stability pages on GitHub and tezznative.org.
 
 ## Long-Term Release Gates
 

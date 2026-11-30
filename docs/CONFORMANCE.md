@@ -94,15 +94,16 @@ Do not delete a legacy fixture without migrating its distinct contract.
 | Stdlib import | `TEZZ/tests/conformance/stdlib` | Stable-candidate module import smoke plus focused `llm_core` f64 and int8-quantized primitive checking. |
 | Developer experience | `TEZZ/tests/conformance/run-dx.*` plus `TEZZ/tests/conformance/dx` | Actionable diagnostics, formatter idempotence, lint rule IDs, examples, LSP source health, and VS Code snippet drift checks. |
 | Package trust | `TEZZ/tests/conformance/run-package-trust.*` | Public `tezz` launchers/tool source, SemVer package metadata, lock/registry parity, package checksums, generated package docs, and first-party package target docs. |
+| Backend target gates | `TEZZ/tests/conformance/backend_target_gates.py` | Source-located HLSL rejection without partial output, unsupported runtime-import rejection, and supported Windows ARM64 async executable verification. |
 | Python bridge | `TEZZ/tests/conformance/run-python-bridge.*` plus `TEZZ/tests/conformance/python_bridge` | `tezzc pyext` command generation, CPython wrapper contents, primitive/buffer mapping, ownership docs, and wrapped/skipped manifests. |
 | C ABI | `TEZZ/tests/conformance/run-abi.*` plus `TEZZ/tests/conformance/abi` | C header emission, structured ABI dump/verify, struct layout, fixed-width integer mappings, and extern signatures. |
 | Native smoke | `TEZZ/tests/conformance/run-native-smoke.*` | Native build, verify, run, and stdout comparison on Windows/Linux x64. |
 | Native reliability | `TEZZ/tests/conformance/run-native-reliability.*` | Byte-reproducible native output and fail-closed unsupported-target behavior. |
 
-The current stable-core runner gates 29 checks across Windows and Linux:
+The current stable-core runner gates 39 checks across Windows and Linux:
 
-- 16 valid programs must pass `tezzc check`.
-- 13 invalid programs must fail with deterministic diagnostic snippets.
+- 21 valid programs must pass `tezzc check`.
+- 18 invalid programs must fail with deterministic diagnostic snippets.
 
 ## Commands
 
@@ -121,7 +122,7 @@ bash TEZZ/tests/conformance/run.sh ./TEZZC/tezzc-linux-x64
 Both runners print suite-qualified result names and end with:
 
 ```text
-CONFORMANCE_SUMMARY passed=29 failed=0
+CONFORMANCE_SUMMARY passed=39 failed=0
 ```
 
 Run the developer experience gate:
@@ -139,7 +140,7 @@ bash TEZZ/tests/conformance/run-dx.sh ./TEZZC/tezzc-linux-x64
 The DX runner ends with:
 
 ```text
-DX_SUMMARY passed=19 failed=0
+DX_SUMMARY passed=25 failed=0
 ```
 
 Run the package trust gate:
@@ -159,6 +160,16 @@ The package trust runner ends with:
 ```text
 PACKAGE_TRUST_SUMMARY passed=12 failed=0
 ```
+
+Run backend target and code-generation diagnostic gates:
+
+```powershell
+python TEZZ/tests/conformance/backend_target_gates.py --compiler .\TEZZC\tezzc.exe
+```
+
+Linux or WSL uses the same command with `./TEZZC/tezzc-linux-x64`. Platform
+specific checks report skips, and unsupported targets must fail before writing
+an executable.
 
 Run the Python bridge gate:
 

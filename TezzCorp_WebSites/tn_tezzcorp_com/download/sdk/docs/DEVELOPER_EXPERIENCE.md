@@ -9,13 +9,13 @@ private knowledge of the repository.
 Run the gate on Windows:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tests\conformance\run-dx.ps1
+powershell -ExecutionPolicy Bypass -File .\TEZZ\tests\conformance\run-dx.ps1
 ```
 
 Run the gate on Linux or WSL:
 
 ```bash
-bash tests/conformance/run-dx.sh ./TezzNative-language/bin/tezzc-linux-x64
+bash TEZZ/tests/conformance/run-dx.sh ./TEZZC/tezzc-linux-x64
 ```
 
 The gate covers:
@@ -33,7 +33,7 @@ The gate covers:
 Expected summary:
 
 ```text
-DX_SUMMARY passed=19 failed=0
+DX_SUMMARY passed=25 failed=0
 ```
 
 ## Diagnostics Contract
@@ -51,7 +51,7 @@ Snapshot tests should match stable substrings instead of absolute local paths.
 ## Formatter Contract
 
 `tezzc fmt` must be idempotent. Running it twice on the same file should produce
-the same bytes. Formatter fixtures live under `tests/conformance/dx/fmt`.
+the same bytes. Formatter fixtures live under `TEZZ/tests/conformance/dx/fmt`.
 
 ## Lint Contract
 
@@ -66,7 +66,7 @@ The curated first examples live under `examples/dx`:
 
 | Example | Purpose | Gate |
 | --- | --- | --- |
-| `hello.tn` | Basic run flow | check + run |
+| `TEZZ/examples/hello.tn` | Basic run flow | check + run |
 | `cli_flags.tn` | CLI-style flag handling | check |
 | `file_read_write.tn` | Stable-candidate file wrapper flow | check |
 | `http_request_parse.tn` | Deterministic HTTP response parsing | check |

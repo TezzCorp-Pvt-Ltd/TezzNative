@@ -27,7 +27,7 @@ These features are the first compatibility target:
 - Module imports from the local project and standard library
 - `tezzc check`, `tezzc run`, and bytecode-backed development workflows
 
-The stable-core conformance gate now includes 29 Windows/Linux checked cases
+The stable-core conformance gate now includes 39 Windows/Linux checked cases
 across flat stable-core, parser, typecheck, diagnostics, and stdlib-import
 suites. Coverage includes fixed arrays/indexing, fixed-width integer parsing
 and type checking, `sizeof`/`alignof`, comments and literals, nested blocks,

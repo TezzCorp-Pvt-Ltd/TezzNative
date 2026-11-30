@@ -1,8 +1,8 @@
-// package-file net/http.tn 554A6DB8
+// package-file net/http.tn 75C0897B
 // package-file net/routes.tn 3B70EA38
 // package-file net/state.tn 4DBE89EB
-// package-file net/transport.tn 5A483863
-// package-file net/urls.tn 7F9469B8
+// package-file net/transport.tn 1008A1FD
+// package-file net/urls.tn 52D48094
 // package-file net/websocket.tn 4EBE3208
 // Public net API. Implementations are grouped in net/.
 import "net.state"
@@ -11,6 +11,18 @@ import "net.http"
 import "net.routes"
 import "net.websocket"
 import "net.urls"
+
+// Caller-owned request context for worker-pool HTTP operations. Keep this
+// structure and its input strings alive until the returned task is awaited.
+struct AsyncHttpRequest:
+  method:str
+  url:str
+  body:str
+  content_type:str
+  extra_headers:str
+  timeout_ms:int
+  max_bytes:int
+  response:str
 
 fn _starts_with(s:str, p:str) -> int:
   ret net.transport._starts_with(s, p)
@@ -54,6 +66,24 @@ fn ipproto_tcp() -> int:
 fn ipproto_udp() -> int:
   ret net.transport.ipproto_udp()
 
+fn poll_readable() -> int:
+  ret net.transport.poll_readable()
+
+fn poll_writable() -> int:
+  ret net.transport.poll_writable()
+
+fn poll_exception() -> int:
+  ret net.transport.poll_exception()
+
+fn shutdown_receive() -> int:
+  ret net.transport.shutdown_receive()
+
+fn shutdown_send() -> int:
+  ret net.transport.shutdown_send()
+
+fn shutdown_both() -> int:
+  ret net.transport.shutdown_both()
+
 fn init() -> int:
   ret net.transport.init()
 
@@ -87,11 +117,35 @@ fn send(sock:int, buf:*char, n:int) -> int:
 fn recv(sock:int, buf:*char, n:int) -> int:
   ret net.transport.recv(sock, buf, n)
 
+fn send_to(sock:int, host:str, port:int, buf:*char, n:int) -> int:
+  ret net.transport.send_to(sock, host, port, buf, n)
+
+fn recv_from(sock:int, buf:*char, n:int, source_host:*char, source_host_cap:int, source_port:*int) -> int:
+  ret net.transport.recv_from(sock, buf, n, source_host, source_host_cap, source_port)
+
 fn set_blocking(sock:int, on:int) -> int:
   ret net.transport.set_blocking(sock, on)
 
 fn set_timeout(sock:int, ms:int) -> int:
   ret net.transport.set_timeout(sock, ms)
+
+fn poll(sock:int, events:int, timeout_ms:int) -> int:
+  ret net.transport.poll(sock, events, timeout_ms)
+
+fn poll_many(sockets:*int, count:int, events:int, timeout_ms:int, ready_events:*int) -> int:
+  ret net.transport.poll_many(sockets, count, events, timeout_ms, ready_events)
+
+fn shutdown(sock:int, how:int) -> int:
+  ret net.transport.shutdown(sock, how)
+
+fn set_reuse_address(sock:int, on:int) -> int:
+  ret net.transport.set_reuse_address(sock, on)
+
+fn set_nodelay(sock:int, on:int) -> int:
+  ret net.transport.set_nodelay(sock, on)
+
+fn set_keepalive(sock:int, on:int) -> int:
+  ret net.transport.set_keepalive(sock, on)
 
 fn resolve(host:str, port:int) -> str:
   ret net.transport.resolve(host, port)
@@ -117,11 +171,55 @@ fn is_https_url(url:str) -> int:
 fn tcp_socket() -> int:
   ret net.transport.tcp_socket()
 
+fn tcp_socket6() -> int:
+  ret net.transport.tcp_socket6()
+
 fn tcp_connect(host:str, port:int) -> int:
   ret net.transport.tcp_connect(host, port)
 
+// DNS resolution can block. Connect and accept readiness suspend on the
+// hosted coroutine runtime. Buffers and strings are borrowed until completion.
+async fn tcp_connect_async(host:str, port:int) -> int:
+  ret net.transport.tcp_connect_timeout(host, port, net.transport.default_timeout_ms())
+
+async fn tcp_listen_async(host:str, port:int) -> int:
+  ret net.transport.tcp_listen(host, port, 128)
+
+async fn tcp_accept_async(listener:int, timeout_ms:int) -> int:
+  ret net.transport.accept_timeout(listener, timeout_ms)
+
+// Returns the readiness mask, 0 on timeout, -1 on failure, or -125 on cancellation.
+async fn poll_async(sock:int, events:int, timeout_ms:int) -> int:
+  ret net.poll(sock, events, timeout_ms)
+
+// The socket and readiness arrays must remain live and separate until await.
+async fn poll_many_async(sockets:*int, count:int, events:int, timeout_ms:int, ready_events:*int) -> int:
+  ret net.poll_many(sockets, count, events, timeout_ms, ready_events)
+
+extern fn tn_net_recv_ready(sock:int, buffer:*char, length:int, timeout_ms:int) -> int
+extern fn tn_net_send_ready(sock:int, buffer:*char, length:int, timeout_ms:int) -> int
+
+// Use a connected, nonblocking socket. Buffers remain borrowed until await.
+async fn recv_ready_async(sock:int, buffer:*char, length:int, timeout_ms:int) -> int:
+  ret tn_net_recv_ready(sock, buffer, length, timeout_ms)
+
+async fn send_ready_async(sock:int, buffer:*char, length:int, timeout_ms:int) -> int:
+  ret tn_net_send_ready(sock, buffer, length, timeout_ms)
+
+async fn tcp_send_text_async(sock:int, payload:str) -> int:
+  ret net.transport.tcp_send_text(sock, payload)
+
+// Receive at most 2048 bytes into caller-owned storage. The caller must pass
+// a buffer of at least 2048 bytes and keep it alive until await completes.
+async fn tcp_recv_chunk_async(sock:int, buffer:*char) -> int:
+  unsafe:
+    ret net.recv(sock, buffer, 2048)
+
 fn tcp_connect_timeout(host:str, port:int, timeout_ms:int) -> int:
   ret net.transport.tcp_connect_timeout(host, port, timeout_ms)
+
+fn accept_timeout(sock:int, timeout_ms:int) -> int:
+  ret net.transport.accept_timeout(sock, timeout_ms)
 
 fn tcp_listen(host:str, port:int, backlog:int) -> int:
   ret net.transport.tcp_listen(host, port, backlog)
@@ -153,16 +251,43 @@ fn http_post(host:str, path:str, body:str, content_type:str, timeout_ms:int, max
 fn udp_socket() -> int:
   ret net.transport.udp_socket()
 
+fn udp_socket6() -> int:
+  ret net.transport.udp_socket6()
+
+fn udp_bind(host:str, port:int) -> int:
+  ret net.transport.udp_bind(host, port)
+
+async fn udp_bind_async(host:str, port:int) -> int:
+  ret net.transport.udp_bind(host, port)
+
 fn udp_connect(host:str, port:int) -> int:
   ret net.transport.udp_connect(host, port)
 
+async fn udp_connect_async(host:str, port:int) -> int:
+  ret net.transport.udp_connect(host, port)
+
+fn udp_connect6(host:str, port:int) -> int:
+  ret net.transport.udp_connect6(host, port)
+
 fn udp_send_text(sock:int, payload:str) -> int:
   ret net.transport.udp_send_text(sock, payload)
+
+async fn udp_send_text_async(sock:int, payload:str) -> int:
+  ret net.transport.udp_send_text(sock, payload)
+
+// Receive at most 2048 bytes into caller-owned storage. The caller must pass
+// a buffer of at least 2048 bytes and keep it alive until await completes.
+async fn udp_recv_chunk_async(sock:int, buffer:*char) -> int:
+  unsafe:
+    ret net.recv(sock, buffer, 2048)
 
 fn udp_recv_text(sock:int, max_bytes:int) -> str:
   ret net.transport.udp_recv_text(sock, max_bytes)
 
 fn tls_open(host:str, port:int) -> int:
+  ret net.transport.tls_open(host, port)
+
+async fn tls_open_async(host:str, port:int) -> int:
   ret net.transport.tls_open(host, port)
 
 fn tls_open_with_policy(host:str, port:int, min_version:int, handshake_timeout_ms:int, pin_sha256_hex:str) -> int:
@@ -173,6 +298,15 @@ fn tls_close_h(h:int) -> int:
 
 fn tls_send_text(h:int, payload:str) -> int:
   ret net.transport.tls_send_text(h, payload)
+
+async fn tls_send_text_async(h:int, payload:str) -> int:
+  ret net.transport.tls_send_text(h, payload)
+
+// Receive at most 2048 TLS bytes into caller-owned storage. The buffer must be
+// at least 2048 bytes and remain alive until the returned task is awaited.
+async fn tls_recv_chunk_async(h:int, buffer:*char) -> int:
+  unsafe:
+    ret net.transport.tls_recv_chunk(h, buffer, 2048)
 
 fn tls_send_all(h:int, buf:*char, n:int) -> int:
   ret net.transport.tls_send_all(h, buf, n)
@@ -432,6 +566,137 @@ fn ws_session_echo_loop(sock:int, max_bytes:int, max_frames:int) -> int:
 fn ws_upgrade_and_session_echo(sock:int, req:str, max_bytes:int, max_frames:int) -> int:
   ret net.websocket.ws_upgrade_and_session_echo(sock, req, max_bytes, max_frames)
 
+struct WebSocketMessage:
+  opcode:int
+  data:*char
+  length:int
+  close_status:int
+
+struct WebSocketOptions:
+  origin:str
+  subprotocol:str
+
+extern fn tn_ws_connect(host:str, port:int, authority:str, path:str, secure:int, timeout_ms:int, options:*WebSocketOptions) -> int
+extern fn tn_ws_accept(listener:int, timeout_ms:int, options:*WebSocketOptions) -> int
+extern fn tn_ws_accept_tls(listener:int, timeout_ms:int, options:*WebSocketOptions, context:int) -> int
+extern fn tn_ws_connect_deflate(host:str, port:int, authority:str, path:str, secure:int, timeout_ms:int, options:*WebSocketOptions) -> int
+extern fn tn_ws_accept_deflate(listener:int, timeout_ms:int, options:*WebSocketOptions, context:int) -> int
+extern fn tn_tls_server_open(certificate:str, private_key:str) -> int
+extern fn tn_tls_server_close(context:int) -> int
+extern fn tn_ws_send(connection:int, opcode:int, data:*char, length:int) -> int
+extern fn tn_ws_receive(connection:int, max_bytes:int, message:*WebSocketMessage) -> int
+extern fn tn_ws_disconnect(connection:int) -> int
+
+fn ws_listen(host:str, port:int, backlog:int) -> int:
+  listener:int = net.transport.tcp_listen(host, port, backlog)
+  if listener < 0: ret listener
+  if net.transport.set_blocking(listener, 0) != 0:
+    net.transport.close(listener)
+    ret -1
+  ret listener
+
+fn _ws_connect_url(url:str, timeout_ms:int, options:*WebSocketOptions, deflate:bool) -> int:
+  scheme:str = net.urls.url_scheme(url)
+  if scheme == 0: ret -1
+  defer free(scheme)
+  secure:int = net.transport._streq_nocase(scheme, "wss")
+  if secure == 0 && net.transport._streq_nocase(scheme, "ws") == 0: ret -1
+  if net.urls._find_char_from(url, 35, 0) >= 0: ret -1
+  authority:str = net.urls.url_authority(url)
+  if authority == 0: ret -1
+  defer free(authority)
+  host:str = net.urls.dns_endpoint_host(authority)
+  if host == 0: ret -1
+  defer free(host)
+  path:str = net.urls.url_path_query(url)
+  if path == 0: ret -1
+  defer free(path)
+  port:int = net.urls.dns_endpoint_port(authority, net.urls.url_default_port(url))
+  if deflate: ret tn_ws_connect_deflate(host, port, authority, path, secure, timeout_ms, options)
+  ret tn_ws_connect(host, port, authority, path, secure, timeout_ms, options)
+
+fn ws_connect_options(url:str, timeout_ms:int, options:*WebSocketOptions) -> int:
+  ret net._ws_connect_url(url, timeout_ms, options, false)
+
+fn ws_connect_deflate(url:str, timeout_ms:int, options:*WebSocketOptions) -> int:
+  ret net._ws_connect_url(url, timeout_ms, options, true)
+
+async fn ws_connect_deflate_async(url:str, timeout_ms:int, options:*WebSocketOptions) -> int:
+  ret net._ws_connect_url(url, timeout_ms, options, true)
+
+fn ws_connect(url:str, timeout_ms:int) -> int:
+  unsafe:
+    ret net.ws_connect_options(url, timeout_ms, 0 as *WebSocketOptions)
+
+async fn ws_connect_async(url:str, timeout_ms:int) -> int:
+  ret net.ws_connect(url, timeout_ms)
+
+fn ws_accept(listener:int, timeout_ms:int) -> int:
+  unsafe:
+    ret tn_ws_accept(listener, timeout_ms, 0 as *WebSocketOptions)
+
+fn ws_accept_options(listener:int, timeout_ms:int, options:*WebSocketOptions) -> int:
+  ret tn_ws_accept(listener, timeout_ms, options)
+
+async fn ws_accept_async(listener:int, timeout_ms:int) -> int:
+  ret net.ws_accept(listener, timeout_ms)
+
+fn tls_server_open(certificate:str, private_key:str) -> int:
+  ret tn_tls_server_open(certificate, private_key)
+
+fn tls_server_close(context:int) -> int:
+  ret tn_tls_server_close(context)
+
+fn ws_accept_tls(listener:int, timeout_ms:int, options:*WebSocketOptions, context:int) -> int:
+  ret tn_ws_accept_tls(listener, timeout_ms, options, context)
+
+async fn ws_accept_tls_async(listener:int, timeout_ms:int, options:*WebSocketOptions, context:int) -> int:
+  ret tn_ws_accept_tls(listener, timeout_ms, options, context)
+
+fn ws_accept_deflate(listener:int, timeout_ms:int, options:*WebSocketOptions, context:int) -> int:
+  ret tn_ws_accept_deflate(listener, timeout_ms, options, context)
+
+async fn ws_accept_deflate_async(listener:int, timeout_ms:int, options:*WebSocketOptions, context:int) -> int:
+  ret tn_ws_accept_deflate(listener, timeout_ms, options, context)
+
+fn ws_send(connection:int, opcode:int, data:*char, length:int) -> int:
+  ret tn_ws_send(connection, opcode, data, length)
+
+async fn ws_send_async(connection:int, opcode:int, data:*char, length:int) -> int:
+  ret tn_ws_send(connection, opcode, data, length)
+
+fn ws_receive(connection:int, max_bytes:int, message:*WebSocketMessage) -> int:
+  ret tn_ws_receive(connection, max_bytes, message)
+
+async fn ws_receive_async(connection:int, max_bytes:int, message:*WebSocketMessage) -> int:
+  ret tn_ws_receive(connection, max_bytes, message)
+
+fn ws_message_free(message:*WebSocketMessage) -> int:
+  if message == 0: ret -1
+  unsafe:
+    free((*message).data)
+    (*message).data = 0 as *char
+    (*message).length = 0
+  ret 0
+
+fn ws_close(connection:int, status:int, reason:str) -> int:
+  if status == 0 && (reason == 0 || len(reason) == 0):
+    unsafe:
+      ret tn_ws_send(connection, 8, 0 as *char, 0)
+  if status < 1000 || status > 4999: ret -1
+  length:int = 0
+  if reason != 0: length = len(reason)
+  if length > 123: ret -1
+  payload:[char;125]
+  payload[0] = (status >> 8) as char
+  payload[1] = (status & 255) as char
+  unsafe:
+    if length > 0: memcpy(&payload[2], reason as *char, length)
+    ret tn_ws_send(connection, 8, &payload[0], length + 2)
+
+fn ws_disconnect(connection:int) -> int:
+  ret tn_ws_disconnect(connection)
+
 fn dns_lookup(host:str) -> str:
   ret net.urls.dns_lookup(host)
 
@@ -540,8 +805,138 @@ fn http_get_cookie(req:str, name:str) -> str:
 fn http_request_url(method:str, url:str, body:str, content_type:str, extra_headers:str, timeout_ms:int, max_bytes:int) -> str:
   ret net.urls.http_request_url(method, url, body, content_type, extra_headers, timeout_ms, max_bytes)
 
+// Execute an HTTP or HTTPS request on the worker pool. The response is stored
+// in request.response and remains caller-owned; this function returns its byte
+// count or -1 on request failure.
+async fn http_request_async(request:*AsyncHttpRequest) -> int:
+  if request == 0:
+    ret 0 - 1
+  unsafe:
+    (*request).response = net.urls.http_request_url((*request).method, (*request).url, (*request).body, (*request).content_type, (*request).extra_headers, (*request).timeout_ms, (*request).max_bytes)
+    if (*request).response == 0:
+      ret 0 - 1
+    ret len((*request).response)
+
 fn http_get_url(url:str, timeout_ms:int, max_bytes:int) -> str:
   ret net.urls.http_get_url(url, timeout_ms, max_bytes)
+
+struct HttpRequest:
+  method:str
+  url:str
+  body:*char
+  body_length:int
+  headers:str
+  version:int
+  timeout_ms:int
+  max_body_bytes:int
+  ca_file:str
+  public_key_pin:str
+
+struct HttpResponse:
+  status:int
+  version:int
+  body:*char
+  body_length:int
+  headers:str
+  transport_error:int
+
+// Opaque runtime-owned HTTP client session.
+struct HttpClientSession:
+  _opaque:char
+
+extern fn tn_http_versions() -> int
+extern fn tn_http_request_versioned(request:*HttpRequest, response:*HttpResponse) -> int
+extern fn tn_http_session_open() -> *HttpClientSession
+extern fn tn_http_session_close(session:*HttpClientSession) -> int
+extern fn tn_http_session_request(session:*HttpClientSession, requests:*HttpRequest, responses:*HttpResponse, statuses:*int, count:int) -> int
+
+// Bit 1 is HTTP/2. Bit 2 is HTTP/3.
+fn http_versions() -> int:
+  ret tn_http_versions()
+
+fn http_request_versioned(request:*HttpRequest, response:*HttpResponse) -> int:
+  ret tn_http_request_versioned(request, response)
+
+async fn http_request_versioned_async(request:*HttpRequest, response:*HttpResponse) -> int:
+  ret tn_http_request_versioned(request, response)
+
+fn http_session_open() -> *HttpClientSession:
+  ret tn_http_session_open()
+
+fn http_session_close(session:*HttpClientSession) -> int:
+  ret tn_http_session_close(session)
+
+fn http_session_request(session:*HttpClientSession, requests:*HttpRequest, responses:*HttpResponse, statuses:*int, count:int) -> int:
+  ret tn_http_session_request(session, requests, responses, statuses, count)
+
+async fn http_session_request_async(session:*HttpClientSession, requests:*HttpRequest, responses:*HttpResponse, statuses:*int, count:int) -> int:
+  ret tn_http_session_request(session, requests, responses, statuses, count)
+
+struct HttpListener:
+  _opaque:char
+
+struct HttpListenerOptions:
+  host:str
+  certificate:str
+  key:str
+  port:int
+  protocols:int
+  timeout_ms:int
+  max_request_bytes:int
+
+struct HttpIncoming:
+  _request:*char
+  version:int
+  method:str
+  path:str
+  authority:str
+  headers:str
+  trailers:str
+  body:*char
+  body_length:int
+
+extern fn tn_http_listener_protocols() -> int
+extern fn tn_http_listener_open(options:*HttpListenerOptions, error:*char, capacity:int) -> *HttpListener
+extern fn tn_http_listener_port(listener:*HttpListener) -> int
+extern fn tn_http_listener_accept(listener:*HttpListener, timeout_ms:int, request:*HttpIncoming) -> int
+extern fn tn_http_listener_respond(request:*HttpIncoming, status:int, headers:str, body:*char, length:int) -> int
+extern fn tn_http_listener_release(request:*HttpIncoming) -> int
+extern fn tn_http_listener_close(listener:*HttpListener) -> int
+
+// Protocol bits are 1 for HTTP/2 over TLS, 2 for HTTP/3, and 4 for HTTP/2 cleartext.
+fn http_listener_protocols() -> int:
+  ret tn_http_listener_protocols()
+
+fn http_listener_open(options:*HttpListenerOptions, error:*char, capacity:int) -> *HttpListener:
+  ret tn_http_listener_open(options, error, capacity)
+
+fn http_listener_port(listener:*HttpListener) -> int:
+  ret tn_http_listener_port(listener)
+
+fn http_listener_accept(listener:*HttpListener, timeout_ms:int, request:*HttpIncoming) -> int:
+  ret tn_http_listener_accept(listener, timeout_ms, request)
+
+async fn http_listener_accept_async(listener:*HttpListener, timeout_ms:int, request:*HttpIncoming) -> int:
+  ret tn_http_listener_accept(listener, timeout_ms, request)
+
+fn http_listener_respond(request:*HttpIncoming, status:int, headers:str, body:*char, length:int) -> int:
+  ret tn_http_listener_respond(request, status, headers, body, length)
+
+fn http_listener_release(request:*HttpIncoming) -> int:
+  ret tn_http_listener_release(request)
+
+fn http_listener_close(listener:*HttpListener) -> int:
+  ret tn_http_listener_close(listener)
+
+fn http_response_free(response:*HttpResponse) -> int:
+  if response == 0: ret -1
+  unsafe:
+    free((*response).body)
+    free((*response).headers)
+    (*response).body = 0 as *char
+    (*response).headers = 0 as str
+    (*response).body_length = 0
+  ret 0
 
 fn http_post_url(url:str, body:str, content_type:str, timeout_ms:int, max_bytes:int) -> str:
   ret net.urls.http_post_url(url, body, content_type, timeout_ms, max_bytes)

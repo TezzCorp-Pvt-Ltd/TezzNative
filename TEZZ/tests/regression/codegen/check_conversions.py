@@ -20,7 +20,7 @@ def main():
     env = os.environ.copy()
     env["TEZZ_SDK_ROOT"] = str(root / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk")
     results = []
-    for fixture in ("unsigned64_conversions", "integer_conversion_boundaries", "f32_arithmetic"):
+    for fixture in ("unsigned64_conversions", "unsigned64_arithmetic", "integer_conversion_boundaries", "f32_arithmetic"):
         for lane, cc, language in (("c", args.cc, "c"), ("cuda_host", args.cxx, "c++")):
             generated = output / (fixture + "-" + lane + ".c")
             target = "c" if lane == "c" else "cuda"
@@ -32,7 +32,8 @@ def main():
             standalone.write_text("#define main tn_language_main\n" + generated.read_text() +
                                   "\n#undef main\nint main(void){return (int)tn_language_main();}\n")
             executable = generated.with_suffix(".out")
-            command = [cc, "-x", language, "-O2", "-fsanitize=undefined", "-fno-sanitize-recover=undefined",
+            sanitizers = [] if os.name == "nt" else ["-fsanitize=undefined", "-fno-sanitize-recover=undefined"]
+            command = [cc, "-x", language, "-O2", *sanitizers,
                        "-I" + str(Path(__file__).with_name("support")), str(standalone), "-o", str(executable)]
             result = subprocess.run(command, capture_output=True, text=True, timeout=60)
             assert result.returncode == 0, (command, result.stdout, result.stderr)

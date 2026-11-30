@@ -422,7 +422,7 @@ A change is done when:
 7. Add an ABI layout test document and starter cases.
 8. Add a platform support matrix.
 9. Add a benchmark harness skeleton.
-10. Publish the roadmap and stability pages on GitHub and tn.tezzcorp.com.
+10. Publish the roadmap and stability pages on GitHub and tezznative.org.
 
 ## Long-Term Release Gates
 

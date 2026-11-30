@@ -1,0 +1,58 @@
+import "net"
+
+fn check_response(listener:int, port:int, wire:str, expected:str) -> int:
+  client:int = net.tcp_connect_timeout("127.0.0.1", port, 1500)
+  if client < 0: ret 1
+  defer net.close(client)
+  net.set_timeout(client, 1500)
+  server:int = net.http_server_accept(listener, 1500)
+  if server < 0: ret 2
+  defer net.close(server)
+  if net.tcp_send_text(server, wire) != len(wire): ret 3
+  net.shutdown(server, net.shutdown_send())
+  response:str = net.http_read_response(client, 4096)
+  if response == 0:
+    if expected == 0: ret 0
+    ret 4
+  unsafe:
+    defer free(response)
+    if expected == 0 || strcmp(response, expected) != 0: ret 5
+  ret 0
+
+async fn respond_to_head(listener:int) -> int:
+  server:int = net.http_server_accept(listener, 1500)
+  if server < 0: ret 1
+  defer net.close(server)
+  request:str = net.http_read_request(server, 4096)
+  if request == 0: ret 2
+  unsafe:
+    free(request)
+  response:str = "HTTP/1.1 200 OK\r\nContent-Length: 400\r\n\r\n"
+  if net.tcp_send_text(server, response) != len(response): ret 3
+  ret 0
+
+fn main() -> int:
+  if net.init() != 0: ret 1
+  defer net.cleanup()
+  port:int = 39651
+  listener:int = -1
+  while listener < 0 && port < 39661:
+    port = port + 1
+    listener = net.http_server_listen("127.0.0.1", port, 4)
+  if listener < 0: ret 2
+  defer net.close(listener)
+  unsafe:
+    no_content:str = "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n"
+    if check_response(listener, port, "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n", no_content) != 0: ret 3
+    cached:str = "HTTP/1.1 304 Not Modified\r\nContent-Length: 150\r\n\r\n"
+    if check_response(listener, port, cached, cached) != 0: ret 4
+    if check_response(listener, port, "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nshort", 0 as str) != 0: ret 5
+    if check_response(listener, port, "HTTP/1.1 200 OK\r\nContent-Length: 3, 5\r\n\r\nhello", 0 as str) != 0: ret 6
+    if check_response(listener, port, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n", 0 as str) != 0: ret 10
+    pending:*char = respond_to_head(listener)
+    response:str = net.tcp_request("127.0.0.1", port, "HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n", 1500, 4096)
+    if await pending != 0: ret 7
+    if response == 0: ret 8
+    defer free(response)
+    if strcmp(response, "HTTP/1.1 200 OK\r\nContent-Length: 400\r\n\r\n") != 0: ret 9
+  ret 0

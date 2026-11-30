@@ -71,6 +71,11 @@ if (-not $tezzc) {
   Write-Error "tezz: compiler not found (expected TEZZC\tezzc.exe, a source build via TEZZC\tools\build_core_strict.ps1, or PATH tezzc.exe)."
   exit 1
 }
+if ($args.Count -and $args[0] -in @('serve', 'server')) {
+  $env:TEZZ_SDK_ROOT = $root
+  & $tezzc @args
+  exit $LASTEXITCODE
+}
 $tool = Join-Path $root "TEZZ\tools\tezz.tn"
 if (-not (Test-Path $tool)) {
   Write-Error "tezz: TEZZ\tools\tezz.tn not found next to launcher."

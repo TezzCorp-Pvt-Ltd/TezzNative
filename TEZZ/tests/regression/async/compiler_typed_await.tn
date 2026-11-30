@@ -1,0 +1,90 @@
+import "task"
+
+struct Sample:
+  score:f64
+  count:int
+
+class Reader:
+  pub offset:int
+
+  async virtual fn read(self:*Reader, input:f64, pair:[int;2], flag:bool) -> Sample:
+    ret Sample{score:input, count:0}
+
+class Derived(Reader):
+  async override fn read(self:*Derived, input:f64, pair:[int;2], flag:bool) -> Sample:
+    if flag:
+      ret Sample{score:input + 0.5, count:self.offset + pair[0] + pair[1]}
+    ret Sample{score:0.0, count:0}
+
+async fn echo<T>(value:T) -> T:
+  ret value
+
+async fn complete() -> void:
+  ret
+
+async fn sum_wide(a:int, b:int, c:int, d:int, e:int, f:int, g:int, h:int, i:int) -> [int;2]:
+  ret [a+b+c+d+e+f+g+h+i, 42]
+
+async fn sum_as_int(a:int, b:int, c:int) -> int:
+  ret a+b+c
+
+async fn cancel_me() -> bool:
+  while task.cancelled() == 0:
+    task.yield()
+  ret true
+
+async fn twice(value:f64) -> f64:
+  pending:Task<f64> = echo(value)
+  inner:Result<f64,int> = await pending
+  if result_is_ok(inner):
+    ret result_value(inner) * 2.0
+  ret -1.0
+
+fn transfer<T>(pending:Task<T>) -> Task<T>:
+  ret pending
+
+fn chain() -> Result<f64,int>:
+  amount:f64 = (await twice(3.25))?
+  ret Ok<f64,int>(amount)
+
+fn main() -> int:
+  derived:Derived = Derived{base:Reader{offset:20}}
+  unsafe:
+    base:*Reader = &derived
+    pending:Task<Sample> = transfer(base.read(2.5, [10,12], true))
+    joined:Result<Sample,int> = await pending
+    if !result_is_ok(joined): ret 1
+    sample:Sample = result_value(joined)
+    if sample.score != 3.0 || sample.count != 42: ret 2
+    consumed:Result<Sample,int> = await pending
+    if result_is_ok(consumed) || result_error(consumed) != -1: ret 3
+  computed:Result<f64,int> = chain()
+  if !result_is_ok(computed) || result_value(computed) != 6.5: ret 4
+  wide:Result<[int;2],int> = await sum_wide(1,2,3,4,5,6,7,8,9)
+  if !result_is_ok(wide): ret 5
+  pair:[int;2] = result_value(wide)
+  if pair[0] != 45 || pair[1] != 42: ret 6
+  done:Result<bool,int> = await complete()
+  if !result_is_ok(done) || !result_value(done): ret 7
+  raw:str = "stable pointer"
+  nested:Task<Result<str,int>> = echo(Ok<str,int>("stable pointer"))
+  outer:Result<Result<str,int>,int> = await nested
+  if !result_is_ok(outer): ret 8
+  inner:Result<str,int> = result_value(outer)
+  if !result_is_ok(inner) || strcmp(result_value(inner), raw) != 0: ret 9
+  int_task:Task<int> = sum_as_int(10,12,20)
+  if int_task.wait_timeout(5000) != 1 || int_task.status() != 2: ret 12
+  if int_task.cancel() != 0: ret 13
+  int_result:Result<int,int> = await int_task
+  if !result_is_ok(int_result) || result_value(int_result) != 42: ret 14
+  if int_task.status() != -1 || int_task.cancel() != -1 || int_task.wait_timeout(0) != -1: ret 15
+  cancelled_task:Task<bool> = cancel_me()
+  if cancelled_task.wait_timeout(-1) != -1 || cancelled_task.wait_timeout(0) != 0: ret 16
+  if cancelled_task.cancel() != 1 || cancelled_task.wait_timeout(5000) != 1: ret 17
+  if cancelled_task.status() != 3: ret 18
+  cancelled:Result<bool,int> = await cancelled_task
+  if result_is_ok(cancelled) || result_error(cancelled) != -125: ret 19
+  if task.shutdown() != 0: ret 10
+  failed:Result<bool,int> = await complete()
+  if result_is_ok(failed) || result_error(failed) != -1: ret 11
+  ret 0

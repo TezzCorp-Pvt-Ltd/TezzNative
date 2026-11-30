@@ -1,0 +1,73 @@
+import "net"
+import "task"
+
+fn main() -> int:
+  port:int = 30000 + (time_now_ns() % 9000)
+  server:int = net.udp_bind("127.0.0.1", port)
+  client:int = net.udp_bind("127.0.0.1", port + 1)
+  if server < 0 || client < 0:
+    if client >= 0: net.close(client)
+    if server >= 0: net.close(server)
+    ret 1
+  if net.connect(client, "127.0.0.1", port) != 0 || net.connect(server, "127.0.0.1", port + 1) != 0:
+    net.close(client)
+    net.close(server)
+    ret 2
+
+  send_task:*char = net.udp_send_text_async(client, "u")
+  sent:int = await send_task
+  if sent != 1:
+    net.close(client)
+    net.close(server)
+    task.shutdown()
+    ret 3
+
+  request:*char
+  unsafe:
+    request = malloc(2048)
+  if request == 0:
+    net.close(client)
+    net.close(server)
+    task.shutdown()
+    ret 4
+  receive_task:*char = net.udp_recv_chunk_async(server, request)
+  received:int = await receive_task
+  request_ok:int = 0
+  if received > 0:
+    unsafe:
+      if request[0] == 117 as char:
+        request_ok = 1
+      free(request)
+  else:
+    unsafe:
+      free(request)
+
+  server_send:*char = net.udp_send_text_async(server, "v")
+  response_sent:int = await server_send
+  response:*char
+  unsafe:
+    response = malloc(2048)
+  if response == 0:
+    net.close(client)
+    net.close(server)
+    task.shutdown()
+    ret 5
+  client_receive:*char = net.udp_recv_chunk_async(client, response)
+  response_received:int = await client_receive
+  response_ok:int = 0
+  if response_received > 0:
+    unsafe:
+      if response[0] == 118 as char:
+        response_ok = 1
+      free(response)
+  else:
+    unsafe:
+      free(response)
+
+  net.close(client)
+  net.close(server)
+  if task.shutdown() != 0:
+    ret 6
+  if received != 1 || request_ok == 0 || response_sent != 1 || response_received != 1 || response_ok == 0:
+    ret 7
+  ret 0

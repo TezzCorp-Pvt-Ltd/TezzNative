@@ -1,0 +1,77 @@
+import "io"
+import "net"
+import "task"
+
+extern fn get_env(name:str) -> str
+
+async fn marker() -> int:
+  ret 42
+
+fn verify_accept_wait(listener:*HttpListener) -> int:
+  request:HttpIncoming
+  unsafe:
+    if net.http_listener_accept(listener, 20, &request) != 0: ret 1
+    waiting:Task<int> = net.http_listener_accept_async(listener, -1, &request)
+    while waiting.status() == 0:
+      task.yield()
+    seen:int = await marker()
+    if seen != 42 || net.http_listener_close(listener) != -8: ret 2
+    if waiting.cancel() != 1: ret 3
+    stopped:Result<int,int> = await waiting
+    if result_is_ok(stopped) || result_error(stopped) != -125: ret 4
+  ret 0
+
+fn respond(message:*HttpIncoming) -> int:
+  unsafe:
+    if strcmp((*message).method, "POST") != 0 || strcmp((*message).path, "/echo?binary=1") != 0: ret 10
+    if (*message).body_length != 4 || (*message).body[1] != 0 as char || (*message).body[2] != 255 as char: ret 11
+    if strcmp((*message).trailers, "x-finished: yes\n") != 0: ret 12
+    if net.http_listener_respond(message, 200, "connection: close", (*message).body, 4) != -1: ret 13
+    headers:str = "x-tezz-protocol: 2\ncontent-type: application/octet-stream"
+    if (*message).version == 3: headers = "x-tezz-protocol: 3\ncontent-type: application/octet-stream"
+    if net.http_listener_respond(message, 201, headers, (*message).body, 4) != 0: ret 14
+    if net.http_listener_respond(message, 201, headers, (*message).body, 4) != -1: ret 15
+  ret 0
+
+fn batch(listener:*HttpListener) -> int:
+  first:HttpIncoming
+  second:HttpIncoming
+  unsafe:
+    accepted:Result<int,int> = await net.http_listener_accept_async(listener, 7000, &first)
+    if !result_is_ok(accepted) || result_value(accepted) != 1: ret 5
+    defer net.http_listener_release(&first)
+    if net.http_listener_accept(listener, 7000, &second) != 1: ret 6
+    defer net.http_listener_release(&second)
+    if first.version != second.version: ret 7
+    result:int = respond(&first)
+    if result != 0: ret result
+    ret respond(&second)
+
+fn main() -> int:
+  options:HttpListenerOptions
+  options.host = "127.0.0.1"
+  options.certificate = get_env("TN_HTTP_CERT")
+  options.key = get_env("TN_HTTP_KEY")
+  options.port = 0
+  options.protocols = net._parse_int_dec(get_env("TN_HTTP_PROTOCOLS"))
+  options.timeout_ms = 7000
+  options.max_request_bytes = 16
+  error:[char;512]
+  unsafe:
+    if (net.http_listener_protocols() & options.protocols) != options.protocols: ret 20
+    server:*HttpListener = net.http_listener_open(&options, &error[0], 512)
+    if server == 0:
+      say((&error[0]) as str)
+      ret 21
+    defer net.http_listener_close(server)
+    status:int = verify_accept_wait(server)
+    if status != 0: ret 30 + status
+    bound:str = to_str(net.http_listener_port(server))
+    defer free(bound)
+    if io.write_all(get_env("TN_HTTP_READY"), bound) < 0: ret 22
+    status = batch(server)
+    if status != 0: ret 40 + status
+    if options.protocols == 3:
+      status = batch(server)
+      if status != 0: ret 60 + status
+  ret 0

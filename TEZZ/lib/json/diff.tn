@@ -1,0 +1,102 @@
+import "json.value"
+import "json.text"
+
+fn set_field(operation:*JsonVal, name:str, child:*JsonVal) -> bool:
+  if json.value.json_object_set(operation, name, child) == 0: ret true
+  json.value.json_free(child)
+  ret false
+
+fn emit(operations:*JsonVal, path:*JsonBuffer, tag:str, child:*JsonVal) -> bool:
+  operation:*JsonVal = json.value.json_object()
+  if operation == 0: ret false
+  if set_field(operation, "op", json.value.json_str_val(tag)) && set_field(operation, "path", json.value.json_str_bytes_val(path.data as str, path.size)):
+    if child == 0 || set_field(operation, "value", json.value.json_clone(child)):
+      if json.value.json_array_push(operations, operation) == 0: ret true
+  json.value.json_free(operation)
+  ret false
+
+fn append_key(path:*JsonBuffer, name:str, size:int) -> bool:
+  if !json.text.write_byte(path, 47): ret false
+  index:int = 0
+  while index < size:
+    byte:int = name[index] as u8 as int
+    if byte == 47:
+      if !json.text.write_bytes(path, "~1", 2): ret false
+    else if byte == 126:
+      if !json.text.write_bytes(path, "~0", 2): ret false
+    else:
+      if !json.text.write_byte(path, byte): ret false
+    index = index + 1
+  ret true
+
+fn append_index(path:*JsonBuffer, index:int) -> bool:
+  name:str = to_str(index)
+  if name == 0: ret false
+  wrote:bool = append_key(path, name, len(name))
+  free(name as *char)
+  ret wrote
+
+fn diff_object(operations:*JsonVal, path:*JsonBuffer, before:*JsonVal, after:*JsonVal) -> bool:
+  base:int = path.size
+  index:int = 0
+  while index < before.count:
+    key:str = json.value.json_key_at(before, index)
+    size:int = json.value.json_key_bytes(before, index)
+    updated:*JsonVal = json.value.json_get_bytes(after, key, size)
+    if !append_key(path, key, size): ret false
+    if updated == 0:
+      if !emit(operations, path, "remove", updated): ret false
+    else:
+      if !diff_value(operations, path, json.value.json_at(before, index), updated): ret false
+    path.size = base
+    index = index + 1
+  index = 0
+  while index < after.count:
+    key:str = json.value.json_key_at(after, index)
+    size:int = json.value.json_key_bytes(after, index)
+    if json.value.json_get_bytes(before, key, size) == 0:
+      if !append_key(path, key, size): ret false
+      if !emit(operations, path, "add", json.value.json_at(after, index)): ret false
+      path.size = base
+    index = index + 1
+  ret true
+
+fn diff_array(operations:*JsonVal, path:*JsonBuffer, before:*JsonVal, after:*JsonVal) -> bool:
+  base:int = path.size
+  index:int = 0
+  while index < before.count && index < after.count:
+    if !append_index(path, index): ret false
+    if !diff_value(operations, path, json.value.json_at(before, index), json.value.json_at(after, index)): ret false
+    path.size = base
+    index = index + 1
+  last:int = before.count - 1
+  while last >= index:
+    if !append_index(path, last): ret false
+    if !emit(operations, path, "remove", 0 as *JsonVal): ret false
+    path.size = base
+    last = last - 1
+  while index < after.count:
+    if !json.text.write_bytes(path, "/-", 2): ret false
+    if !emit(operations, path, "add", json.value.json_at(after, index)): ret false
+    path.size = base
+    index = index + 1
+  ret true
+
+fn diff_value(operations:*JsonVal, path:*JsonBuffer, before:*JsonVal, after:*JsonVal) -> bool:
+  if before.kind == JSON_OBJECT && after.kind == JSON_OBJECT: ret diff_object(operations, path, before, after)
+  if before.kind == JSON_ARRAY && after.kind == JSON_ARRAY: ret diff_array(operations, path, before, after)
+  if json.value.json_equal(before, after): ret true
+  ret emit(operations, path, "replace", after)
+
+fn json_diff(before:*JsonVal, after:*JsonVal) -> *JsonVal:
+  if before == 0 || after == 0: ret 0 as *JsonVal
+  operations:*JsonVal = json.value.json_array()
+  if operations == 0: ret operations
+  path:JsonBuffer = JsonBuffer{}
+  unsafe:
+    if json.text.write_bytes(&path, "", 0) && diff_value(operations, &path, before, after):
+      free(path.data)
+      ret operations
+  free(path.data)
+  json.value.json_free(operations)
+  ret 0 as *JsonVal

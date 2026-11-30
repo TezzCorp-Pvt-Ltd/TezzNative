@@ -1,0 +1,423 @@
+enum JsonKind:
+  JSON_NULL = 0
+  JSON_BOOL = 1
+  JSON_INT = 2
+  JSON_FLOAT = 3
+  JSON_STRING = 4
+  JSON_ARRAY = 5
+  JSON_OBJECT = 6
+  JSON_UINT = 7
+
+enum JsonErrorCode:
+  JSON_ERROR_SYNTAX = 1
+  JSON_ERROR_UTF8 = 2
+  JSON_ERROR_NUMBER = 3
+  JSON_ERROR_LIMIT = 4
+  JSON_ERROR_MEMORY = 5
+  JSON_ERROR_DUPLICATE = 6
+  JSON_ERROR_PATCH = 7
+
+enum JsonLimits:
+  JSON_MAX_DEPTH = 256
+  JSON_MAX_BYTES = 67108864
+  JSON_MAX_NODES = 1048576
+
+struct JsonVal:
+  kind:int
+  bval:int
+  ival:int
+  uval:u64
+  fval:float
+  sval:str
+  size:int
+  count:int
+  capacity:int
+  entries:*JsonEntry
+  parent:*JsonVal
+  height:int
+
+struct JsonEntry:
+  key:str
+  size:int
+  value:*JsonVal
+
+struct JsonError:
+  code:int
+  offset:int
+
+fn json_kind(value:*JsonVal) -> int:
+  if value == 0: ret JSON_NULL
+  ret value.kind
+
+fn json_is_null(value:*JsonVal) -> int:
+  ret json_kind(value) == JSON_NULL
+
+fn json_bool(value:*JsonVal) -> int:
+  if json_kind(value) != JSON_BOOL: ret 0
+  ret value.bval
+
+fn json_int(value:*JsonVal) -> int:
+  if json_kind(value) == JSON_INT: ret value.ival
+  if json_kind(value) == JSON_FLOAT: ret value.fval as int
+  ret 0
+
+fn json_uint(value:*JsonVal) -> u64:
+  if json_kind(value) == JSON_UINT: ret value.uval
+  if json_kind(value) == JSON_INT && value.ival >= 0: ret value.ival as u64
+  ret 0 as u64
+
+fn json_float(value:*JsonVal) -> float:
+  if json_kind(value) == JSON_FLOAT: ret value.fval
+  if json_kind(value) == JSON_INT: ret value.ival as float
+  if json_kind(value) == JSON_UINT: ret value.uval as float
+  ret 0.0
+
+fn json_str(value:*JsonVal) -> str:
+  if json_kind(value) != JSON_STRING: ret 0 as str
+  ret value.sval
+
+fn json_string_bytes(value:*JsonVal) -> int:
+  if json_kind(value) != JSON_STRING: ret 0
+  ret value.size
+
+fn json_len(value:*JsonVal) -> int:
+  if value == 0: ret 0
+  ret value.count
+
+fn json_at(value:*JsonVal, index:int) -> *JsonVal:
+  if index < 0 || index >= json_len(value): ret 0 as *JsonVal
+  unsafe:
+    ret (value.entries + index).value
+
+fn json_key_at(value:*JsonVal, index:int) -> str:
+  if json_kind(value) != JSON_OBJECT || index < 0 || index >= value.count: ret 0 as str
+  unsafe:
+    ret (value.entries + index).key
+
+fn json_key_bytes(value:*JsonVal, index:int) -> int:
+  if json_key_at(value, index) == 0: ret 0
+  unsafe:
+    ret (value.entries + index).size
+
+fn bytes_equal(a:str, b:str, size:int) -> bool:
+  index:int = 0
+  while index < size:
+    if a[index] != b[index]: ret false
+    index = index + 1
+  ret true
+
+fn find_key(value:*JsonVal, key:str, size:int) -> int:
+  if json_kind(value) != JSON_OBJECT || key == 0 || size < 0: ret -1
+  index:int = 0
+  while index < value.count:
+    unsafe:
+      entry:*JsonEntry = value.entries + index
+      if entry.size == size && bytes_equal(entry.key, key, size): ret index
+    index = index + 1
+  ret -1
+
+fn json_get_bytes(value:*JsonVal, key:str, size:int) -> *JsonVal:
+  ret json_at(value, find_key(value, key, size))
+
+fn json_get(value:*JsonVal, key:str) -> *JsonVal:
+  if key == 0: ret 0 as *JsonVal
+  ret json_get_bytes(value, key, len(key))
+
+fn new_value(kind:int) -> *JsonVal:
+  value:*JsonVal = malloc(sizeof(JsonVal)) as *JsonVal
+  if value != 0:
+    unsafe:
+      *value = JsonVal{kind:kind}
+  ret value
+
+fn json_null_val() -> *JsonVal:
+  ret new_value(JSON_NULL)
+
+fn json_bool_val(b:int) -> *JsonVal:
+  value:*JsonVal = new_value(JSON_BOOL)
+  if value != 0: value.bval = b != 0
+  ret value
+
+fn json_int_val(n:int) -> *JsonVal:
+  value:*JsonVal = new_value(JSON_INT)
+  if value != 0: value.ival = n
+  ret value
+
+fn json_uint_val(n:u64) -> *JsonVal:
+  value:*JsonVal = new_value(JSON_UINT)
+  if value != 0: value.uval = n
+  ret value
+
+fn json_float_val(f:float) -> *JsonVal:
+  if f != f || f > 1.7976931348623157e308 || f < -1.7976931348623157e308: ret 0 as *JsonVal
+  value:*JsonVal = new_value(JSON_FLOAT)
+  if value != 0: value.fval = f
+  ret value
+
+fn json_array() -> *JsonVal:
+  ret new_value(JSON_ARRAY)
+
+fn json_object() -> *JsonVal:
+  ret new_value(JSON_OBJECT)
+
+fn copy_bytes(data:str, size:int) -> str:
+  if data == 0 || size < 0 || size > JSON_MAX_BYTES: ret 0 as str
+  target:*char = malloc(size + 1) as *char
+  if target == 0: ret 0 as str
+  unsafe:
+    memcpy(target, data as *char, size)
+    target[size] = 0 as char
+  ret target as str
+
+// Returns scalar width, or zero for invalid UTF-8 at the given byte.
+fn utf8_width(data:str, remaining:int) -> int:
+  first:int = data[0] as u8 as int
+  if first < 128: ret 1
+  width:int = 0
+  if first >= 194 && first <= 223:
+    width = 2
+  else if first >= 224 && first <= 239:
+    width = 3
+  else if first >= 240 && first <= 244:
+    width = 4
+  if width == 0 || remaining < width: ret 0
+  second:int = data[1] as u8 as int
+  if (first == 224 && second < 160) || (first == 237 && second >= 160): ret 0
+  if (first == 240 && second < 144) || (first == 244 && second >= 144): ret 0
+  index:int = 1
+  while index < width:
+    byte:int = data[index] as u8 as int
+    if byte < 128 || byte >= 192: ret 0
+    index = index + 1
+  ret width
+
+fn valid_utf8(data:str, size:int) -> bool:
+  if data == 0 || size < 0 || size > JSON_MAX_BYTES: ret false
+  offset:int = 0
+  while offset < size:
+    width:int = 0
+    unsafe:
+      width = utf8_width((data as *char + offset) as str, size - offset)
+    if width == 0: ret false
+    offset = offset + width
+  ret true
+
+fn take_string(data:str, size:int) -> *JsonVal:
+  value:*JsonVal = new_value(JSON_STRING)
+  if value != 0:
+    value.sval = data
+    value.size = size
+  ret value
+
+fn json_str_bytes_val(data:str, size:int) -> *JsonVal:
+  if !valid_utf8(data, size): ret 0 as *JsonVal
+  copy:str = copy_bytes(data, size)
+  if copy == 0: ret 0 as *JsonVal
+  value:*JsonVal = take_string(copy, size)
+  if value == 0: free(copy as *char)
+  ret value
+
+fn json_str_val(data:str) -> *JsonVal:
+  if data == 0: ret 0 as *JsonVal
+  ret json_str_bytes_val(data, len(data))
+
+fn destroy(value:*JsonVal) -> void:
+  index:int = 0
+  while index < value.count:
+    unsafe:
+      entry:*JsonEntry = value.entries + index
+      free(entry.key as *char)
+      destroy(entry.value)
+    index = index + 1
+  free(value.entries)
+  free(value.sval as *char)
+  free(value)
+
+fn json_free(value:*JsonVal) -> int:
+  if value == 0: ret 0
+  if value.parent != 0: ret -1
+  destroy(value)
+  ret 0
+
+fn grow(value:*JsonVal) -> bool:
+  if value.count < value.capacity: ret true
+  capacity:int = 4
+  if value.capacity != 0: capacity = value.capacity * 2
+  if capacity > JSON_MAX_BYTES / sizeof(JsonEntry): ret false
+  entries:*JsonEntry = malloc(capacity * sizeof(JsonEntry)) as *JsonEntry
+  if entries == 0: ret false
+  if value.count != 0:
+    memcpy(entries as *char, value.entries as *char, value.count * sizeof(JsonEntry))
+  free(value.entries)
+  value.entries = entries
+  value.capacity = capacity
+  ret true
+
+fn can_attach(parent:*JsonVal, child:*JsonVal) -> bool:
+  if parent == 0 || child == 0 || child.parent != 0: ret false
+  depth:int = 1
+  current:*JsonVal = parent
+  while current != 0:
+    if current == child || depth + child.height > JSON_MAX_DEPTH: ret false
+    current = current.parent
+    depth = depth + 1
+  ret true
+
+fn update_height(value:*JsonVal) -> void:
+  while value != 0:
+    height:int = 0
+    index:int = 0
+    while index < value.count:
+      child:*JsonVal = json_at(value, index)
+      if child.height >= height: height = child.height + 1
+      index = index + 1
+    if height == value.height: ret
+    value.height = height
+    value = value.parent
+
+fn append(parent:*JsonVal, key:str, size:int, child:*JsonVal) -> void:
+  unsafe:
+    *(parent.entries + parent.count) = JsonEntry{key:key, size:size, value:child}
+  parent.count = parent.count + 1
+  child.parent = parent
+  height:int = child.height + 1
+  while parent != 0 && height > parent.height:
+    parent.height = height
+    parent = parent.parent
+    height = height + 1
+
+fn json_array_push(array:*JsonVal, child:*JsonVal) -> int:
+  if json_kind(array) != JSON_ARRAY || !can_attach(array, child) || !grow(array): ret -1
+  append(array, 0 as str, 0, child)
+  ret 0
+
+fn json_array_insert(array:*JsonVal, index:int, child:*JsonVal) -> int:
+  if json_kind(array) != JSON_ARRAY || index < 0 || index > array.count: ret -1
+  if !can_attach(array, child) || !grow(array): ret -1
+  cursor:int = array.count
+  unsafe:
+    while cursor > index:
+      *(array.entries + cursor) = *(array.entries + cursor - 1)
+      cursor = cursor - 1
+    *(array.entries + index) = JsonEntry{value:child}
+  array.count = array.count + 1
+  child.parent = array
+  update_height(array)
+  ret 0
+
+fn json_array_set(array:*JsonVal, index:int, child:*JsonVal) -> int:
+  if json_kind(array) != JSON_ARRAY || index < 0 || index >= array.count || !can_attach(array, child): ret -1
+  unsafe:
+    slot:*JsonEntry = array.entries + index
+    destroy(slot.value)
+    slot.value = child
+  child.parent = array
+  update_height(array)
+  ret 0
+
+fn json_object_set_bytes(object:*JsonVal, key:str, size:int, child:*JsonVal) -> int:
+  if json_kind(object) != JSON_OBJECT || !can_attach(object, child) || !valid_utf8(key, size): ret -1
+  index:int = find_key(object, key, size)
+  if index >= 0:
+    unsafe:
+      slot:*JsonEntry = object.entries + index
+      destroy(slot.value)
+      slot.value = child
+    child.parent = object
+    update_height(object)
+    ret 0
+  if !grow(object): ret -1
+  copy:str = copy_bytes(key, size)
+  if copy == 0: ret -1
+  append(object, copy, size, child)
+  ret 0
+
+fn json_object_set(object:*JsonVal, key:str, child:*JsonVal) -> int:
+  if key == 0: ret -1
+  ret json_object_set_bytes(object, key, len(key), child)
+
+fn remove_at(value:*JsonVal, index:int) -> *JsonVal:
+  child:*JsonVal = json_at(value, index)
+  if child == 0: ret child
+  unsafe:
+    slot:*JsonEntry = value.entries + index
+    free(slot.key as *char)
+    next:int = index + 1
+    while next < value.count:
+      *slot = *(value.entries + next)
+      slot = slot + 1
+      next = next + 1
+  value.count = value.count - 1
+  child.parent = 0 as *JsonVal
+  update_height(value)
+  ret child
+
+fn json_array_take(value:*JsonVal, index:int) -> *JsonVal:
+  if json_kind(value) != JSON_ARRAY: ret 0 as *JsonVal
+  ret remove_at(value, index)
+
+fn json_object_take_bytes(value:*JsonVal, key:str, size:int) -> *JsonVal:
+  ret remove_at(value, find_key(value, key, size))
+
+fn json_object_take(value:*JsonVal, key:str) -> *JsonVal:
+  if key == 0: ret 0 as *JsonVal
+  ret json_object_take_bytes(value, key, len(key))
+
+fn json_clone(value:*JsonVal) -> *JsonVal:
+  if value == 0: ret value
+  if value.kind == JSON_STRING: ret json_str_bytes_val(value.sval, value.size)
+  copy:*JsonVal = new_value(value.kind)
+  if copy == 0: ret copy
+  copy.bval = value.bval
+  copy.ival = value.ival
+  copy.uval = value.uval
+  copy.fval = value.fval
+  index:int = 0
+  while index < value.count:
+    child:*JsonVal = json_clone(json_at(value, index))
+    result:int = -1
+    if value.kind == JSON_ARRAY:
+      result = json_array_push(copy, child)
+    else:
+      result = json_object_set_bytes(copy, json_key_at(value, index), json_key_bytes(value, index), child)
+    if result != 0:
+      json_free(child)
+      json_free(copy)
+      ret 0 as *JsonVal
+    index = index + 1
+  ret copy
+
+fn number_kind(kind:int) -> bool:
+  ret kind == JSON_INT || kind == JSON_UINT || kind == JSON_FLOAT
+
+fn number_equal(a:*JsonVal, b:*JsonVal) -> bool:
+  if a.kind == b.kind:
+    if a.kind == JSON_INT: ret a.ival == b.ival
+    if a.kind == JSON_UINT: ret a.uval == b.uval
+    ret a.fval == b.fval
+  if b.kind == JSON_FLOAT: ret number_equal(b, a)
+  if a.kind == JSON_FLOAT:
+    f:float = a.fval
+    if b.kind == JSON_INT:
+      ret f >= -9223372036854775808.0 && f < 9223372036854775808.0 && f == (f as int) as float && f as int == b.ival
+    ret f >= 0.0 && f < 18446744073709551616.0 && f == (f as u64) as float && f as u64 == b.uval
+  if b.kind == JSON_INT: ret number_equal(b, a)
+  ret a.ival >= 0 && a.ival as u64 == b.uval
+
+fn json_equal(a:*JsonVal, b:*JsonVal) -> bool:
+  if a == b: ret true
+  if a == 0 || b == 0: ret false
+  if number_kind(a.kind) && number_kind(b.kind): ret number_equal(a, b)
+  if a.kind != b.kind || a.count != b.count: ret false
+  if a.kind == JSON_STRING: ret a.size == b.size && bytes_equal(a.sval, b.sval, a.size)
+  if a.kind == JSON_BOOL: ret a.bval == b.bval
+  index:int = 0
+  while index < a.count:
+    other:*JsonVal = 0 as *JsonVal
+    if a.kind == JSON_OBJECT:
+      other = json_get_bytes(b, json_key_at(a, index), json_key_bytes(a, index))
+    else:
+      other = json_at(b, index)
+    if !json_equal(json_at(a, index), other): ret false
+    index = index + 1
+  ret true

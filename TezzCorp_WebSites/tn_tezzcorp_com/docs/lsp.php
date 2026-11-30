@@ -12,12 +12,12 @@ require_once __DIR__ . '/../includes/nav.php';
       <span class="section-pill">DEVELOPER TOOLING</span>
       <h1 class="section-title" style="font-size: 2.8rem; text-align: left; margin-bottom: 16px;">Language Server Protocol (LSP)</h1>
       <p class="section-desc" style="text-align: left; max-width: 760px;">
-        TezzNative includes a high-performance native Language Server daemon (<code>tezz_lsp.exe</code>) implementing the LSP v3.17 specification for full autocompletion, hover diagnostics, and definition navigation in any editor.
+        TezzNative includes a native Language Server Protocol executable named <code>tezz_lsp</code>. It communicates over stdio and provides diagnostics, hover, definition lookup, and completion to compatible editors. The Windows MSI installs it on <code>PATH</code>; the VS Code extension launches it automatically.
       </p>
       <div style="display: flex; gap: 12px; margin-top: 20px; flex-wrap: wrap;">
-        <a href="/download/tezz_lsp.exe" class="btn btn-primary">
+        <a href="/download/" class="btn btn-primary">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
-          <span>Download tezz_lsp.exe</span>
+          <span>Download TezzNative SDK</span>
         </a>
         <a href="/download/" class="btn btn-secondary">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><line x1="3" y1="9" x2="21" y2="9"></line><line x1="9" y1="21" x2="9" y2="9"></line></svg>
@@ -76,8 +76,8 @@ local configs = require('lspconfig.configs')
 if not configs.tezz_lsp then
   configs.tezz_lsp = {
     default_config = {
-      cmd = { "tezz_lsp.exe" },
-      filetypes = { "tezz", "tn" },
+      cmd = { "tezz_lsp" },
+      filetypes = { "tezznative", "tn" },
       root_dir = lspconfig.util.root_pattern("tezz.mod", ".git"),
       settings = {},
     },
@@ -94,12 +94,12 @@ lspconfig.tezz_lsp.setup({})</code></pre>
       <pre class="feature-code-snippet" style="font-size: 0.86rem;"><code>{
   "languages": {
     "TezzNative": {
-      "language_servers": ["tezz-lsp"]
+      "language_servers": ["tezznative-lsp"]
     }
   },
   "lsp": {
-    "tezz-lsp": {
-      "binary": { "path": "tezz_lsp.exe" }
+    "tezznative-lsp": {
+      "binary": { "path": "tezz_lsp", "arguments": [] }
     }
   }
 }</code></pre>
@@ -108,9 +108,10 @@ lspconfig.tezz_lsp.setup({})</code></pre>
     <!-- VS Code Setup Box -->
     <div style="background: var(--code-bg); border: 1px solid var(--code-border); border-radius: var(--radius-lg); padding: 24px;">
       <h3 style="font-size: 1.2rem; margin-bottom: 12px; color: #38bdf8;">3. Visual Studio Code &amp; Cursor AI</h3>
-      <p style="color: var(--text-secondary); margin-bottom: 14px; font-size: 0.9rem;">Install the official <code>tezznative-vscode</code> extension package:</p>
-      <pre class="feature-code-snippet" style="font-size: 0.86rem;"><code>code --install-extension tezznative-language-2.2.vsix
-# Extension bindings are also automatically configured by the CLI installer!</code></pre>
+      <p style="color: var(--text-secondary); margin-bottom: 14px; font-size: 0.9rem;">Install the TezzNative VS Code extension and ensure the language-server executable is available on your PATH. If needed, set its executable path explicitly in VS Code settings:</p>
+      <pre class="feature-code-snippet" style="font-size: 0.86rem;"><code>{
+  "tezznative.serverPath": "tezz_lsp"
+}</code></pre>
     </div>
   </div>
 </section>

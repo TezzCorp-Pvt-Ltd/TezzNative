@@ -1,0 +1,152 @@
+import "task"
+import "io"
+
+fn task_value() -> int:
+  if task.cancelled() != 0:
+    ret 0 - 1
+  ret 42
+
+fn slow_task_value() -> int:
+  sleep_ms(250)
+  ret task_value()
+
+fn task_value_with_arg(value:int) -> int:
+  ret value + 7
+
+fn task_value_with_two_args(first:int, second:int) -> int:
+  task.yield()
+  ret first * 10 + second
+
+fn task_value_with_pointer(context:*char) -> int:
+  unsafe:
+    ret (*context) as int
+
+fn result_success() -> Result<int,int>:
+  ret Ok<int,int>(73)
+
+fn result_failure() -> Result<int,int>:
+  ret Err<int,int>(29)
+
+fn main() -> int:
+  t:AsyncTask = task.spawn(slow_task_value)
+  status:int = task.status(t.handle)
+  if status != 0 && status != 1:
+    ret 1
+  if task.workers() < 1:
+    ret 33
+  if task.wait_timeout(t.handle, 0 - 1) != 0 - 1:
+    ret 27
+  if task.wait_timeout(t.handle, 2147483648) != 0 - 1:
+    ret 28
+  if task.wait_timeout(t.handle, 0) != 0:
+    ret 25
+  joined:Result<int, int> = task.join_result(t.handle)
+  if result_is_err(joined) != 0:
+    ret 3
+  if result_value(joined) != 42:
+    ret 4
+  with_arg:AsyncTask = task.spawn1(task_value_with_arg, 35)
+  arg_result:Result<int, int> = task.join_result(with_arg.handle)
+  if result_is_err(arg_result) != 0:
+    ret 16
+  if result_value(arg_result) != 42:
+    ret 17
+  with_two_args:AsyncTask = task.spawn2(task_value_with_two_args, 4, 2)
+  two_arg_result:Result<int, int> = task.join_result(with_two_args.handle)
+  if result_is_err(two_arg_result) != 0 || result_value(two_arg_result) != 42:
+    ret 23
+  with_pointer:AsyncTask = task.spawn_ptr(task_value_with_pointer, "P")
+  pointer_result:Result<int, int> = task.join_result(with_pointer.handle)
+  if result_is_err(pointer_result) != 0 || result_value(pointer_result) != 80:
+    ret 24
+  result_job:*IntResultJob = task.spawn_result_int(result_success)
+  nested:Result<Result<int,int>,int> = task.join_result_int(result_job)
+  if result_is_err(nested) != 0:
+    ret 18
+  inner:Result<int,int> = result_value(nested)
+  if result_is_err(inner) != 0 || result_value(inner) != 73:
+    ret 19
+  error_job:*IntResultJob = task.spawn_result_int(result_failure)
+  error_nested:Result<Result<int,int>,int> = task.join_result_int(error_job)
+  if result_is_err(error_nested) != 0:
+    ret 20
+  inner_error:Result<int,int> = result_value(error_nested)
+  if result_is_err(inner_error) == 0:
+    ret 21
+  if result_error(inner_error) != 29:
+    ret 22
+
+  detached:AsyncTask = task.spawn(task_value)
+  if task.detach(detached.handle) != 0:
+    ret 5
+
+  unsafe:
+    output:*char = malloc(4)
+    output[0] = 65
+    output[1] = 66
+    output[2] = 67
+    output[3] = 68
+    req:*AioReq = io.aio_write_req("vm_async_runtime.tmp", output, 4, 0)
+    if req == 0:
+      ret 6
+    if io.aio_wait_timeout(req, 0 - 1) != 0 - 1:
+      ret 31
+    if io.aio_wait_timeout(req, 2147483648) != 0 - 1:
+      ret 32
+    if io.aio_wait_timeout(req, 3000) != 1:
+      ret 29
+    if io.aio_wait(req) != 4:
+      ret 7
+    if io.aio_wait(req) != 4:
+      ret 34
+    io.aio_free(req)
+    if io.aio_wait_timeout(0 as *AioReq, 0) != 0 - 1:
+      ret 30
+
+    req = io.aio_write_req("vm_async_runtime.tmp", output, 4, 0)
+    if req == 0:
+      ret 35
+    if io.aio_free(req) != 0:
+      ret 36
+
+    large_offset:int = 2147483648
+    req = io.aio_write_req("vm_async_runtime.tmp", output, 1, large_offset)
+    if req == 0 || io.aio_wait(req) != 1:
+      ret 37
+    io.aio_free(req)
+    if io.file_size_bytes("vm_async_runtime.tmp") <= large_offset:
+      ret 38
+
+    input:*char = malloc(4)
+    req = io.aio_read_req("vm_async_runtime.tmp", input, 1, large_offset)
+    if req == 0 || io.aio_wait(req) != 1 || input[0] != 65:
+      ret 39
+    io.aio_free(req)
+    req = io.aio_read_req("vm_async_runtime.tmp", input, 4, 0)
+    if req == 0:
+      ret 8
+    if io.aio_wait(req) != 4:
+      ret 9
+    if input[0] != 65 || input[1] != 66 || input[2] != 67 || input[3] != 68:
+      ret 10
+    io.aio_free(req)
+    free(output)
+    free(input)
+    remove("vm_async_runtime.tmp")
+
+  if task.shutdown() != 0:
+    ret 11
+  if task.workers() != 0 || task.pending() != 0:
+    ret 12
+  after_shutdown:AsyncTask = task.spawn(task_value)
+  unsafe:
+    if after_shutdown.handle != 0 as *char:
+      ret 13
+    if task.wait_timeout(after_shutdown.handle, 0) != 0 - 1:
+      ret 26
+    rejected:Result<int, int> = task.join_result(after_shutdown.handle)
+    if result_is_err(rejected) == 0:
+      ret 14
+    if result_error(rejected) != 0 - 1:
+      ret 15
+  ret 0

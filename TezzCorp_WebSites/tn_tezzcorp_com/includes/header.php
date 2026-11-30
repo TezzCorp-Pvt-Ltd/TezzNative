@@ -38,7 +38,7 @@ $active_locale = tn_get_locale();
   <meta property="og:type" content="website">
   <meta property="og:url" content="<?= htmlspecialchars($canonical_url) ?>">
   <meta property="og:locale" content="<?= htmlspecialchars($active_locale) ?>">
-  <meta property="og:image" content="https://tezznative.org/assets/logo.png">
+  <meta property="og:image" content="https://tezznative.org/assets/tezznative-icon.png?v=2.0.6">
   <meta property="og:image:alt" content="TezzNative Official Logo">
 
   <!-- Twitter Card -->
@@ -47,15 +47,15 @@ $active_locale = tn_get_locale();
   <meta name="twitter:creator" content="@TezzCorp">
   <meta name="twitter:title" content="<?= htmlspecialchars($page_title) ?>">
   <meta name="twitter:description" content="<?= htmlspecialchars($page_desc) ?>">
-  <meta name="twitter:image" content="https://tezznative.org/assets/logo.png">
+  <meta name="twitter:image" content="https://tezznative.org/assets/tezznative-icon.png?v=2.0.6">
 
   <!-- Favicons -->
-  <link rel="icon" type="image/x-icon" href="/favicon.ico?v=1.0.0">
-  <link rel="icon" type="image/png" sizes="32x32" href="/favicon/favicon-32x32.png?v=1.0.0">
-  <link rel="icon" type="image/png" sizes="16x16" href="/favicon/favicon-16x16.png?v=1.0.0">
-  <link rel="apple-touch-icon" sizes="180x180" href="/favicon/apple-touch-icon.png?v=1.0.0">
-  <link rel="icon" type="image/svg+xml" href="/favicon/icon.svg?v=1.0.0">
-  <link rel="manifest" href="/favicon/site.webmanifest">
+  <link rel="icon" type="image/x-icon" href="/favicon.ico?v=2.0.6">
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon/favicon-32x32.png?v=2.0.6">
+  <link rel="icon" type="image/png" sizes="16x16" href="/favicon/favicon-16x16.png?v=2.0.6">
+  <link rel="apple-touch-icon" sizes="180x180" href="/favicon/apple-touch-icon.png?v=2.0.6">
+  <link rel="icon" type="image/svg+xml" href="/favicon/icon.svg?v=2.0.6">
+  <link rel="manifest" href="/favicon/site.webmanifest?v=2.0.6">
 
   <!-- Google Fonts: Inter & JetBrains Mono -->
 
@@ -90,7 +90,7 @@ $active_locale = tn_get_locale();
       "@type": "Organization",
       "name": "TEZZCORP PRIVATE LIMITED",
       "url": "https://tezzcorp.com",
-      "logo": "https://tezznative.org/assets/logo.png"
+      "logo": "https://tezznative.org/assets/tezznative-icon.png?v=2.0.6"
     }
   }
   </script>

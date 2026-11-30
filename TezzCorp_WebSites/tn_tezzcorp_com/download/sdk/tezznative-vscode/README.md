@@ -1,4 +1,4 @@
-# <p align="center"><img src="https://raw.githubusercontent.com/TezzCorp/TezzNative/main/tezznative-vscode/tezzcorp-logo.png" alt="TezzCorp Logo" width="128"/></p>
+# <p align="center"><img src="https://raw.githubusercontent.com/TezzCorp-Pvt-Ltd/TezzNative/main/tezznative-vscode/tezznative-icon.png" alt="TezzNative official language logo" width="160"/></p>
 
 # <p align="center">🌌 TezzNative Language Support</p>
 
@@ -29,7 +29,7 @@ Get up to speed immediately with our high-productivity autocompletion templates:
 *   `tts` / `stt` — Formant audio synthesis and microphone voice-recognition loops.
 
 ### 3. 📡 Native Language Server (LSP) Bridge
-Bootstrap the compiler's built-in language server (`tezzc lsp`) directly from VS Code to enable:
+Launch the native TezzNative language-server executable directly from VS Code to enable:
 *   Real-time semantic error detection and red underlines.
 *   Hover documentation tooltips for standard library modules.
 *   Smart autocompletion for struct fields and namespace variables.
@@ -39,8 +39,10 @@ Bootstrap the compiler's built-in language server (`tezzc lsp`) directly from VS
 ## 🛠 Quickstart Guide
 
 1.  **Install the Extension**: Install this extension directly from the VS Code Marketplace.
-2.  **Install TezzNative SDK**: Download and run the `TezzNativeSetup.exe` installer from the [Official GitHub Releases](https://github.com/TezzCorp/TezzNative).
-3.  **Start Coding**: Create a new file with the `.tn` or `.tnx` extension. VS Code will instantly recognize it as a TezzNative file, display the official **TezzCorp** file icon, and activate syntax highlighting!
+2.  **Install TezzNative SDK**: Use the [PowerShell CLI installer](https://tezznative.org/install.ps1) or the [Windows x64 MSI package](https://tezznative.org/download/tezznative-x64.msi).
+3.  **Start Coding**: Create a `.tn` or `.tnx` file. The extension starts the native LSP executable over stdio, first looking in `%TEZZ_SDK_ROOT%\bin` on Windows (or `$TEZZ_SDK_ROOT/bin` on Linux and macOS), then falling back to `PATH`. The TezzNative MSI configures the SDK root and command path. If the LSP executable is installed elsewhere, set `tezznative.serverPath` to its full path in VS Code settings.
+
+See the [official TezzNative LSP guide](https://tezznative.org/docs/lsp) for editor setup and the currently supported language-server features.
 
 ---
 
@@ -56,4 +58,4 @@ Provides autocomplete and LSP hooks for all 50+ core standard library modules, i
 
 ## 🛡 License
 © 2026 TezzCorp Pvt Ltd. All Rights Reserved. Engineered and Sponsored by **Rohit Pathak**, Director of TezzCorp Pvt Ltd.
-Licensed under the [TezzCorp Private Source License (TPSL v1.0)](https://github.com/TezzCorp/TezzNative/blob/main/LICENSE.txt).
+Licensed under the [TezzCorp Private Source License (TPSL v1.0)](https://github.com/TezzCorp-Pvt-Ltd/TezzNative/blob/main/LICENSE.txt).

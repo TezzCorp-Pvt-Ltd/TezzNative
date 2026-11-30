@@ -189,7 +189,7 @@ if (isset($_GET['cancel_2fa'])) {
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="robots" content="noindex, nofollow, noarchive">
   <title>TezzNative Management Console — Sign In</title>
-  <link rel="icon" type="image/x-icon" href="/favicon.ico?v=1.0.0">
+  <link rel="icon" type="image/x-icon" href="/favicon.ico?v=2.0.6">
   <link rel="stylesheet" href="/assets/app.css?v=1.0.0">
   <style>
     body {
@@ -330,7 +330,7 @@ if (isset($_GET['cancel_2fa'])) {
 <div class="login-box">
   <div class="login-header">
     <div class="brand-disc">
-      <img src="/assets/logo.png" alt="TezzNative">
+      <img src="/assets/tezznative-icon.png?v=2.0.6" alt="TezzNative">
     </div>
     <h1 class="login-title">Command Console</h1>
     <p class="login-subtitle">TEZZCORP PRIVATE LIMITED &bull; Unified Administration</p>

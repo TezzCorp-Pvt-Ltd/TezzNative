@@ -93,6 +93,7 @@ for file in "$ABI_DIR"/*.tn; do
   header_text="$(cat "$header")"
   ok=1
 
+  if [[ "$name" == "starter_abi.tn" ]]; then
   for snippet in \
     'typedef struct AbiPair {' \
     'int64_t left;' \
@@ -130,15 +131,34 @@ for file in "$ABI_DIR"/*.tn; do
     '_Static_assert(_Alignof(AbiWidths) == 8, "ABI align mismatch for AbiWidths");'; do
     assert_contains "$header_text" "$snippet" "abi/$name cheader" || ok=0
   done
+  elif [[ "$name" == "generic_specialization.tn" ]]; then
+    assert_contains "$header_text" 'typedef struct Box__tezz_t_' "abi/$name concrete generic type" || ok=0
+    assert_contains "$header_text" 'identity__tezz_g_' "abi/$name concrete generic function" || ok=0
+    if [[ "$header_text" == *'Box<T>'* || "$header_text" == *'identity('* ]]; then
+      echo "FAIL abi/$name emitted an uninstantiated template"
+      ok=0
+    fi
+  elif [[ "$name" == "class_layout.tn" ]]; then
+    for snippet in \
+      'int64_t * __tezz_vslot__measure;' \
+      '_Static_assert(sizeof(AbiBase) == 16, "ABI size mismatch for AbiBase");' \
+      'AbiBase base;' \
+      'double ratio;' \
+      '_Static_assert(sizeof(AbiChild) == 24, "ABI size mismatch for AbiChild");' \
+      'AbiChild AbiChild__new(int64_t id, double ratio);'; do
+      assert_contains "$header_text" "$snippet" "abi/$name cheader" || ok=0
+    done
+  fi
 
   if [[ -z "$PYTHON_BIN" ]]; then
     echo "FAIL abi/$name abidump JSON check needs python3 or python"
     ok=0
-  elif ! "$PYTHON_BIN" - "$dump" <<'PY'
+  elif ! "$PYTHON_BIN" - "$dump" "$name" <<'PY'
 import json
 import sys
 
 path = sys.argv[1]
+fixture = sys.argv[2]
 with open(path, encoding="utf-8") as f:
     abi = json.load(f)
 
@@ -189,6 +209,32 @@ def check_fn(name, ret, params, extern=True):
     expect(fn.get("extern"), extern, f"{name}.extern")
     expect(shape(fn.get("ret")), ret, f"{name}.ret")
     expect([shape(p) for p in fn.get("params", [])], params, f"{name}.params")
+
+if fixture == "generic_specialization.tn":
+    box_types = [name for name in structs if name.startswith("Box__tezz_t_")]
+    identity_fns = [name for name in fns if name.startswith("identity__tezz_g_")]
+    expect(len(box_types), 1, "concrete Box specialization count")
+    check_struct(box_types[0], 8, 8, [("value", 0, 8, 8, "i64")])
+    expect(len(identity_fns), 1, "concrete identity specialization count")
+    check_fn(identity_fns[0], "i64", ["i64"], extern=False)
+    if "Box<T>" in structs or "identity" in fns:
+        fail("uninstantiated generic template leaked into ABI")
+    raise SystemExit(0)
+
+if fixture == "class_layout.tn":
+    check_struct("AbiBase", 16, 8, [
+        ("id", 0, 8, 8, "i64"),
+        ("__tezz_vslot__measure", 8, 8, 8, "ptr(i64)"),
+    ])
+    check_struct("AbiChild", 24, 8, [
+        ("base", 0, 16, 8, "struct:AbiBase"),
+        ("ratio", 16, 8, 8, "f64"),
+    ])
+    check_fn("AbiChild__new", "struct:AbiChild", ["i64", "f64"], extern=False)
+    raise SystemExit(0)
+
+if fixture != "starter_abi.tn":
+    fail(f"unknown ABI fixture {fixture}")
 
 check_struct("AbiPair", 16, 8, [
     ("left", 0, 8, 8, "i64"),

@@ -1,4 +1,6 @@
 import "tls"
+import "net"
+import "task"
 
 extern fn get_env(name:str) -> str
 
@@ -12,6 +14,27 @@ fn number(name:str) -> int:
     i = i + 1
   ret value
 
+async fn marker() -> int:
+  ret 42
+
+async fn stalled_handshake(host:str, port:int, timeout:int) -> int:
+  connection:*Tls = tls.connect_with_policy(host, port, 12, timeout, "")
+  if connection != 0:
+    tls.close(connection)
+    ret 1
+  ret tls.last_error()
+
+async fn delayed_receive(connection:*Tls) -> bool:
+  buffer:[char;4]
+  unsafe:
+    if tls.recv(connection, &buffer[0], 4) != 4: ret false
+  ret buffer[0] == 'o' && buffer[3] == 'y'
+
+fn check_step() -> bool:
+  pending:*char = marker()
+  ready:int = task.wait_timeout(pending, 200)
+  ret (await pending) == 42 && ready == 1
+
 fn main() -> int:
   unsafe:
     host:str = get_env("TEZZ_TLS_HOST")
@@ -22,6 +45,78 @@ fn main() -> int:
     timeout:int = number("TEZZ_TLS_TIMEOUT")
     expected:int = number("TEZZ_TLS_EXPECT")
     tls.policy_reset()
+    if mode == 5 || mode == 6:
+      handshake:Task<int> = stalled_handshake(host, port, timeout)
+      while handshake.status() == 0:
+        task.yield()
+      progressed:bool = check_step()
+      if mode == 6:
+        if handshake.cancel() != 1: ret 29
+      completed:Result<int,int> = await handshake
+      if !progressed: ret 27
+      if mode == 5:
+        if !result_is_ok(completed) || result_value(completed) != -2: ret 28
+      else:
+        if result_is_ok(completed) || result_error(completed) != -125: ret 30
+      ret 0
+    if mode == 7:
+      delayed:*Tls = tls.connect_with_policy(host, port, 12, timeout, pin)
+      if delayed == 0: ret 31
+      defer tls.close(delayed)
+      if tls.send(delayed, "start" as *char, 5) != 5: ret 32
+      receive:Task<bool> = delayed_receive(delayed)
+      while receive.status() == 0:
+        task.yield()
+      progressed:bool = check_step()
+      got:Result<bool,int> = await receive
+      if !progressed || !result_is_ok(got) || !result_value(got): ret 33
+      ret 0
+    if mode == 8:
+      // URL timeout supplies the bound when global policy leaves it at zero.
+      address:str = net._join3("https://127.0.0.1:", get_env("TEZZ_TLS_PORT"), "/timeout")
+      if address == 0: ret 34
+      defer free(address)
+      response:str = net.http_get_url(address, timeout, 4096)
+      if response != 0:
+        free(response)
+        ret 35
+      ret 0
+    if mode == 4 || mode == 9:
+      if tls.policy_set_min(minimum) != 0: ret 20
+      if tls.policy_set_handshake_timeout(timeout) != 0: ret 21
+      if tls.policy_set_pin_sha256(pin) != 0: ret 22
+      address:str = net._join3("https://localhost:", get_env("TEZZ_TLS_PORT"), "/chunked")
+      if address == 0: ret 23
+      defer free(address)
+      response:str = 0 as str
+      if mode == 9:
+        request:AsyncHttpRequest
+        request.method = "GET"
+        request.url = address
+        request.body = 0 as str
+        request.content_type = 0 as str
+        request.extra_headers = 0 as str
+        request.timeout_ms = 1500
+        request.max_bytes = 4096
+        pending:*char = net.http_request_async(&request)
+        while task.status(pending) == 0:
+          task.yield()
+        progressed:bool = check_step()
+        bytes:int = await pending
+        if !progressed || bytes <= 0:
+          if request.response != 0: free(request.response)
+          ret 36
+        response = request.response
+      else:
+        response = net.http_get_url(address, 1000, 4096)
+      if response == 0: ret expected
+      defer free(response)
+      if expected == 0 || net.http_status_code(response) != 200: ret 24
+      body:str = net.http_response_body_decoded(response)
+      if body == 0: ret 25
+      defer free(body)
+      if strcmp(body, "reactor") != 0: ret 26
+      ret 0
     connection:*Tls = 0 as *Tls
     if mode == 0:
       connection = tls.connect(host, port)

@@ -8,39 +8,8 @@ MODE="${1:-${TEZZ_INSTALL_MODE:-install}}"
 MODE="$(printf '%s' "$MODE" | tr '[:upper:]' '[:lower:]')"
 
 if [[ "$MODE" == "gui" || "$MODE" == "--gui" ]]; then
-  case "$PORTAL_URL" in https://*) ;; *) echo "install failed: installer downloads require an HTTPS portal" >&2; exit 1 ;; esac
-  GUI_SCRIPT=""
-  GUI_TMP=""
-  if [[ -f "${BASH_SOURCE[0]:-}" ]]; then
-    GUI_SCRIPT="$(dirname "${BASH_SOURCE[0]}")/install-gui.sh"
-  fi
-  if [[ ! -f "$GUI_SCRIPT" ]]; then
-    GUI_TMP="$(mktemp "${TMPDIR:-/tmp}/tezznative-install-gui.XXXXXXXX.sh")"
-    GUI_SCRIPT="$GUI_TMP"
-    if command -v curl >/dev/null 2>&1; then
-      if ! curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 60 "${PORTAL_URL}/install-gui.sh?nocache=$(date +%s)" -o "$GUI_SCRIPT"; then
-        rm -f "$GUI_TMP"
-        echo "install failed: could not download the graphical installer" >&2
-        exit 1
-      fi
-    elif command -v wget >/dev/null 2>&1; then
-      if ! wget --https-only --timeout=30 --tries=2 -qO "$GUI_SCRIPT" "${PORTAL_URL}/install-gui.sh?nocache=$(date +%s)"; then
-        rm -f "$GUI_TMP"
-        echo "install failed: could not download the graphical installer" >&2
-        exit 1
-      fi
-    else
-      rm -f "$GUI_TMP"
-      echo "install failed: curl or wget is required to download the installer GUI" >&2
-      exit 1
-    fi
-  fi
-  if [[ -n "$GUI_TMP" ]]; then
-    if bash "$GUI_SCRIPT"; then gui_rc=0; else gui_rc=$?; fi
-    rm -f "$GUI_TMP"
-    exit "$gui_rc"
-  fi
-  exec bash "$GUI_SCRIPT"
+  echo "The graphical installer has been retired. Use the CLI installer or Windows MSI package." >&2
+  exit 2
 fi
 
 INSTALL_SCOPE="${TEZZ_INSTALL_SCOPE:-user}"

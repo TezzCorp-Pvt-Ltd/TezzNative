@@ -1,0 +1,131 @@
+import "net"
+import "task"
+
+fn add_one(value:*int) -> int:
+  unsafe:
+    *value += 1
+  ret 0
+
+async fn wait_for_packet(socket:int) -> int:
+  data:[char;2]
+  ready:int = net.poll(socket, net.poll_readable(), 2500)
+  if ready != 1: ret -1
+  unsafe:
+    if net.recv(socket, &data[0], 2) != 1: ret -2
+  ret data[0] as int
+
+async fn worker_marker() -> int:
+  ret 42
+
+async fn parent() -> bool:
+  count:int = 0
+  unsafe:
+    defer add_one(&count)
+    marker:*char = worker_marker()
+    if task.wait_timeout(marker, 2500) != 1: ret false
+    if (await marker) != 42 || count != 0: ret false
+  ret count == 1
+
+async fn timer() -> int:
+  ret sleep_ms(100)
+
+async fn resolve_loopback(host:str) -> bool:
+  addresses:str = net.resolve(host, 443)
+  unsafe:
+    if addresses == 0: ret false
+    defer free(addresses)
+    ret len(addresses) > 0
+
+fn check_group(socket:int, client:int, other:int) -> int:
+  sockets:[int;2] = [other, socket]
+  ready:[int;2] = [0, 0]
+  data:[char;1]
+  unsafe:
+    readable:int = net.poll_readable()
+    group:Task<int> = net.poll_many_async(&sockets[0], 2, readable, 2500, &ready[0])
+    while group.status() == 0:
+      task.yield()
+    mark:*char = worker_marker()
+    marker_ready:int = task.wait_timeout(mark, 1500)
+    marker_value:int = await mark
+    if marker_ready != 1 || marker_value != 42:
+      group.cancel()
+      await group
+      ret 18
+    if net.udp_send_text(client, "c") != 1:
+      group.cancel()
+      await group
+      ret 19
+    result:Result<int,int> = await group
+    if !result_is_ok(result) || result_value(result) != 1: ret 20
+    if ready[0] != 0 || ready[1] != readable: ret 21
+    if net.recv(socket, &data[0], 1) != 1 || data[0] != 'c': ret 22
+    timed:Result<int,int> = await net.poll_many_async(&sockets[0], 2, readable, 10, &ready[0])
+    if !result_is_ok(timed) || result_value(timed) != 0 || ready[0] != 0 || ready[1] != 0: ret 23
+    group = net.poll_many_async(&sockets[0], 2, readable, -1, &ready[0])
+    while group.status() == 0:
+      task.yield()
+    if group.cancel() != 1: ret 24
+    result = await group
+    if result_is_ok(result) || result_error(result) != -125: ret 25
+  ret 0
+
+fn main() -> int:
+  port:int = 18000 + time_now_ns() % 10000
+  socket:int = net.udp_bind("127.0.0.1", port)
+  while socket < 0 && port < 28000:
+    port += 1
+    socket = net.udp_bind("127.0.0.1", port)
+  if socket < 0: ret 1
+  client:int = net.udp_connect("127.0.0.1", port)
+  if client < 0: ret 2
+  if net.set_blocking(socket, 0) != 0 || net.set_blocking(client, 0) != 0: ret 12
+  receive:*char = wait_for_packet(socket)
+  while task.status(receive) == 0:
+    task.yield()
+  mark:*char = worker_marker()
+  if task.wait_timeout(mark, 1500) != 1: ret 3
+  if (await mark) != 42: ret 4
+  if net.udp_send_text(client, "z") != 1: ret 5
+  if (await receive) != 122: ret 6
+
+  timed:Result<int,int> = await net.poll_async(socket, net.poll_readable(), 25)
+  if !result_is_ok(timed) || result_value(timed) != 0: ret 7
+  pending:Task<int> = net.poll_async(socket, net.poll_readable(), -1)
+  while pending.status() == 0:
+    task.yield()
+  if pending.cancel() != 1: ret 8
+  cancelled:Result<int,int> = await pending
+  if result_is_ok(cancelled) || result_error(cancelled) != -125: ret 9
+  test_parent:Result<bool,int> = await parent()
+  if !result_is_ok(test_parent) || !result_value(test_parent): ret 10
+  unsafe:
+    data:[char;1] = ['a']
+    recv_task:Task<int> = net.recv_ready_async(socket, &data[0], 1, 1000)
+    sent:Result<int,int> = await net.send_ready_async(client, "b" as *char, 1, 1000)
+    received:Result<int,int> = await recv_task
+    if !result_is_ok(sent) || result_value(sent) != 1: ret 13
+    if !result_is_ok(received) || result_value(received) != 1 || data[0] != 'b': ret 14
+    timed_transfer:Result<int,int> = await net.recv_ready_async(socket, &data[0], 1, 10)
+    if !result_is_ok(timed_transfer) || result_value(timed_transfer) != -2: ret 15
+  delay:*char = timer()
+  mark = worker_marker()
+  if (await mark) != 42 || (await delay) != 0: ret 16
+  other:int = net.udp_bind("127.0.0.1", 0)
+  if other < 0: ret 17
+  group_result:int = check_group(socket, client, other)
+  net.close(other)
+  if group_result != 0: ret group_result
+  first:Task<bool> = resolve_loopback("localhost")
+  second:Task<bool> = resolve_loopback("localhost")
+  numeric:Task<bool> = resolve_loopback("127.0.0.1")
+  first_resolved:Result<bool,int> = await first
+  second_resolved:Result<bool,int> = await second
+  numeric_resolved:Result<bool,int> = await numeric
+  if !result_is_ok(first_resolved) || !result_value(first_resolved): ret 26
+  if !result_is_ok(second_resolved) || !result_value(second_resolved): ret 27
+  if !result_is_ok(numeric_resolved) || !result_value(numeric_resolved): ret 28
+  net.close(client)
+  net.close(socket)
+  if task.shutdown() != 0: ret 11
+  ret 0

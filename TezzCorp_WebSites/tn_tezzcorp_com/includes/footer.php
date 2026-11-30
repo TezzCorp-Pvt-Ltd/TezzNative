@@ -9,7 +9,7 @@ require_once __DIR__ . '/i18n.php';
       <div class="footer-brand-col">
         <div class="footer-brand">
           <div class="logo-symbol small" style="display: flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: 8px; overflow: hidden; background: radial-gradient(circle at 30% 25%, #1e293b 0%, #0b1329 60%, #030712 100%); border: 1px solid rgba(56, 189, 248, 0.45); box-shadow: 0 4px 12px rgba(2, 6, 23, 0.28), inset 0 1px 1px rgba(255, 255, 255, 0.18); padding: 2px;">
-            <img src="/assets/logo.png" alt="TezzNative Official Logo" style="width: 100%; height: 100%; object-fit: contain;" />
+            <img src="/assets/tezznative-icon.png?v=2.0.6" alt="TezzNative Official Logo" style="width: 100%; height: 100%; object-fit: contain;" />
           </div>
           <span class="footer-brand-name">TezzNative</span>
         </div>
@@ -19,7 +19,7 @@ require_once __DIR__ . '/i18n.php';
         <div class="footer-badges">
           <span class="f-badge">Founded Oct 2022</span>
           <span class="f-badge">Zero-GC Pauses</span>
-          <span class="f-badge">Native LSP v3.17</span>
+          <span class="f-badge">Native Language Server</span>
           <span class="f-badge">v1.0.0 Production</span>
         </div>
       </div>
@@ -57,7 +57,7 @@ require_once __DIR__ . '/i18n.php';
           <li><a href="/packages">Package Registry</a></li>
           <li><a href="/download/install.ps1">PowerShell Installer (.ps1)</a></li>
           <li><a href="/download/install.sh">Bash Installer (.sh)</a></li>
-          <li><a href="/install-gui.ps1">Windows Graphical Installer</a></li>
+          <li><a href="/download/tezznative-x64.msi">Windows MSI Package</a></li>
           <li><a href="/download/">SDK &amp; All Builds</a></li>
           <li><a href="/community">Developer Forum</a></li>
           <li><a href="https://github.com/TezzCorp-Pvt-Ltd/TezzNative" target="_blank" rel="noopener">GitHub Repository</a></li>

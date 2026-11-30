@@ -16,7 +16,12 @@ The gate covers:
 - deterministic lock and registry ordering.
 - package checksums against local `lib/*.tn` sources.
 - lock/registry URL and checksum parity.
+- source-template component checksums and local component installation.
 - generated package inventory documentation.
+
+The current project lock and registry cover all 69 dependencies in `tezz.mod`.
+The generator currently accepts up to 128 dependency entries per project; the
+release gate checks entries beyond the previous 16-entry registry limit.
 
 ## Commands
 

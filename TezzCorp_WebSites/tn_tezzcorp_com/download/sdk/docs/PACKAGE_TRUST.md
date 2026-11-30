@@ -16,7 +16,12 @@ The gate covers:
 - deterministic lock and registry ordering.
 - package checksums against local `lib/*.tn` sources.
 - lock/registry URL and checksum parity.
+- source-template component checksums and local component installation.
 - generated package inventory documentation.
+
+The current project lock and registry cover all 69 dependencies in `tezz.mod`.
+The generator currently accepts up to 128 dependency entries per project; the
+release gate checks entries beyond the previous 16-entry registry limit.
 
 ## Commands
 
@@ -38,8 +43,8 @@ The gate covers:
 - `name` must be a lowercase package identifier.
 - `version` must use `x.y.z` semantic version form.
 - `module_root` is `lib` for the public SDK.
-- `registry` points to `https://tn.tezzcorp.com/registry.tnx`.
-- `registry_lib` points to `https://tn.tezzcorp.com/download/sdk/lib/`.
+- `registry` points to `https://tezznative.org/registry.tnx`.
+- `registry_lib` points to `https://tezznative.org/download/sdk/lib/`.
 - `dep.*` and `optdep.*` versions use the same `x.y.z` form.
 
 `tezz.lock` is the reproducibility declaration:
@@ -93,13 +98,13 @@ metadata, and documented failure behavior.
 Windows:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tests\conformance\run-package-trust.ps1 -Tezzc .\TezzNative-language\build\tezzc.exe
+powershell -ExecutionPolicy Bypass -File .\TEZZ\tests\conformance\run-package-trust.ps1 -Tezzc .\TEZZC\tezzc.exe
 ```
 
 Linux or WSL:
 
 ```bash
-bash tests/conformance/run-package-trust.sh ./TezzNative-language/bin/tezzc-linux-x64
+bash TEZZ/tests/conformance/run-package-trust.sh ./TEZZC/tezzc-linux-x64
 ```
 
 Expected:

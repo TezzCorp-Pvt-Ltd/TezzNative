@@ -1,0 +1,110 @@
+import "net"
+import "task"
+
+extern fn get_env(name:str) -> str
+
+async fn marker() -> int:
+  ret 42
+
+fn check_session(request:HttpRequest, async_first:bool) -> int:
+  session:*HttpClientSession = net.http_session_open()
+  if session == 0: ret 50
+  defer net.http_session_close(session)
+  requests:[HttpRequest;3]
+  responses:[HttpResponse;3]
+  statuses:[int;3]
+  unsafe:
+    requests[0] = request
+    requests[1] = request
+    requests[2] = request
+    requests[2].method = "invalid method"
+    result:int = 0
+    if async_first:
+      pending:Task<int> = net.http_session_request_async(session, &requests[0], &responses[0], &statuses[0], 3)
+      joined:Result<int,int> = await pending
+      if !result_is_ok(joined): ret 55
+      result = result_value(joined)
+    else:
+      result = net.http_session_request(session, &requests[0], &responses[0], &statuses[0], 3)
+    if result != 0 || statuses[0] != 0 || statuses[1] != 0 || statuses[2] != -1:
+      say(result, statuses[0], statuses[1], statuses[2], responses[0].transport_error, responses[1].transport_error)
+      ret 51
+    i:int = 0
+    while i < 2:
+      if responses[i].status != 201 || responses[i].version != request.version || responses[i].body_length != 4: ret 52
+      if responses[i].body[1] != 0 as char || responses[i].body[2] != 255 as char: ret 53
+      net.http_response_free(&responses[i])
+      i = i + 1
+    if async_first:
+      result = net.http_session_request(session, &requests[0], &responses[0], &statuses[0], 1)
+    else:
+      reused:Task<int> = net.http_session_request_async(session, &requests[0], &responses[0], &statuses[0], 1)
+      joined:Result<int,int> = await reused
+      if !result_is_ok(joined): ret 56
+      result = result_value(joined)
+    defer net.http_response_free(&responses[0])
+    if result != 0 || statuses[0] != 0 || responses[0].status != 201 || responses[0].body_length != 4:
+      say(result, statuses[0], responses[0].transport_error)
+      ret 54
+  ret 0
+
+fn main() -> int:
+  mode:str = get_env("TN_TEST_MODE")
+  version:int = 2
+  if strcmp(get_env("TN_TEST_VERSION"), "3") == 0: version = 3
+  mask:int = net.http_versions()
+  if (mask & (version - 1)) == 0: ret 40
+  request:HttpRequest
+  response:HttpResponse
+  binary:[char;4] = ['A', 0 as char, 255 as char, 'B']
+  request.method = "POST"
+  request.url = get_env("TN_TEST_URL")
+  request.headers = "Content-Type: application/octet-stream\r\nX-Test: protocol"
+  request.version = version
+  request.timeout_ms = 2500
+  request.max_body_bytes = 1024
+  request.ca_file = get_env("TN_TEST_CA")
+  unsafe:
+    request.public_key_pin = 0 as str
+    if strcmp(mode, "wrong-pin") == 0:
+      request.public_key_pin = "sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    request.body = &binary[0]
+    request.body_length = 4
+    if strcmp(mode, "session") == 0 || strcmp(mode, "session-async") == 0:
+      ret check_session(request, strcmp(mode, "session-async") == 0)
+    if strcmp(mode, "limit") == 0: request.max_body_bytes = 3
+    if strcmp(mode, "timeout") == 0: request.timeout_ms = 180
+    result:int = 0
+    if strcmp(mode, "async") == 0 || strcmp(mode, "cancel") == 0:
+      pending:*char = net.http_request_versioned_async(&request, &response)
+      while task.status(pending) == 0:
+        task.yield()
+      other:*char = marker()
+      ready:int = task.wait_timeout(other, 150)
+      marked:int = await other
+      cancelled:int = 0
+      if strcmp(mode, "cancel") == 0: cancelled = task.cancel(pending)
+      result = await pending
+      if ready != 1 || marked != 42: ret 41
+      if strcmp(mode, "cancel") == 0:
+        if cancelled != 1 || result != -125: ret 49
+        ret 0
+    else:
+      result = net.http_request_versioned(&request, &response)
+    defer net.http_response_free(&response)
+    if strcmp(mode, "limit") == 0:
+      if result != -5: ret 42
+      ret 0
+    if strcmp(mode, "timeout") == 0:
+      if result != -2: ret 43
+      ret 0
+    if strcmp(mode, "untrusted") == 0 || strcmp(mode, "wrong-pin") == 0:
+      if result != -4 || response.transport_error == 0: ret 44
+      ret 0
+    if result != 0:
+      say(result, response.transport_error)
+      ret 45
+    if response.status != 201 || response.version != version || response.body_length != 4: ret 46
+    if response.headers == 0 || response.body == 0: ret 47
+    if response.body[0] != 'A' || response.body[1] != 0 as char || response.body[2] != 255 as char || response.body[3] != 'B': ret 48
+  ret 0

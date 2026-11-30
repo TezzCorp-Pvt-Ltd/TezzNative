@@ -20,6 +20,7 @@ trust in the stable core.
 | `std` | Common prelude and helpers | Import smoke is gated; keep imports predictable and consider separating experimental imports later. |
 | `io` | Files, paths, streams, basic OS IO | Raw file read/write, File wrapper open/write/read-line/write-line/flush/seek/tell/close, BigFile chunk reads, StreamWriter flush/close behavior, portable `file_size_bytes`, file exists/delete/rename, directory exists/make/remove, failed-open/null guards, EOF behavior, portable path helpers, direct `dir_list`, raw/public recursive listing and glob, and process run/output capture are native-smoke gated on Windows/Linux x64. VM/runtime gates cover sorted recursive listing and raw glob filters. |
 | `str` | String helpers | Native search/prefix/suffix plus trim/case/slice/replace/repeat/pad/parse smoke is gated; empty `str_replace_first` behavior is edge-gated. |
+| `json` | UTF-8 JSON parsing, serialization, document mutation, Pointer, Patch, and Merge Patch | See [JSON API](JSON.md) for ownership, errors, numeric rules, and limits. |
 | `math` | Numeric helpers | Native integer, float, divmod, aggregate, dot-product, divide-by-zero/null-output, `smoothstep`, and quadrant `atan2` smoke is gated. |
 | `time` | Time and sleep helpers | Import smoke plus native clock/sleep/UTC/local-date smoke are gated on Windows/Linux x64; ownership of `date_now` backend output remains backend-defined. |
 | `vec` | Dynamic vector utilities | Native integer vector push/get/set/pop/free smoke is gated; reserve/fill null guards and reserve growth are edge-gated. |
@@ -29,7 +30,7 @@ trust in the stable core.
 
 | Module | Purpose | Next Hardening Step |
 | --- | --- | --- |
-| `net` | TCP, UDP, HTTP helpers | URL parsing, DNS endpoint helpers, HTTP parser/routing/auth/cookie utilities, chunked response decoding, keep-alive `Content-Length`/chunked response reads, Windows/Linux x64 TCP loopback send/recv, IPv4 literal socket bind host handling, localhost TCP/UDP connect wrappers, socket timeout/blocking options, manual local HTTP request/response, and route-once server helpers are native-smoke gated; add DNS-backed socket and public-network HTTP tests next. |
+| `net` | TCP, UDP, HTTP helpers | URL parsing, DNS endpoint helpers, HTTP parser/routing/auth/cookie utilities, chunked response decoding, keep-alive `Content-Length`/chunked response reads, and Windows/Linux x64 native socket/HTTP smoke are gated. IPv4/IPv6 loopback, socket options, async TCP/UDP and caller-context async HTTP are also exercised on Linux ARM64; add DNS-backed socket and public-network HTTP tests next. |
 | `tls` | TLS runtime wrappers | Certificate trust, DNS/IP identity, minimum versions, pins and timeouts have local-certificate regressions; see `TLS.md` for tested backends and limits. |
 | `tezzserve` | HTTP/server helpers | Add route, JSON, static file, and websocket smoke tests. |
 | `tezzapi` | REST API framework | Add request/response validation examples. |
@@ -40,7 +41,8 @@ trust in the stable core.
 | `mind`, `trainer` | TezzMind tiny on-device transformer and training prototype | Forward/generation/training/save-load, frozen checkpoint compatibility, and trained checkpoint evaluation are native gated on Windows/Linux x64. Add held-out quality metrics, tokenizer integration, and performance reports before promotion. |
 | `gui`, `gui_win` | Host GUI APIs | Add Windows-only examples and platform notes. |
 | `tzgui`, `tzui`, `tnui`, `tezzui`, `wm` | UI stacks | Retained `tzgui` now has absolute/row/column flex layout, reusable box styles, z-ordering, pointer capture, hover and focus state, keyboard activation, and inherited disabled/hidden state; `tzcss` applies box/flex and hover styles. Add scrolling/clipping, accessibility, and platform input coverage. |
-| `mmap`, `sys`, `task`, `event`, `frame` | Systems/runtime helpers | Add platform matrix and failure behavior. |
+| `task` | Worker-backed tasks and async functions | Lifecycle, cancellation, timeouts, shutdown, callback results, pointer borrowing, and VM/native behavior are specified in `TEZZC/docs/LANGUAGE_CONCURRENCY.md`; conformance covers Windows x86-64 and Linux ARM64. macOS and Windows x86 runtime imports are rejected. |
+| `mmap`, `sys`, `event`, `frame` | Systems/runtime helpers | Add per-module ownership, failure behavior, and platform matrices before promoting these APIs. |
 
 ## Experimental Modules
 

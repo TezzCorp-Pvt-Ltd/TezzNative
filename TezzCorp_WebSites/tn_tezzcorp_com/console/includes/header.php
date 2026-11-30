@@ -51,7 +51,7 @@ try {
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="robots" content="noindex, nofollow, noarchive">
   <title><?= htmlspecialchars($console_title) ?> — TezzNative Console</title>
-  <link rel="icon" type="image/x-icon" href="/favicon.ico?v=1.0.0">
+  <link rel="icon" type="image/x-icon" href="/favicon.ico?v=2.0.6">
   <link rel="stylesheet" href="/console/assets/console.css?v=1.0.0">
   <script>
     (function() {
@@ -77,7 +77,7 @@ try {
     <div class="sidebar-header-row">
       <a href="/console/" class="sidebar-brand">
         <div class="sidebar-emblem">
-          <img src="/assets/logo.png" alt="TezzNative">
+          <img src="/assets/tezznative-icon.png?v=2.0.6" alt="TezzNative">
         </div>
         <div>
           <div class="sidebar-brand-title">Tezz<span style="color: #00d2ff;">Native</span></div>
