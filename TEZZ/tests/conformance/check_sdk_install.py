@@ -110,6 +110,18 @@ def exercise(install, scratch, out, platform, arch, revision, require_http3_clie
         shutil.copyfile(NET / "support/http1_stream.tn", stream)
         run([sys.executable, NET / "check_http1_stream.py", "--compiler", compiler,
              "--out", out / "http1-stream", "--sdk", install, "--fixture", stream], scratch, env)
+        module = (install / "lib/net/http1.tn").read_text(encoding="utf-8")
+        if "fn stream_connect_tls(" in module:
+            tls_fixture = scratch / "http1_tls.tn"
+            shutil.copyfile(NET / "support/http1_tls.tn", tls_fixture)
+            run([sys.executable, NET / "check_http1_tls.py", "--compiler", compiler,
+                 "--out", out / "http1-tls", "--sdk", install, "--fixture", tls_fixture], scratch, env)
+    if "lib/net/http_stream.tn" in manifest["files"]:
+        response_fixture = scratch / "http_response_stream.tn"
+        shutil.copyfile(NET / "support/http_response_stream.tn", response_fixture)
+        run([sys.executable, NET / "check_http_response_stream.py", "--compiler", compiler,
+             "--out", out / "http-response-stream", "--sdk", install, "--fixture", response_fixture],
+            scratch, env)
     if bundled_client:
         client = scratch / "versioned_client.tn"
         shutil.copyfile(NET / "support/versioned_client.tn", client)

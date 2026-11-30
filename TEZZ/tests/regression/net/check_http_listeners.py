@@ -46,7 +46,7 @@ def h2_frames(buffer):
         yield frame
 
 
-def h2_exchange(port, cert, requests, cleartext=False):
+def h2_exchange(port, cert, requests, cleartext=False, on_data=None):
     context = ssl.create_default_context(cafile=cert)
     context.set_alpn_protocols(["h2"])
     with contextlib.ExitStack() as stack:
@@ -85,6 +85,8 @@ def h2_exchange(port, cert, requests, cleartext=False):
                         replies[event.stream_id][0].update(event.headers)
                     elif isinstance(event, DataReceived):
                         replies[event.stream_id][1].extend(event.data)
+                        if on_data:
+                            on_data(event.data)
                         h2.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
                     elif isinstance(event, StreamEnded):
                         finished.add(event.stream_id)
@@ -115,6 +117,7 @@ class H3Peer(QuicConnectionProtocol):
         super().__init__(*args, **kwargs)
         self.http = HeadAwareH3(self._quic)
         self.requests = {}
+        self.on_data = None
 
     def quic_event_received(self, event):
         if isinstance(event, (ConnectionTerminated, QuicStreamReset)):
@@ -129,10 +132,13 @@ class H3Peer(QuicConnectionProtocol):
                 headers.update(item.headers)
             elif isinstance(item, H3Data):
                 body.extend(item.data)
+                if self.on_data:
+                    self.on_data(item.data)
             if item.stream_ended and not done.done():
                 done.set_result((headers, bytes(body)))
 
-    async def exchange(self, port, requests):
+    async def exchange(self, port, requests, on_data=None):
+        self.on_data = on_data
         pending = []
         for path, method, body, extra, trailers in requests:
             stream = self._quic.get_next_available_stream_id()
@@ -150,19 +156,19 @@ class H3Peer(QuicConnectionProtocol):
         return await asyncio.wait_for(asyncio.gather(*pending), timeout=8)
 
 
-async def h3_exchange(port, cert, requests):
+async def h3_exchange(port, cert, requests, on_data=None):
     config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, server_name="localhost")
     config.load_verify_locations(cafile=str(cert))
     async def exchange():
         async with connect("127.0.0.1", port, configuration=config, create_protocol=H3Peer) as peer:
-            return await peer.exchange(port, requests)
+            return await peer.exchange(port, requests, on_data)
     return await asyncio.wait_for(exchange(), timeout=12)
 
 
-def exchange(version, port, cert, requests, cleartext=False):
+def exchange(version, port, cert, requests, cleartext=False, on_data=None):
     if version == 2:
-        return h2_exchange(port, cert, requests, cleartext)
-    return asyncio.run(h3_exchange(port, cert, requests))
+        return h2_exchange(port, cert, requests, cleartext, on_data)
+    return asyncio.run(h3_exchange(port, cert, requests, on_data))
 
 
 def start_app(command, config, directory):

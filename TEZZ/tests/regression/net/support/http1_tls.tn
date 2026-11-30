@@ -1,0 +1,87 @@
+import "net"
+import "net.http1"
+import "task"
+
+extern fn get_env(name:str) -> str
+
+async fn marker() -> int:
+  ret 42
+
+fn relay(stream:*Http1Stream, mode:str) -> int:
+  head:[char;1024]
+  body:[char;7]
+  unsafe:
+    if net.http1.stream_read_head(stream, &head[0], 1024, 64, 3000) <= 0: ret 11
+    if strcmp(mode, "server-cancel") == 0:
+      pending:Task<int> = net.http1.stream_read_async(stream, &body[0], 7, -1)
+      while pending.status() == 0:
+        task.yield()
+      if (await marker()) != 42 || net.http1.stream_close(stream) != -8: ret 12
+      if pending.cancel() != 1: ret 13
+      cancelled:Result<int,int> = await pending
+      if result_is_ok(cancelled) || result_error(cancelled) != -125: ret 14
+      ret 0
+    if net.http1.stream_write_head(stream, "HTTP/1.1 200 OK\r\n\r\n", 3000) != -3: ret 15
+    if net.http1.stream_write_head(stream, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", 3000) != 0: ret 16
+    while true:
+      count:int = net.http1.stream_read(stream, &body[0], 7, 3000)
+      if count < 0: ret 17
+      if count == 0: break
+      if net.http1.stream_write(stream, &body[0], count, 3000) != count: ret 18
+    if net.http1.stream_finish(stream, 3000) != 0: ret 19
+  ret 0
+
+fn serve(port:int, mode:str) -> int:
+  context:int = net.tls_server_open(get_env("TN_HTTP1_CERT"), get_env("TN_HTTP1_KEY"))
+  if context < 0: ret 1
+  defer net.tls_server_close(context)
+  listener:int = net.tcp_listen("127.0.0.1", port, 4)
+  if listener < 0: ret 2
+  defer net.close(listener)
+  socket:int = net.accept_timeout(listener, 5000)
+  if socket < 0: ret 3
+  handshake:Result<*Http1Stream,int> = await net.http1.stream_accept_tls_async(socket, context, 3000)
+  if !result_is_ok(handshake) || result_value(handshake) == 0:
+    net.close(socket)
+    ret 4
+  stream:*Http1Stream = result_value(handshake)
+  defer net.http1.stream_close(stream)
+  ret relay(stream, mode)
+
+fn exchange(port:int, mode:str) -> int:
+  host:str = "localhost"
+  if strcmp(mode, "client-name") == 0: host = "127.0.0.1"
+  pin:str = get_env("TN_HTTP1_PIN")
+  handshake:Result<*Http1Stream,int> = await net.http1.stream_connect_tls_async(host, port, 12, 3000, pin)
+  if !result_is_ok(handshake): ret 20
+  stream:*Http1Stream = result_value(handshake)
+  if strcmp(mode, "client-untrusted") == 0 || strcmp(mode, "client-pin") == 0 || strcmp(mode, "client-name") == 0:
+    if stream != 0:
+      net.http1.stream_close(stream)
+      ret 21
+    ret 0
+  if stream == 0: ret 22
+  defer net.http1.stream_close(stream)
+  head:[char;1024]
+  body:[char;4] = ['A', 0 as char, 255 as char, 'B']
+  unsafe:
+    if net.http1.stream_write_head(stream, "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n", 3000) != 0: ret 23
+    if net.http1.stream_write(stream, &body[0], 4, 3000) != 4 || net.http1.stream_finish(stream, 3000) != 0: ret 24
+    if net.http1.stream_read_head(stream, &head[0], 1024, 4, 3000) <= 0: ret 25
+    if strcmp(mode, "client-timeout") == 0:
+      if net.http1.stream_read(stream, &body[0], 4, 45) != -2: ret 26
+      ret 0
+    offset:int = 0
+    while offset < 4:
+      count:int = net.http1.stream_read(stream, &body[offset], 4 - offset, 3000)
+      if count <= 0: ret 27
+      offset = offset + count
+    if body[0] != 'B' || body[1] != 255 as char || body[2] != 0 as char || body[3] != 'A': ret 28
+    if net.http1.stream_read(stream, &body[0], 4, 3000) != 0: ret 29
+  ret 0
+
+fn main() -> int:
+  mode:str = get_env("TN_HTTP1_MODE")
+  port:int = net._parse_int_dec(get_env("TN_HTTP1_PORT"))
+  if net._starts_with(mode, "server-") != 0: ret serve(port, mode)
+  ret exchange(port, mode)

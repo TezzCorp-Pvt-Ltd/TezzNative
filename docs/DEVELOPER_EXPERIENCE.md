@@ -96,6 +96,15 @@ body framing. Incoming trailers are validated and consumed. Applications
 receive the body bytes directly, including embedded NUL bytes.
 [HTTP/1.1 message framing](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3)
 
+For HTTPS clients, use `stream_connect_tls(host, port, min_version,
+timeout_ms, pin_sha256_hex)`. The platform TLS backend verifies the server
+name and certificate. An empty pin uses the normal trust policy. For HTTPS
+servers, open a context with `net.tls_server_open`, then call
+`stream_accept_tls(socket, context, timeout_ms)` on each accepted socket.
+The `_async` handshake variants return `Task<*Http1Stream>`. A failed server
+handshake leaves the accepted socket with the caller. TLS responses written
+by the API use fixed-length or chunked framing.
+
 The I/O operations have `_async` forms. Keep the stream and buffers alive
 until the operation is awaited. The read and write forms return
 `Task<int>`. Await `stream_finish_async` for a raw integer result. One
@@ -107,6 +116,20 @@ Status codes include `-1` for invalid use or transport failure, `-2` for
 timeout, `-3` for malformed framing, `-4` for premature end or an unfinished
 fixed-length write, `-5` for a limit, `-8` for a busy stream, and `-125` for
 cancellation.
+
+### Stream HTTP/2 and HTTP/3 responses
+
+Import `"net.http_stream"` and use a request accepted through
+`net.http_listener_accept`. Call `net.http_stream.respond` with the status,
+response headers, and the body length. Pass `-1` when the length is unknown.
+Write binary chunks of up to 16 KiB using `write` or `write_async`, then call
+`finish` and release the request.
+
+The provider retains one queued chunk per response. A write waits for capacity
+when the previous chunk is still pending. A zero timeout attempts the write
+immediately and returns `-11` when the queue is full. Timeout or cancellation
+while writing resets the response stream. Call `abort` to reset it
+explicitly. The listener continues to serve other requests.
 
 ## Public DX Gate
 

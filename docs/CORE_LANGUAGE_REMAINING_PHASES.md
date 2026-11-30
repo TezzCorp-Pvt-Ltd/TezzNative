@@ -41,10 +41,11 @@ bytecode, IR, and native execution. See the
 [HTTP/3 client release instructions](RELEASE_ENGINEERING.md#bundle-the-http3-client).
 
 The [HTTP/1.1 stream API](DEVELOPER_EXPERIENCE.md#stream-http11-request-and-response-bodies)
-provides bounded cleartext request and response bodies with backpressure and
-cancellation.
+provides bounded request and response bodies over TCP and TLS with backpressure
+and cancellation. The [HTTP/2 and HTTP/3 response API](DEVELOPER_EXPERIENCE.md#stream-http2-and-http3-responses)
+lets applications produce bounded response chunks through the native listener.
 
-- Extend bounded body streaming to TLS and the HTTP/2 and HTTP/3 APIs.
+- Extend bounded streaming to incoming HTTP/2 and HTTP/3 requests and to the versioned client.
 - Extend WebSocket transport to HTTP/2 and HTTP/3 where supported.
 
 ## Phase 3: Async, cleanup, and classes
