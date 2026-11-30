@@ -16,6 +16,11 @@ Standards: [JSON](https://www.rfc-editor.org/rfc/rfc8259), [JSON Pointer](https:
 
 ## Phase 1: Conformance CI and SDK distribution
 
+Status: the source-built gates and clean-install workflow are implemented.
+The Windows ARM64 MSI payload and Linux ARM64 archive can be verified locally.
+Hosted verification requires the `TEZZC_READ_TOKEN` repository secret. See
+the [release guide](RELEASE_ENGINEERING.md#github-actions-access).
+
 - Repair and validate the conformance workflow. Run the stable-core, regression, ABI, and developer-experience gates on source-built Windows and Linux compilers.
 - Package architecture-matched C HTTP/2 and HTTP/3 providers and dependencies in the Windows MSI and Linux SDK. Exercise both CLI names and HTTP listeners from clean installs. Validate package contents, hashes, and runtime version matching in CI.
 

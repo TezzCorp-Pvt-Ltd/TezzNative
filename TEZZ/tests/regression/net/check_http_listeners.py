@@ -275,11 +275,15 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--sdk", type=Path, default=ROOT)
+    parser.add_argument("--fixture", type=Path)
+    parser.add_argument("--launcher", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     compiler, out = args.compiler.resolve(), args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    source = Path(__file__).parent.resolve() / "support/http_listener.tn"
-    env = dict(os.environ, TEZZ_SDK_ROOT=str(ROOT), TN_ASYNC_THREADS="1")
+    source = args.fixture or Path(__file__).parent.resolve() / "support/http_listener.tn"
+    source = source.resolve()
+    env = dict(os.environ, TEZZ_SDK_ROOT=str(args.sdk.resolve()), TN_ASYNC_THREADS="1")
     executable = out / ("http-listener.exe" if os.name == "nt" else "http-listener")
     built = run([compiler, "buildexe", source, executable, "--verify"], env, out)
     assert built["exit"] == 0, built
@@ -292,6 +296,10 @@ def main():
             check_app(command, protocols, env, out / f"{backend}-{protocols}", cert, key)
             print(f"PASS {backend} protocol mask {protocols}, concurrent streams, binary data and trailers", flush=True)
     check_cli([compiler], out, env, cert, key)
+    if args.launcher:
+        launcher_out = out / "tezz"
+        launcher_out.mkdir(exist_ok=True)
+        check_cli(args.launcher, launcher_out, env, cert, key)
 
 
 if __name__ == "__main__":

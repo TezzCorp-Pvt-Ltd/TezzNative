@@ -1,0 +1,264 @@
+"""Stage and verify architecture-specific release SDKs built from TEZZC."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+from library_package import manifest_source, source_checksum, verify_components
+from resolve_hashes import hash8_text
+
+
+BINARIES = {
+    "windows": ("tezzc.exe", "tnrt.dll", "tzcpu.dll", "tezzhttp.dll"),
+    "linux": ("tezzc", "libtnrt-native.so", "libtzcpu-native.so", "libtezzhttp.so"),
+}
+DEPENDENCIES = {
+    "windows": ("libssl-3.dll", "libcrypto-3.dll", "libnghttp2-14.dll", "libnghttp3-9.dll"),
+    "linux": ("libssl.so.3", "libcrypto.so.3", "libnghttp2.so.14", "libnghttp3.so.9"),
+}
+OPTIONAL = {
+    "windows": ("zlib1.dll", "libzstd.dll", "libwinpthread-1.dll"),
+    "linux": ("libz.so.1", "libzstd.so.1"),
+}
+ARCHITECTURES = {
+    "windows": {0x8664: "x64", 0xAA64: "arm64"},
+    "linux": {62: "x64", 183: "arm64"},
+}
+MANIFEST = "sdk-manifest.json"
+LAUNCHERS = {
+    "windows": "tezz.cmd",
+    "linux": "tezz",
+}
+
+
+def architecture(path, platform):
+    with path.open("rb") as stream:
+        header = stream.read(64)
+        if platform == "windows" and len(header) == 64 and header[:2] == b"MZ":
+            stream.seek(int.from_bytes(header[60:64], "little"))
+            header = stream.read(6)
+            if header[:4] == b"PE\0\0":
+                return ARCHITECTURES[platform].get(int.from_bytes(header[4:6], "little"))
+        if platform == "linux" and header[:6] == b"\x7fELF\x02\x01" and len(header) >= 20:
+            return ARCHITECTURES[platform].get(int.from_bytes(header[18:20], "little"))
+    return None
+
+
+def require_architecture(path, platform, expected):
+    if not path.is_file():
+        raise ValueError(f"Missing required SDK binary: {path}")
+    actual = architecture(path, platform)
+    if actual != expected:
+        raise ValueError(f"{path} has architecture {actual}, expected {platform}-{expected}")
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def platform_libraries():
+    cache = subprocess.check_output(["/sbin/ldconfig", "-p"], text=True)
+    pairs = [line.strip().split(" => ", 1) for line in cache.splitlines() if " => " in line]
+    return {key.split()[0]: Path(path) for key, path in reversed(pairs)}
+
+
+def library_path(name, directories, system):
+    return next((directory / name for directory in directories if (directory / name).is_file()), system.get(name))
+
+
+def stage_notices(platform, parts, target):
+    groups = {
+        "windows": {"openssl": "libssl-3.dll", "nghttp2": "libnghttp2-14.dll",
+                    "nghttp3": "libnghttp3-9.dll", "zlib": "zlib1.dll",
+                    "zstd": "libzstd.dll", "libwinpthread": "libwinpthread-1.dll"},
+        "linux": {"libssl3*": "libssl.so.3", "libnghttp2-14": "libnghttp2.so.14",
+                  "libnghttp3-9": "libnghttp3.so.9", "zlib1g": "libz.so.1", "libzstd1": "libzstd.so.1"},
+    }
+    for package, binary in groups[platform].items():
+        if binary not in parts:
+            continue
+        source = parts[binary]
+        if platform == "windows":
+            notices = source.parent.parent / "share/licenses" / package
+            if not notices.is_dir():
+                raise ValueError(f"Missing dependency notices: {notices}")
+            shutil.copytree(notices, target / package)
+        else:
+            docs = source.resolve().parent.parent.parent / "share/doc"
+            notices = next(iter(sorted(docs.glob(f"{package}/copyright"))), None)
+            if notices is None:
+                raise ValueError(f"Missing dependency notices for {binary} in {docs}")
+            path = target / notices.parent.name / "copyright"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(notices, path)
+
+
+def source_files(source, destination, suffixes):
+    for path in sorted(source.rglob("*")):
+        if path.is_file() and path.suffix in suffixes and not any(
+            part.startswith(".") or part in {"build", "__pycache__"} for part in path.relative_to(source).parts
+        ):
+            target = destination / path.relative_to(source)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target)
+
+
+def stage_registry(target, name):
+    rows = []
+    for line in (ROOT / name).read_text(encoding="utf-8").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        key, second, third = line.split()
+        module = key.split("@", 1)[0]
+        checksum = source_checksum(target / "lib" / f"{module}.tn")
+        rows.append(f"{key} {checksum} {third}" if name == "tezz.lock" else f"{key} {second} {checksum}")
+    payload = "\n".join(rows) + "\n"
+    kind = "lock" if name == "tezz.lock" else "registry"
+    header = f"# {kind}-meta v1 lines={len(rows)} payload={hash8_text(payload)} key=none sig=none\n"
+    (target / name).write_text(header + payload, encoding="utf-8", newline="\n")
+
+
+def stage_sources(target):
+    source_files(ROOT / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk/lib", target / "lib", {".tn"})
+    source_files(ROOT / "TEZZ/lib", target / "lib", {".tn"})
+    for module in (target / "lib").glob("*.tn"):
+        module.write_text(manifest_source(module), encoding="utf-8", newline="\n")
+        verify_components(module)
+    source_files(ROOT / "TEZZ/tools", target / "tools", {".tn", ".py", ".md"})
+    for name in ("version.json", "LICENSE.txt", "README.md"):
+        shutil.copyfile(ROOT / name, target / name)
+    mod = (ROOT / "tezz.mod").read_text(encoding="utf-8")
+    mod, changes = re.subn(r"^module_root\s*=\s*TEZZ/lib$", "module_root = lib", mod, flags=re.M)
+    if changes != 1:
+        raise ValueError("Expected a single TEZZ/lib module root in tezz.mod")
+    (target / "tezz.mod").write_text(mod, encoding="utf-8", newline="\n")
+    for name in ("tezz.lock", "registry.tnx"):
+        stage_registry(target, name)
+
+
+def stage_payload(target, native, platform, arch, dependencies):
+    if target.exists() and any(target.iterdir()):
+        raise ValueError(f"Stage into an empty directory: {target}")
+    output_bin = target / "bin"
+    output_bin.mkdir(parents=True, exist_ok=True)
+    for name in BINARIES[platform]:
+        origin = native / name
+        require_architecture(origin, platform, arch)
+        shutil.copy2(origin, output_bin / name)
+
+    system = platform_libraries() if platform == "linux" else {}
+    parts = {}
+    for name in (*DEPENDENCIES[platform], *OPTIONAL[platform]):
+        origin = library_path(name, dependencies, system)
+        if origin is None and name in OPTIONAL[platform]:
+            continue
+        if origin is None:
+            raise ValueError(f"Missing SDK dependency: {name}. Supply its directory with --dependency-dir")
+        require_architecture(origin, platform, arch)
+        shutil.copy2(origin, output_bin / name)
+        parts[name] = origin
+    stage_notices(platform, parts, target / "licenses")
+    shutil.copyfile(ROOT / "TEZZC/LICENSE", target / "TEZZC-LICENSE.txt")
+    stage_sources(target)
+    launcher = output_bin / LAUNCHERS[platform]
+    shutil.copyfile(ROOT / "tools/release" / ("tezz-sdk.cmd" if platform == "windows" else "tezz-sdk.sh"), launcher)
+    launcher.chmod(0o755)
+
+    compiler = output_bin / BINARIES[platform][0]
+    if platform == "linux":
+        shutil.copy2(compiler, output_bin / f"tezzc-linux-{arch}")
+        shutil.copy2(launcher, target / "tezz")
+    lsp = output_bin / ("tezz_lsp.exe" if platform == "windows" else "tezz_lsp")
+    env = dict(os.environ, TEZZ_SDK_ROOT=str(target))
+    subprocess.run([compiler, "buildexe", target / "tools/tezz_lsp.tn", lsp, "--verify"], check=True, cwd=target, env=env)
+    require_architecture(lsp, platform, arch)
+    manifest = {
+        "schema": 1,
+        "version": json.loads((target / "version.json").read_text(encoding="utf-8"))["version"],
+        "platform": platform,
+        "architecture": arch,
+        "compiler_revision": subprocess.check_output(["git", "-C", str(ROOT / "TEZZC"), "rev-parse", "HEAD"], text=True).strip(),
+        "files": {path.relative_to(target).as_posix(): digest(path) for path in sorted(target.rglob("*")) if path.is_file()},
+    }
+    (target / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
+    verify_payload(target, platform, arch)
+
+
+def verify_payload(target, platform, arch):
+    manifest = json.loads((target / MANIFEST).read_text(encoding="utf-8"))
+    version = json.loads((target / "version.json").read_text(encoding="utf-8"))["version"]
+    if (manifest["schema"], manifest["platform"], manifest["architecture"], manifest["version"]) != (1, platform, arch, version):
+        raise ValueError("SDK manifest version or architecture does not match its payload")
+    files = {path.relative_to(target).as_posix(): digest(path) for path in target.rglob("*") if path.is_file() and path != target / MANIFEST}
+    if files != manifest["files"]:
+        changed = sorted(key for key in files.keys() | manifest["files"].keys() if files.get(key) != manifest["files"].get(key))
+        raise ValueError(f"SDK content failed SHA-256 verification: {', '.join(changed[:10])}")
+    for name in (*BINARIES[platform], *DEPENDENCIES[platform]):
+        require_architecture(target / "bin" / name, platform, arch)
+    for name in OPTIONAL[platform]:
+        optional = target / "bin" / name
+        if optional.exists():
+            require_architecture(optional, platform, arch)
+    require_architecture(target / "bin" / ("tezz_lsp.exe" if platform == "windows" else "tezz_lsp"), platform, arch)
+    if not (target / "bin" / LAUNCHERS[platform]).is_file():
+        raise ValueError("SDK is missing the tezz launcher")
+    return manifest
+
+
+def checksum(artifact):
+    artifact.with_name(artifact.name + ".sha256").write_text(
+        f"{digest(artifact)}  {artifact.name}\n", encoding="ascii", newline="\n"
+    )
+
+
+def verify_checksum(artifact):
+    parts = artifact.with_name(artifact.name + ".sha256").read_text(encoding="ascii").split(maxsplit=1)
+    if len(parts) != 2 or parts[1].strip() != artifact.name or parts[0].lower() != digest(artifact):
+        raise ValueError(f"SDK archive failed SHA-256 verification: {artifact}")
+
+
+def linux_archive(target, args):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="tezz-sdk-", dir=target.parent) as directory:
+        work = Path(directory).resolve()
+        payload = work / "sdk"
+        stage_payload(payload, args.native_dir, "linux", args.arch, args.dependency_dir)
+        archive = work / target.name
+        with tarfile.open(archive, "w:gz") as stream:
+            stream.add(payload, arcname=payload.name)
+        checksum(archive)
+        archive.replace(target)
+        archive.with_name(archive.name + ".sha256").replace(target.with_name(target.name + ".sha256"))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("stage", "linux-archive"))
+    parser.add_argument("--platform", choices=BINARIES, required=True)
+    parser.add_argument("--arch", choices=("x64", "arm64"), required=True)
+    parser.add_argument("--native-dir", type=Path, required=True)
+    parser.add_argument("--dependency-dir", type=Path, action="append", default=[])
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    if args.mode == "linux-archive":
+        if args.platform != "linux":
+            parser.error("linux-archive requires --platform linux")
+        linux_archive(args.output.resolve(), args)
+    else:
+        stage_payload(args.output.resolve(), args.native_dir, args.platform, args.arch, args.dependency_dir)
+    print(f"Verified SDK payload for {args.platform}-{args.arch}: {args.output}")
+
+
+if __name__ == "__main__":
+    main()

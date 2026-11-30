@@ -4,12 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   dedicated-npu-contracts:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     strategy:
       fail-fast: false
       matrix:
@@ -17,9 +19,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
-          submodules: recursive
+          persist-credentials: false
+      - uses: ./.github/actions/checkout-tezzc
+        with:
+          token: ${{ secrets.TEZZC_READ_TOKEN }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -41,282 +46,17 @@ jobs:
           path: build/verification/**/results.json
           if-no-files-found: error
 
-  windows-stable-core:
-    runs-on: windows-2022
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Locate the Windows compiler
-        shell: powershell
-        run: |
-          $ErrorActionPreference = "Stop"
-          $cacheKey = $env:GITHUB_SHA
-
-          function Save-Url {
-            param(
-              [string]$Url,
-              [string]$OutFile,
-              [int]$TimeoutSec = 90
-            )
-
-            for ($attempt = 1; $attempt -le 2; $attempt++) {
-              Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
-              if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
-                Write-Host "Downloading attempt $attempt with curl from $Url"
-                & curl.exe --http1.1 -fL --retry 1 --retry-all-errors --retry-delay 3 `
-                  --connect-timeout 25 --max-time $TimeoutSec `
-                  -A "TezzNative-GitHub-Actions" `
-                  -o "$OutFile" `
-                  "$Url"
-                if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $OutFile) -and (Get-Item -LiteralPath $OutFile).Length -gt 0) {
-                  return $true
-                }
-                Write-Warning "curl download attempt $attempt failed with exit $LASTEXITCODE"
-              }
-
-              Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
-              try {
-                Write-Host "Downloading attempt $attempt with Invoke-WebRequest from $Url"
-                Invoke-WebRequest `
-                  -UseBasicParsing `
-                  -Headers @{ "User-Agent" = "TezzNative-GitHub-Actions" } `
-                  -TimeoutSec $TimeoutSec `
-                  -Uri $Url `
-                  -OutFile $OutFile
-                if ((Test-Path -LiteralPath $OutFile) -and (Get-Item -LiteralPath $OutFile).Length -gt 0) {
-                  return $true
-                }
-              } catch {
-                Write-Warning "Invoke-WebRequest download attempt $attempt failed: $($_.Exception.Message)"
-              }
-
-              Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
-              if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
-                Write-Host "Downloading attempt $attempt with curl IPv4 from $Url"
-                & curl.exe -4 --http1.1 -fL --retry 1 --retry-all-errors --retry-delay 3 `
-                  --connect-timeout 25 --max-time $TimeoutSec `
-                  -A "TezzNative-GitHub-Actions" `
-                  -o "$OutFile" `
-                  "$Url"
-                if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $OutFile) -and (Get-Item -LiteralPath $OutFile).Length -gt 0) {
-                  return $true
-                }
-                Write-Warning "curl IPv4 download attempt $attempt failed with exit $LASTEXITCODE"
-              }
-              Start-Sleep -Seconds (3 * $attempt)
-            }
-            return $false
-          }
-
-          function Assert-Sha256 {
-            param(
-              [string]$Path,
-              [string]$Expected,
-              [string]$Label
-            )
-
-            if ([string]::IsNullOrWhiteSpace($Expected)) {
-              Write-Warning "No expected checksum available for $Label"
-              return
-            }
-            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToUpperInvariant()
-            if ($actual -ne $Expected.ToUpperInvariant()) {
-              throw "$Label checksum mismatch. Expected $Expected got $actual"
-            }
-            Write-Host "$Label SHA-256 verified: $actual"
-          }
-
-          function Test-MzBinary {
-            param([string]$Path)
-            if (-not (Test-Path -LiteralPath $Path)) {
-              return $false
-            }
-            $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $Path).Path)
-            return ($bytes.Length -gt 1024 -and $bytes[0] -eq 0x4D -and $bytes[1] -eq 0x5A)
-          }
-
-          $manifest = $null
-          try {
-            $manifest = Invoke-RestMethod `
-              -UseBasicParsing `
-              -Headers @{ "User-Agent" = "TezzNative-GitHub-Actions" } `
-              -TimeoutSec 45 `
-              -Uri "https://tezznative.org/download/release_manifest.json?v=$cacheKey"
-          } catch {
-            Write-Warning "Release manifest download failed: $($_.Exception.Message)"
-          }
-
-          function Get-ManifestHash {
-            param([string]$Path)
-            if (-not $manifest -or -not $manifest.artifacts) {
-              return ""
-            }
-            $artifact = $manifest.artifacts | Where-Object { $_.path -eq $Path } | Select-Object -First 1
-            if ($artifact) {
-              return [string]$artifact.sha256
-            }
-            return ""
-          }
-
-          $repoCompiler = Join-Path $PWD "ci\bootstrap\tezzc-windows-x64.exe"
-          if (Test-MzBinary -Path $repoCompiler) {
-            & $repoCompiler check TEZZ\tests\conformance\valid\basic_arithmetic.tn
-            if ($LASTEXITCODE -eq 0) {
-              Write-Host "Using repository bootstrap Windows compiler"
-              "TEZZC=$repoCompiler" | Out-File -FilePath $env:GITHUB_ENV -Append
-              return
-            }
-            Write-Warning "Repository bootstrap Windows compiler failed self-check; trying hosted SDK"
-          }
-
-          $compilerCandidates = @(
-            @{ Url = "https://tezznative.org/download/sdk/bin/tezzc-windows-x64.exe?v=$cacheKey"; Path = "download/sdk/bin/tezzc-windows-x64.exe" },
-            @{ Url = "https://tezznative.org/download/sdk/bin/tezzc.exe?v=$cacheKey"; Path = "download/sdk/bin/tezzc.exe" }
-          )
-          foreach ($candidate in $compilerCandidates) {
-            if (Save-Url -Url $candidate.Url -OutFile "tezzc.exe" -TimeoutSec 75) {
-              if (Test-MzBinary -Path "tezzc.exe") {
-                Assert-Sha256 -Path "tezzc.exe" -Expected (Get-ManifestHash -Path $candidate.Path) -Label "Windows compiler"
-                $compilerPath = (Resolve-Path -LiteralPath tezzc.exe).Path
-                "TEZZC=$compilerPath" | Out-File -FilePath $env:GITHUB_ENV -Append
-                return
-              }
-              Write-Warning "Downloaded compiler is not a Windows executable"
-            }
-          }
-
-          $sdkUrls = @(
-            "https://tezznative.org/download/tezznative-sdk.zip?v=$cacheKey",
-            "https://tezznative.org/api/download_request.php?artifact=windows-sdk&source=github-actions&v=$cacheKey"
-          )
-          $downloaded = $false
-          foreach ($sdkUrl in $sdkUrls) {
-            if (Save-Url -Url $sdkUrl -OutFile "tezznative-sdk.zip" -TimeoutSec 150) {
-              $downloaded = $true
-              break
-            }
-          }
-          if (-not $downloaded) {
-            throw "Unable to download TezzNative SDK from API or static fallback"
-          }
-
-          $zipPath = (Resolve-Path -LiteralPath tezznative-sdk.zip).Path
-          $expectedZip = Get-ManifestHash -Path "download/tezznative-sdk.zip"
-          if ([string]::IsNullOrWhiteSpace($expectedZip)) {
-            try {
-              $shaText = Invoke-WebRequest `
-                -UseBasicParsing `
-                -Headers @{ "User-Agent" = "TezzNative-GitHub-Actions" } `
-                -TimeoutSec 45 `
-                -Uri "https://tezznative.org/download/tezznative-sdk.zip.sha256?v=$cacheKey"
-              $expectedZip = (($shaText.Content.Trim() -split "\s+")[0]).ToUpperInvariant()
-            } catch {
-              Write-Warning "SDK checksum sidecar download failed: $($_.Exception.Message)"
-            }
-          }
-          Assert-Sha256 -Path $zipPath -Expected $expectedZip -Label "Windows SDK ZIP"
-
-          $bytes = [System.IO.File]::ReadAllBytes($zipPath)
-          if ($bytes.Length -lt 4 -or $bytes[0] -ne 0x50 -or $bytes[1] -ne 0x4B) {
-            $previewLength = [Math]::Min(4, $bytes.Length)
-            $preview = if ($previewLength -gt 0) { $bytes[0..($previewLength - 1)] -join "," } else { "<empty>" }
-            throw "Downloaded SDK is not a ZIP archive. First bytes: $preview"
-          }
-          Expand-Archive tezznative-sdk.zip -DestinationPath tezznative-sdk -Force
-          $compilerEntries = Get-ChildItem tezznative-sdk -Recurse -File |
-            Where-Object { $_.Name -like "tezzc*" } |
-            Sort-Object FullName
-          $compilerEntries | ForEach-Object { Write-Host "SDK entry: $($_.FullName) ($($_.Length) bytes)" }
-          $compiler = $compilerEntries |
-            Where-Object { $_.Name -in @("tezzc-windows-x64.exe", "tezzc.exe") } |
-            Sort-Object @{ Expression = { if ($_.Name -eq "tezzc-windows-x64.exe") { 0 } else { 1 } } }, FullName |
-            Select-Object -First 1
-          if (-not $compiler) {
-            throw "tezzc compiler not found in SDK archive"
-          }
-          $probe = Get-ChildItem tezznative-sdk -Recurse -File -Filter tls_connect_ex_probe.tn | Select-Object -First 1
-          if ($probe) {
-            & $compiler.FullName check $probe.FullName
-            if ($LASTEXITCODE -ne 0) {
-              throw "Downloaded SDK compiler failed bundled probe with exit $LASTEXITCODE"
-            }
-          }
-          "TEZZC=$($compiler.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
-
-      - name: Run stable-core conformance
-        shell: powershell
-        timeout-minutes: 5
-        run: |
-          Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force
-          & .\TEZZ\tests\conformance\run.ps1 -Tezzc "$env:TEZZC"
-
-      - name: Run developer experience gate
-        shell: powershell
-        timeout-minutes: 5
-        run: |
-          Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force
-          & .\TEZZ\tests\conformance\run-dx.ps1 -Tezzc "$env:TEZZC"
-
-      - name: Run package trust gate
-        shell: powershell
-        timeout-minutes: 5
-        run: |
-          Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force
-          & .\TEZZ\tests\conformance\run-package-trust.ps1 -Tezzc "$env:TEZZC"
-
-      - name: Run Python bridge gate
-        shell: powershell
-        timeout-minutes: 5
-        run: |
-          Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force
-          & .\TEZZ\tests\conformance\run-python-bridge.ps1 -Tezzc "$env:TEZZC"
-
-      - name: Run ABI conformance
-        shell: powershell
-        timeout-minutes: 5
-        run: |
-          Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force
-          & .\TEZZ\tests\conformance\run-abi.ps1 -Tezzc "$env:TEZZC"
-
-      - name: Verify backend target feature gates
-        shell: powershell
-        timeout-minutes: 5
-        run: python TEZZ/tests/conformance/backend_target_gates.py --compiler "$env:TEZZC"
-
-      - name: Check benchmark fixtures
-        shell: powershell
-        timeout-minutes: 5
-        run: |
-          Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force
-          & .\benchmarks\run.ps1 -Tezzc "$env:TEZZC" -CheckOnly
-
-      - name: Run native smoke
-        shell: powershell
-        timeout-minutes: 5
-        run: |
-          Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force
-          & .\TEZZ\tests\conformance\run-native-smoke.ps1 -Tezzc "$env:TEZZC"
-
-      - name: Run native reliability
-        shell: powershell
-        timeout-minutes: 5
-        run: |
-          Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force
-          & .\TEZZ\tests\conformance\run-native-reliability.ps1 -Tezzc "$env:TEZZC"
-
-  linux-stable-core:
+  hardware-verification:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-22.04
     timeout-minutes: 25
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
-          submodules: recursive
+          persist-credentials: false
+      - uses: ./.github/actions/checkout-tezzc
+        with:
+          token: ${{ secrets.TEZZC_READ_TOKEN }}
 
       - name: Install firmware compilers and instruction emulators
         run: |
@@ -346,6 +86,7 @@ jobs:
           if-no-files-found: error
 
   source-verification:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     strategy:
       fail-fast: false
       matrix:
@@ -353,17 +94,49 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
-          submodules: recursive
+          persist-credentials: false
+      - uses: ./.github/actions/checkout-tezzc
+        with:
+          token: ${{ secrets.TEZZC_READ_TOKEN }}
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y build-essential libssl-dev
 
       - name: Build the checked-out compiler and run all regressions
         run: python TEZZ/tests/run.py --build --suite all --out build/verification
+
+      - name: Windows stable core, developer tools and ABI
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $compiler = (Resolve-Path build/verification/compiler/tezzc.exe).Path
+          foreach ($suite in @("run", "run-dx", "run-abi", "run-package-trust", "run-python-bridge", "run-native-smoke", "run-native-reliability")) {
+            & powershell -NoProfile -ExecutionPolicy Bypass -File "TEZZ/tests/conformance/$suite.ps1" -Tezzc $compiler
+            if ($LASTEXITCODE -ne 0) { throw "$suite failed with exit code $LASTEXITCODE" }
+          }
+          & powershell -NoProfile -ExecutionPolicy Bypass -File benchmarks/run.ps1 -Tezzc $compiler -CheckOnly
+          if ($LASTEXITCODE -ne 0) { throw "Benchmark type checks failed" }
+
+      - name: Linux stable core, developer tools and ABI
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          compiler="$PWD/build/verification/compiler/tezzc"
+          for suite in run run-dx run-abi run-package-trust run-python-bridge run-native-smoke run-native-reliability; do
+            bash "TEZZ/tests/conformance/$suite.sh" "$compiler"
+          done
+          bash benchmarks/run.sh "$compiler" --check-only
+
+      - name: Verify backend target feature gates
+        run: python TEZZ/tests/conformance/backend_target_gates.py --compiler build/verification/compiler/tezzc${{ runner.os == 'Windows' && '.exe' || '' }}
 
       - name: Run regressions in the IR interpreter
         run: python TEZZ/tests/run.py --compiler build/verification/compiler/tezzc${{ runner.os == 'Windows' && '.exe' || '' }} --suite regression --backend ir --out build/verification/ir
@@ -487,8 +260,36 @@ jobs:
       - name: Verify standalone development server
         run: python TEZZ/tests/regression/net/check_serve.py --compiler build/verification/compiler/tezzc${{ runner.os == 'Windows' && '.exe' || '' }} --out build/verification/dev-server --sdk TEZZ
 
-      - name: Install the Windows C listener dependencies
+      - name: Verify VM memory accesses and undefined behavior
+        if: runner.os == 'Linux'
+        # Instrumentation pushed database/deep_tree beyond the ordinary 45-second limit.
+        run: python TEZZ/tests/run.py --build --sanitize --backend bc --timeout 180 --out build/verification/sanitizers
+
+  sdk-install:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    name: Clean SDK install (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-26.04]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/checkout-tezzc
+        with:
+          token: ${{ secrets.TEZZC_READ_TOKEN }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install interoperability test clients
+        run: python -m pip install 'h2>=4,<5' 'aioquic>=1,<2'
+
+      - name: Install Windows listener libraries
         if: runner.os == 'Windows'
+        id: msys2
         uses: msys2/setup-msys2@v2
         with:
           msystem: CLANG64
@@ -498,264 +299,38 @@ jobs:
             mingw-w64-clang-x86_64-nghttp2
             mingw-w64-clang-x86_64-nghttp3
 
-      - name: Build the Windows HTTP/2 and HTTP/3 listener provider
+      - name: Build and verify the Windows MSI
         if: runner.os == 'Windows'
-        shell: msys2 {0}
+        shell: pwsh
+        env:
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
         run: |
-          set -e
-          compiler=build/verification/compiler
-          clang -std=c11 -O2 -shared -I TEZZC/include TEZZC/runtime/http_server/server.c \
-            -lssl -lcrypto -lnghttp2 -lnghttp3 -lws2_32 -o "$compiler/tezzhttp.dll"
-          cp "$MINGW_PREFIX"/bin/{libssl-3,libcrypto-3,libnghttp2-14,libnghttp3-9}.dll "$compiler/"
+          $prefix = Join-Path $env:MSYS2_LOCATION "clang64"
+          cmake -S TEZZC -B build/sdk-cmake -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DTN_BUILD_HTTP_SERVER=ON "-DTN_HTTP_DEPENDENCIES=$prefix"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build/sdk-cmake --config Release --target tezzc --parallel 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --install build/sdk-cmake --config Release --prefix build/sdk-native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./tools/installer/build_msi.ps1 -Architecture x64 -NativeDir build/sdk-native/bin -DependencyDir (Join-Path $prefix "bin") -OutputPath build/dist/tezznative-x64.msi
+          $revision = git rev-parse HEAD:TEZZC
+          python TEZZ/tests/conformance/check_sdk_install.py --package build/dist/tezznative-x64.msi --arch x64 --revision $revision --out build/verification/sdk-install --install-msi
 
-      - name: Verify Windows HTTP/2 and HTTP/3 listeners
-        if: runner.os == 'Windows'
-        run: |
-          python -m pip install 'h2>=4,<5' 'aioquic>=1,<2'
-          python TEZZ/tests/regression/net/check_http_listeners.py --compiler build/verification/compiler/tezzc.exe --out build/verification/http-listeners
-
-      - name: Verify Linux HTTP/2 and HTTP/3 listeners with QUIC-enabled OpenSSL
-        if: runner.os == 'Linux'
-        run: |
-          docker run --rm -v "$PWD:/checkout:ro" ubuntu:26.04 bash -euc '
-            apt-get update -qq
-            apt-get install -y --no-install-recommends build-essential cmake libssl-dev libnghttp2-dev libnghttp3-dev python3-venv ca-certificates openssl
-            cp -a /checkout/TEZZC /tmp/TEZZC
-            cmake -S /tmp/TEZZC -B /tmp/tezzc-build -DCMAKE_BUILD_TYPE=Release -DTN_BUILD_HTTP_SERVER=ON
-            cmake --build /tmp/tezzc-build --target tezzc --parallel 4
-            python3 -m venv /tmp/test-tools
-            /tmp/test-tools/bin/pip install "h2>=4,<5" "aioquic>=1,<2"
-            /tmp/test-tools/bin/python /checkout/TEZZ/tests/regression/net/check_http_listeners.py --compiler /tmp/TEZZC/tezzc --out /tmp/http-listeners
-          '
-
-      - name: Verify VM memory accesses and undefined behavior
-        if: runner.os == 'Linux'
-        # Instrumentation pushed database/deep_tree beyond the ordinary 45-second limit.
-        run: python TEZZ/tests/run.py --build --sanitize --backend bc --timeout 180 --out build/verification/sanitizers
-
-      - name: Windows tooling and ABI contracts
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: |
-          $ErrorActionPreference = "Stop"
-          $compiler = (Resolve-Path build/verification/compiler/tezzc.exe).Path
-          $env:TEZZ_SDK_ROOT = (Resolve-Path TezzCorp_WebSites/tn_tezzcorp_com/download/sdk).Path
-          foreach ($suite in @("dx", "package-trust", "python-bridge", "abi", "native-reliability")) {
-            & powershell -NoProfile -ExecutionPolicy Bypass -File "./tests/conformance/run-$suite.ps1" -Tezzc $compiler
-            if ($LASTEXITCODE -ne 0) { throw "$suite failed with exit $LASTEXITCODE" }
-          }
-          & powershell -NoProfile -ExecutionPolicy Bypass -File ./benchmarks/run.ps1 -Tezzc $compiler -CheckOnly
-          if ($LASTEXITCODE -ne 0) { throw "Benchmark type checks failed" }
-
-      - name: Linux tooling and ABI contracts
+      - name: Build and verify the Linux SDK archive
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          cache_key="${GITHUB_SHA:-$(date +%s)}"
-          ua="TezzNative-GitHub-Actions"
+          sudo apt-get update -qq
+          sudo apt-get install -y build-essential cmake libssl-dev libnghttp2-dev libnghttp3-dev ca-certificates openssl
+          cmake -S TEZZC -B build/sdk-cmake -DCMAKE_BUILD_TYPE=Release -DTN_BUILD_HTTP_SERVER=ON
+          cmake --build build/sdk-cmake --target tezzc --parallel 4
+          cmake --install build/sdk-cmake --prefix build/sdk-native
+          python tools/release/sdk_payload.py linux-archive --platform linux --arch x64 --native-dir build/sdk-native/bin --output build/dist/tezznative-sdk-linux.tar.gz
+          python TEZZ/tests/conformance/check_sdk_install.py --package build/dist/tezznative-sdk-linux.tar.gz --arch x64 --revision "$(git rev-parse HEAD:TEZZC)" --out build/verification/sdk-install
 
-          fetch_artifact() {
-            local url="$1"
-            local output="$2"
-            local label="$3"
-            local max_time="$4"
-
-            rm -f "$output"
-            echo "Downloading ${label} with curl from ${url}"
-            if curl --http1.1 -fL --retry 2 --retry-all-errors --retry-delay 5 \
-              --connect-timeout 25 --max-time "$max_time" \
-              -A "$ua" \
-              -o "$output" \
-              "$url"; then
-              if [[ -s "$output" ]]; then
-                return 0
-              fi
-              echo "${label} download produced an empty file" >&2
-            fi
-
-            rm -f "$output"
-            echo "Retrying ${label} over IPv4"
-            if curl -4 --http1.1 -fL --retry 1 --retry-all-errors --retry-delay 5 \
-              --connect-timeout 25 --max-time "$max_time" \
-              -A "$ua" \
-              -o "$output" \
-              "$url"; then
-              if [[ -s "$output" ]]; then
-                return 0
-              fi
-              echo "${label} IPv4 download produced an empty file" >&2
-            fi
-
-            if command -v wget >/dev/null 2>&1; then
-              rm -f "$output"
-              echo "Retrying ${label} with wget"
-              if wget --tries=2 --timeout="$max_time" --header="User-Agent: ${ua}" \
-                -O "$output" \
-                "$url"; then
-                if [[ -s "$output" ]]; then
-                  return 0
-                fi
-                echo "${label} wget download produced an empty file" >&2
-              fi
-            fi
-
-            return 1
-          }
-
-          is_elf() {
-            local file="$1"
-            [[ -s "$file" ]] || return 1
-            [[ "$(head -c 4 "$file" | od -An -tx1 | tr -d ' \n')" == "7f454c46" ]]
-          }
-
-          compiler_self_check() {
-            local file="$1"
-            chmod +x "$file"
-            "$file" check TEZZ/tests/conformance/valid/basic_arithmetic.tn >/tmp/tezznative-compiler-self-check.log 2>&1
-          }
-
-          repo_compiler="ci/bootstrap/tezzc-linux-x64"
-          if [[ -f "$repo_compiler" ]] && is_elf "$repo_compiler"; then
-            if compiler_self_check "$repo_compiler"; then
-              echo "Using repository bootstrap Linux compiler"
-              echo "TEZZC=$repo_compiler" >> "$GITHUB_ENV"
-              exit 0
-            fi
-            echo "Repository bootstrap Linux compiler failed self-check; trying hosted SDK" >&2
-            cat /tmp/tezznative-compiler-self-check.log >&2 || true
-          fi
-
-          compiler_gz_urls=(
-            "https://tezznative.org/download/tezzc-linux-x64.gz?v=${cache_key}"
-          )
-          compiler=""
-          for compiler_gz_url in "${compiler_gz_urls[@]}"; do
-            if fetch_artifact "$compiler_gz_url" tezzc-linux-x64.gz "compressed Linux compiler" 180; then
-              if gzip -t tezzc-linux-x64.gz; then
-                gzip -dc tezzc-linux-x64.gz > tezzc-linux-x64
-                if is_elf tezzc-linux-x64; then
-                  if compiler_self_check ./tezzc-linux-x64; then
-                    compiler="./tezzc-linux-x64"
-                    break
-                  fi
-                  echo "Compressed Linux compiler failed self-check; trying the next source" >&2
-                  cat /tmp/tezznative-compiler-self-check.log >&2 || true
-                  continue
-                fi
-                echo "Compressed Linux compiler did not expand to an ELF binary" >&2
-              else
-                echo "Compressed Linux compiler is not a gzip archive" >&2
-              fi
-            fi
-          done
-          compiler_urls=(
-            "https://tezznative.org/download/sdk/bin/tezzc-linux-x64?v=${cache_key}"
-          )
-          for compiler_url in "${compiler_urls[@]}"; do
-            if fetch_artifact "$compiler_url" tezzc-linux-x64 "Linux compiler" 60; then
-              if is_elf tezzc-linux-x64; then
-                if compiler_self_check ./tezzc-linux-x64; then
-                  compiler="./tezzc-linux-x64"
-                  break
-                fi
-                echo "Downloaded Linux compiler failed self-check; trying the next source" >&2
-                cat /tmp/tezznative-compiler-self-check.log >&2 || true
-                continue
-              fi
-              echo "Downloaded Linux compiler is not an ELF binary; trying the next source" >&2
-              file tezzc-linux-x64 || true
-              head -c 96 tezzc-linux-x64 || true
-              echo
-            fi
-          done
-          if [[ -n "$compiler" ]]; then
-            echo "TEZZC=$compiler" >> "$GITHUB_ENV"
-            exit 0
-          fi
-
-          sdk_urls=(
-            "https://tezznative.org/download/tezznative-sdk-linux.tar.gz?v=${cache_key}"
-            "https://tezznative.org/api/download_request.php?artifact=linux-sdk&source=github-actions&v=${cache_key}"
-          )
-          downloaded=0
-          for sdk_url in "${sdk_urls[@]}"; do
-            if fetch_artifact "$sdk_url" tezznative-sdk-linux.tar.gz "Linux SDK" 180; then
-              if gzip -t tezznative-sdk-linux.tar.gz; then
-                downloaded=1
-                break
-              fi
-              echo "Downloaded Linux SDK is not a gzip archive; trying the next source" >&2
-              file tezznative-sdk-linux.tar.gz || true
-              head -c 96 tezznative-sdk-linux.tar.gz || true
-              echo
-            fi
-          done
-          if [[ "$downloaded" -ne 1 ]]; then
-            echo "Unable to download TezzNative Linux SDK from direct, API, or static fallback" >&2
-            exit 1
-          fi
-
-          mkdir -p tezznative-sdk
-          tar -xzf tezznative-sdk-linux.tar.gz -C tezznative-sdk
-          find tezznative-sdk -type f -name 'tezzc*' -print
-          compiler="$(find tezznative-sdk -type f -name 'tezzc-linux-x64' | sort | sed -n '1p')"
-          if [[ -z "$compiler" ]]; then
-            compiler="$(find tezznative-sdk -type f -name 'tezzc' | sort | sed -n '1p')"
-          fi
-          if [[ -z "$compiler" ]]; then
-            echo "tezzc compiler not found in Linux SDK archive" >&2
-            exit 1
-          fi
-          if ! is_elf "$compiler"; then
-            echo "SDK compiler is not an ELF binary: ${compiler}" >&2
-            file "$compiler" || true
-            exit 1
-          fi
-          chmod +x "$compiler"
-          echo "TEZZC=$compiler" >> "$GITHUB_ENV"
-
-      - name: Run stable-core conformance
-        shell: bash
-        timeout-minutes: 5
-        run: bash TEZZ/tests/conformance/run.sh "$TEZZC"
-
-      - name: Run developer experience gate
-        shell: bash
-        timeout-minutes: 5
-        run: bash TEZZ/tests/conformance/run-dx.sh "$TEZZC"
-
-      - name: Run package trust gate
-        shell: bash
-        timeout-minutes: 5
-        run: bash TEZZ/tests/conformance/run-package-trust.sh "$TEZZC"
-
-      - name: Run Python bridge gate
-        shell: bash
-        timeout-minutes: 5
-        run: bash TEZZ/tests/conformance/run-python-bridge.sh "$TEZZC"
-
-      - name: Run ABI conformance
-        shell: bash
-        timeout-minutes: 5
-        run: bash TEZZ/tests/conformance/run-abi.sh "$TEZZC"
-
-      - name: Verify backend target feature gates
-        shell: bash
-        timeout-minutes: 5
-        run: python3 TEZZ/tests/conformance/backend_target_gates.py --compiler "$TEZZC"
-
-      - name: Check benchmark fixtures
-        shell: bash
-        timeout-minutes: 5
-        run: bash benchmarks/run.sh "$TEZZC" --check-only
-
-      - name: Run native smoke
-        shell: bash
-        timeout-minutes: 5
-        run: bash TEZZ/tests/conformance/run-native-smoke.sh "$TEZZC"
-
-      - name: Run native reliability
-        shell: bash
-        timeout-minutes: 5
-        run: bash TEZZ/tests/conformance/run-native-reliability.sh "$TEZZC"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdk-${{ runner.os }}-x64
+          path: build/dist/
+          if-no-files-found: error
