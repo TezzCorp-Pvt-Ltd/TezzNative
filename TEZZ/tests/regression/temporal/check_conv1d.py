@@ -13,7 +13,6 @@ from pathlib import Path
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[3]
-SDK = ROOT / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"
 
 
 def f32(value):

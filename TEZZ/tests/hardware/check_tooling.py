@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-SDK = ROOT / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"
+SDK = ROOT
 PROFILES = ("arduino-uno", "raspi3b", "pc-x86_64", "riscv64-virt")
 PREFIXES = ("// package-file ", "// tezz-hardware-module: ", "// tezz-unavailable-module: ")
 FACADES = (("lib/hardware.tn", "pc-x86_64"),

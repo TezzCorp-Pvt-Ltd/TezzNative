@@ -1,7 +1,6 @@
 # Release Engineering
 
-TezzNative release hardening is based on reproducible evidence, not broad
-claims.
+Build and verify the TezzNative SDK locally from the pinned compiler source.
 
 ## Public Artifacts
 
@@ -43,8 +42,8 @@ For Windows ARM64, select `-A ARM64`, the `clangarm64` prefix, and
 `-Architecture arm64`. The MSI installs both `tezz` and `tezzc` on PATH.
 
 On Linux, use a glibc distribution with Python 3.12 or newer and development
-packages for QUIC-enabled OpenSSL 3.5+, nghttp2 and nghttp3. The hosted package
-build uses Ubuntu 26.04. Build an x64 SDK with:
+packages for QUIC-enabled OpenSSL 3.5+, nghttp2 and nghttp3. Build an x64 SDK on
+Ubuntu 26.04 or another distribution with those prerequisites:
 
 ```sh
 cmake -S TEZZC -B build/sdk-cmake -DCMAKE_BUILD_TYPE=Release -DTN_BUILD_HTTP_SERVER=ON
@@ -64,20 +63,37 @@ names and performs HTTP/2 and HTTP/3 exchanges from a separate project folder.
 Install the Python test clients with `python -m pip install "h2>=4,<5" "aioquic>=1,<2"`
 and run `python TEZZ/tests/conformance/check_sdk_install.py --package FILE --arch x64
 --out build/verification/sdk-install`. The Windows gate extracts an administrative
-image by default. CI uses `--install-msi` on its disposable runner to exercise
-installation and uninstall.
+image by default. Use `--install-msi` on a disposable Windows machine to
+exercise installation and uninstall.
 
-### GitHub Actions access
+### Local release checks
 
-Set the `TEZZC_READ_TOKEN` repository Actions secret to a token with read-only
-Contents access to `TezzCorp-Pvt-Ltd/TEZZC`. The conformance jobs fetch the
-exact pinned commit and discard checkout credentials before running the build.
-Source-built Windows and Linux compilers run the stable-core, regression, ABI,
-and developer-experience checks. Fork pull requests skip jobs that require the
-private checkout. Use the conformance workflow's manual dispatch after setting
-the secret.
+Use your local Git credentials to initialize the private compiler submodule
+with `git submodule update --init TEZZC`. Build the compiler and SDK using the
+commands above, then run the local gate from the repository root:
 
-## Verification
+```powershell
+python tools/release/check_local.py --compiler build/sdk-native/bin/tezzc.exe --package build/dist/tezznative-x64.msi --arch x64
+```
+
+```sh
+python3 tools/release/check_local.py --compiler build/sdk-native/bin/tezzc \
+  --package build/dist/tezznative-sdk-linux.tar.gz --arch x64
+```
+
+The gate runs stable-core, developer-experience, C ABI, library import checks,
+and bytecode/native regressions. Add `--ir` to include IR regressions. Supply `--package` and
+`--arch` together to verify the SDK against the checked-out compiler revision.
+Results from the regression and clean-install runners go in
+`build/verification/local-phase1` by default.
+
+## Local website deployment
+
+Keep the website and its staged downloads in the ignored
+`TezzCorp_WebSites/tn_tezzcorp_com/` directory. The SDK build uses `TEZZ/lib`
+and runs from a checkout without that directory. To verify a deployment
+staged on a workstation, run the manifest tools below. Use `-SiteRoot` if the
+site is stored in a different local directory.
 
 Build a manifest:
 
@@ -91,9 +107,6 @@ Verify a manifest:
 powershell -ExecutionPolicy Bypass -File .\tools\release\verify_release_manifest.ps1
 ```
 
-CI also runs a fixture that verifies normal artifacts and proves tampered files
-fail verification.
-
 ## Installer Rule
 
 Installers must download the matching `.sha256` file, compare it to the
@@ -105,11 +118,10 @@ match.
 - Build the Windows CLI MSI and Linux SDK from the pinned compiler.
 - Build the Linux direct compiler with `TN_STATIC=1` so hosted runners do not
   depend on the WSL/build-host glibc version.
-- Publish the gzip-compressed Linux direct compiler for hosted CI bootstrap.
+- Publish the gzip-compressed Linux direct compiler for SDK bootstrap.
 - Generate archive `.sha256` files.
 - Generate and verify `release_manifest.json`.
-- Run stable conformance, native smoke, ABI, and release-security checks.
-- Upload archives, checksums, manifest, registry, install scripts, and SDK
-  mirror files to `tezznative.org`.
+- Run local conformance, native smoke, ABI, and release-security checks.
+- Deploy the staged archives, checksums, manifest, registry, install scripts,
+  and SDK mirror files from the local website directory to `tezznative.org`.
 - Verify public HTTPS downloads and API redirects against local hashes.
-- Push GitHub changes and wait for Actions success.

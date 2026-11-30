@@ -99,6 +99,6 @@ Before a C ABI surface is treated as release-ready:
 
 - `TEZZ/tests/conformance/run-abi.ps1` must pass on Windows.
 - `TEZZ/tests/conformance/run-abi.sh` must pass on Linux.
-- GitHub Actions must run both lanes with full `abiverify`.
+- Run both lanes locally with full `abiverify`.
 - The public SDK archive must include the matching compiler, tests, docs, and
   source used to generate the ABI manifest.

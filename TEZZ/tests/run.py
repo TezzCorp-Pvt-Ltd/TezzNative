@@ -29,8 +29,8 @@ import wave
 
 ROOT = Path(__file__).resolve().parents[1]
 SDK = ROOT.parent / "TEZZC"
-if not (SDK / "runtime/speech").is_dir():
-    SDK = ROOT if (ROOT / "runtime/speech").is_dir() else ROOT / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"
+if (ROOT / "runtime/speech").is_dir():
+    SDK = ROOT
 FAILURE = re.compile(r"^\s*(?:FAIL\b|ASSERTION_FAILURES\s*[=:]?\s*[1-9]\d*)", re.M)
 SANITIZER_FAILURE = re.compile(r"ERROR: (?:AddressSanitizer|LeakSanitizer)|runtime error:|UndefinedBehaviorSanitizer")
 
@@ -252,7 +252,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     compiler = (args.compiler or out / "compiler" / ("tezzc.exe" if os.name == "nt" else "tezzc")).resolve()
     env = os.environ.copy()
-    env["TEZZ_SDK_ROOT"] = str(SDK)
+    env["TEZZ_SDK_ROOT"] = str(ROOT)
     if args.sanitize:
         if os.name == "nt" or not args.build or args.backend != "bc" or args.suite not in ("regression", "core"):
             parser.error("--sanitize requires a Linux --build with --backend bc")

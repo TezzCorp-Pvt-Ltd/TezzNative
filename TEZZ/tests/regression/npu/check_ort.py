@@ -15,7 +15,7 @@ import subprocess
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[3]
-SDK = ROOT / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"
+SDK = ROOT.parent / "TEZZC"
 HEADERS = {
     "onnxruntime_c_api.h": "71125e66180a991d65c9bdbad4aa20daaa1f7a48c7a5c0fa5f18f250ac839a02",
     "onnxruntime_ep_c_api.h": "b92778f50c36ecdf53d0344e0129a78b306afed653f81bba8a9597e3e6e9546f",

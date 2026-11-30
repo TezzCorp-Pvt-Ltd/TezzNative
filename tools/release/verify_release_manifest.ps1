@@ -1,20 +1,22 @@
 param(
-  [string]$ManifestPath = "TezzCorp_WebSites/tn_tezzcorp_com/download/release_manifest.json",
+  [string]$ManifestPath = "",
   [string]$SiteRoot = "TezzCorp_WebSites/tn_tezzcorp_com"
 )
 
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-$ResolvedManifestPath = if ([System.IO.Path]::IsPathRooted($ManifestPath)) {
-  (Resolve-Path $ManifestPath).Path
-} else {
-  (Resolve-Path (Join-Path $RepoRoot $ManifestPath)).Path
-}
 $ResolvedSiteRoot = if ([System.IO.Path]::IsPathRooted($SiteRoot)) {
   (Resolve-Path $SiteRoot).Path
 } else {
   (Resolve-Path (Join-Path $RepoRoot $SiteRoot)).Path
+}
+$ResolvedManifestPath = if ([string]::IsNullOrWhiteSpace($ManifestPath)) {
+  (Resolve-Path (Join-Path $ResolvedSiteRoot "download/release_manifest.json")).Path
+} elseif ([System.IO.Path]::IsPathRooted($ManifestPath)) {
+  (Resolve-Path $ManifestPath).Path
+} else {
+  (Resolve-Path (Join-Path $RepoRoot $ManifestPath)).Path
 }
 
 $manifest = Get-Content -LiteralPath $ResolvedManifestPath -Raw | ConvertFrom-Json

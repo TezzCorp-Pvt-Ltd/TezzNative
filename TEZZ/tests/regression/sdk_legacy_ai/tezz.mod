@@ -1,6 +1,6 @@
 name = sdk_legacy_ai_regression
 version = 1.0.0
-module_root = ../../../../TezzCorp_WebSites/tn_tezzcorp_com/download/sdk/lib
+module_root = ../../../lib
 dep.actor = 0.1.0
 dep.ai = 0.1.0
 dep.ai_kernels = 0.1.0

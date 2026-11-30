@@ -19,7 +19,7 @@ changes.
 | Target | Status | Notes |
 | --- | --- | --- |
 | Windows x64 | Primary | Main packaged SDK and installer target. Native executable flow is the first production hardening target. |
-| Linux x64 | Primary/Beta | Static SDK compiler archive and direct compiler download are published to avoid hosted-runner glibc drift. Stable-core, ABI header/dump/verify checks, benchmark fixture checks, native executable smoke, and native reliability checks pass under WSL and GitHub Actions. |
+| Linux x64 | Primary/Beta | Static SDK compiler archive and direct compiler download are published for compatibility across supported glibc versions. Stable-core, ABI header/dump/verify checks, benchmark fixture checks, native executable smoke, and native reliability checks have passed under WSL. |
 | macOS x64 | Planned | Listed as a target in metadata, but needs packaged toolchain validation. |
 | Linux ARM64 | Experimental, CPU emulation gated | Source-built compiler, bytecode/CPU kernels and explicit generated-C fixtures pass under qemu-user; no physical device or packaged-release certification. |
 | Linux RISC-V64 | Experimental, CPU emulation gated | RV64 Linux cross-build and the same focused hosted CPU checks pass under qemu-user; no physical device or packaged-release certification. |

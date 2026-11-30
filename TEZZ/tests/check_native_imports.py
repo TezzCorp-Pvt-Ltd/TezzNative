@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SDK = ROOT / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"
+SDK = ROOT
 SOURCE = ROOT / "tests/regression/runtime/host_imports.tn"
 
 

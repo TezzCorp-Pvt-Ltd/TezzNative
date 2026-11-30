@@ -20,10 +20,7 @@ def speech_sdk_root():
     sibling_sdk = source_root.parent / "TEZZC"
     if (sibling_sdk / "runtime/speech").is_dir():
         return sibling_sdk
-    if (source_root / "runtime/speech").is_dir():
-        return source_root
-    mirror = source_root / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"
-    return mirror if (mirror / "runtime/speech").is_dir() else source_root
+    return source_root
 
 
 def manifest_rows(path, limit):

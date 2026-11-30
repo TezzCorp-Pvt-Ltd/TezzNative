@@ -10,8 +10,8 @@ The current primary native targets are:
 
 | Target | Build command target | Artifact | Execution gate |
 | --- | --- | --- | --- |
-| Windows x64 | `x86_64` | PE/COFF executable | GitHub Actions `windows-2022` plus local smoke |
-| Linux x64 | `linux` | ELF executable | GitHub Actions `ubuntu-22.04` plus Debian/WSL smoke |
+| Windows x64 | `x86_64` | PE/COFF executable | Local Windows smoke and reliability gates |
+| Linux x64 | `linux` | ELF executable | Local Debian/WSL smoke and reliability gates |
 
 These targets are the only native executable targets that should be described
 as primary today.
@@ -85,6 +85,6 @@ Milestone 2 is complete for the current Windows/Linux x64 surface when:
 
 - Native smoke passes on Windows x64 and Linux x64.
 - Native reliability passes on Windows x64 and Linux x64.
-- GitHub Actions runs both gates.
+- Run both gates locally before packaging.
 - Public platform/stability docs list primary targets and beta gaps.
 - Published SDKs include the reliability runners and this backend matrix.

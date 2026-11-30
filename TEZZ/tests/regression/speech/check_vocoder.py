@@ -20,8 +20,8 @@ import wave
 
 ROOT = Path(__file__).resolve().parents[3]
 SDK = ROOT.parent / "TEZZC"
-if not (SDK / "runtime/speech").is_dir():
-    SDK = ROOT if (ROOT / "runtime/speech").is_dir() else ROOT / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"
+if (ROOT / "runtime/speech").is_dir():
+    SDK = ROOT
 WINDOW = [0.5 - 0.5 * math.cos(2 * math.pi * i / 399) for i in range(400)]
 POINTS = [700 * (10 ** ((2595 * math.log10(1 + 20 / 700)
     + (2595 * math.log10(1 + 8000 / 700) - 2595 * math.log10(1 + 20 / 700)) * i / 81) / 2595) - 1)

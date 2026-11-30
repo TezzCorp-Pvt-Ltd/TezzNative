@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
-SDK = ROOT / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"
+SDK = ROOT
 
 
 def main():

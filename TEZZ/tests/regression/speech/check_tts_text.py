@@ -8,8 +8,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 SDK = ROOT.parent / "TEZZC"
-if not (SDK / "runtime/speech").is_dir():
-    SDK = ROOT if (ROOT / "runtime/speech").is_dir() else ROOT / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"
+if (ROOT / "runtime/speech").is_dir():
+    SDK = ROOT
 
 
 def main():
@@ -22,7 +22,7 @@ def main():
     compiler = args.compiler.resolve()
     output = args.out.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, TEZZ_SDK_ROOT=str(SDK))
+    env = dict(os.environ, TEZZ_SDK_ROOT=str(ROOT))
     results = []
 
     def run(argv, success=True):

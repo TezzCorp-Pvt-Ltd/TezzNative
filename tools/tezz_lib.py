@@ -18,7 +18,7 @@ from pathlib import Path
 from library_package import MODULE_NAME, read_components, source_checksum, validate_name, verify_components
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-SDK_LIB_DIR = os.path.join(REPO_ROOT, "lib")
+SDK_LIB_DIR = os.path.join(REPO_ROOT, "TEZZ", "lib")
 REGISTRY_PATH = os.path.join(REPO_ROOT, "registry.tnx")
 LOCK_PATH = os.path.join(REPO_ROOT, "tezz.lock")
 
@@ -82,7 +82,7 @@ def find_sdk_lib(name):
     configured = os.environ.get("TEZZ_SDK_ROOT")
     if configured:
         roots.append(Path(configured) / "lib")
-    roots.append(Path(REPO_ROOT) / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk/lib")
+    roots.append(Path(REPO_ROOT) / "lib")
     for root in roots:
         candidate = root / f"{name}.tn"
         if candidate.is_file():

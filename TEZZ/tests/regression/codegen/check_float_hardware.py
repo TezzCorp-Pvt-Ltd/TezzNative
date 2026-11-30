@@ -9,7 +9,7 @@ import sys
 
 from check_reduced import ROOT, SUPPORT, bits32, expected
 
-sys.path.insert(0, str(ROOT/"tools"))
+sys.path.insert(0, str(ROOT.parent/"tools"))
 from hardware.build import build
 from hardware.run import run_qemu
 
@@ -85,7 +85,7 @@ def main():
     try:
         artifact = output/"avr-must-not-exist.c"
         artifact.unlink(missing_ok=True)
-        env = dict(os.environ, TEZZ_SDK_ROOT=str(ROOT/"TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"))
+        env = dict(os.environ, TEZZ_SDK_ROOT=str(ROOT))
         process = subprocess.run([str(compiler), "buildir", str(source), str(artifact),
                                   "--target", "arduino-uno", "--freestanding"], cwd=ROOT, env=env,
                                  capture_output=True, text=True, timeout=60)

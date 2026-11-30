@@ -13,7 +13,7 @@ import shutil
 import sys
 
 ROOT = Path(__file__).resolve().parents[3]
-SDK = ROOT / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"
+SDK = ROOT.parent / "TEZZC"
 sys.path.insert(0, str(ROOT / "tests"))
 from run import execute, FAILURE
 
@@ -59,7 +59,7 @@ def main():
               "physical_hardware": False, "tls_verified": False, "accelerators_verified": False,
               "native_executable_flow": "explicit generated-C cross compilation",
               "runner_sha256": digest(Path(__file__)), "results": [], "profiles": {}}
-    env = dict(os.environ, TEZZ_SDK_ROOT=str(SDK))
+    env = dict(os.environ, TEZZ_SDK_ROOT=str(ROOT))
     env.pop("PYTHONOPTIMIZE", None)
 
     def save():
@@ -110,7 +110,7 @@ def main():
                    SDK/"lib/tzcpu_kernels.c", *sorted((SDK/"include").glob("*.h")),
                    *sorted((SDK/"runtime/speech").glob("*.h")),
                    *sorted((SDK/"lib/tzcpu").glob("*.h"))]
-        hashes = {str(path.relative_to(ROOT)):digest(path) for path in sources}
+        hashes = {str(path.relative_to(ROOT.parent)):digest(path) for path in sources}
         report["profiles"][target] = {"source_sha256":hashes, "sysroot":str(sysroot),
             "compiler_tool":execute([cc,"--version"],ROOT,env,30),
             "emulator_tool":execute([qemu,"--version"],ROOT,env,30)}
@@ -133,7 +133,7 @@ def main():
         try:
             for artifact in (compiler,runtime,cpu):
                 verify_elf(artifact,profile["machine"])
-            if any(digest(ROOT/path)!=value for path,value in hashes.items()):
+            if any(digest(ROOT.parent/path)!=value for path,value in hashes.items()):
                 raise ValueError("source changed during cross build")
             report["profiles"][target]["artifact_sha256"] = {
                 path.name:digest(path) for path in (compiler,runtime,cpu)}

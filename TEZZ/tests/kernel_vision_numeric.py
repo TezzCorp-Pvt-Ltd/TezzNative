@@ -8,7 +8,7 @@ import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-SDK = ROOT / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"
+SDK = ROOT.parent / "TEZZC"
 CASES = ["maxpool_extreme", "maxpool_backward", "topk_extreme", "masked_softmax", "kv_negative",
          "conv_stride_zero", "conv_backward_stride_zero", "pool_stride_zero", "convolution_oracle",
          "conv_dimensions", "conv_backward_dimensions", "pool_dimensions", "pool_backward_dimensions",

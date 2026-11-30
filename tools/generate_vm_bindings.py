@@ -9,7 +9,7 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-SDK = ROOT / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"
+SDK = ROOT / "TEZZC"
 HEADER = SDK / "src/bc_native_bindings.h"
 GPU_HEADER = SDK / "runtime/gpu_bindings.h"
 EXPORT = re.compile(

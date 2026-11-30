@@ -130,7 +130,6 @@ def stage_registry(target, name):
 
 
 def stage_sources(target):
-    source_files(ROOT / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk/lib", target / "lib", {".tn"})
     source_files(ROOT / "TEZZ/lib", target / "lib", {".tn"})
     for module in (target / "lib").glob("*.tn"):
         module.write_text(manifest_source(module), encoding="utf-8", newline="\n")

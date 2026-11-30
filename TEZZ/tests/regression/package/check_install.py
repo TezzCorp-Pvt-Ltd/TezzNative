@@ -29,7 +29,7 @@ def main():
     if output: output.mkdir(parents=True, exist_ok=True)
     tool = str(root / "tools/tezz.tn")
     env = os.environ.copy()
-    env["TEZZ_SDK_ROOT"] = str(root / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk")
+    env["TEZZ_SDK_ROOT"] = str(root)
     bounds_source = (Path(__file__).with_name("support") / "name_version_bounds.tn").relative_to(root)
     bounds = subprocess.run([compiler, "run", str(bounds_source), "--bc"],
                             cwd=root, env=env, capture_output=True, text=True, timeout=45)

@@ -15,7 +15,7 @@ import subprocess
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[3]
-SDK = ROOT/"TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"
+SDK = ROOT.parent / "TEZZC"
 HEADER_COMMIT = "542ba8f3cd95ed85175083ee4add00167c50f668"
 HEADER_HASHES = {
     "hailort.h": "37a445b450de7453aa8bd3bcb2013b4c57c3a098792dce0ba9b9b0f6ea1a4e6d",

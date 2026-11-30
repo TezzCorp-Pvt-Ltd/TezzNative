@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
-SDK = ROOT / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"
+SDK = ROOT
 UNAVAILABLE = {
     "arduino": "module 'arduino' is unavailable: its legacy API is not implemented; use arduino.uno with --target arduino-uno --freestanding",
     "kernel": "module 'kernel' is unavailable: its legacy API is not implemented; use hardware with an explicit freestanding target",

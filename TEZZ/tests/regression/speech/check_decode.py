@@ -13,8 +13,8 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[3]
 SDK = ROOT.parent / "TEZZC"
-if not (SDK / "runtime/speech").is_dir():
-    SDK = ROOT if (ROOT / "runtime/speech").is_dir() else ROOT / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"
+if (ROOT / "runtime/speech").is_dir():
+    SDK = ROOT
 
 
 def collapse(path):

@@ -34,7 +34,7 @@ def main():
     args = parser.parse_args()
     compiler, output = args.compiler.resolve(), args.out.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, TEZZ_SDK_ROOT=str(ROOT/"TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"))
+    env = dict(os.environ, TEZZ_SDK_ROOT=str(ROOT))
     records = []
     for name, source in sources():
         path = output/(name+".tn")

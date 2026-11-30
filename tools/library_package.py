@@ -67,20 +67,11 @@ def verify_components(facade):
 
 
 def library_sources(repo):
-    """Canonical public modules plus SDK-only modules, keeping relative paths."""
-    repo = Path(repo)
-    public = repo / "lib"
-    sdk = repo / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk/lib"
-    files = {path.relative_to(sdk).as_posix(): path
-             for path in sorted(sdk.rglob("*.tn"))}
-    for path in sorted(public.rglob("*.tn")):
-        name = path.relative_to(public).as_posix()
-        mirror = files.get(name)
-        if mirror and (path.read_bytes().replace(b"\r\n", b"\n")
-                       != mirror.read_bytes().replace(b"\r\n", b"\n")):
-            raise ValueError(f"public/SDK library mismatch: {name}")
-        files[name] = path
-    return dict(sorted(files.items()))
+    """Return release library sources with their paths inside the SDK."""
+    library = Path(repo) / "TEZZ/lib"
+    if not library.is_dir():
+        raise ValueError(f"Missing TezzNative library source directory: {library}")
+    return {path.relative_to(library).as_posix(): path for path in sorted(library.rglob("*.tn"))}
 
 
 def verified_library_sources(repo):

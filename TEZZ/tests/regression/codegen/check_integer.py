@@ -44,7 +44,7 @@ def main():
         import resource
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     root = Path(__file__).resolve().parents[3]
-    sdk = root / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"
+    sdk = root.parent / "TEZZC"
     output = Path(args.out).resolve()
     output.mkdir(parents=True, exist_ok=True)
     emitter = output / ("emitter.exe" if os.name == "nt" else "emitter")

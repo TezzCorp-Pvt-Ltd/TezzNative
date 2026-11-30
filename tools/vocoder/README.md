@@ -11,7 +11,7 @@ This directory contains the Python training pipeline, model architecture, and bi
 - **Discriminators:**
   - Multi-Period Discriminator (MPD) with periods `[2, 3, 5, 7, 11]`
   - Multi-Scale Discriminator (MSD) across 3 temporal scales
-- **Runtime Inference:** Implemented in pure C (`TezzCorp_WebSites/tn_tezzcorp_com/download/sdk/runtime/speech/neural_vocoder.c`) using ping-pong buffers and LeakyReLU activations.
+- **Runtime Inference:** Implemented in pure C (`TEZZC/runtime/speech/neural_vocoder.c`) using ping-pong buffers and LeakyReLU activations.
 
 ## Files
 

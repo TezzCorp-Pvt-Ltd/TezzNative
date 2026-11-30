@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-SDK = ROOT / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"
+SDK = ROOT.parent / "TEZZC"
 
 
 def main():
@@ -31,12 +31,12 @@ def main():
         cc = "C:/msys64/mingw64/bin/gcc.exe"
     if not cc:
         parser.error("a C compiler is required")
-    env["TEZZ_SDK_ROOT"] = str(SDK)
+    env["TEZZ_SDK_ROOT"] = str(ROOT)
     env["PATH"] = str(Path(shutil.which(cc) or cc).resolve().parent) + os.pathsep + str(compiler.parent) + os.pathsep + env.get("PATH", "")
     env["LD_LIBRARY_PATH"] = str(compiler.parent) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
-    inputs = [SDK / "lib/tzcpu_kernels.c", SDK / "include/float_bits.h", SDK / "lib/tznn.tn", SDK / "lib/tzgpu.tn", *sorted((SDK / "lib/tzcpu").glob("*.h")), ROOT / "tests/regression/sdk_ai/support/tzgpu_cpu_oracle.c"]
+    inputs = [SDK / "lib/tzcpu_kernels.c", SDK / "include/float_bits.h", ROOT / "lib/tznn.tn", ROOT / "lib/tzgpu.tn", *sorted((SDK / "lib/tzcpu").glob("*.h")), ROOT / "tests/regression/sdk_ai/support/tzgpu_cpu_oracle.c"]
     report = {"scope": "SDK .tn training arithmetic with test-only CPU kernel adapter", "gpu_execution": False, "steps": [],
-              "source_sha256": {str(source.relative_to(ROOT)): hashlib.sha256(source.read_bytes()).hexdigest() for source in inputs}}
+              "source_sha256": {str(source.relative_to(ROOT.parent)): hashlib.sha256(source.read_bytes()).hexdigest() for source in inputs}}
 
     def execute(command):
         result = subprocess.run([str(part) for part in command], cwd=out, env=env, capture_output=True, text=True, timeout=60)

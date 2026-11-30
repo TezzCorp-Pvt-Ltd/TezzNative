@@ -11,7 +11,7 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT.parent / "tools"))
 import library_package as package
 import tezz_lib
 
@@ -24,13 +24,13 @@ def main():
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     compiler = args.compiler.resolve()
-    sources = package.verified_library_sources(ROOT)
-    for library in (ROOT / "lib", ROOT / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk/lib"):
+    sources = package.verified_library_sources(ROOT.parent)
+    for library in (ROOT / "lib", ROOT.parent / "TEZZC/lib"):
         for source in library.rglob("*"):
             if source.is_file() and source.suffix in {".tn", ".c", ".cu", ".cuh", ".h"}:
                 assert len(source.read_text(encoding="utf-8").splitlines()) <= 1000, source
     assert "nn/core.tn" in sources and "tensor/state.tn" in sources
-    assert "tztensor.tn" in sources, "SDK-only libraries must be distributed"
+    assert "tztensor.tn" in sources, "SDK libraries must be distributed"
     checks = []
     with tempfile.TemporaryDirectory(prefix="library-package-", dir=out) as temporary:
         work = Path(temporary)
@@ -42,7 +42,7 @@ def main():
             assert len(reader.namelist()) == len(sources)
             for name, source in sources.items():
                 assert reader.read("lib/" + name) == source.read_bytes()
-        checks.append("recursive archive contains every public and SDK-only source")
+        checks.append("recursive archive contains every library source")
         project = work / "project"
         project.mkdir()
         for name in ("io", "nn", "tensor", "tensor_bridge", "net", "hardware", "arduino", "raspi"):

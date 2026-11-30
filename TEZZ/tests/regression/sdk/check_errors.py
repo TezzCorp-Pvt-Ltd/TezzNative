@@ -15,7 +15,7 @@ def main():
     args = parser.parse_args()
     compiler, out = args.compiler.resolve(), args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, TEZZ_SDK_ROOT=str(ROOT / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"))
+    env = dict(os.environ, TEZZ_SDK_ROOT=str(ROOT))
     source = ROOT / "tests/regression/sdk/support/result_expect_error.tn"
     executable = out / ("expect.exe" if os.name == "nt" else "expect")
     subprocess.run([str(compiler), "buildexe", str(source), str(executable), "--verify"],

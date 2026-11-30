@@ -11,7 +11,7 @@ import struct
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[3]
-SDK = ROOT / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"
+SDK = ROOT
 
 
 def expected_code(key, counter, digits):

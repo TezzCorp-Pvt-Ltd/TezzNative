@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 ROOT=Path(__file__).resolve().parents[2]
-sys.path.insert(0,str(ROOT/'tools'))
+sys.path.insert(0,str(ROOT.parent/'tools'))
 from hardware.build import build
 
 
@@ -20,7 +20,7 @@ def main():
     args=parser.parse_args()
     compiler,out=args.compiler.resolve(),args.out.resolve()
     out.mkdir(parents=True,exist_ok=True)
-    env=dict(os.environ,TEZZ_SDK_ROOT=str(ROOT/'TezzCorp_WebSites/tn_tezzcorp_com/download/sdk'))
+    env=dict(os.environ,TEZZ_SDK_ROOT=str(ROOT))
     records=[]
 
     def execute(command,timeout=120):

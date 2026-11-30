@@ -182,9 +182,9 @@ bash TEZZ/tests/conformance/run.sh ./ci/bootstrap/tezzc-linux-x64
 The current gate covers flat stable-core, parser, typecheck, diagnostics, and
 stdlib-import suites. Invalid conformance tests may also have diagnostic
 snippets under `TEZZ/tests/conformance/diagnostics/`, including parser and typecheck
-subdirectories. GitHub Actions runs the same stable-core corpus against the
-published Windows and Linux SDK packages. See `docs/CONFORMANCE.md` for the
-suite contract.
+subdirectories. Run the source and clean-SDK release checks locally on Windows
+and Linux. See [Release Engineering](docs/RELEASE_ENGINEERING.md#local-release-checks)
+for the commands and [Conformance](docs/CONFORMANCE.md) for the suite contract.
 
 The developer experience lane checks actionable diagnostics, formatter
 idempotence, lint rule IDs, curated examples, VS Code snippets, LSP source
@@ -229,9 +229,8 @@ helpers, local actor/mailbox/supervision helpers, plus IPv4 literal socket bind 
 powershell -ExecutionPolicy Bypass -File .\TEZZ\tests\conformance\run-native-smoke.ps1
 ```
 
-CI runs the same lane as a hosted Windows and Linux execution gate. Local runs
-can use the default execute mode, `-CheckIrOnly`, or `-BuildOnly` for deeper
-backend verification.
+Local runs can use the default execute mode, `-CheckIrOnly`, or `-BuildOnly`
+for deeper backend verification.
 
 On Linux or WSL:
 
@@ -291,12 +290,10 @@ See `docs/OPTIMIZATION_PLAN.md` for the working roadmap.
 
 ## Repository Notes
 
-The public repository intentionally tracks a clean distribution subset. Full
-compiler sources, generated binaries, installers, local deployment scripts, and
-site deployment data may exist in local development directories but are not part
-of this public Git surface unless explicitly added. The small
-`ci/bootstrap/` compilers are tracked only to keep hosted conformance independent
-from temporary download-host availability.
+The C compiler sources live in the TEZZC submodule. The `ci/bootstrap/` compilers
+support conformance checks without relying on download availability. Generated
+packages go under `build/`. Keep the website in the ignored
+`TezzCorp_WebSites/` directory and deploy it from the local workstation.
 
 ## License
 

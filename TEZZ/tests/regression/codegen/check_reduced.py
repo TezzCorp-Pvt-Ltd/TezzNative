@@ -169,7 +169,7 @@ def main():
     args = parser.parse_args()
     compiler, output = args.compiler.resolve(), args.out.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, TEZZ_SDK_ROOT=str(ROOT/"TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"))
+    env = dict(os.environ, TEZZ_SDK_ROOT=str(ROOT))
     records = []
     extra = extra_inputs()
     vectors = output/"inputs.bin"
@@ -188,7 +188,7 @@ def main():
     # in the normal frontend path, but must never silently generate wrong code.
     guard = {"lane": "emitters", "fixture": "unlowered_float_ir", "status": "fail", "steps": []}
     try:
-        sdk = ROOT/"TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"
+        sdk = ROOT.parent / "TEZZC"
         executable = output/("unlowered_float_ir.exe" if os.name == "nt" else "unlowered_float_ir")
         sources = [SUPPORT/"unlowered_float_ir.c", *[sdk/"src"/name for name in
                    ("ir_codegen_c.c", "ir_codegen_cuda.c", "types.c", "util.c")]]

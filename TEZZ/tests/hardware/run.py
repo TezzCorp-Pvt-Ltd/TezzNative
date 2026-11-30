@@ -14,8 +14,8 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
-SDK = ROOT / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"
-sys.path.insert(0, str(ROOT / "tools"))
+SDK = ROOT
+sys.path.insert(0, str(ROOT.parent / "tools"))
 from hardware.build import build
 from hardware.profiles import PROFILES
 from hardware.run import run_qemu

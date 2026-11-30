@@ -27,7 +27,7 @@ from pathlib import Path
 from library_package import manifest_source, source_checksum
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-LIB_DIR = os.path.join(REPO_ROOT, "lib")
+LIB_DIR = os.path.join(REPO_ROOT, "TEZZ", "lib")
 SITE_ROOT = os.path.join(REPO_ROOT, "TezzCorp_WebSites", "tn_tezzcorp_com")
 SITE_LIB_DIR = os.path.join(SITE_ROOT, "download", "sdk", "lib")
 SITE_BIN_DIR = os.path.join(SITE_ROOT, "download", "sdk", "bin")
@@ -65,19 +65,14 @@ def get_declared_dependencies():
                         deps[name] = ver
     return deps
 
-def resolve_lock_and_registry():
+def resolve_lock_and_registry(*, mirror_website):
     print("[1/6] Resolving library component and facade checksums...")
     public, sdk = Path(LIB_DIR), Path(SITE_LIB_DIR)
     # A facade checksum covers its complete implementation inventory.
     for facade in sorted(public.glob("*.tn")):
-        facade.write_text(manifest_source(facade), encoding="utf-8", newline="\n")
-    for source in sorted(public.rglob("*.tn")):
-        destination = sdk / source.relative_to(public)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, destination)
-    for facade in sorted(sdk.glob("*.tn")):
-        if not (public / facade.name).exists():
-            facade.write_text(manifest_source(facade), encoding="utf-8", newline="\n")
+        content = manifest_source(facade)
+        if content != facade.read_text(encoding="utf-8"):
+            facade.write_text(content, encoding="utf-8", newline="\n")
     deps = get_declared_dependencies()
     if not deps:
         print("Warning: No dependencies found in tezz.mod. Scanning lib/ directory...")
@@ -92,10 +87,7 @@ def resolve_lock_and_registry():
         ver = deps[name]
         lib_path = os.path.join(LIB_DIR, f"{name}.tn")
         if not os.path.exists(lib_path):
-            lib_path = os.path.join(SITE_LIB_DIR, f"{name}.tn")
-        if not os.path.exists(lib_path):
-            print(f"  Warning: lib/{name}.tn missing, skipping...")
-            continue
+            raise FileNotFoundError(lib_path)
         checksum = hash8_source_file(lib_path)
         url = f"https://tezznative.org/download/sdk/lib/{name}.tn"
         lock_entries.append(f"{name}@{ver} {checksum} {url}")
@@ -123,7 +115,15 @@ def resolve_lock_and_registry():
     print(f"  tezz.lock:    lines={len(lock_entries)} payload={lock_hash}")
     print(f"  registry.tnx: lines={len(registry_entries)} payload={reg_hash}")
 
-    # Mirror to website
+    if not mirror_website:
+        return
+
+    for source in sorted(public.rglob("*.tn")):
+        destination = sdk / source.relative_to(public)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, destination)
+
+    # Mirror to the local website workspace.
     os.makedirs(SITE_ROOT, exist_ok=True)
     with open(os.path.join(SITE_ROOT, "tezz.lock"), "w", encoding="utf-8", newline="\n") as f:
         f.write(lock_header + lock_payload)
@@ -271,12 +271,12 @@ def main():
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--metadata-only", action="store_true",
-                        help="update source manifests/checksums without copying binaries or packaging releases")
+                        help="update source manifests/checksums in the Git checkout only")
     args = parser.parse_args()
     print("=" * 72)
     print(" TezzNative Unified SHA, Key & Verification Metadata Resolver")
     print("=" * 72)
-    resolve_lock_and_registry()
+    resolve_lock_and_registry(mirror_website=not args.metadata_only)
     if args.metadata_only:
         return
     sync_compiler_binaries()

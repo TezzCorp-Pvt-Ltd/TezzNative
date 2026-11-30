@@ -14,15 +14,14 @@ regressions. See the [JSON API and format limits](JSON.md).
 
 Standards: [JSON](https://www.rfc-editor.org/rfc/rfc8259), [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901), [JSON Patch](https://www.rfc-editor.org/rfc/rfc6902), and [JSON Merge Patch](https://www.rfc-editor.org/rfc/rfc7396).
 
-## Phase 1: Conformance CI and SDK distribution
+## Phase 1: Local conformance and SDK distribution
 
-Status: the source-built gates and clean-install workflow are implemented.
-The Windows ARM64 MSI payload and Linux ARM64 archive can be verified locally.
-Hosted verification requires the `TEZZC_READ_TOKEN` repository secret. See
-the [release guide](RELEASE_ENGINEERING.md#github-actions-access).
+The source and clean-install gates run locally on Windows and Linux. The SDK
+build reads library sources from `TEZZ/lib` and native sources from the pinned
+TEZZC submodule. See the [local release checks](RELEASE_ENGINEERING.md#local-release-checks).
 
-- Repair and validate the conformance workflow. Run the stable-core, regression, ABI, and developer-experience gates on source-built Windows and Linux compilers.
-- Package architecture-matched C HTTP/2 and HTTP/3 providers and dependencies in the Windows MSI and Linux SDK. Exercise both CLI names and HTTP listeners from clean installs. Validate package contents, hashes, and runtime version matching in CI.
+- Run stable-core, regression, ABI, and developer-experience checks on source-built Windows and Linux compilers.
+- Package architecture-matched C HTTP/2 and HTTP/3 providers and dependencies in the Windows MSI and Linux SDK. Verify payload hashes, architecture, compiler revision, both CLI names, and HTTP listeners from a clean SDK directory.
 
 ## Phase 2: Networking and local web development
 

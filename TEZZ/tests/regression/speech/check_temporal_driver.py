@@ -13,8 +13,8 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[3]
 SDK = ROOT.parent / "TEZZC"
-if not (SDK / "runtime/speech").is_dir():
-    SDK = ROOT if (ROOT / "runtime/speech").is_dir() else ROOT / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk"
+if (ROOT / "runtime/speech").is_dir():
+    SDK = ROOT
 SOURCE = ROOT / "tools/speech_temporal_train.tn"
 TRANSCRIBE = ROOT / "tools/speech_transcribe.tn"
 
@@ -27,7 +27,7 @@ def main():
     compiler = args.compiler.resolve()
     output = args.out.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, TEZZ_SDK_ROOT=str(SDK))
+    env = dict(os.environ, TEZZ_SDK_ROOT=str(ROOT))
     report = {"compiler": str(compiler), "compiler_sha256": hashlib.sha256(compiler.read_bytes()).hexdigest(),
               "driver_sha256": hashlib.sha256(SOURCE.read_bytes()).hexdigest(),
               "transcriber_sha256": hashlib.sha256(TRANSCRIBE.read_bytes()).hexdigest(), "commands": []}

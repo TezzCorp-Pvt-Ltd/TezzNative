@@ -18,7 +18,7 @@ def main():
     output = Path(args.out).resolve()
     output.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
-    env["TEZZ_SDK_ROOT"] = str(root / "TezzCorp_WebSites/tn_tezzcorp_com/download/sdk")
+    env["TEZZ_SDK_ROOT"] = str(root)
     results = []
     for fixture in ("unsigned64_conversions", "unsigned64_arithmetic", "integer_conversion_boundaries", "f32_arithmetic"):
         for lane, cc, language in (("c", args.cc, "c"), ("cuda_host", args.cxx, "c++")):
