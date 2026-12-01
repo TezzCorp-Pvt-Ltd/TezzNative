@@ -53,7 +53,12 @@ HTTP/2 and HTTP/3, with synchronous and asynchronous operations.
 
 ## Phase 3: Async, cleanup, and classes
 
-- Define cancellation cleanup, captured closure lifetimes, and worker behavior for blocking operations. Exercise typed tasks, async methods, and resource cleanup under cancellation and shutdown.
+Phase 3 is in progress. [Task cancellation and shutdown](DEVELOPER_EXPERIENCE.md#task-cancellation-and-shutdown)
+covers graceful draining and cooperative cancellation of queued and running
+tasks. The regression runs a typed virtual async method through cancellation
+and checks that its scoped cleanup executes in order.
+
+- Define captured closure lifetimes and worker behavior for blocking operations.
 - Specify compiler-checked construction and deterministic resource ownership for classes. Keep single-inheritance layout, virtual dispatch, and concrete C ABI contracts covered by regressions.
 
 ## Phase 4: Generics, collections, and text

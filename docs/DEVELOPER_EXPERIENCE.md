@@ -206,6 +206,27 @@ cancellation.
 [HTTP/2 extended CONNECT](https://www.rfc-editor.org/rfc/rfc8441.html)
 [HTTP/3 extended CONNECT](https://www.rfc-editor.org/rfc/rfc9220.html)
 
+## Task cancellation and shutdown
+
+`task.shutdown()` drains queued and running work before joining the worker
+pool. It stops accepting submissions from outside the pool as soon as the
+drain starts. Tasks already running in the pool can still start and await
+child work during a graceful drain.
+
+`task.shutdown_cancel()` closes submissions for the entire pool, cancels
+queued work before its body starts, and signals running tasks. On Windows and
+Linux, suspended network operations and timers wake on cancellation. Running
+tasks can check `task.cancelled()` and return through their regular `defer` scopes. Cancellation
+is cooperative. Synchronous blocking calls keep their worker until they return,
+and CPU-bound tasks must check the cancellation flag. A concurrent call to
+`task.shutdown_cancel()` can turn a graceful drain into a cancelling drain.
+
+Both calls wait for workers and runtime-owned task contexts to finish. Call
+them from outside a worker. An existing raw task handle can still be joined
+after shutdown and returns `-125` for cancellation. A cancelled `Task<T>`
+joins as `Err(-125)`. Keep any arguments borrowed by tasks live until their
+task has completed. Shutdown is terminal for the process.
+
 ## Public DX Gate
 
 Run the gate on Windows:

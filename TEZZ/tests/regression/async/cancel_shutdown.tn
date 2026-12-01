@@ -1,0 +1,86 @@
+import "io"
+import "task"
+
+class Resource:
+  pub cleanup:int
+  pub wait_result:int
+
+  async virtual fn hold(self:*Resource) -> bool:
+    ret false
+
+class DerivedResource(Resource):
+  async override fn hold(self:*DerivedResource) -> bool:
+    defer record(self, 1)
+    {
+      defer record(self, 2)
+      self.wait_result = sleep_ms(30000)
+    }
+    ret true
+
+fn record(resource:*Resource, digit:int) -> int:
+  resource.cleanup = resource.cleanup * 10 + digit
+  ret 0
+
+async fn reject_nested_shutdown() -> bool:
+  ret task.shutdown_cancel() == -1
+
+struct QueueProbe:
+  signal:int
+  queued:AsyncTask
+  callback_runs:int
+  rejected:bool
+
+fn queued_callback(argument:*char) -> int:
+  unsafe:
+    state:*QueueProbe = argument as *QueueProbe
+    state.callback_runs += 1
+  ret 0
+
+async fn enqueue_and_wait(state:*QueueProbe) -> bool:
+  unsafe:
+    argument:*char = state as *char
+    state.queued = task.spawn_ptr(queued_callback, argument)
+    // Signal the caller while keeping this worker occupied.
+    if io.pipe_write(state.signal, "q" as *char, 1) != 1: ret false
+    while task.cancelled() == 0:
+      continue
+    extra:AsyncTask = task.spawn_ptr(queued_callback, argument)
+    state.rejected = extra.handle == 0
+  ret true
+
+fn main() -> int:
+  single_worker:bool = task.workers() == 1
+  resource:DerivedResource = DerivedResource{base:Resource{cleanup:0, wait_result:0}}
+  unsafe:
+    base:*Resource = &resource
+    holding:Task<bool> = base.hold()
+    while holding.status() == 0:
+      task.yield()
+    guard:Result<bool,int> = await reject_nested_shutdown()
+    if !result_is_ok(guard) || !result_value(guard):
+      task.shutdown_cancel()
+      ret 1
+    if single_worker:
+      channel:PipePair = io.pipe_create()
+      defer io.pipe_close_read(&channel)
+      defer io.pipe_close_write(&channel)
+      probe:QueueProbe
+      probe.signal = channel.write_fd
+      arming:Task<bool> = enqueue_and_wait(&probe)
+      ready:[char;1]
+      if io.pipe_read(channel.read_fd, &ready[0], 1) != 1 || ready[0] != 'q': ret 2
+      if task.shutdown_cancel() != 0: ret 3
+      armed:Result<bool,int> = await arming
+      if result_is_ok(armed) || result_error(armed) != -125: ret 4
+      if probe.queued.handle == 0 || task.status(probe.queued.handle) != 3: ret 5
+      if task.join(probe.queued.handle) != -125 || probe.callback_runs != 0 || !probe.rejected: ret 6
+    else:
+      if task.shutdown_cancel() != 0: ret 7
+    result:Result<bool,int> = await holding
+    if result_is_ok(result) || result_error(result) != -125: ret 8
+    if base.cleanup != 21 || base.wait_result != -125: ret 9
+    if task.shutdown() != 0 || task.shutdown_cancel() != 0: ret 10
+    if task.pending() != 0 || task.workers() != 0: ret 11
+    closed:Result<bool,int> = await reject_nested_shutdown()
+    if result_is_ok(closed) || result_error(closed) != -1: ret 12
+  ret 0
