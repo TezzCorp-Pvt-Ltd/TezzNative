@@ -482,6 +482,38 @@ owning environment live through invocation. A temporary owning closure
 is cleaned up after its call, including an early exit while evaluating
 arguments. Owning closures use synchronous TezzNative interfaces.
 
+## Associated types in traits
+
+Declare associated types with `type` before the required methods. A method
+signature can use the name directly or as `Self.Item`. In a generic
+function or type, use `T.Item` when exactly one of `T`'s trait bounds declares
+`Item`.
+
+```tezznative
+trait Readable:
+  type Item
+  fn read(self:*Self) -> Item
+
+struct Meter:
+  pub value:int
+
+  fn read(self:*Meter) -> int:
+    ret self.value
+
+fn read_one<T:Readable>(source:T) -> T.Item:
+  ret source.read()
+```
+
+The compiler infers `Meter`'s `Item` as `int` from its method signature.
+Every declared associated type must occur in a required signature, and all
+matching methods must agree on its concrete type. Associated types also
+work inside arrays, generic structs, and `Result<T, E>`.
+
+The compiler resolves projections when it specializes a generic. For a call
+whose only mention of `T` in the parameter types is through `T.Item`, pass
+the concrete type argument explicitly. Method calls use the concrete type's
+existing dispatch rules.
+
 ## Public DX Gate
 
 Run the gate on Windows:

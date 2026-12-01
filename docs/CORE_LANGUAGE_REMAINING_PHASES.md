@@ -111,7 +111,12 @@ to check concrete layout and exported function contracts.
 
 ## Phase 4: Generics, collections, and text
 
-- Extend traits with associated types and runtime dispatch where needed. Specify ownership and invalidation rules for borrowed collection views.
+Phase 4 is in progress. [Associated types in traits](DEVELOPER_EXPERIENCE.md#associated-types-in-traits)
+are inferred from concrete method signatures and resolved during generic
+specialization. Regressions cover nested projections, inherited methods,
+source-template packages, and conflicting or ambiguous associated types.
+
+- Add runtime trait dispatch where needed. Specify ownership and invalidation rules for borrowed collection views.
 - Add a hash-based map with a clear equality and hashing contract. Add Unicode-aware text operations with explicit byte and character semantics.
 
 ## Phase 5: Backend and release parity
