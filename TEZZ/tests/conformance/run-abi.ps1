@@ -343,6 +343,10 @@ try {
     }
 
     if ($file.Name -eq 'class_layout.tn') {
+      if ($header -match 'AbiTraitRef|AbiTraitCallback|abi_trait_measure|__TezzTraitRef_') {
+        Write-Host "FAIL abi/$($file.Name) emitted a borrowed trait reference in the C header"
+        $ok = $false
+      }
       $base = Assert-AbiStruct -Abi $abi -Name 'AbiBase' -Size 16 -Align 8
       if (-not $base) { $ok = $false } else {
         if (-not (Assert-AbiField -Struct $base -FieldName 'id' -Offset 0 -Size 8 -Align 8 -TypeShape 'i64' -Label 'AbiBase')) { $ok = $false }

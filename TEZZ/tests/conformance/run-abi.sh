@@ -139,6 +139,10 @@ for file in "$ABI_DIR"/*.tn; do
       ok=0
     fi
   elif [[ "$name" == "class_layout.tn" ]]; then
+    if [[ "$header_text" =~ AbiTraitRef|AbiTraitCallback|abi_trait_measure|__TezzTraitRef_ ]]; then
+      echo "FAIL abi/$name emitted a borrowed trait reference in the C header"
+      ok=0
+    fi
     for snippet in \
       'int64_t * __tezz_vslot__measure;' \
       '_Static_assert(sizeof(AbiBase) == 16, "ABI size mismatch for AbiBase");' \
