@@ -271,6 +271,43 @@ initialized value on every path. The same rule applies to aggregates
 containing one of these values. The annotation adds compile-time checks and
 uses the existing class layout and virtual dispatch.
 
+## Scoped class ownership
+
+Use `@scoped` on a class with no base class and declare a synchronous
+`fn drop(self:*Class) -> void`. Each local owns the value from its initializer.
+The compiler calls `drop` once when that local's scope exits. Cleanup runs in
+reverse order of registration with `defer`, including on `ret`, `break`,
+`continue`, and error propagation with `?`. A running async task also drops
+its locals when it exits cooperatively after cancellation.
+
+```tezznative
+import "io"
+
+@scoped
+class PipeWriter:
+  priv pipe:PipePair
+
+  fn new(pipe:PipePair) -> PipeWriter:
+    ret PipeWriter{pipe:pipe}
+
+  fn drop(self:*PipeWriter) -> void:
+    unsafe:
+      io.pipe_close_write(&self.pipe)
+```
+
+Initialize a scoped local with a complete class literal or call a synchronous
+factory that returns a fresh value. Treat `PipeWriter.new` as taking ownership
+of the write end and use `io.pipe_close_read` for the read end. The compiler
+enforces ownership of the `PipeWriter` local. Native handle aliases still
+follow the underlying API's ownership rules.
+
+Scoped values stay in their original local binding. Synchronous TezzNative
+functions can borrow a scoped value through a `*Class` parameter. Scoped values
+and their borrowed references cannot be stored in fields, arrays, or globals,
+and borrowed references cannot be returned. Keep these values within
+TezzNative function boundaries. Call sites use the ordinary pointer safety
+rules when taking an address or casting a pointer.
+
 ## Public DX Gate
 
 Run the gate on Windows:

@@ -68,8 +68,13 @@ requires complete literals for classes that opt in with `@checked_init`.
 The compiler carries the requirement through embedded bases, arrays, and
 generic specializations, and checks that factories return a value on every path.
 
+[Scoped class ownership](DEVELOPER_EXPERIENCE.md#scoped-class-ownership) adds
+deterministic cleanup for single-owner locals with `@scoped`. It uses the
+same cleanup order as `defer`. Regressions cover scope exit, loop control,
+error propagation, cross-module and generic classes, and async cancellation.
+
 - Define captured closure lifetimes and a way to offload arbitrary blocking calls.
-- Specify deterministic resource ownership for classes. Keep single-inheritance layout, virtual dispatch, and concrete C ABI contracts covered by regressions.
+- Extend resource ownership to explicit moves, aggregates, and derived classes. Keep single-inheritance layout, virtual dispatch, and concrete C ABI contracts covered by regressions.
 
 ## Phase 4: Generics, collections, and text
 
