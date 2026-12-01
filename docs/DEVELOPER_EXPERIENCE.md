@@ -332,12 +332,29 @@ of the write end and use `io.pipe_close_read` for the read end. The compiler
 enforces ownership of the `PipeWriter` local. Native handle aliases still
 follow the underlying API's ownership rules.
 
-Scoped values stay in their original local binding. Synchronous TezzNative
-functions can borrow a scoped value through a `*Class` parameter. Scoped values
-and their borrowed references cannot be stored in fields, arrays, or globals,
-and borrowed references cannot be returned. Keep these values within
-TezzNative function boundaries. Call sites use the ordinary pointer safety
-rules when taking an address or casting a pointer.
+### Moving a scoped owner
+
+Use `move(owner)` to initialize a new local or return a scoped value from a
+synchronous TezzNative function. The destination takes responsibility for
+cleanup and the original binding becomes unusable. A source that moves on a
+conditional path stays responsible for cleanup on paths where it keeps ownership.
+
+```tezznative
+fn open_writer(pipe:PipePair) -> PipeWriter:
+  let writer = PipeWriter.new(pipe)
+  ret move(writer)
+```
+
+The compiler rejects a use after any reachable move. A loop can move a fresh
+per-iteration local, or move an outer owner on a path that exits the loop.
+A `defer` that borrows the owner keeps the borrow active until its scope
+exits. A scalar evaluated from the owner at registration can be stored by
+`defer` independently.
+
+Scoped owners use direct local bindings and return values. Synchronous
+TezzNative functions can borrow an owner through a `*Class` parameter. Keep
+these references within the call and apply ordinary pointer safety rules
+when taking an address or casting a pointer.
 
 ## Public DX Gate
 

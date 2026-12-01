@@ -1,0 +1,123 @@
+import "./support/lib/scoped_owner.tn"
+
+fn forward(ledger:*int, requested:bool) -> Lease:
+  let owner = Lease.new(ledger, 5)
+  defer scoped_owner.record(ledger, 4)
+  if requested:
+    ret move(owner)
+  ret Lease.new(ledger, owner.value() + 1)
+
+fn branch(ledger:*int, requested:bool) -> void:
+  let owner = Lease.new(ledger, 1)
+  defer scoped_owner.record(ledger, 2)
+  if requested:
+    let owner = move(owner)
+    if owner.value() != 1: ret
+  defer scoped_owner.record(ledger, 3)
+
+fn observe(owner:*Lease, ledger:*int) -> void:
+  scoped_owner.record(ledger, owner.value() + 1)
+
+fn after_defer(ledger:*int) -> void:
+  let owner = Lease.new(ledger, 7)
+  unsafe:
+    defer observe(&owner, ledger)
+  let destination = move(owner)
+  defer scoped_owner.record(ledger, destination.value() + 2)
+
+fn fail() -> Result<int,int>:
+  ret Err<int,int>(11)
+
+fn propagate(ledger:*int) -> Result<int,int>:
+  let source = Lease.new(ledger, 6)
+  {
+    let destination = move(source)
+    let result = fail()?
+    ret Ok<int,int>(result + destination.value())
+  }
+
+fn choose(ledger:*int, choice:int) -> void:
+  let owner = Lease.new(ledger, 8)
+  switch choice:
+    case 1:
+      let first = move(owner)
+      break
+    case 2:
+      let second = move(owner)
+      fallthrough
+    default:
+      scoped_owner.record(ledger, 9)
+
+fn forward_box<T>(ledger:*int, value:T) -> BoxLease<T>:
+  let owner = scoped_owner.open_box(ledger, value)
+  ret move(owner)
+
+fn main() -> int:
+  if scoped_owner.move(41) != 42: ret 18
+  let ledger = 0
+  unsafe:
+    {
+      let owner = forward(&ledger, true)
+      if ledger != 4 || owner.value() != 5: ret 1
+    }
+    if ledger != 45: ret 2
+    ledger = 0
+    {
+      let owner = forward(&ledger, false)
+      if ledger != 45 || owner.value() != 6: ret 3
+    }
+    if ledger != 456: ret 4
+
+    ledger = 0
+    branch(&ledger, true)
+    if ledger != 132: ret 5
+    ledger = 0
+    branch(&ledger, false)
+    if ledger != 321: ret 6
+
+    ledger = 0
+    after_defer(&ledger)
+    if ledger != 897: ret 7
+    ledger = 0
+    let result = propagate(&ledger)
+    if !result_is_err(result) || result_error(result) != 11 || ledger != 6: ret 8
+
+    ledger = 0
+    let owner = Lease.new(&ledger, 3)
+    let index = 0
+    while true:
+      index++
+      if index == 1: continue
+      let destination = move(owner)
+      if destination.value() != 3: ret 9
+      break
+    if ledger != 3: ret 10
+
+    ledger = 0
+    for item:Lease = Lease.new(&ledger, 4); item.value() == 4;:
+      let destination = move(item)
+      if destination.value() != 4: ret 11
+      break
+    if ledger != 4: ret 12
+
+    ledger = 0
+    for digit in [1, 2, 3]:
+      let source = Lease.new(&ledger, digit)
+      let destination = move(source)
+      if destination.value() != digit: ret 13
+    if ledger != 123: ret 14
+
+    ledger = 0
+    choose(&ledger, 1)
+    choose(&ledger, 2)
+    choose(&ledger, 3)
+    if ledger != 88998: ret 15
+
+    ledger = 0
+    {
+      let source = forward_box(&ledger, 42)
+      let destination = move(source)
+      if destination.value != 42 || ledger != 0: ret 16
+    }
+    if ledger != 8: ret 17
+  ret 0

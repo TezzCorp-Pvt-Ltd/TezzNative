@@ -78,8 +78,13 @@ deterministic cleanup for single-owner locals with `@scoped`. It uses the
 same cleanup order as `defer`. Regressions cover scope exit, loop control,
 error propagation, cross-module and generic classes, and async cancellation.
 
+[Moving a scoped owner](DEVELOPER_EXPERIENCE.md#moving-a-scoped-owner) transfers
+cleanup responsibility to a new local or a return value. The compiler checks
+ownership at control-flow joins and keeps deferred borrows live through their
+scope.
+
 - Define captured closure lifetimes.
-- Extend resource ownership to explicit moves, aggregates, and derived classes. Keep single-inheritance layout, virtual dispatch, and concrete C ABI contracts covered by regressions.
+- Extend resource ownership to by-value parameters, aggregates, and derived classes. Keep single-inheritance layout, virtual dispatch, and concrete C ABI contracts covered by regressions.
 
 ## Phase 4: Generics, collections, and text
 
