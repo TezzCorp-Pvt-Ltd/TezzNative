@@ -88,8 +88,13 @@ extend transfers to synchronous calls, including virtual methods and function
 pointers. Regressions verify cleanup when later argument evaluation returns
 early and when a deferred call captures an owner.
 
+[Owning structs and fixed arrays](DEVELOPER_EXPERIENCE.md#owning-structs-and-fixed-arrays)
+support nested ownership, whole-value moves, and cleanup of partially
+constructed literals. Regressions also cover member borrows and async task
+cancellation.
+
 - Define captured closure lifetimes.
-- Extend resource ownership to aggregates and derived classes. Keep single-inheritance layout, virtual dispatch, and concrete C ABI contracts covered by regressions.
+- Define ownership for derived classes and tagged `Result` payloads. Keep single-inheritance layout, virtual dispatch, and concrete C ABI contracts covered by regressions.
 
 ## Phase 4: Generics, collections, and text
 

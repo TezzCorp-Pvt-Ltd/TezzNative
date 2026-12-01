@@ -1,0 +1,109 @@
+import "./support/lib/scoped_owner.tn"
+
+struct Holder<T>:
+  item:T
+
+struct Bundle:
+  first:Holder<Lease>
+  group:[Lease;2]
+  label:int
+
+@scoped
+class Envelope:
+  payload:Bundle
+  ledger:*int
+  marker:int
+
+  fn drop(self:*Envelope) -> void:
+    scoped_owner.record(self.ledger, self.marker)
+
+fn make(ledger:*int) -> Bundle:
+  let first = Lease.new(ledger, 1)
+  ret Bundle{group:[Lease.new(ledger, 2), Lease.new(ledger, 3)], first:Holder<Lease>{item:move(first)}, label:38}
+
+fn forward(bundle:Bundle) -> Bundle:
+  ret move(bundle)
+
+fn observe(values:*[Lease;2], index:int) -> int:
+  unsafe:
+    ret (*values)[index].value()
+
+fn read(bundle:Bundle, index:int) -> int:
+  if len(bundle.group) != 2 || bundle.group.len != 2: ret -1
+  unsafe:
+    ret bundle.first.item.value() + observe(&bundle.group, index) + bundle.label
+
+fn length(values:[Lease;0]) -> int:
+  ret len(values)
+
+fn make_pair(ledger:*int) -> [Lease;2]:
+  ret [Lease.new(ledger, 4), Lease.new(ledger, 5)]
+
+fn pair_sum(values:[Lease;2]) -> int:
+  ret values[0].value() + values[1].value()
+
+fn fail() -> Result<int,int>:
+  ret Err<int,int>(17)
+
+struct Pair:
+  first:Lease
+  second:Lease
+  marker:int
+
+fn partial_struct(ledger:*int) -> Result<int,int>:
+  let outer = Lease.new(ledger, 7)
+  defer scoped_owner.record(ledger, 4)
+  let owner = Lease.new(ledger, 1)
+  let pair = Pair{second:Lease.new(ledger, 2), first:move(owner), marker:fail()?}
+  ret Ok<int,int>(pair.marker)
+
+fn partial_array(ledger:*int) -> Result<int,int>:
+  let owners = [Lease.new(ledger, 1), Lease.new(ledger, 2), Lease.new(ledger, fail()?)]
+  ret Ok<int,int>(len(owners))
+
+fn partial_envelope(ledger:*int) -> Result<int,int>:
+  let envelope = Envelope{payload:make(ledger), ledger:ledger, marker:fail()?}
+  ret Ok<int,int>(envelope.marker)
+
+fn main() -> int:
+  let ledger = 0
+  unsafe:
+    {
+      let source = make(&ledger)
+      let owner = forward(move(source))
+      if owner.first.item.value() != 1 || owner.group[0].value() != 2: ret 1
+      if ledger != 0 || read(move(owner), 1) != 42: ret 2
+      if ledger != 321: ret 3
+    }
+    if ledger != 321: ret 4
+
+    ledger = 0
+    {
+      let envelope = Envelope{payload:make(&ledger), ledger:&ledger, marker:8}
+      if envelope.payload.group[1].value() != 3: ret 5
+    }
+    if ledger != 8321: ret 6
+
+    ledger = 0
+    {
+      let grid = [[Lease.new(&ledger, 1), Lease.new(&ledger, 2)], [Lease.new(&ledger, 3), Lease.new(&ledger, 4)]]
+      if grid[1][0].value() != 3: ret 7
+    }
+    if ledger != 4321: ret 8
+
+    ledger = 0
+    let struct_error = partial_struct(&ledger)
+    if !result_is_err(struct_error) || result_error(struct_error) != 17 || ledger != 1247: ret 9
+    ledger = 0
+    let array_error = partial_array(&ledger)
+    if !result_is_err(array_error) || result_error(array_error) != 17 || ledger != 21: ret 10
+    ledger = 0
+    let envelope_error = partial_envelope(&ledger)
+    if !result_is_err(envelope_error) || result_error(envelope_error) != 17 || ledger != 321: ret 11
+
+    let empty:[Lease;0] = []
+    if length(move(empty)) != 0 || length([]) != 0: ret 12
+    ledger = 0
+    let owned_pair = make_pair(&ledger)
+    if ledger != 0 || pair_sum(move(owned_pair)) != 9 || ledger != 54: ret 13
+  ret 0

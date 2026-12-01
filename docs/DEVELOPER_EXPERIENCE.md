@@ -377,6 +377,27 @@ owner. Apply ordinary pointer safety rules when taking an address or casting
 a pointer. Scoped call signatures stay within TezzNative, and `cheader`
 omits them from generated C headers.
 
+### Owning structs and fixed arrays
+
+A struct, class without a base, or fixed array owns its scoped members. Its
+literal initializes every owning field or element once with a fresh value or
+`move(owner)`. Use `move` on a named aggregate to transfer it as a unit.
+Field and index access let you borrow members while the aggregate is live.
+
+```tezznative
+struct Output:
+  writers:[PipeWriter;2]
+
+fn close_output(first:PipePair, second:PipePair) -> void:
+  let output = Output{writers:[PipeWriter.new(first), PipeWriter.new(second)]}
+```
+
+At cleanup, arrays drop elements from the highest index to the lowest.
+Structs and classes drop their fields in reverse declaration order. An
+`@scoped` class runs its `drop` method before dropping its fields. If a literal
+returns early with `?`, its completed members are dropped in reverse
+initialization order.
+
 ## Public DX Gate
 
 Run the gate on Windows:
