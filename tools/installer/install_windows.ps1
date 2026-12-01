@@ -1,6 +1,8 @@
 param(
   [ValidateSet('install', 'update', 'reinstall', 'uninstall', 'check')]
   [string]$Mode = 'install',
+  [ValidateSet('auto', 'x86', 'x64', 'arm64')]
+  [string]$Architecture = 'auto',
   [switch]$Uninstall
 )
 
@@ -9,15 +11,18 @@ $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 if ($Uninstall) { $Mode = 'uninstall' }
 
-$architecture = $env:PROCESSOR_ARCHITECTURE
-if ($env:PROCESSOR_ARCHITEW6432) { $architecture = $env:PROCESSOR_ARCHITEW6432 }
-if ($architecture -ne 'AMD64') {
-  throw "This installer requires x64 Windows. Detected architecture: $architecture."
+$machine = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+if ($env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') { $machine = 'arm64' }
+if ($env:PROCESSOR_ARCHITEW6432 -eq 'AMD64') { $machine = 'x64' }
+if ($Architecture -eq 'auto') { $Architecture = $machine }
+if ($Architecture -notin @('x86', 'x64', 'arm64') -or ($Architecture -ne 'x86' -and $Architecture -ne $machine)) {
+  throw "The $Architecture installer requires matching Windows hardware. Detected architecture: $machine."
 }
 
-$binaryName = 'tezznative-x64.msi'
+$binaryName = "tezznative-$Architecture.msi"
 $baseUrl = if ($env:TEZZ_INSTALL_BASE) { $env:TEZZ_INSTALL_BASE.TrimEnd('/') } else { 'https://tezznative.org/download' }
-$registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+$view = if ($Architecture -eq 'x86') { 'Registry32' } else { 'Registry64' }
+$registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', $view)
 $installedPath = $null
 $installedProduct = $null
 try {
@@ -70,7 +75,7 @@ if ($Mode -eq 'check') {
     $version = Get-Content -LiteralPath (Join-Path $installedPath 'version.json') -Raw | ConvertFrom-Json
     Write-Host "TezzNative $($version.version) is installed at $installedPath."
   } else {
-    Write-Host 'The TezzNative x64 MSI is available to install.'
+    Write-Host "The TezzNative $Architecture MSI is available to install."
   }
   return
 }

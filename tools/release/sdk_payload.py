@@ -30,6 +30,7 @@ WINDOWS_TLS_PAIRS = (
     ("libssl-3.dll", "libcrypto-3.dll"),
     ("libssl-3-x64.dll", "libcrypto-3-x64.dll"),
     ("libssl-4-x64.dll", "libcrypto-4-x64.dll"),
+    ("libssl-4-arm64.dll", "libcrypto-4-arm64.dll"),
 )
 OPTIONAL = {
     "windows": ("zlib1.dll", "libzstd.dll", "libwinpthread-1.dll"),
@@ -41,7 +42,7 @@ CURL_DEPENDENCIES = {
     "linux": ("libngtcp2.so.16", "libngtcp2_crypto_ossl.so.0", "libz.so.1"),
 }
 ARCHITECTURES = {
-    "windows": {0x8664: "x64", 0xAA64: "arm64"},
+    "windows": {0x014C: "x86", 0x8664: "x64", 0xAA64: "arm64"},
     "linux": {62: "x64", 183: "arm64"},
 }
 MANIFEST = "sdk-manifest.json"
@@ -85,6 +86,19 @@ def platform_libraries():
 
 def library_path(name, directories, system):
     return next((directory / name for directory in directories if (directory / name).is_file()), system.get(name))
+
+
+def sdk_binaries(platform, arch):
+    # The x86 SDK runs the language server as bytecode and uses the Windows TLS stack.
+    return BINARIES[platform][:-1] if platform == "windows" and arch == "x86" else BINARIES[platform]
+
+
+def sdk_dependencies(platform, arch, directories):
+    if platform == "linux":
+        return DEPENDENCIES[platform]
+    if arch == "x86":
+        return ()
+    return (*DEPENDENCIES[platform], *windows_tls_pair(directories))
 
 
 def windows_tls_pair(directories):
@@ -179,17 +193,16 @@ def stage_payload(target, native, platform, arch, dependencies, curl_library=Non
             raise ValueError(f"Missing libcurl redistribution notices: {curl_notices}")
     output_bin = target / "bin"
     output_bin.mkdir(parents=True, exist_ok=True)
-    for name in BINARIES[platform]:
+    for name in sdk_binaries(platform, arch):
         origin = native / name
         require_architecture(origin, platform, arch)
         shutil.copy2(origin, output_bin / name)
 
     system = platform_libraries() if platform == "linux" else {}
     parts = {}
-    required = (*DEPENDENCIES[platform], *(CURL_DEPENDENCIES[platform] if curl_library else ()))
-    if platform == "windows":
-        required += windows_tls_pair(dependencies)
-    for name in dict.fromkeys((*required, *OPTIONAL[platform])):
+    required = (*sdk_dependencies(platform, arch, dependencies), *(CURL_DEPENDENCIES[platform] if curl_library else ()))
+    optional = OPTIONAL[platform] if arch != "x86" else ()
+    for name in dict.fromkeys((*required, *optional)):
         origin = library_path(name, dependencies, system)
         if origin is None and name not in required:
             continue
@@ -214,7 +227,11 @@ def stage_payload(target, native, platform, arch, dependencies, curl_library=Non
         shutil.copy2(launcher, target / "tezz")
     lsp = output_bin / ("tezz_lsp.exe" if platform == "windows" else "tezz_lsp")
     env = dict(os.environ, TEZZ_SDK_ROOT=str(target))
-    subprocess.run([compiler, "buildexe", target / "tools/tezz_lsp.tn", lsp, "--verify"], check=True, cwd=target, env=env)
+    if arch == "x86":
+        subprocess.run([compiler, "check", target / "tools/tezz_lsp.tn"], check=True, cwd=target, env=env)
+        shutil.copy2(compiler, lsp)
+    else:
+        subprocess.run([compiler, "buildexe", target / "tools/tezz_lsp.tn", lsp, "--verify"], check=True, cwd=target, env=env)
     require_architecture(lsp, platform, arch)
     if curl_library:
         check_client_provider(target, compiler, platform)
@@ -239,11 +256,8 @@ def verify_payload(target, platform, arch):
     if files != manifest["files"]:
         changed = sorted(key for key in files.keys() | manifest["files"].keys() if files.get(key) != manifest["files"].get(key))
         raise ValueError(f"SDK content failed SHA-256 verification: {', '.join(changed[:10])}")
-    for name in (*BINARIES[platform], *DEPENDENCIES[platform]):
+    for name in (*sdk_binaries(platform, arch), *sdk_dependencies(platform, arch, [target / "bin"])):
         require_architecture(target / "bin" / name, platform, arch)
-    if platform == "windows":
-        for name in windows_tls_pair([target / "bin"]):
-            require_architecture(target / "bin" / name, platform, arch)
     for name in OPTIONAL[platform]:
         optional = target / "bin" / name
         if optional.exists():
@@ -313,13 +327,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("stage", "linux-archive"))
     parser.add_argument("--platform", choices=BINARIES, required=True)
-    parser.add_argument("--arch", choices=("x64", "arm64"), required=True)
+    parser.add_argument("--arch", choices=("x86", "x64", "arm64"), required=True)
     parser.add_argument("--native-dir", type=Path, required=True)
     parser.add_argument("--dependency-dir", type=Path, action="append", default=[])
     parser.add_argument("--curl-library", type=Path, help="bundle a native HTTP/2 and HTTP/3 libcurl")
     parser.add_argument("--curl-notices", type=Path, help="directory of libcurl and its embedded dependencies' licenses")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.arch not in ARCHITECTURES[args.platform].values():
+        parser.error(f"unsupported SDK architecture for {args.platform}: {args.arch}")
     if bool(args.curl_library) != bool(args.curl_notices):
         parser.error("--curl-library and --curl-notices must be supplied together")
     if args.mode == "linux-archive":

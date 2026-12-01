@@ -4,7 +4,7 @@ param(
   [string]$DependencyDir = "",
   [string]$CurlLibrary = "",
   [string]$CurlNotices = "",
-  [ValidateSet("x64", "arm64")][string]$Architecture = "x64",
+  [ValidateSet("x86", "x64", "arm64")][string]$Architecture = "x64",
   [string]$WixBin = "",
   [switch]$NoDownload
 )
@@ -15,7 +15,7 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
 if (-not $NativeDir) { $NativeDir = Join-Path $RepoRoot "TEZZC/bin" }
 if ([bool]$CurlLibrary -ne [bool]$CurlNotices) { throw "Supply -CurlLibrary and -CurlNotices together." }
 if (-not $DependencyDir) {
-  $environment = if ($Architecture -eq "arm64") { "clangarm64" } else { "clang64" }
+  $environment = @{ x86 = "mingw32"; x64 = "clang64"; arm64 = "clangarm64" }[$Architecture]
   $DependencyDir = Join-Path "C:/msys64" "$environment/bin"
 }
 if (-not $OutputPath) { $OutputPath = Join-Path $RepoRoot "build/dist/tezznative-$Architecture.msi" }
@@ -70,7 +70,8 @@ try {
   [xml]$xml = Get-Content -LiteralPath $harvest -Raw
   $ns = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
   $ns.AddNamespace("w", "http://schemas.microsoft.com/wix/2006/wi")
-  foreach ($component in $xml.SelectNodes("//w:Component", $ns)) { $component.SetAttribute("Win64", "yes") }
+  $win64 = if ($Architecture -eq "x86") { "no" } else { "yes" }
+  foreach ($component in $xml.SelectNodes("//w:Component", $ns)) { $component.SetAttribute("Win64", $win64) }
   $xml.Save($harvest)
 
   $objDir = Join-Path $work "obj"
