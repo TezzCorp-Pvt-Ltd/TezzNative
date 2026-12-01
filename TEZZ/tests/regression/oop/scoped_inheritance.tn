@@ -1,0 +1,78 @@
+import "./support/lib/scoped_owner.tn"
+import "./support/lib/scoped_bases.tn"
+
+class Middle<T>(ResourceBase<T>):
+  pub lease:Lease
+
+@scoped
+class Leaf(Middle<int>):
+  pub lease:Lease
+  pub answer:int
+
+  override fn score(self:*Leaf) -> int:
+    ret self.answer
+
+  fn drop(self:*Leaf) -> void:
+    scoped_owner.record(self.ledger, 5)
+
+class Mixed(PlainOwnerBase):
+  pub lease:Lease
+  pub answer:int
+
+  override fn score(self:*Mixed) -> int:
+    ret self.answer
+
+fn make_middle(ledger:*int) -> Middle<int>:
+  ret Middle<int>{base:scoped_bases.make_base(ledger, 7), lease:Lease.new(ledger, 3)}
+
+fn make_leaf(ledger:*int) -> Leaf:
+  ret Leaf{base:make_middle(ledger), lease:Lease.new(ledger, 4), answer:42}
+
+fn forward(owner:Leaf) -> Leaf:
+  ret move(owner)
+
+fn consume(owner:Leaf) -> int:
+  if owner.base_value() != 7: ret -1
+  unsafe:
+    ret scoped_bases.score_base(&owner)
+
+fn fail() -> Result<int,int>:
+  ret Err<int,int>(99)
+
+fn partial(ledger:*int) -> Result<int,int>:
+  let leaf = Leaf{base:make_middle(ledger), lease:Lease.new(ledger, 4), answer:fail()?}
+  ret Ok<int,int>(leaf.answer)
+
+fn main() -> int:
+  let ledger = 0
+  unsafe:
+    let first = make_leaf(&ledger)
+    let owner = forward(move(first))
+    if ledger != 0 || consume(move(owner)) != 42 || ledger != 54321: ret 1
+
+    ledger = 0
+    let failure = partial(&ledger)
+    if !result_is_err(failure) || result_error(failure) != 99 || ledger != 4321: ret 2
+
+    ledger = 0
+    {
+      let middle = make_middle(&ledger)
+      if middle.score() != 7 || scoped_bases.score_base(&middle) != 7: ret 3
+    }
+    if ledger != 321: ret 4
+
+    ledger = 0
+    {
+      let mixed = Mixed{base:PlainOwnerBase{value:7}, lease:Lease.new(&ledger, 6), answer:43}
+      if mixed.value != 7 || mixed.base.score() != 43: ret 5
+      if scoped_bases.score_plain(&mixed.base) != 43: ret 6
+    }
+    if ledger != 6: ret 7
+
+    ledger = 0
+    {
+      let owner = scoped_bases.make_private(&ledger)
+      if scoped_bases.score_private(&owner) != 7: ret 8
+    }
+    if ledger != 21: ret 9
+  ret 0

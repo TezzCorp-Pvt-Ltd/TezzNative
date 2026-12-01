@@ -93,8 +93,13 @@ support nested ownership, whole-value moves, and cleanup of partially
 constructed literals. Regressions also cover member borrows and async task
 cancellation.
 
+[Owning derived classes](DEVELOPER_EXPERIENCE.md#owning-derived-classes)
+support an embedded owning base, virtual dispatch through a base borrow,
+and ordered cleanup across generic and cross-module inheritance chains.
+Regressions verify private-base access and partially initialized subclasses.
+
 - Define captured closure lifetimes.
-- Define ownership for derived classes and tagged `Result` payloads. Keep single-inheritance layout, virtual dispatch, and concrete C ABI contracts covered by regressions.
+- Define ownership for tagged `Result` payloads. Keep concrete C ABI contracts covered by regressions.
 
 ## Phase 4: Generics, collections, and text
 

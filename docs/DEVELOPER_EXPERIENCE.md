@@ -379,8 +379,8 @@ omits them from generated C headers.
 
 ### Owning structs and fixed arrays
 
-A struct, class without a base, or fixed array owns its scoped members. Its
-literal initializes every owning field or element once with a fresh value or
+A struct, class, or fixed array owns its scoped members. Its literal
+initializes every owning field or element once with a fresh value or
 `move(owner)`. Use `move` on a named aggregate to transfer it as a unit.
 Field and index access let you borrow members while the aggregate is live.
 
@@ -397,6 +397,29 @@ Structs and classes drop their fields in reverse declaration order. An
 `@scoped` class runs its `drop` method before dropping its fields. If a literal
 returns early with `?`, its completed members are dropped in reverse
 initialization order.
+
+### Owning derived classes
+
+A derived class owns its base subobject whenever the base owns scoped values.
+A derived class can also declare its own `@scoped` destructor or own resources
+through its other fields. Initialize the embedded `base` exactly once. Move
+the complete derived value to transfer ownership.
+
+A pointer to an owning derived class can be passed to a synchronous parameter
+that borrows an owning base. The compiler checks access to every base along
+the inheritance chain. Virtual calls through that borrow dispatch to the
+most-derived override, including in generic classes.
+
+Cleanup calls the derived class's own `drop` when the class is marked
+`@scoped`, then drops its owning fields in reverse declaration order. The
+base is the first field, so its own destructor and fields run last. An
+unannotated derived class automatically cleans up its owning fields and base.
+When `?` exits a partially constructed literal, only its completed fields and
+base are cleaned up.
+
+Base subobjects of an owner stay in place. Access ordinary base members
+directly. Use `unsafe` for an ordinary base's pointer receiver or to take its
+raw address. Raw pointers use the caller's lifetime guarantees.
 
 ## Public DX Gate
 
