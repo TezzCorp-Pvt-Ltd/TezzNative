@@ -25,6 +25,8 @@ initialization rules. Class factories use ordinary associated `new` functions;
 there are no implicit constructors or destructors. Class assignment copies the
 aggregate, including its dispatch slots. Resource cleanup belongs to phase 2.
 All 24 focused OOP regression cases pass on bytecode and native backends.
+Classes can opt in to [checked construction](DEVELOPER_EXPERIENCE.md#checked-class-construction)
+with `@checked_init`.
 
 - Give `class` declarations a distinct compiler model instead of treating them
   as structs with a conventionally named embedded field.

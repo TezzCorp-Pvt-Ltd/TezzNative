@@ -244,6 +244,33 @@ is waiting on a process leaves the process running until it exits. Other
 synchronous file functions and arbitrary foreign calls still run on the
 calling task's worker.
 
+## Checked class construction
+
+Add `@checked_init` above a class to require each declared field exactly once
+in its literals. For a derived class, supply the embedded `base` value too.
+An associated `new` function can build the complete literal inside the
+declaring module and initialize private fields there.
+
+```tezznative
+@checked_init
+class WindowSize:
+  pub width:int
+  pub height:int
+
+  fn new(width:int, height:int) -> WindowSize:
+    ret WindowSize{width:width, height:height}
+```
+
+The compiler also requires an initializer for local variables, globals, and
+fields that contain a checked class by value, including inside arrays and
+generic specializations. A derived class inherits the need to initialize its
+checked base. Annotate the derived class to require its own fields as well.
+
+Functions that return a checked or virtual class by value must return an
+initialized value on every path. The same rule applies to aggregates
+containing one of these values. The annotation adds compile-time checks and
+uses the existing class layout and virtual dispatch.
+
 ## Public DX Gate
 
 Run the gate on Windows:

@@ -63,8 +63,13 @@ use a dedicated pool for asynchronous file requests and process helpers called
 from tasks. Regression coverage holds a file read or child process open while
 the sole coroutine worker runs another task.
 
+[Checked class construction](DEVELOPER_EXPERIENCE.md#checked-class-construction)
+requires complete literals for classes that opt in with `@checked_init`.
+The compiler carries the requirement through embedded bases, arrays, and
+generic specializations, and checks that factories return a value on every path.
+
 - Define captured closure lifetimes and a way to offload arbitrary blocking calls.
-- Specify compiler-checked construction and deterministic resource ownership for classes. Keep single-inheritance layout, virtual dispatch, and concrete C ABI contracts covered by regressions.
+- Specify deterministic resource ownership for classes. Keep single-inheritance layout, virtual dispatch, and concrete C ABI contracts covered by regressions.
 
 ## Phase 4: Generics, collections, and text
 
