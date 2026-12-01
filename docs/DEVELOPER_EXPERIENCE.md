@@ -565,6 +565,51 @@ and sending them to a task or blocking worker. A scoped receiver stays in
 place while a local reference is live. A deferred call keeps its receiver
 live until the call runs.
 
+## Borrowed vector views
+
+Call `vector.owned_vector_new<T>()` to create a scoped vector for copyable
+elements. `slice(start, end)` returns a checked,
+read-only `ReadSlice<T>` over the half-open range `[start, end)`. It shares
+the vector's allocation. `get(index)` returns a copy of the element in
+a `Result`. Use `subslice(start, end)` for a range relative to a slice.
+
+For a program in the source checkout root, import the bundled module by path.
+
+```tezznative
+import "./TEZZ/lib/vector.tn"
+
+fn total() -> Result<int,int>:
+  let values = vector.owned_vector_new<int>()?
+  let first = values.push(13)
+  if first != 0: ret Err<int,int>(first)
+  let second = values.push(29)
+  if second != 0: ret Err<int,int>(second)
+  let view = values.slice(0, 2)?
+  let cursor = view.cursor()?
+  let sum = 0
+  for item in cursor:
+    sum = sum + item?
+  ret Ok<int,int>(sum)
+```
+
+A slice, subslice, or cursor keeps the backing allocation alive for its
+own lifetime, even after the vector or parent view leaves scope. Move a
+handle to transfer it. The last handle releases the allocation. Each
+cursor has its own position and iterates over `Result<T,int>` values.
+
+While any view or cursor is live, valid `push`, `set`, `pop`, `clear`,
+and capacity-growing `reserve` requests return `VECTOR_BORROWED` (-3).
+An empty slice also holds a borrow. Reserving capacity the vector already
+has succeeds. Out-of-range reads and invalid ranges return
+`VECTOR_OUT_OF_RANGE` (-2). Allocation failures return
+`VECTOR_NO_MEMORY` (-1). Raw pointer elements retain their ordinary
+lifetime rules.
+
+With the manual `Vector<T>` and `Slice<T>` APIs, callers keep the vector
+alive and track invalidation. Growth that reallocates and `vector_free`
+invalidate its raw slices and element pointers. A pop invalidates the
+pointer to the removed element and any slice that covers it.
+
 ## Public DX Gate
 
 Run the gate on Windows:

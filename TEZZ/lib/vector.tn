@@ -82,3 +82,134 @@ fn slice_get<T:Sized>(view:Slice<T>, index:int) -> *T:
   if index < 0 || index >= view.len: ret 0 as *T
   unsafe:
     ret view.data + index
+
+enum VectorStatus:
+  VECTOR_NO_MEMORY = -1
+  VECTOR_OUT_OF_RANGE = -2
+  VECTOR_BORROWED = -3
+
+// The vector and each live slice own one reference to this control block.
+// Only the vector can write, and only while it holds the sole reference.
+struct VectorStorage<T:Sized + Copy>:
+  priv values:*Vector<T>
+  priv refs:int
+
+unsafe fn vector_storage_release<T:Sized + Copy>(storage:*VectorStorage<T>) -> void:
+  storage.refs = storage.refs - 1
+  if storage.refs == 0:
+    vector_free<T>(storage.values)
+    free(storage as *char)
+
+unsafe fn vector_storage_get<T:Sized + Copy>(storage:*VectorStorage<T>, index:int) -> Result<T,int>:
+  let item = vector_get<T>(storage.values, index)
+  if item == 0: ret Err<T,int>(VECTOR_OUT_OF_RANGE)
+  ret Ok<T,int>(*item)
+
+@scoped
+class ReadSlice<T:Sized + Copy>:
+  priv storage:*VectorStorage<T>
+  priv start:int
+  priv count:int
+
+  fn length(self:*ReadSlice<T>) -> int:
+    ret self.count
+
+  fn get(self:*ReadSlice<T>, index:int) -> Result<T,int>:
+    if index < 0 || index >= self.count: ret Err<T,int>(VECTOR_OUT_OF_RANGE)
+    ret vector_storage_get<T>(self.storage, self.start + index)
+
+  fn subslice(self:*ReadSlice<T>, start:int, end:int) -> Result<ReadSlice<T>,int>:
+    if start < 0 || end < start || end > self.count:
+      ret Err<ReadSlice<T>,int>(VECTOR_OUT_OF_RANGE)
+    ret vector_storage_slice<T>(self.storage, self.start + start, self.start + end)
+
+  fn cursor(self:*ReadSlice<T>) -> Result<ReadSliceCursor<T>,int>:
+    let slice = self.subslice(0, self.count)?
+    ret Ok<ReadSliceCursor<T>,int>(ReadSliceCursor<T>{slice:move(slice), index:0 - 1})
+
+  fn drop(self:*ReadSlice<T>) -> void:
+    vector_storage_release<T>(self.storage)
+
+unsafe fn vector_storage_slice<T:Sized + Copy>(storage:*VectorStorage<T>, start:int, end:int) -> Result<ReadSlice<T>,int>:
+  if storage.refs == 9223372036854775807:
+    ret Err<ReadSlice<T>,int>(VECTOR_NO_MEMORY)
+  storage.refs = storage.refs + 1
+  ret Ok<ReadSlice<T>,int>(ReadSlice<T>{storage:storage, start:start, count:end - start})
+
+class ReadSliceCursor<T:Sized + Copy>:
+  priv slice:ReadSlice<T>
+  priv index:int
+
+  fn next(self:*ReadSliceCursor<T>) -> int:
+    if self.index < self.slice.length():
+      self.index = self.index + 1
+    if self.index >= self.slice.length(): ret 0
+    ret 1
+
+  fn current(self:*ReadSliceCursor<T>) -> Result<T,int>:
+    ret self.slice.get(self.index)
+
+@scoped
+class OwnedVector<T:Sized + Copy>:
+  priv storage:*VectorStorage<T>
+
+  fn length(self:*OwnedVector<T>) -> int:
+    ret self.storage.values.len
+
+  fn capacity(self:*OwnedVector<T>) -> int:
+    ret self.storage.values.cap
+
+  fn get(self:*OwnedVector<T>, index:int) -> Result<T,int>:
+    ret vector_storage_get<T>(self.storage, index)
+
+  fn set(self:*OwnedVector<T>, index:int, value:T) -> int:
+    let item = vector_get<T>(self.storage.values, index)
+    if item == 0: ret VECTOR_OUT_OF_RANGE
+    if self.storage.refs != 1: ret VECTOR_BORROWED
+    unsafe:
+      *item = value
+    ret 0
+
+  fn push(self:*OwnedVector<T>, value:T) -> int:
+    if self.storage.refs != 1: ret VECTOR_BORROWED
+    unsafe:
+      ret vector_push<T>(self.storage.values, &value)
+
+  fn pop(self:*OwnedVector<T>) -> Result<T,int>:
+    let raw = self.storage.values
+    if self.storage.refs != 1: ret Err<T,int>(VECTOR_BORROWED)
+    if raw.len == 0: ret Err<T,int>(VECTOR_OUT_OF_RANGE)
+    let value = vector_storage_get<T>(self.storage, raw.len - 1)?
+    raw.len = raw.len - 1
+    ret Ok<T,int>(value)
+
+  fn reserve(self:*OwnedVector<T>, needed:int) -> int:
+    if needed < 0: ret VECTOR_OUT_OF_RANGE
+    if needed <= self.capacity(): ret 0
+    if self.storage.refs != 1: ret VECTOR_BORROWED
+    ret vector_reserve<T>(self.storage.values, needed)
+
+  fn clear(self:*OwnedVector<T>) -> int:
+    if self.storage.refs != 1: ret VECTOR_BORROWED
+    self.storage.values.len = 0
+    ret 0
+
+  fn slice(self:*OwnedVector<T>, start:int, end:int) -> Result<ReadSlice<T>,int>:
+    if start < 0 || end < start || end > self.length():
+      ret Err<ReadSlice<T>,int>(VECTOR_OUT_OF_RANGE)
+    ret vector_storage_slice<T>(self.storage, start, end)
+
+  fn drop(self:*OwnedVector<T>) -> void:
+    vector_storage_release<T>(self.storage)
+
+fn owned_vector_new<T:Sized + Copy>() -> Result<OwnedVector<T>,int>:
+  let raw = vector_new<T>()
+  if raw == 0: ret Err<OwnedVector<T>,int>(VECTOR_NO_MEMORY)
+  unsafe:
+    let storage = malloc(sizeof(VectorStorage<T>)) as *VectorStorage<T>
+    if storage == 0:
+      vector_free<T>(raw)
+      ret Err<OwnedVector<T>,int>(VECTOR_NO_MEMORY)
+    storage.values = raw
+    storage.refs = 1
+    ret Ok<OwnedVector<T>,int>(OwnedVector<T>{storage:storage})

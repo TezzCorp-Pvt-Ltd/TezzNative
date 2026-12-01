@@ -121,7 +121,11 @@ borrowed `TraitRef` values with explicit associated types. Regressions cover
 unrelated receivers, inherited methods and overrides, nested trait
 signatures, and borrow lifetimes across scopes and deferred calls.
 
-- Specify ownership and invalidation rules for borrowed collection views.
+[Borrowed vector views](DEVELOPER_EXPERIENCE.md#borrowed-vector-views) retain
+their backing allocation and hold writes while any checked slice or cursor
+is live. The documentation also specifies invalidation for the manual
+`Vector<T>` and `Slice<T>` APIs.
+
 - Add a hash-based map with a clear equality and hashing contract. Add Unicode-aware text operations with explicit byte and character semantics.
 
 ## Phase 5: Backend and release parity
