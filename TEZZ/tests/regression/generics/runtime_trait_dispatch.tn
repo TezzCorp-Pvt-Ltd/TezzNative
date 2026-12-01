@@ -1,0 +1,51 @@
+import "support/lib/runtime_traits.tng"
+
+typedef TraitRef<Measure,int> Meter
+
+class Derived(ScopedSample):
+  pub extra:int
+
+  override fn read(self:*Derived) -> Result<int,int>:
+    ret Ok<int,int>(self.value + self.extra)
+
+fn record(view:Meter, out:*int) -> int:
+  view.emit(out)
+  ret result_value(view.read())
+
+fn borrow_again(view:Meter) -> int:
+  let copied = view
+  ret result_value(copied.read())
+
+fn main() -> int:
+  let original = ScopedSample{value:4}
+  let derived = Derived{base:ScopedSample{value:5}, extra:8}
+  let ordinary = PlainSample<int>{value:17}
+  let decimal = PlainSample<f64>{value:10.5}
+  let ledger = 0
+
+  {
+    let left:Meter = trait_ref<Meter>(original)
+    let right = trait_ref<Meter>(derived)
+    if runtime_traits.choose(true,left,right) != 4: ret 1
+    if runtime_traits.choose(false,left,right) != 13: ret 2
+    if borrow_again(right) != 13: ret 3
+    if trait_ref<TraitRef<Identified>>(original).id() != 4: ret 4
+    let first = trait_ref<TraitRef<Identified>>(original)
+    let second = trait_ref<TraitRef<Identified>>(derived)
+    if first.compare(second) != -1: ret 9
+    unsafe:
+      let dynamic = trait_ref<Meter>(ordinary)
+      if runtime_traits.choose(false,left,dynamic) != 17: ret 5
+      let measured = runtime_traits.generic_read(trait_ref<TraitRef<Measure,f64>>(decimal))
+      if !result_is_ok(measured) || result_value(measured) != 10.5: ret 6
+      defer left.emit(&ledger)
+      defer record(right, &ledger)
+      defer trait_ref<Meter>(original).emit(&ledger)
+    if ledger != 454: ret 7
+  }
+  for view:Meter = trait_ref<Meter>(original); true;:
+    if borrow_again(view) != 4: ret 10
+    break
+  let moved = move(original)
+  if result_value(trait_ref<Meter>(moved).read()) != 4: ret 8
+  ret 0

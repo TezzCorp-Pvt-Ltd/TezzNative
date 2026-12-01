@@ -514,6 +514,57 @@ whose only mention of `T` in the parameter types is through `T.Item`, pass
 the concrete type argument explicitly. Method calls use the concrete type's
 existing dispatch rules.
 
+## Runtime trait dispatch
+
+`TraitRef<Trait, ...>` borrows a concrete receiver and carries its method
+pointers. The type lists the trait's associated types in declaration order.
+Call the trait methods through the reference. A single synchronous function
+can accept references to different concrete types that implement the same
+trait with the same associated types.
+
+```tezznative
+trait Reading:
+  type Item
+  fn read(self:*Self) -> Item
+
+typedef TraitRef<Reading,int> ReadingRef
+
+@scoped
+class Gauge:
+  value:int
+
+  fn read(self:*Gauge) -> int:
+    ret self.value
+
+  fn drop(self:*Gauge) -> void:
+    pass
+
+fn read_any(source:ReadingRef) -> int:
+  ret source.read()
+
+fn main() -> int:
+  let gauge = Gauge{value:42}
+  let source = trait_ref<ReadingRef>(gauge)
+  say(read_any(source))
+  ret 0
+```
+
+Runtime trait methods take `*Self` as their first parameter. Use associated
+types for parameters and results that vary by implementation. Inherited
+methods and overrides are selected from the receiver's concrete type when
+the reference is created.
+
+Use a named struct or class value as the receiver. Borrowing a scoped
+receiver is checked by the compiler. Borrowing through an ordinary pointer
+receiver requires `unsafe` at construction because its lifetime follows
+the raw pointer contract.
+
+References are read-only local bindings or synchronous TezzNative
+parameters. The compiler rejects returning them, storing them in aggregates,
+and sending them to a task or blocking worker. A scoped receiver stays in
+place while a local reference is live. A deferred call keeps its receiver
+live until the call runs.
+
 ## Public DX Gate
 
 Run the gate on Windows:

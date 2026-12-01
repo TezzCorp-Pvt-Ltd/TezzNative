@@ -116,7 +116,12 @@ are inferred from concrete method signatures and resolved during generic
 specialization. Regressions cover nested projections, inherited methods,
 source-template packages, and conflicting or ambiguous associated types.
 
-- Add runtime trait dispatch where needed. Specify ownership and invalidation rules for borrowed collection views.
+[Runtime trait dispatch](DEVELOPER_EXPERIENCE.md#runtime-trait-dispatch) uses
+borrowed `TraitRef` values with explicit associated types. Regressions cover
+unrelated receivers, inherited methods and overrides, nested trait
+signatures, and borrow lifetimes across scopes and deferred calls.
+
+- Specify ownership and invalidation rules for borrowed collection views.
 - Add a hash-based map with a clear equality and hashing contract. Add Unicode-aware text operations with explicit byte and character semantics.
 
 ## Phase 5: Backend and release parity
