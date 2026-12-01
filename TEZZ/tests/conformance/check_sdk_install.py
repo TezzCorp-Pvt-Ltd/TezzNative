@@ -86,8 +86,9 @@ def exercise(install, scratch, out, platform, arch, revision, require_http3_clie
     if bundled_client:
         check_client_provider(install, compiler, platform, env)
     probe = scratch / "probe.tn"
+    listeners = 0 if arch == "x86" else 7
     probe.write_text(
-        'import "net"\n\nfn main() -> int:\n  if net.http_listener_protocols() != 7: ret 1\n  ret 0\n',
+        f'import "net"\n\nfn main() -> int:\n  if net.http_listener_protocols() != {listeners}: ret 1\n  ret 0\n',
         encoding="utf-8",
     )
     for launcher in (compiler, tezz):
@@ -103,6 +104,9 @@ def exercise(install, scratch, out, platform, arch, revision, require_http3_clie
     shutil.copyfile(NET / "support/http_listener.tn", fixture)
     run([sys.executable, NET / "check_serve.py", "--compiler", compiler,
          "--out", out / "serve", "--sdk", install, "--launcher", tezz], scratch, env)
+    if arch == "x86":
+        print(f"PASS installed Windows x86 SDK {manifest['version']} ({manifest['compiler_revision']})")
+        return
     run([sys.executable, NET / "check_http_listeners.py", "--compiler", compiler,
          "--out", out / "http-listeners", "--sdk", install, "--fixture", fixture, "--launcher", tezz], scratch, env)
     if "lib/net/http1.tn" in manifest["files"]:
@@ -149,12 +153,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--arch", choices=("x64", "arm64"), required=True)
+    parser.add_argument("--arch", choices=("x86", "x64", "arm64"), required=True)
     parser.add_argument("--revision")
     parser.add_argument("--require-http3-client", action="store_true", help="require the bundled HTTP/2 and HTTP/3 client")
     parser.add_argument("--install-msi", action="store_true", help="Install and uninstall the product on an isolated Windows runner")
     args = parser.parse_args()
     artifact, out = args.package.resolve(), args.out.resolve()
+    if args.arch == "x86" and artifact.suffix.lower() != ".msi":
+        parser.error("the x86 SDK is distributed as a Windows MSI")
     out.mkdir(parents=True, exist_ok=True)
     verify_checksum(artifact)
     with tempfile.TemporaryDirectory(prefix="tezz-sdk-clean-") as temporary:

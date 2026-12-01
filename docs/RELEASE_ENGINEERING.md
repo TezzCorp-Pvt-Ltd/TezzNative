@@ -6,12 +6,10 @@ Build and verify the TezzNative SDK locally from the pinned compiler source.
 
 Each public SDK release must publish:
 
-- `download/tezznative-x64.msi`
-- `download/tezznative-x64.msi.sha256`
+- `download/tezznative-x64.msi`, `download/tezznative-x86.msi`, and `download/tezznative-arm64.msi` with SHA-256 sidecars
 - `download/tezznative-sdk.zip`
 - `download/tezznative-sdk.zip.sha256`
-- `download/tezznative-sdk-linux.tar.gz`
-- `download/tezznative-sdk-linux.tar.gz.sha256`
+- `download/tezznative-sdk-linux-x64.tar.gz` and `download/tezznative-sdk-linux-arm64.tar.gz` with SHA-256 sidecars
 - `download/tezzc-linux-x64.gz`
 - `download/tezzc-linux-x64.gz.sha256`
 - `download/release_manifest.json`
@@ -41,6 +39,12 @@ powershell -ExecutionPolicy Bypass -File tools/installer/build_msi.ps1 -Architec
 For Windows ARM64, select `-A ARM64`, the `clangarm64` prefix, and
 `-Architecture arm64`. The MSI installs both `tezz` and `tezzc` on PATH.
 
+For 32-bit Windows, configure with `-A Win32` and build with
+`-Architecture x86`. This SDK includes bytecode execution, freestanding native
+x86 output, and a bytecode-backed language server. HTTP/2 and HTTP/3 providers
+are available in the Windows x64 and ARM64 packages. The PowerShell CLI
+installer selects the machine architecture and checks the MSI SHA-256 digest.
+
 On Linux, use a glibc distribution with Python 3.12 or newer and development
 packages for QUIC-enabled OpenSSL 3.5+, nghttp2 and nghttp3. Build an x64 SDK on
 Ubuntu 26.04 or another distribution with those prerequisites:
@@ -56,6 +60,9 @@ python3 tools/release/sdk_payload.py linux-archive --platform linux --arch x64 \
 Select `--arch arm64` for an ARM64 build. Extract the archive into your
 installation location and add `sdk/bin` to PATH. The archive supplies the
 matching HTTP libraries and uses the host system's glibc.
+The published Linux SDKs use a Debian 13 baseline and require glibc 2.41 or
+newer. The Bash CLI installer selects the archive using `uname -m`, validates
+its digest, and installs the CLI and language server on PATH.
 
 The clean-install gate uses the package's SHA-256 sidecar before extraction,
 checks its complete payload and native architecture, then exercises both CLI

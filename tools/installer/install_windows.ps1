@@ -11,9 +11,35 @@ $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 if ($Uninstall) { $Mode = 'uninstall' }
 
-$machine = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
-if ($env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') { $machine = 'arm64' }
-if ($env:PROCESSOR_ARCHITEW6432 -eq 'AMD64') { $machine = 'x64' }
+if (-not ('TezzNativeInstallerPlatform' -as [type])) {
+  Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class TezzNativeInstallerPlatform {
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll")]
+    private static extern bool IsWow64Process2(IntPtr process, out ushort emulated, out ushort machine);
+
+    public static ushort NativeMachine() {
+        try {
+            ushort emulated, machine;
+            return IsWow64Process2(GetCurrentProcess(), out emulated, out machine) ? machine : (ushort)0;
+        } catch (EntryPointNotFoundException) {
+            return 0;
+        }
+    }
+}
+'@
+}
+$machineCode = [TezzNativeInstallerPlatform]::NativeMachine()
+$machine = @{ 0x014c = 'x86'; 0x8664 = 'x64'; 0xaa64 = 'arm64' }[[int]$machineCode]
+if ($machineCode -eq 0) {
+  $olderCode = (Get-CimInstance Win32_Processor | Select-Object -First 1).Architecture
+  $machine = @{ 0 = 'x86'; 9 = 'x64'; 12 = 'arm64' }[[int]$olderCode]
+}
 if ($Architecture -eq 'auto') { $Architecture = $machine }
 if ($Architecture -notin @('x86', 'x64', 'arm64') -or ($Architecture -ne 'x86' -and $Architecture -ne $machine)) {
   throw "The $Architecture installer requires matching Windows hardware. Detected architecture: $machine."

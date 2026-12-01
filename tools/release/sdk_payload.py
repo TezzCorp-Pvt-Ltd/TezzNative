@@ -30,6 +30,7 @@ WINDOWS_TLS_PAIRS = (
     ("libssl-3.dll", "libcrypto-3.dll"),
     ("libssl-3-x64.dll", "libcrypto-3-x64.dll"),
     ("libssl-4-x64.dll", "libcrypto-4-x64.dll"),
+    ("libssl-4.dll", "libcrypto-4.dll"),
     ("libssl-4-arm64.dll", "libcrypto-4-arm64.dll"),
 )
 OPTIONAL = {
