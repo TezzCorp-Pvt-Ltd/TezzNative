@@ -58,7 +58,12 @@ covers graceful draining and cooperative cancellation of queued and running
 tasks. The regression runs a typed virtual async method through cancellation
 and checks that its scoped cleanup executes in order.
 
-- Define captured closure lifetimes and worker behavior for blocking operations.
+[Blocking file and process operations](DEVELOPER_EXPERIENCE.md#blocking-file-and-process-operations)
+use a dedicated pool for asynchronous file requests and process helpers called
+from tasks. Regression coverage holds a file read or child process open while
+the sole coroutine worker runs another task.
+
+- Define captured closure lifetimes and a way to offload arbitrary blocking calls.
 - Specify compiler-checked construction and deterministic resource ownership for classes. Keep single-inheritance layout, virtual dispatch, and concrete C ABI contracts covered by regressions.
 
 ## Phase 4: Generics, collections, and text

@@ -217,8 +217,8 @@ child work during a graceful drain.
 queued work before its body starts, and signals running tasks. On Windows and
 Linux, suspended network operations and timers wake on cancellation. Running
 tasks can check `task.cancelled()` and return through their regular `defer` scopes. Cancellation
-is cooperative. Synchronous blocking calls keep their worker until they return,
-and CPU-bound tasks must check the cancellation flag. A concurrent call to
+is cooperative. Running blocking operations finish before their handles become
+ready, and CPU-bound tasks must check the cancellation flag. A concurrent call to
 `task.shutdown_cancel()` can turn a graceful drain into a cancelling drain.
 
 Both calls wait for workers and runtime-owned task contexts to finish. Call
@@ -226,6 +226,23 @@ them from outside a worker. An existing raw task handle can still be joined
 after shutdown and returns `-125` for cancellation. A cancelled `Task<T>`
 joins as `Err(-125)`. Keep any arguments borrowed by tasks live until their
 task has completed. Shutdown is terminal for the process.
+
+### Blocking file and process operations
+
+Asynchronous file requests from `io.aio_read_req` and `io.aio_write_req` use
+a dedicated blocking worker pool. `proc_run`, `proc_out`, and `os_system` use
+the same pool when called from a task. The calling task waits for the result
+while other coroutines can keep running. The pool starts on its first
+submission and defaults to two threads. Set `TN_BLOCKING_THREADS` to a number
+from 1 through 32 to configure it. `TN_ASYNC_THREADS` controls coroutine
+workers separately.
+
+Cancellation skips queued file operations. A running operation finishes before
+cancellation is reported. Keep an asynchronous file request's
+buffer alive until `io.aio_wait` or `io.aio_free` returns. Cancelling a task that
+is waiting on a process leaves the process running until it exits. Other
+synchronous file functions and arbitrary foreign calls still run on the
+calling task's worker.
 
 ## Public DX Gate
 

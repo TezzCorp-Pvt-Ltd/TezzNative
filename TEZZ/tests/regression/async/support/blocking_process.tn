@@ -1,0 +1,47 @@
+import "io"
+import "task"
+
+extern fn get_env(name:str) -> str
+extern fn os_system(command:str) -> int
+
+async fn run_command(command:str, operation:str) -> bool:
+  if strcmp(operation, "run") == 0: ret proc_run(command) == 0
+  if strcmp(operation, "system") == 0: ret os_system(command) == 0
+  output:str = proc_out(command)
+  if output == 0: ret false
+  unsafe:
+    defer free(output)
+    ret strcmp(output, "process finished") == 0
+
+async fn marker() -> int:
+  ret 42
+
+fn main() -> int:
+  operation:str = get_env("TN_TEST_PROCESS_OPERATION")
+  command:str = get_env("TN_TEST_PROCESS_COMMAND")
+  if task.workers() != 1 || command == 0 || operation == 0: ret 1
+  pending:Task<bool> = run_command(command, operation)
+  deadline:int = time_now_ns() + 3000000000
+  while io.file_exists("process-started") == 0:
+    if time_now_ns() > deadline:
+      pending.cancel()
+      io.write_all("release-process", "done")
+      await pending
+      ret 2
+    sleep_ms(10)
+  mark:*char = marker()
+  progressed:int = task.wait_timeout(mark, 1000)
+  still_running:int = pending.wait_timeout(0)
+  cancelled:int = 0
+  if strcmp(operation, "cancel") == 0:
+    cancelled = pending.cancel()
+    still_running = pending.wait_timeout(50)
+  if io.write_all("release-process", "done") < 0: ret 3
+  marked:int = await mark
+  result:Result<bool,int> = await pending
+  if progressed != 1 || marked != 42 || still_running != 0: ret 4
+  if strcmp(operation, "cancel") == 0:
+    if cancelled != 1 || result_is_ok(result) || result_error(result) != -125: ret 5
+  else:
+    if !result_is_ok(result) || !result_value(result): ret 6
+  ret task.shutdown()

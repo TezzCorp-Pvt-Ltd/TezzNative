@@ -48,6 +48,11 @@ def main():
          "--compiler", compiler, "--out", out / "library-sources"],
         cwd=ROOT, env=env, check=True,
     )
+    subprocess.run(
+        [sys.executable, TESTS / "regression/async/check_blocking_process.py",
+         "--compiler", compiler, "--out", out / "blocking-process"],
+        cwd=ROOT, env=env, check=True,
+    )
 
     for backend in ("both", "ir") if args.ir else ("both",):
         subprocess.run(
