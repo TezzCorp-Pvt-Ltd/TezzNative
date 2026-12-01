@@ -46,7 +46,7 @@ def main():
               "provided_library": bool(args.library), "architecture": args.arch,
               "native_x64_abi": args.native_abi, "source_sha256": {}, "results": records}
     for path in [SOURCE, *sorted((SOURCE.parent/"tzgpu").glob("*.cuh"))]:
-        report["source_sha256"][str(path.relative_to(ROOT))] = hashlib.sha256(path.read_bytes()).hexdigest()
+        report["source_sha256"][str(path.relative_to(ROOT.parent))] = hashlib.sha256(path.read_bytes()).hexdigest()
     env = dict(os.environ)
     env["PATH"] = str(cuda/"bin") + os.pathsep + env.get("PATH", "")
     libraries = cuda/("lib64" if (cuda/"lib64").exists() else "lib")

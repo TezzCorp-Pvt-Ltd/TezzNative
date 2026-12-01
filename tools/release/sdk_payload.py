@@ -23,9 +23,14 @@ BINARIES = {
     "linux": ("tezzc", "libtnrt-native.so", "libtzcpu-native.so", "libtezzhttp.so"),
 }
 DEPENDENCIES = {
-    "windows": ("libssl-3.dll", "libcrypto-3.dll", "libnghttp2-14.dll", "libnghttp3-9.dll"),
+    "windows": ("libnghttp2-14.dll", "libnghttp3-9.dll"),
     "linux": ("libssl.so.3", "libcrypto.so.3", "libnghttp2.so.14", "libnghttp3.so.9"),
 }
+WINDOWS_TLS_PAIRS = (
+    ("libssl-3.dll", "libcrypto-3.dll"),
+    ("libssl-3-x64.dll", "libcrypto-3-x64.dll"),
+    ("libssl-4-x64.dll", "libcrypto-4-x64.dll"),
+)
 OPTIONAL = {
     "windows": ("zlib1.dll", "libzstd.dll", "libwinpthread-1.dll"),
     "linux": ("libz.so.1", "libzstd.so.1"),
@@ -82,9 +87,18 @@ def library_path(name, directories, system):
     return next((directory / name for directory in directories if (directory / name).is_file()), system.get(name))
 
 
+def windows_tls_pair(directories):
+    for directory in directories:
+        for pair in WINDOWS_TLS_PAIRS:
+            if all((directory / name).is_file() for name in pair):
+                return pair
+    raise ValueError("Missing a matching Windows OpenSSL ssl and crypto DLL pair")
+
+
 def stage_notices(platform, parts, target):
     groups = {
-        "windows": {"openssl": "libssl-3.dll", "nghttp2": "libnghttp2-14.dll",
+        "windows": {"openssl": next((name for name in parts if name.startswith("libssl-")), None),
+                    "nghttp2": "libnghttp2-14.dll",
                     "nghttp3": "libnghttp3-9.dll", "zlib": "zlib1.dll",
                     "zstd": "libzstd.dll", "libwinpthread": "libwinpthread-1.dll"},
         "linux": {"libssl3*": "libssl.so.3", "libnghttp2-14": "libnghttp2.so.14",
@@ -142,6 +156,7 @@ def stage_sources(target):
         module.write_text(manifest_source(module), encoding="utf-8", newline="\n")
         verify_components(module)
     source_files(ROOT / "TEZZ/tools", target / "tools", {".tn", ".py", ".md"})
+    source_files(ROOT / "TEZZ/examples", target / "examples", {".tn"})
     for name in ("version.json", "LICENSE.txt", "README.md"):
         shutil.copyfile(ROOT / name, target / name)
     mod = (ROOT / "tezz.mod").read_text(encoding="utf-8")
@@ -172,6 +187,8 @@ def stage_payload(target, native, platform, arch, dependencies, curl_library=Non
     system = platform_libraries() if platform == "linux" else {}
     parts = {}
     required = (*DEPENDENCIES[platform], *(CURL_DEPENDENCIES[platform] if curl_library else ()))
+    if platform == "windows":
+        required += windows_tls_pair(dependencies)
     for name in dict.fromkeys((*required, *OPTIONAL[platform])):
         origin = library_path(name, dependencies, system)
         if origin is None and name not in required:
@@ -224,6 +241,9 @@ def verify_payload(target, platform, arch):
         raise ValueError(f"SDK content failed SHA-256 verification: {', '.join(changed[:10])}")
     for name in (*BINARIES[platform], *DEPENDENCIES[platform]):
         require_architecture(target / "bin" / name, platform, arch)
+    if platform == "windows":
+        for name in windows_tls_pair([target / "bin"]):
+            require_architecture(target / "bin" / name, platform, arch)
     for name in OPTIONAL[platform]:
         optional = target / "bin" / name
         if optional.exists():

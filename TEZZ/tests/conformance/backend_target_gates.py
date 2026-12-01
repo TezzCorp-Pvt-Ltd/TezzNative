@@ -2,6 +2,7 @@
 import argparse
 import os
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 
@@ -15,6 +16,13 @@ def main():
     unsigned64_source = root / "tests/regression/floats/unsigned64_arithmetic.tn"
     hlsl_source = root / "tests/regression/codegen/support/hlsl_iterable_unsupported.tn"
     compiler = args.compiler.resolve()
+    windows = os.name == "nt"
+    arm64_compiler = False
+    if windows:
+        with compiler.open("rb") as image:
+            image.seek(0x3c)
+            image.seek(struct.unpack("<I", image.read(4))[0])
+            arm64_compiler = image.read(6) == b"PE\0\0\x64\xaa"
     env = os.environ.copy()
     env["TEZZ_SDK_ROOT"] = str(root)
     env["TEZZ_SDK_DIR"] = str(root)
@@ -57,7 +65,7 @@ def main():
                 )
             print(f"PASS target={target} rejected runtime imports before emission", flush=True)
 
-        if os.name == "nt":
+        if windows:
             output = output_dir / "x86-unsigned64.bin"
             command = [str(compiler), "buildexe", str(unsigned64_source), str(output), "--target", "x86"]
             result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
@@ -70,6 +78,10 @@ def main():
                 )
             print("PASS target=x86 rejected unsupported unsigned 64-bit arithmetic before emission", flush=True)
 
+        else:
+            print("SKIP x86 unsigned 64-bit emitter check; PE emitter is Windows-only", flush=True)
+
+        if arm64_compiler:
             output = output_dir / "windows-arm64-async.exe"
             command = [str(compiler), "buildexe", str(source), str(output), "--target", "arm64", "--verify"]
             result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
@@ -81,10 +93,10 @@ def main():
                 )
             print("PASS target=windows-arm64 emitted and verified async/runtime-import executable", flush=True)
         else:
-            print("SKIP x86 unsigned 64-bit emitter check; PE emitter is Windows-only", flush=True)
-            print("SKIP Windows ARM64 executable check; PE emitter is Windows-only", flush=True)
+            print("SKIP Windows ARM64 executable check; requires an ARM64 compiler and its matching runtime", flush=True)
 
-    print(f"BACKEND_GATE_SUMMARY pass={7 if os.name == 'nt' else 5} skip={0 if os.name == 'nt' else 2} fail=0", flush=True)
+    passes = 5 + windows + arm64_compiler
+    print(f"BACKEND_GATE_SUMMARY pass={passes} skip={7 - passes} fail=0", flush=True)
 
 
 if __name__ == "__main__":
