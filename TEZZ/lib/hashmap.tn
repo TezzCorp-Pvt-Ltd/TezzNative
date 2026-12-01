@@ -1,0 +1,292 @@
+import "./str.tn"
+import "./vector.tn"
+
+enum HashMapStatus:
+  HASHMAP_NO_MEMORY = -1
+  HASHMAP_MISSING = -2
+  HASHMAP_INVALID = -3
+
+enum HashBucketState:
+  HASH_BUCKET_EMPTY = 0
+  HASH_BUCKET_LIVE = 1
+  HASH_BUCKET_DELETED = 2
+
+struct HashEntry<K:Sized + Copy, V:Sized + Copy>:
+  pub key:K
+  pub value:V
+
+struct HashBucket<K:Sized + Copy, V:Sized + Copy>:
+  priv state:u8
+  priv hash:u64
+  priv key:K
+  priv value:V
+
+// Mix the high and low bits before applying the power-of-two table mask.
+fn hashmap_bucket(hash:u64, mask:int) -> int:
+  let mixed = (hash ^ (hash >> 33)) * (0xff51afd7ed558ccd as u64)
+  mixed = (mixed ^ (mixed >> 33)) * (0xc4ceb9fe1a85ec53 as u64)
+  ret ((mixed ^ (mixed >> 33)) & (mask as u64)) as int
+
+// The load limit always leaves an empty bucket to terminate a search.
+unsafe fn hashmap_slot<K:Sized + Copy, V:Sized + Copy>(slots:*HashBucket<K,V>, capacity:int, hash:u64, key:K, equals:fn(K,K)->bool) -> int:
+  let mask = capacity - 1
+  let index = hashmap_bucket(hash, mask)
+  let deleted = -1
+  while true:
+    let state = slots[index].state
+    if state == HASH_BUCKET_EMPTY:
+      if deleted >= 0: ret deleted
+      ret index
+    if state == HASH_BUCKET_DELETED:
+      if deleted < 0: deleted = index
+    else:
+      if slots[index].hash == hash && equals(slots[index].key, key): ret index
+    index = (index + 1) & mask
+
+@scoped
+class HashMap<K:Sized + Copy, V:Sized + Copy>:
+  priv slots:*HashBucket<K,V>
+  priv size:int
+  priv used:int
+  priv bucket_count:int
+  priv hash_key:fn(K)->u64
+  priv keys_equal:fn(K,K)->bool
+
+  fn length(self:*HashMap<K,V>) -> int:
+    ret self.size
+
+  fn capacity(self:*HashMap<K,V>) -> int:
+    ret self.bucket_count - self.bucket_count / 4
+
+  fn reserve(self:*HashMap<K,V>, entries:int) -> int:
+    if entries < 0: ret HASHMAP_INVALID
+    if entries <= self.capacity(): ret 0
+    let buckets = self.bucket_count
+    if buckets < 8: buckets = 8
+    while entries > buckets - buckets / 4:
+      if buckets >= 1073741824: ret HASHMAP_NO_MEMORY
+      buckets = buckets * 2
+    ret hashmap_rehash<K,V>(self, buckets)
+
+  fn contains(self:*HashMap<K,V>, key:K) -> bool:
+    ret hashmap_find<K,V>(self, key) >= 0
+
+  fn get(self:*HashMap<K,V>, key:K) -> Result<V,int>:
+    let index = hashmap_find<K,V>(self, key)
+    if index < 0: ret Err<V,int>(HASHMAP_MISSING)
+    ret Ok<V,int>(self.slots[index].value)
+
+  // Ok(true) inserts a key. Ok(false) replaces the value of an equal key.
+  fn put(self:*HashMap<K,V>, key:K, value:V) -> Result<bool,int>:
+    let hash = self.hash_key
+    let equals = self.keys_equal
+    let digest = hash(key)
+    let index = -1
+    if self.bucket_count != 0:
+      index = hashmap_slot<K,V>(self.slots, self.bucket_count, digest, key, equals)
+      if self.slots[index].state == HASH_BUCKET_LIVE:
+        self.slots[index].value = value
+        ret Ok<bool,int>(false)
+
+    if index < 0 || (self.slots[index].state == HASH_BUCKET_EMPTY && self.used >= self.capacity()):
+      let required = self.size + 1
+      // Leave room for new empty-bucket insertions when the live load is high.
+      if self.bucket_count != 0 && self.bucket_count < 1073741824 && required > self.bucket_count / 2:
+        required = self.capacity() + 1
+      let status = self.reserve(required)
+      if status != 0: ret Err<bool,int>(status)
+      // A table with mostly tombstones can be rebuilt at the same size.
+      if self.used + 1 > self.capacity():
+        status = hashmap_rehash<K,V>(self, self.bucket_count)
+        if status != 0: ret Err<bool,int>(status)
+      index = hashmap_slot<K,V>(self.slots, self.bucket_count, digest, key, equals)
+
+    if self.slots[index].state == HASH_BUCKET_EMPTY:
+      self.used = self.used + 1
+    self.slots[index] = HashBucket<K,V>{state:HASH_BUCKET_LIVE, hash:digest, key:key, value:value}
+    self.size = self.size + 1
+    ret Ok<bool,int>(true)
+
+  fn remove(self:*HashMap<K,V>, key:K) -> Result<V,int>:
+    let index = hashmap_find<K,V>(self, key)
+    if index < 0: ret Err<V,int>(HASHMAP_MISSING)
+    ret Ok<V,int>(hashmap_erase<K,V>(self, index))
+
+  fn clear(self:*HashMap<K,V>) -> void:
+    for i = 0; i < self.bucket_count; i++:
+      self.slots[i].state = HASH_BUCKET_EMPTY
+    self.size = 0
+    self.used = 0
+
+  fn entries(self:*HashMap<K,V>) -> Result<OwnedVector<HashEntry<K,V>>,int>:
+    let output = vector.owned_vector_new<HashEntry<K,V>>()?
+    let reserved = output.reserve(self.size)
+    if reserved != 0: ret Err<OwnedVector<HashEntry<K,V>>,int>(reserved)
+    for i = 0; i < self.bucket_count; i++:
+      if self.slots[i].state == HASH_BUCKET_LIVE:
+        let slot = self.slots[i]
+        let status = output.push(HashEntry<K,V>{key:slot.key, value:slot.value})
+        if status != 0: ret Err<OwnedVector<HashEntry<K,V>>,int>(status)
+    ret Ok<OwnedVector<HashEntry<K,V>>,int>(move(output))
+
+  fn drop(self:*HashMap<K,V>) -> void:
+    if self.slots != 0: free(self.slots as *char)
+
+unsafe fn hashmap_find<K:Sized + Copy, V:Sized + Copy>(table:*HashMap<K,V>, key:K) -> int:
+  if table.size == 0: ret -1
+  let hash = table.hash_key
+  let index = hashmap_slot<K,V>(table.slots, table.bucket_count, hash(key), key, table.keys_equal)
+  if table.slots[index].state != HASH_BUCKET_LIVE: ret -1
+  ret index
+
+unsafe fn hashmap_erase<K:Sized + Copy, V:Sized + Copy>(table:*HashMap<K,V>, index:int) -> V:
+  let value = table.slots[index].value
+  table.slots[index].state = HASH_BUCKET_DELETED
+  table.size = table.size - 1
+  ret value
+
+unsafe fn hashmap_rehash<K:Sized + Copy, V:Sized + Copy>(table:*HashMap<K,V>, buckets:int) -> int:
+  let fresh = malloc(sizeof(HashBucket<K,V>) * buckets) as *HashBucket<K,V>
+  if fresh == 0: ret HASHMAP_NO_MEMORY
+  for i = 0; i < buckets; i++:
+    fresh[i].state = HASH_BUCKET_EMPTY
+  let mask = buckets - 1
+  for i = 0; i < table.bucket_count; i++:
+    if table.slots[i].state == HASH_BUCKET_LIVE:
+      let index = hashmap_bucket(table.slots[i].hash, mask)
+      while fresh[index].state == HASH_BUCKET_LIVE:
+        index = (index + 1) & mask
+      fresh[index] = table.slots[i]
+  if table.slots != 0: free(table.slots as *char)
+  table.slots = fresh
+  table.bucket_count = buckets
+  table.used = table.size
+  ret 0
+
+fn hashmap_new<K:Sized + Copy, V:Sized + Copy>(hash:fn(K)->u64, equals:fn(K,K)->bool) -> Result<HashMap<K,V>,int>:
+  if hash == 0 || equals == 0: ret Err<HashMap<K,V>,int>(HASHMAP_INVALID)
+  ret Ok<HashMap<K,V>,int>(HashMap<K,V>{slots:0 as *HashBucket<K,V>, size:0, used:0, bucket_count:0, hash_key:hash, keys_equal:equals})
+
+fn hashmap_int_hash(key:int) -> u64:
+  ret key as u64
+
+fn hashmap_int_equal(a:int, b:int) -> bool:
+  ret a == b
+
+fn int_hashmap_new<V:Sized + Copy>() -> Result<HashMap<int,V>,int>:
+  ret hashmap_new<int,V>(hashmap_int_hash, hashmap_int_equal)
+
+fn hashmap_u64_hash(key:u64) -> u64:
+  ret key
+
+fn hashmap_u64_equal(a:u64, b:u64) -> bool:
+  ret a == b
+
+fn u64_hashmap_new<V:Sized + Copy>() -> Result<HashMap<u64,V>,int>:
+  ret hashmap_new<u64,V>(hashmap_u64_hash, hashmap_u64_equal)
+
+fn hashmap_text_hash(key:str) -> u64:
+  let hash = 0xcbf29ce484222325 as u64
+  let size = len(key)
+  for i = 0; i < size; i++:
+    hash = (hash ^ (key[i] as u64)) * (0x100000001b3 as u64)
+  ret hash
+
+fn hashmap_text_equal(a:str, b:str) -> bool:
+  ret text_equals(a, b)
+
+// The snapshot owns independent copies of every key. Observers receive
+// copies too, so a string returned by key_copy outlives the snapshot.
+@scoped
+class TextHashEntries<V:Sized + Copy>:
+  priv items:OwnedVector<HashEntry<str,V>>
+
+  fn length(self:*TextHashEntries<V>) -> int:
+    ret self.items.length()
+
+  fn value_at(self:*TextHashEntries<V>, index:int) -> Result<V,int>:
+    if index < 0 || index >= self.length(): ret Err<V,int>(HASHMAP_INVALID)
+    let item = self.items.get(index)?
+    ret Ok<V,int>(item.value)
+
+  fn key_copy(self:*TextHashEntries<V>, index:int) -> Result<str,int>:
+    if index < 0 || index >= self.length(): ret Err<str,int>(HASHMAP_INVALID)
+    let item = self.items.get(index)?
+    let copy = str.str_dup(item.key)
+    if copy == 0: ret Err<str,int>(HASHMAP_NO_MEMORY)
+    ret Ok<str,int>(copy)
+
+  fn drop(self:*TextHashEntries<V>) -> void:
+    for i = 0; i < self.items.length(); i++:
+      let item = result_value(self.items.get(i))
+      free(item.key as *char)
+
+@scoped
+class TextHashMap<V:Sized + Copy>:
+  priv table:HashMap<str,V>
+
+  fn length(self:*TextHashMap<V>) -> int:
+    ret self.table.length()
+
+  fn capacity(self:*TextHashMap<V>) -> int:
+    ret self.table.capacity()
+
+  fn reserve(self:*TextHashMap<V>, entries:int) -> int:
+    ret self.table.reserve(entries)
+
+  fn contains(self:*TextHashMap<V>, key:str) -> bool:
+    ret key != 0 && self.table.contains(key)
+
+  fn get(self:*TextHashMap<V>, key:str) -> Result<V,int>:
+    if key == 0: ret Err<V,int>(HASHMAP_INVALID)
+    ret self.table.get(key)
+
+  fn put(self:*TextHashMap<V>, key:str, value:V) -> Result<bool,int>:
+    if key == 0: ret Err<bool,int>(HASHMAP_INVALID)
+    let index = hashmap_find<str,V>(&self.table, key)
+    if index >= 0:
+      self.table.slots[index].value = value
+      ret Ok<bool,int>(false)
+    let copy = str.str_dup(key)
+    if copy == 0: ret Err<bool,int>(HASHMAP_NO_MEMORY)
+    let added = self.table.put(copy, value)
+    if result_is_err(added) || !result_value(added): free(copy as *char)
+    ret added
+
+  fn remove(self:*TextHashMap<V>, key:str) -> Result<V,int>:
+    if key == 0: ret Err<V,int>(HASHMAP_INVALID)
+    let index = hashmap_find<str,V>(&self.table, key)
+    if index < 0: ret Err<V,int>(HASHMAP_MISSING)
+    let stored = self.table.slots[index].key
+    let value = hashmap_erase<str,V>(&self.table, index)
+    free(stored as *char)
+    ret Ok<V,int>(value)
+
+  fn clear(self:*TextHashMap<V>) -> void:
+    for i = 0; i < self.table.bucket_count; i++:
+      if self.table.slots[i].state == HASH_BUCKET_LIVE:
+        free(self.table.slots[i].key as *char)
+    self.table.clear()
+
+  fn entries(self:*TextHashMap<V>) -> Result<TextHashEntries<V>,int>:
+    let items = vector.owned_vector_new<HashEntry<str,V>>()?
+    let output = TextHashEntries<V>{items:move(items)}
+    let reserved = output.items.reserve(self.length())
+    if reserved != 0: ret Err<TextHashEntries<V>,int>(reserved)
+    for i = 0; i < self.table.bucket_count; i++:
+      if self.table.slots[i].state == HASH_BUCKET_LIVE:
+        let item = self.table.slots[i]
+        let copy = str.str_dup(item.key)
+        if copy == 0: ret Err<TextHashEntries<V>,int>(HASHMAP_NO_MEMORY)
+        let status = output.items.push(HashEntry<str,V>{key:copy, value:item.value})
+        if status != 0:
+          free(copy as *char)
+          ret Err<TextHashEntries<V>,int>(status)
+    ret Ok<TextHashEntries<V>,int>(move(output))
+
+  fn drop(self:*TextHashMap<V>) -> void:
+    self.clear()
+
+fn text_hashmap_new<V:Sized + Copy>() -> Result<TextHashMap<V>,int>:
+  let table = hashmap_new<str,V>(hashmap_text_hash, hashmap_text_equal)?
+  ret Ok<TextHashMap<V>,int>(TextHashMap<V>{table:move(table)})

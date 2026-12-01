@@ -610,6 +610,56 @@ alive and track invalidation. Growth that reallocates and `vector_free`
 invalidate its raw slices and element pointers. A pop invalidates the
 pointer to the removed element and any slice that covers it.
 
+## Hash maps
+
+`HashMap<K,V>` is a scoped hash table for copyable keys and values. For a
+program in the source checkout root, import `./TEZZ/lib/hashmap.tn`.
+Use `hashmap.int_hashmap_new<V>()` for `int` keys or
+`hashmap.u64_hashmap_new<V>()` for `u64` keys.
+
+```tezznative
+import "./TEZZ/lib/hashmap.tn"
+
+fn lookup() -> Result<int,int>:
+  let table = hashmap.int_hashmap_new<int>()?
+  let inserted = table.put(7, 42)?
+  if !inserted: ret Err<int,int>(HASHMAP_INVALID)
+  ret table.get(7)
+```
+
+For a custom key, pass a `fn(K)->u64` hash function and a
+`fn(K,K)->bool` equality function to `hashmap.hashmap_new<K,V>()`.
+Equality must be an equivalence relation, and equal keys must have the
+same hash. Keep both functions stable for stored keys. Hash collisions
+are resolved by checking equality. Lookup, insertion, and removal are
+expected to be constant time with well-distributed hashes.
+
+`put` returns `Ok(true)` for a new key and `Ok(false)` when it updates
+an equal key's value. Updates keep the original key. `get` and `remove`
+return a value copy, or `HASHMAP_MISSING` when the key is absent.
+`capacity()` reports the number of entries the table can hold at its
+current load limit. Use `reserve(entries)` before bulk insertion.
+Allocation or capacity failures return `HASHMAP_NO_MEMORY`. Invalid
+arguments return `HASHMAP_INVALID`.
+
+`entries()` returns an owned vector snapshot of the key/value pairs in
+unspecified order. Keys and values are copied by value. Pointer fields
+keep their ordinary lifetime rules, so keep any referents used for
+hashing or equality live and stable.
+
+### Text keys
+
+`hashmap.text_hashmap_new<V>()` makes a `TextHashMap<V>` that owns copies
+of its keys. It hashes and compares the bytes of null-terminated strings.
+Empty strings are valid keys. Null pointers return `HASHMAP_INVALID`
+from `put`, `get`, and `remove`, and `contains` returns false.
+
+`entries()` on a text map returns a `TextHashEntries<V>` snapshot with
+its own key copies. Use `length()`, `value_at(index)`, and
+`key_copy(index)` to enumerate it. Each successful `key_copy` returns
+an independently allocated string. The caller releases it with
+`free`.
+
 ## Public DX Gate
 
 Run the gate on Windows:

@@ -126,7 +126,11 @@ their backing allocation and hold writes while any checked slice or cursor
 is live. The documentation also specifies invalidation for the manual
 `Vector<T>` and `Slice<T>` APIs.
 
-- Add a hash-based map with a clear equality and hashing contract. Add Unicode-aware text operations with explicit byte and character semantics.
+[Hash maps](DEVELOPER_EXPERIENCE.md#hash-maps) provide scoped hash tables,
+custom hash/equality functions, and owned text keys. Regressions cover
+collisions, growth, deletion, replacement, and detached snapshots.
+
+- Add Unicode-aware text operations with explicit byte and character semantics.
 
 ## Phase 5: Backend and release parity
 

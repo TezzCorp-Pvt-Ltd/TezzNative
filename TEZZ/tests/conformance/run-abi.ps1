@@ -347,6 +347,10 @@ try {
         Write-Host "FAIL abi/$($file.Name) emitted a borrowed trait reference in the C header"
         $ok = $false
       }
+      if ($header -match 'void (value|error);|HashMap__tezz_t_[0-9a-f]+ value;') {
+        Write-Host "FAIL abi/$($file.Name) emitted internal Result payloads"
+        $ok = $false
+      }
       $base = Assert-AbiStruct -Abi $abi -Name 'AbiBase' -Size 16 -Align 8
       if (-not $base) { $ok = $false } else {
         if (-not (Assert-AbiField -Struct $base -FieldName 'id' -Offset 0 -Size 8 -Align 8 -TypeShape 'i64' -Label 'AbiBase')) { $ok = $false }
@@ -359,6 +363,8 @@ try {
       }
       if (-not (Assert-AbiFunction -Abi $abi -Name 'AbiChild__new' -Ret 'struct:AbiChild' -Params @('i64', 'f64') -Extern:$false)) { $ok = $false }
       foreach ($snippet in @(
+        'ABI size mismatch for HashEntry__tezz_t_',
+        'abi_hash_entry(void);',
         'int64_t * __tezz_vslot__measure;',
         '_Static_assert(sizeof(AbiBase) == 16, "ABI size mismatch for AbiBase");',
         'AbiBase base;',

@@ -143,7 +143,13 @@ for file in "$ABI_DIR"/*.tn; do
       echo "FAIL abi/$name emitted a borrowed trait reference in the C header"
       ok=0
     fi
+    if [[ "$header_text" =~ void\ (value|error)\;|HashMap__tezz_t_[[:xdigit:]]+\ value\; ]]; then
+      echo "FAIL abi/$name emitted internal Result payloads"
+      ok=0
+    fi
     for snippet in \
+      'ABI size mismatch for HashEntry__tezz_t_' \
+      'abi_hash_entry(void);' \
       'int64_t * __tezz_vslot__measure;' \
       '_Static_assert(sizeof(AbiBase) == 16, "ABI size mismatch for AbiBase");' \
       'AbiBase base;' \
