@@ -83,8 +83,13 @@ cleanup responsibility to a new local or a return value. The compiler checks
 ownership at control-flow joins and keeps deferred borrows live through their
 scope.
 
+[Owning function parameters](DEVELOPER_EXPERIENCE.md#owning-function-parameters)
+extend transfers to synchronous calls, including virtual methods and function
+pointers. Regressions verify cleanup when later argument evaluation returns
+early and when a deferred call captures an owner.
+
 - Define captured closure lifetimes.
-- Extend resource ownership to by-value parameters, aggregates, and derived classes. Keep single-inheritance layout, virtual dispatch, and concrete C ABI contracts covered by regressions.
+- Extend resource ownership to aggregates and derived classes. Keep single-inheritance layout, virtual dispatch, and concrete C ABI contracts covered by regressions.
 
 ## Phase 4: Generics, collections, and text
 

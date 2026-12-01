@@ -1,0 +1,116 @@
+import "./support/lib/scoped_owner.tn"
+
+fn consume(ledger:*int, first:Lease, second:Lease, offset:int) -> int:
+  let local = Lease.new(ledger, 3)
+  defer scoped_owner.record(ledger, 9)
+  ret first.value() + second.value() + offset
+
+fn forward(owner:Lease) -> Lease:
+  ret move(owner)
+
+fn observe(owner:*Lease) -> int:
+  ret owner.value()
+
+fn fallback(owner:Lease) -> void:
+  if owner.value() == 0: ret
+
+fn ordinary(ledger:*int, ok:bool) -> Result<int,int>:
+  let outer = Lease.new(ledger, 7)
+  defer scoped_owner.record(ledger, 4)
+  let first = Lease.new(ledger, 1)
+  let sum = consume(ledger, move(first), Lease.new(ledger, 2), check(ok)?)
+  ret Ok<int,int>(sum)
+
+fn deferred(ledger:*int, ok:bool) -> Result<int,int>:
+  let outer = Lease.new(ledger, 7)
+  defer scoped_owner.record(ledger, 4)
+  let first = Lease.new(ledger, 1)
+  let callback:fn(*int,Lease,Lease,int)->int = consume
+  defer callback(ledger, move(first), Lease.new(ledger, 2), check(ok)?)
+  callback = alternative
+  defer scoped_owner.record(ledger, 8)
+  ret Ok<int,int>(42)
+
+fn check(ok:bool) -> Result<int,int>:
+  if ok: ret Ok<int,int>(39)
+  ret Err<int,int>(17)
+
+fn alternative(ledger:*int, first:Lease, second:Lease, offset:int) -> int:
+  scoped_owner.record(ledger, 0)
+  ret offset
+
+class Reader:
+  base_value:int
+
+  virtual fn read(self:*Reader, owner:Lease) -> int:
+    ret self.base_value + owner.value()
+
+class Adjusted(Reader):
+  offset:int
+
+  override fn read(self:*Adjusted, owner:Lease) -> int:
+    ret self.base_value + self.offset + owner.value()
+
+let initial_drops:int = 0
+
+@scoped
+class Token:
+  value:int
+
+  fn drop(self:*Token) -> void:
+    initial_drops += 1
+
+fn resolve_initial(owner:Token) -> int:
+  ret owner.value
+
+let initial = resolve_initial(Token{value:42})
+
+fn main() -> int:
+  if initial != 42 || initial_drops != 1: ret 13
+  let ledger = 0
+  unsafe:
+    let start = Lease.new(&ledger, 5)
+    {
+      let held = forward(move(start))
+      if held.value() != 5 || ledger != 0: ret 1
+    }
+    if ledger != 5: ret 2
+
+    ledger = 0
+    let second = Lease.new(&ledger, 2)
+    let fnptr:fn(*int,Lease,Lease,int)->int = consume
+    if fnptr(&ledger, Lease.new(&ledger, 1), move(second), 39) != 42: ret 3
+    if ledger != 9321: ret 4
+
+    ledger = 0
+    let owner = Lease.new(&ledger, 6)
+    if observe(&owner) != 6: ret 5
+    fallback(move(owner))
+    if ledger != 6: ret 6
+
+    ledger = 0
+    let error = ordinary(&ledger, false)
+    if !result_is_err(error) || result_error(error) != 17 || ledger != 2147: ret 7
+    ledger = 0
+    let success = ordinary(&ledger, true)
+    if !result_is_ok(success) || result_value(success) != 42 || ledger != 932147: ret 8
+
+    ledger = 0
+    let cancelled_defer = deferred(&ledger, false)
+    if !result_is_err(cancelled_defer) || result_error(cancelled_defer) != 17 || ledger != 2147: ret 9
+    ledger = 0
+    let completed_defer = deferred(&ledger, true)
+    if !result_is_ok(completed_defer) || result_value(completed_defer) != 42 || ledger != 8932147: ret 10
+
+    ledger = 0
+    let meter = Adjusted{base:Reader{base_value:30}, offset:8}
+    let borrowed:*Reader = &meter
+    let fresh = Lease.new(&ledger, 4)
+    if borrowed.read(move(fresh)) != 42 || ledger != 4: ret 11
+
+    ledger = 0
+    let boxed = scoped_owner.open_box(&ledger, 42)
+    if scoped_owner.take_box<int>(move(boxed)) != 42 || ledger != 8: ret 12
+    ledger = 0
+    if scoped_owner.take_box<int>(BoxLease<int>{ledger:&ledger, value:42}) != 42 || ledger != 8: ret 14
+  ret 0

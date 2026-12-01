@@ -351,10 +351,31 @@ A `defer` that borrows the owner keeps the borrow active until its scope
 exits. A scalar evaluated from the owner at registration can be stored by
 `defer` independently.
 
-Scoped owners use direct local bindings and return values. Synchronous
-TezzNative functions can borrow an owner through a `*Class` parameter. Keep
-these references within the call and apply ordinary pointer safety rules
-when taking an address or casting a pointer.
+### Owning function parameters
+
+A by-value scoped parameter takes ownership in a synchronous TezzNative
+call. Pass `move(owner)` or a freshly constructed value. The callee drops
+each parameter it still owns when it returns, after its local cleanup.
+
+```tezznative
+fn finish_writer(writer:PipeWriter) -> void:
+  ret
+
+fn close_pipe_writer(pipe:PipePair) -> void:
+  let writer = PipeWriter.new(pipe)
+  finish_writer(move(writer))
+```
+
+Arguments are evaluated left to right. If a later argument returns early with
+`?`, the caller drops the owners already prepared for the call in reverse
+order. A `defer` captures ownership when it is registered and passes it to
+the deferred function at scope exit.
+
+Use `*Class` to borrow for a synchronous call. A borrow supplied as an earlier
+argument stays live through the call, so a later argument cannot move that
+owner. Apply ordinary pointer safety rules when taking an address or casting
+a pointer. Scoped call signatures stay within TezzNative, and `cheader`
+omits them from generated C headers.
 
 ## Public DX Gate
 
