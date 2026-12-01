@@ -421,6 +421,67 @@ Base subobjects of an owner stay in place. Access ordinary base members
 directly. Use `unsafe` for an ordinary base's pointer receiver or to take its
 raw address. Raw pointers use the caller's lifetime guarantees.
 
+### Owning Result payloads
+
+Either variant of `Result<T, E>` can hold a scoped class, an owning aggregate,
+or another owning result. The active payload is dropped when the result goes
+out of scope. Construct the variant with a fresh payload or `move(owner)`.
+
+```tezznative
+fn ready(writer:PipeWriter) -> Result<PipeWriter,int>:
+  ret Ok<PipeWriter,int>(move(writer))
+
+fn close_when_ready(input:Result<PipeWriter,int>) -> Result<int,int>:
+  let writer = move(input)?
+  ret Ok<int,int>(0)
+```
+
+`result_is_ok` and `result_is_err` inspect a named result without consuming
+it. Inspecting a fresh owning result with either predicate drops its payload
+after reading the tag. An owning payload is extracted with
+`result_value(move(input))` or `result_error(move(input))`. You can pass a
+fresh result directly to either accessor. Accessing the inactive variant
+of an owning result traps.
+
+Postfix `?` consumes a fresh owning result or an explicit move. It transfers
+the success payload into the current expression or returns the error payload
+to the caller. The error type must match the enclosing result type. Use
+owning results in synchronous TezzNative interfaces. Scoped references
+cannot be stored as payloads.
+
+### Captured closure lifetimes
+
+`bind(callback, environment)` makes a callable value with an explicit capture
+environment. Use a named, safe, synchronous TezzNative function as the
+callback. The environment is its first parameter. Put multiple captures in
+a struct or array.
+
+```tezznative
+fn add(offset:int, value:int) -> int:
+  ret offset + value
+
+fn make_adder(offset:int) -> Closure<int,fn(int,int)->int>:
+  ret bind(add, offset)
+
+fn main() -> int:
+  let plus_five = make_adder(5)
+  say(plus_five(37))
+  ret 0
+```
+
+Copyable captures are snapshots. The callback receives them by value. A
+closure with copyable, pointer-free captures can run in a task or through
+`offload`. Use `unsafe` to capture raw data pointers and keep the pointed-to
+storage live for the closure's uses.
+
+An owning environment enters the closure as a fresh value or an explicit
+move. Its callback takes a borrowed pointer to the environment, so it can
+use the same resource on multiple calls. Move the closure to transfer the
+environment. Cleanup drops the environment once. A deferred call keeps its
+owning environment live through invocation. A temporary owning closure
+is cleaned up after its call, including an early exit while evaluating
+arguments. Owning closures use synchronous TezzNative interfaces.
+
 ## Public DX Gate
 
 Run the gate on Windows:

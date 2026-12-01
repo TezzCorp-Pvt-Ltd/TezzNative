@@ -1,0 +1,92 @@
+import "./support/lib/scoped_owner.tn"
+import "./support/lib/closure_callbacks.tn"
+
+struct Position:
+  start:int
+  step:int
+
+struct Holder:
+  pub callback:Closure<Position,fn(Position,int)->int>
+
+fn index(position:Position, n:int) -> int:
+  ret position.start + n * position.step
+
+fn next_index(calls:*int) -> int:
+  scoped_owner.record(calls, 1)
+  ret 0
+
+fn use_it<T>(callback:Closure<T,fn(T,int)->int>, n:int) -> int:
+  ret callback(n)
+
+fn start_from(base:int) -> Closure<int,fn(int,int)->int>:
+  ret bind(closure_callbacks.add, base)
+
+fn measure(lease:*Lease, delta:int) -> int:
+  ret lease.value() + delta
+
+fn close_over(ledger:*int, digit:int) -> Closure<Lease,fn(*Lease,int)->int>:
+  ret bind(measure, Lease.new(ledger, digit))
+
+fn pass_through(closure:Closure<Lease,fn(*Lease,int)->int>) -> Closure<Lease,fn(*Lease,int)->int>:
+  ret move(closure)
+
+fn record_captured(lease:*Lease, out:*int, extra:int) -> void:
+  scoped_owner.record(out, lease.value() + extra)
+
+fn fail() -> Result<int,int>:
+  ret Err<int,int>(9)
+
+fn early_return(ledger:*int) -> Result<int,int>:
+  let effect = close_over(ledger, 6)(fail()?)
+  ret Ok<int,int>(effect)
+
+async fn on_task(callback:Closure<int,fn(int,int)->int>) -> bool:
+  ret callback(7) == 11
+
+fn main() -> int:
+  let start = 4
+  let snapshot = bind(closure_callbacks.add, start)
+  start = 40
+  if snapshot(1) != 5 || start_from(6)(2) != 8: ret 1
+
+  let position = Position{start:12, step:3}
+  let callback = bind(index, position)
+  position.start = 50
+  let holder = Holder{callback:callback}
+  if holder.callback(2) != 18 || use_it(callback, 3) != 21: ret 2
+  let list = [callback]
+  if list[0](4) != 24: ret 3
+
+  let ledger = 0
+  unsafe:
+    {
+      let original = close_over(&ledger, 1)
+      let owner = pass_through(move(original))
+      if owner(9) != 10 || owner(11) != 12 || ledger != 0: ret 4
+      let tagged = Ok<Closure<Lease,fn(*Lease,int)->int>,int>(move(owner))
+      let active = result_value(move(tagged))
+      if active(12) != 13 || ledger != 0: ret 5
+    }
+    if ledger != 1: ret 6
+
+    ledger = 0
+    {
+      let owner = bind(record_captured, Lease.new(&ledger, 2))
+      defer owner(&ledger, 4)
+      defer bind(record_captured, Lease.new(&ledger, 3))(&ledger, 4)
+    }
+    if ledger != 7362: ret 7
+
+    ledger = 0
+    if close_over(&ledger, 5)(1) != 6 || ledger != 5: ret 8
+    ledger = 0
+    let failed = early_return(&ledger)
+    if !result_is_err(failed) || result_error(failed) != 9 || ledger != 6: ret 9
+    ledger = 0
+    if list[next_index(&ledger)](4) != 24 || ledger != 1: ret 12
+
+  let measured = await on_task(snapshot)
+  if !result_is_ok(measured) || !result_value(measured): ret 10
+  let completed = await offload(snapshot(5))
+  if !result_is_ok(completed) || result_value(completed) != 9: ret 11
+  ret 0

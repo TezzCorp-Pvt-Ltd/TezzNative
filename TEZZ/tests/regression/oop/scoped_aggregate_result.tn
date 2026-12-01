@@ -1,7 +1,78 @@
 import "./support/lib/scoped_owner.tn"
 
-fn attempt() -> Result<[Lease;2],int>:
-  ret Err<[Lease;2],int>(3)
+struct Envelope:
+  cases:[Result<Lease,Lease>;2]
+
+fn make(ledger:*int, ok:bool) -> Result<Lease,Lease>:
+  if ok:
+    ret Ok<Lease,Lease>(Lease.new(ledger, 1))
+  ret Err<Lease,Lease>(Lease.new(ledger, 2))
+
+fn propagate(ledger:*int, ok:bool) -> Result<int,Lease>:
+  let input = make(ledger, ok)
+  let value = move(input)?
+  ret Ok<int,Lease>(value.value())
+
+fn consume(value:Result<Lease,Lease>) -> int:
+  if result_is_ok(value):
+    let owner = result_value(move(value))
+    ret owner.value()
+  let error = result_error(move(value))
+  ret error.value()
+
+fn fail() -> Result<int,int>:
+  ret Err<int,int>(17)
+
+struct Pair:
+  value:Result<Lease,Lease>
+  code:int
+
+fn partial(ledger:*int) -> Result<int,int>:
+  let pair = Pair{value:make(ledger, false), code:fail()?}
+  ret Ok<int,int>(pair.code)
 
 fn main() -> int:
+  let ledger = 0
+  unsafe:
+    {
+      let first = make(&ledger, true)
+      let second = make(&ledger, false)
+      let envelope = Envelope{cases:[move(first), move(second)]}
+      if !result_is_ok(envelope.cases[0]) || !result_is_err(envelope.cases[1]): ret 1
+      if ledger != 0: ret 2
+    }
+    if ledger != 21: ret 3
+
+    ledger = 0
+    {
+      let value = propagate(&ledger, false)
+      if ledger != 0 || !result_is_err(value): ret 4
+      let error = result_error(move(value))
+      if error.value() != 2: ret 5
+    }
+    if ledger != 2: ret 6
+
+    ledger = 0
+    {
+      let value = propagate(&ledger, true)
+      if result_value(value) != 1 || ledger != 1: ret 7
+    }
+    if ledger != 1: ret 8
+
+    ledger = 0
+    if !result_is_ok(make(&ledger, true)) || ledger != 1: ret 9
+    if !result_is_err(make(&ledger, false)) || ledger != 12: ret 10
+    if consume(make(&ledger, true)) != 1 || consume(make(&ledger, false)) != 2: ret 11
+    if ledger != 1212: ret 12
+
+    ledger = 0
+    let abort = partial(&ledger)
+    if !result_is_err(abort) || result_error(abort) != 17 || ledger != 2: ret 13
+
+    ledger = 0
+    {
+      let nested = Ok<Result<Lease,Lease>,int>(make(&ledger, false))
+      if !result_is_ok(nested) || ledger != 0: ret 14
+    }
+    if ledger != 2: ret 15
   ret 0

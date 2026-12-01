@@ -53,7 +53,7 @@ HTTP/2 and HTTP/3, with synchronous and asynchronous operations.
 
 ## Phase 3: Async, cleanup, and classes
 
-Phase 3 is in progress. [Task cancellation and shutdown](DEVELOPER_EXPERIENCE.md#task-cancellation-and-shutdown)
+Phase 3 is complete. [Task cancellation and shutdown](DEVELOPER_EXPERIENCE.md#task-cancellation-and-shutdown)
 covers graceful draining and cooperative cancellation of queued and running
 tasks. The regression runs a typed virtual async method through cancellation
 and checks that its scoped cleanup executes in order.
@@ -98,8 +98,16 @@ support an embedded owning base, virtual dispatch through a base borrow,
 and ordered cleanup across generic and cross-module inheritance chains.
 Regressions verify private-base access and partially initialized subclasses.
 
-- Define captured closure lifetimes.
-- Define ownership for tagged `Result` payloads. Keep concrete C ABI contracts covered by regressions.
+[Owning Result payloads](DEVELOPER_EXPERIENCE.md#owning-result-payloads) use
+the active variant for cleanup and transfer ownership during extraction and
+postfix `?`. Regressions cover nested results, partial construction, and
+inactive-variant access.
+
+[Captured closure lifetimes](DEVELOPER_EXPERIENCE.md#captured-closure-lifetimes)
+cover by-value snapshots and transferred owning environments. Regressions
+cover cross-module callbacks, moves, deferred invocation, early exits,
+and copyable captures in async tasks. The C ABI conformance suite continues
+to check concrete layout and exported function contracts.
 
 ## Phase 4: Generics, collections, and text
 
