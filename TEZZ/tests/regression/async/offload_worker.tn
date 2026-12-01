@@ -1,0 +1,80 @@
+import "io"
+import "task"
+
+extern fn io_fd_read(fd:int, buffer:*char, length:int) -> int
+extern fn get_env(key:str) -> str
+
+let queued_calls:int = 0
+
+fn gate(notice:int, permit:int) -> int:
+  unsafe:
+    let buffer:[char;1] = ['s']
+    if io.pipe_write(notice, &buffer[0], 1) != 1: ret -2
+    if io.pipe_read(permit, &buffer[0], 1) != 1 || buffer[0] != 'r': ret -3
+  ret 42
+
+async fn release_after_notice(notice:int, permit:int, expected:char) -> bool:
+  unsafe:
+    let buffer:[char;1]
+    if io.pipe_read(notice, &buffer[0], 1) != 1 || buffer[0] != expected: ret false
+    buffer[0] = 'r'
+    ret io.pipe_write(permit, &buffer[0], 1) == 1
+
+fn queued_work() -> int:
+  queued_calls += 1
+  ret 42
+
+fn join_queued_child() -> bool:
+  let child = offload(queued_work())
+  let initial_status = child.status()
+  let result = await child
+  ret initial_status == 0 && result_is_ok(result) && result_value(result) == 42
+
+fn wait_for_cancel() -> bool:
+  while task.cancelled() == 0:
+    sleep_ms(1)
+  ret true
+
+fn main() -> int:
+  let notice = io.pipe_create()
+  let permit = io.pipe_create()
+  if !notice.ok || !permit.ok: ret 1
+  unsafe:
+    defer io.pipe_close_read(&notice)
+    defer io.pipe_close_write(&notice)
+    defer io.pipe_close_read(&permit)
+    defer io.pipe_close_write(&permit)
+
+    let read = offload(gate(notice.write_fd, permit.read_fd))
+    let configured = get_env("TN_BLOCKING_THREADS")
+    let single_worker = configured != 0 && strcmp(configured, "1") == 0
+    if configured != 0: free(configured)
+    if single_worker:
+      let queued = offload(queued_work())
+      if queued.status() != 0 || queued.wait_timeout(0) != 0 || queued.cancel() != 1: ret 2
+      let release = await release_after_notice(notice.read_fd, permit.write_fd, 's')
+      if !result_is_ok(release) || !result_value(release): ret 3
+      let skipped = await queued
+      if !result_is_err(skipped) || result_error(skipped) != -125 || queued_calls != 0: ret 4
+    else:
+      let release = await release_after_notice(notice.read_fd, permit.write_fd, 's')
+      if !result_is_ok(release) || !result_value(release): ret 5
+    let outcome = await read
+    if !result_is_ok(outcome) || result_value(outcome) != 42: ret 6
+
+    let buffer:[char;1] = ['e']
+    let foreign = offload(io_fd_read(permit.read_fd, &buffer[0], 1))
+    if io.pipe_write(permit.write_fd, "c" as *char, 1) != 1: ret 7
+    let received = await foreign
+    if !result_is_ok(received) || result_value(received) != 1 || buffer[0] != 'c': ret 8
+    if single_worker:
+      let joined = await offload(join_queued_child())
+      if !result_is_ok(joined) || !result_value(joined) || queued_calls != 1: ret 9
+
+  let running = offload(wait_for_cancel())
+  while running.status() == 0:
+    task.yield()
+  if running.cancel() != 1: ret 10
+  let cancelled = await running
+  if !result_is_err(cancelled) || result_error(cancelled) != -125: ret 11
+  ret task.shutdown_cancel()

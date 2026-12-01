@@ -63,6 +63,11 @@ use a dedicated pool for asynchronous file requests and process helpers called
 from tasks. Regression coverage holds a file read or child process open while
 the sole coroutine worker runs another task.
 
+[Offloading synchronous calls](DEVELOPER_EXPERIENCE.md#offloading-synchronous-calls)
+extends the same pool to typed TezzNative and foreign calls through `offload`.
+Regression coverage includes caller-side argument snapshots, cancellation,
+nested offloads, generic functions, and virtual methods.
+
 [Checked class construction](DEVELOPER_EXPERIENCE.md#checked-class-construction)
 requires complete literals for classes that opt in with `@checked_init`.
 The compiler carries the requirement through embedded bases, arrays, and
@@ -73,7 +78,7 @@ deterministic cleanup for single-owner locals with `@scoped`. It uses the
 same cleanup order as `defer`. Regressions cover scope exit, loop control,
 error propagation, cross-module and generic classes, and async cancellation.
 
-- Define captured closure lifetimes and a way to offload arbitrary blocking calls.
+- Define captured closure lifetimes.
 - Extend resource ownership to explicit moves, aggregates, and derived classes. Keep single-inheritance layout, virtual dispatch, and concrete C ABI contracts covered by regressions.
 
 ## Phase 4: Generics, collections, and text

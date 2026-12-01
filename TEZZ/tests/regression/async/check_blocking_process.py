@@ -47,7 +47,7 @@ def main():
     run([compiler, "buildexe", FIXTURE, executable, "--verify"], out, env)
     for backend in ("bc", "ir", "native"):
         invocation = [executable] if backend == "native" else [compiler, "run", FIXTURE, f"--{backend}"]
-        for operation in ("run", "system", "capture", "cancel"):
+        for operation in ("run", "system", "capture", "cancel", "offload"):
             cwd = out / backend / operation
             cwd.mkdir(parents=True, exist_ok=True)
             for marker in ("process-started", "release-process"):

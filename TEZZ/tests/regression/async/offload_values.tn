@@ -1,0 +1,69 @@
+import "task"
+import "./support/lib/blocking_values.tn"
+
+struct Reading:
+  values:[int;2]
+  scale:float
+  valid:bool
+
+fn calculate(reading:Reading, extra:int, factor:float, valid:bool) -> Reading:
+  ret Reading{values:[reading.values[0] + extra, reading.values[1]], scale:reading.scale * factor, valid:valid}
+
+fn change(reading:*Reading) -> int:
+  reading.values[0] = 90
+  ret 2
+
+fn plus(left:int, right:int) -> int:
+  ret left + right
+
+fn nested() -> bool:
+  let result = await offload(plus(20, 22))
+  ret result_is_ok(result) && result_value(result) == 42
+
+fn finish() -> void:
+  ret
+
+fn shutdown_rejected() -> bool:
+  ret task.shutdown() == -1 && task.shutdown_cancel() == -1
+
+class Meter:
+  value:int
+
+  virtual fn measure(self:*Meter, adjust:int) -> int:
+    ret self.value + adjust
+
+class WeightedMeter(Meter):
+  weight:int
+
+  override fn measure(self:*WeightedMeter, adjust:int) -> int:
+    ret self.value + self.weight + adjust
+
+fn main() -> int:
+  let input = Reading{values:[5, 9], scale:1.5, valid:false}
+  unsafe:
+    let pending = offload(calculate(input, change(&input), 2.5, true))
+    if input.values[0] != 90: ret 1
+    let result = await pending
+    if !result_is_ok(result): ret 2
+    let value = result_value(result)
+    if value.values[0] != 7 || value.values[1] != 9 || value.scale != 3.75 || !value.valid: ret 3
+
+    let instrument = WeightedMeter{base:Meter{value:30}, weight:9}
+    let base:*Meter = &instrument
+    let measurement = await offload(base.measure(3))
+    if !result_is_ok(measurement) || result_value(measurement) != 42: ret 4
+
+  let callback:fn(int,int)->int = plus
+  let applied = await offload(callback(19, 23))
+  if !result_is_ok(applied) || result_value(applied) != 42: ret 5
+  let imported = await offload(blocking_values.scaled<f64>(2.5, 4.0))
+  if !result_is_ok(imported) || result_value(imported) != 10.0: ret 6
+  let inner = await offload(nested())
+  if !result_is_ok(inner) || !result_value(inner): ret 7
+  if !result_is_ok(await offload(finish())): ret 8
+  let rejected = await offload(shutdown_rejected())
+  if !result_is_ok(rejected) || !result_value(rejected): ret 9
+  if task.shutdown() != 0: ret 10
+  let closed = await offload(plus(1, 2))
+  if !result_is_err(closed) || result_error(closed) != -1: ret 11
+  ret 0

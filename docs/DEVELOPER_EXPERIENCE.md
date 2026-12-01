@@ -240,9 +240,40 @@ workers separately.
 Cancellation skips queued file operations. A running operation finishes before
 cancellation is reported. Keep an asynchronous file request's
 buffer alive until `io.aio_wait` or `io.aio_free` returns. Cancelling a task that
-is waiting on a process leaves the process running until it exits. Other
-synchronous file functions and arbitrary foreign calls still run on the
-calling task's worker.
+is waiting on a process leaves the process running until it exits.
+
+### Offloading synchronous calls
+
+`offload(call(...))` schedules a synchronous function on the blocking pool and
+returns `Task<T>` for its return type `T`. The function can be a TezzNative
+function, a method, a function pointer, or an `extern fn` supported by the
+selected backend. The caller evaluates the arguments in order and copies
+by-value arguments into task storage. `await` consumes the task and returns
+`Result<T,int>`. For a `void` function it returns `Result<bool,int>`.
+
+```tezznative
+extern fn io_fd_read(fd:int, buffer:*char, length:int) -> int
+
+fn read_byte(fd:int) -> Result<char,int>:
+  let buffer:[char;1]
+  unsafe:
+    let pending = offload(io_fd_read(fd, &buffer[0], 1))
+    let count = (await pending)?
+    if count != 1: ret Err<char,int>(count)
+    ret Ok<char,int>(buffer[0])
+```
+
+Use `unsafe` for pointer-bearing arguments or results, including strings.
+Keep referenced storage alive until the task finishes and synchronize shared
+mutable state. Keep `@scoped` values and references on the caller's side of
+the offload boundary.
+
+Use the task handle to check status, wait with a timeout, or request
+cancellation. A cancelled queued call is skipped, and a running call can
+check `task.cancelled()`. The task reports `Err(-125)` after cancellation and
+`Err(-1)` if submission fails. Running foreign code completes according to
+its own API before the task can report completion. When a blocking worker
+awaits a queued call, it can run that call itself, even in a one-thread pool.
 
 ## Checked class construction
 
