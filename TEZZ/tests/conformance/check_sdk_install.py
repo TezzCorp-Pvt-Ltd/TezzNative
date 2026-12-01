@@ -126,12 +126,22 @@ def exercise(install, scratch, out, platform, arch, revision, require_http3_clie
             shutil.copyfile(NET / "support" / stream_fixture.name, stream_fixture)
             run([sys.executable, NET / f"check_{name}.py", "--compiler", compiler,
                  "--out", out / name, "--sdk", install, "--fixture", stream_fixture], scratch, env)
+    if "lib/net/websocket_client.tn" in manifest["files"]:
+        websocket = scratch / "websocket_client_versioned.tn"
+        shutil.copyfile(NET / "support/websocket_client_versioned.tn", websocket)
+        run([sys.executable, NET / "check_websocket_client_versioned.py", "--compiler", compiler,
+             "--out", out / "websocket-client", "--sdk", install, "--fixture", websocket], scratch, env)
     if bundled_client:
         client = scratch / "versioned_client.tn"
         shutil.copyfile(NET / "support/versioned_client.tn", client)
         run([sys.executable, NET / "check_http_versions.py", "--compiler", compiler,
              "--out", out / "http-client", "--sdk", install, "--fixture", client, "--require-bundled"],
             scratch, env)
+        if "lib/net/http_client_stream.tn" in manifest["files"]:
+            stream = scratch / "http_client_stream.tn"
+            shutil.copyfile(NET / "support/http_client_stream.tn", stream)
+            run([sys.executable, NET / "check_http_client_stream.py", "--compiler", compiler,
+                 "--out", out / "http-client-stream", "--sdk", install, "--fixture", stream], scratch, env)
     print(f"PASS installed {platform}-{arch} SDK {manifest['version']} ({manifest['compiler_revision']})")
 
 

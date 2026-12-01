@@ -1,0 +1,97 @@
+import "net"
+import "net.websocket_client"
+import "task"
+
+extern fn get_env(name:str) -> str
+
+async fn marker() -> int:
+  ret 42
+
+fn main() -> int:
+  options:WebSocketClientOptions
+  options.host = "localhost"
+  options.authority = get_env("TN_WS_AUTHORITY")
+  options.path = "/chat?test=1"
+  options.origin = "https://chat.test"
+  options.subprotocol = "tezz.chat"
+  options.ca_file = get_env("TN_WS_CA")
+  options.port = net._parse_int_dec(get_env("TN_WS_PORT"))
+  options.version = net._parse_int_dec(get_env("TN_WS_VERSION"))
+  options.timeout_ms = 4000
+  mode:str = get_env("TN_WS_MODE")
+  if strcmp(mode, "no-settings") == 0: options.timeout_ms = 1200
+  if strcmp(mode, "wrong-host") == 0: options.host = "127.0.0.1"
+  unsafe:
+    if strcmp(mode, "cancel") == 0:
+      pending:*char = net.websocket_client.connect_async(&options)
+      while task.status(pending) == 0:
+        task.yield()
+      other:*char = marker()
+      if task.wait_timeout(other, 300) != 1: ret 1
+      if (await other) != 42: ret 2
+      if task.cancel(pending) != 1: ret 3
+      if (await pending) != -125: ret 4
+      ret 0
+    ws:int = 0
+    if strcmp(mode, "async") == 0:
+      connecting:*char = net.websocket_client.connect_async(&options)
+      ws = await connecting
+    else:
+      ws = net.websocket_client.connect(&options)
+    if strcmp(mode, "no-settings") == 0:
+      if ws != -2 && ws != -13:
+        say(ws)
+        ret 5
+      ret 0
+    if strcmp(mode, "bad-ca") == 0 || strcmp(mode, "wrong-host") == 0:
+      if ws != -14:
+        say(ws)
+        ret 6
+      ret 0
+    if strcmp(mode, "rejected") == 0 || strcmp(mode, "subprotocol") == 0:
+      if ws != -13:
+        say(ws)
+        ret 7
+      ret 0
+    if ws <= 0:
+      say(ws)
+      ret 8
+    defer net.ws_disconnect(ws)
+    message:WebSocketMessage
+    result:int = net.ws_receive(ws, 131072, &message)
+    if result != 0:
+      say(result)
+      ret 9
+    if message.opcode != 1 || strcmp(message.data as str, "café") != 0: ret 10
+    net.ws_message_free(&message)
+    if strcmp(mode, "async") == 0:
+      reading:Task<int> = net.ws_receive_async(ws, 131072, &message)
+      read:Result<int,int> = await reading
+      if !result_is_ok(read): ret 11
+      result = result_value(read)
+    else:
+      result = net.ws_receive(ws, 131072, &message)
+    if result != 0 || message.opcode != 2 || message.length != 98304:
+      say(result, message.opcode, message.length)
+      ret 12
+    index:int = 0
+    while index < message.length:
+      if message.data[index] != (index % 256) as char: ret 13
+      index = index + 1
+    if strcmp(mode, "async") == 0:
+      writing:Task<int> = net.ws_send_async(ws, 2, message.data, message.length)
+      written:Result<int,int> = await writing
+      if !result_is_ok(written): ret 14
+      result = result_value(written)
+    else:
+      result = net.ws_send(ws, 2, message.data, message.length)
+    net.ws_message_free(&message)
+    if result != 0:
+      say(result)
+      ret 15
+    result = net.ws_receive(ws, 131072, &message)
+    if result != 0 || message.opcode != 8 || message.close_status != 1000:
+      say(result, message.opcode, message.close_status)
+      ret 16
+    net.ws_message_free(&message)
+  ret 0

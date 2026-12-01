@@ -143,6 +143,38 @@ resets the affected stream. Call `abort` to reset a response explicitly.
 The listener continues to serve other requests. Keep the accepted request
 and buffers live until any outstanding operation has been awaited.
 
+### Stream HTTP/2 and HTTP/3 client bodies
+
+Import `"net.http_client_stream"` and call `open` with an `HttpRequest`
+and the address of an `*HttpClientStream`. Select version 2 or 3 and
+leave `body` and `body_length` zero. The upload length is `-2` for a
+request without a body, `-1` for an unknown length, or the exact byte
+count. The bundled client supplies HTTP framing and verifies TLS using
+the request's CA and public key pin options. Set the upload length
+through `open` and leave `Content-Length` and `Transfer-Encoding` out
+of the supplied headers.
+
+`write` queues up to 16 KiB and returns the number of bytes accepted.
+Advance the input offset by that count and call `finish_upload` after
+the last write. `read_head` returns the final status, version, and
+headers in an `HttpResponse` with a zero body length and null body
+pointer. Release those headers with `net.http_response_free`. Drain
+the response with `read` into a reusable buffer until it returns zero.
+The runtime stages one 16 KiB chunk in each direction and applies the
+request's `max_body_bytes` to the total response payload.
+The HTTP provider can retain additional protocol data while a transfer is paused.
+
+`write_async`, `read_head_async`, and `read_async` suspend on network
+readiness. Keep the stream and any in-flight buffers alive until the
+task has been awaited. A per-operation timeout of zero tries immediately,
+and `-1` uses the remaining request deadline. A shorter operation timeout
+returns `-2` and allows a retry within that deadline. A read or write
+returns `-9` when the peer's progress depends on servicing the opposite
+direction. Other errors include `-5` for the response byte limit, `-8`
+for a concurrent operation on the same handle, `-10` for writing to a
+completed transfer, and `-125` for cancellation. Call `close` to release
+the stream when all operations have returned.
+
 ### WebSockets over HTTP/2 and HTTP/3
 
 Open an application listener with `net.http_stream.open_websocket` to
@@ -151,6 +183,26 @@ advertise extended CONNECT. Identify an accepted WebSocket request with
 `WebSocketOptions` specifies the required Origin and selected subprotocol.
 On success the WebSocket takes ownership of the request. Use the existing
 `net.ws_send`, `net.ws_receive`, and `net.ws_disconnect` APIs.
+
+To connect to a peer, import `"net.websocket_client"` and populate
+`WebSocketClientOptions` with the TLS `host`, `port`, HTTP `authority`,
+request `path`, protocol `version` (2 or 3), and `timeout_ms`.
+`origin` and `subprotocol` are optional. If you request a subprotocol,
+the server must select it. System trust roots are used by default.
+Set `ca_file` for a private CA or a test certificate. The connection
+verifies the TLS server name and honors the runtime TLS handshake and
+certificate pin settings.
+
+Call `net.websocket_client.connect` or await `connect_async`. On
+success use the resulting handle with the usual WebSocket send, receive,
+close, and disconnect functions. Serialize operations on a single handle,
+and await any live task before disconnecting. The HTTP version is selected
+by ALPN, and the client waits for the peer to enable extended CONNECT.
+Connection errors include `-2` for timeout, `-6` when the provider is
+unavailable, `-12` for transport failure, `-13` for a refused or invalid
+handshake, `-14` for TLS verification or setup failure, and `-125` for
+cancellation.
+
 [HTTP/2 extended CONNECT](https://www.rfc-editor.org/rfc/rfc8441.html)
 [HTTP/3 extended CONNECT](https://www.rfc-editor.org/rfc/rfc9220.html)
 

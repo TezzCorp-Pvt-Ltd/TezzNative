@@ -30,7 +30,7 @@ extraction.
 
 ## Phase 2: Networking and local web development
 
-Phase 2 is in progress. Standalone serving supports single byte ranges and
+Phase 2 is complete. Standalone serving supports single byte ranges and
 conditional caching over HTTP/1.1, HTTP/2, and HTTP/3. The
 [local web development guide](DEVELOPER_EXPERIENCE.md#local-web-development)
 describes application-owned routing and logging.
@@ -44,11 +44,12 @@ The [HTTP/1.1 stream API](DEVELOPER_EXPERIENCE.md#stream-http11-request-and-resp
 provides bounded request and response bodies over TCP and TLS with backpressure
 and cancellation. The [HTTP/2 and HTTP/3 body API](DEVELOPER_EXPERIENCE.md#stream-http2-and-http3-bodies)
 streams requests and responses through the native application listener.
-Applications can also accept
+Applications can also open and accept
 [WebSockets over HTTP/2 and HTTP/3](DEVELOPER_EXPERIENCE.md#websockets-over-http2-and-http3).
 
-- Extend bounded body streaming to the versioned HTTP/2 and HTTP/3 client.
-- Add an outbound WebSocket client for HTTP/2 and HTTP/3 extended CONNECT.
+The [versioned HTTP client](DEVELOPER_EXPERIENCE.md#stream-http2-and-http3-client-bodies)
+streams fixed-length and unknown-length uploads and bounded downloads over
+HTTP/2 and HTTP/3, with synchronous and asynchronous operations.
 
 ## Phase 3: Async, cleanup, and classes
 

@@ -1,0 +1,120 @@
+import "net"
+import "net.http_client_stream"
+import "task"
+
+extern fn get_env(name:str) -> str
+
+async fn pending_head(stream:*HttpClientStream, response:*HttpResponse) -> int:
+  ret net.http_client_stream.read_head(stream, response, -1)
+
+async fn marker() -> int:
+  ret 42
+
+fn main() -> int:
+  mode:str = get_env("TN_TEST_MODE")
+  request:HttpRequest
+  request.method = "POST"
+  request.url = get_env("TN_TEST_URL")
+  request.headers = "Content-Type: application/octet-stream"
+  request.version = 2
+  if strcmp(get_env("TN_TEST_VERSION"), "3") == 0: request.version = 3
+  request.timeout_ms = 5000
+  request.max_body_bytes = 200000
+  request.ca_file = get_env("TN_TEST_CA")
+  if strcmp(mode, "limit") == 0: request.max_body_bytes = 10000
+  stream:*HttpClientStream
+  length:int = 164017
+  async_io:bool = strcmp(mode, "unknown") == 0
+  upload:int = length
+  if async_io: upload = -1
+  if strcmp(mode, "cancel") == 0 || strcmp(mode, "bad-ca") == 0 || strcmp(mode, "download") == 0:
+    request.method = "GET"
+    upload = -2
+  unsafe:
+    if strcmp(mode, "download") == 0:
+      request.headers = "cOnTeNt-LeNgTh: 10"
+      if net.http_client_stream.open(&request, upload, &stream) != -1 || stream != 0: ret 8
+      request.headers = 0 as str
+    if net.http_client_stream.open(&request, upload, &stream) != 0: ret 10
+    defer net.http_client_stream.close(stream)
+    response:HttpResponse
+    defer net.http_response_free(&response)
+    if strcmp(mode, "cancel") == 0:
+      pending:*char = pending_head(stream, &response)
+      while task.status(pending) == 0:
+        task.yield()
+      other:*char = marker()
+      if task.wait_timeout(other, 150) != 1: ret 11
+      if (await other) != 42: ret 12
+      if task.cancel(pending) != 1: ret 13
+      if (await pending) != -125: ret 14
+      ret 0
+    if strcmp(mode, "bad-ca") == 0:
+      if net.http_client_stream.read_head(stream, &response, -1) != -4: ret 15
+      if response.transport_error == 0: ret 16
+      ret 0
+    if upload == -2: length = 0
+    else if !async_io && net.http_client_stream.finish_upload(stream) != -1: ret 17
+    data:[char;18001]
+    offset:int = 0
+    while offset < length:
+      chunk:int = length - offset
+      if chunk > 18001: chunk = 18001
+      i:int = 0
+      while i < chunk:
+        data[i] = ((offset + i) % 251) as char
+        i = i + 1
+      count:int = 0
+      if async_io:
+        writing:Task<int> = net.http_client_stream.write_async(stream, &data[0], chunk, -1)
+        written:Result<int,int> = await writing
+        if !result_is_ok(written): ret 18
+        count = result_value(written)
+      else:
+        count = net.http_client_stream.write(stream, &data[0], chunk, -1)
+      if count <= 0 || count > 16384 || count > chunk:
+        say(count)
+        ret 19
+      offset = offset + count
+    if net.http_client_stream.finish_upload(stream) != 0: ret 20
+    if async_io:
+      waiting:Task<int> = net.http_client_stream.read_head_async(stream, &response, -1)
+      headed:Result<int,int> = await waiting
+      if !result_is_ok(headed): ret 21
+      if result_value(headed) != 0:
+        say(result_value(headed), response.transport_error)
+        ret 22
+    else:
+      attempt:int = net.http_client_stream.read_head(stream, &response, 20)
+      if attempt != -2:
+        say(attempt, response.transport_error)
+        ret 23
+      result:int = net.http_client_stream.read_head(stream, &response, -1)
+      if result != 0:
+        say(result, response.transport_error)
+        ret 24
+    if response.status != 201 || response.version != request.version || response.headers == 0: ret 25
+    if response.body != 0 || response.body_length != 0: ret 26
+    offset = 0
+    while true:
+      count:int = 0
+      if async_io:
+        reading:Task<int> = net.http_client_stream.read_async(stream, &data[0], 503, -1)
+        read:Result<int,int> = await reading
+        if !result_is_ok(read): ret 27
+        count = result_value(read)
+      else:
+        count = net.http_client_stream.read(stream, &data[0], 503, -1)
+      if strcmp(mode, "limit") == 0 && count == -5: ret 0
+      if count < 0 || count > 503:
+        say(count)
+        ret 28
+      if count == 0: break
+      i:int = 0
+      while i < count:
+        if data[i] != ((offset + i) % 251) as char: ret 29
+        i = i + 1
+      offset = offset + count
+    if offset != 164017 || strcmp(mode, "limit") == 0: ret 30
+    if net.http_client_stream.read(stream, &data[0], 503, -1) != 0: ret 31
+  ret 0
