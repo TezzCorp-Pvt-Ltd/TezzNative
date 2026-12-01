@@ -40,8 +40,8 @@ For Windows ARM64, select `-A ARM64`, the `clangarm64` prefix, and
 `-Architecture arm64`. The MSI installs both `tezz` and `tezzc` on PATH.
 
 For 32-bit Windows, configure with `-A Win32` and build with
-`-Architecture x86`. This SDK includes bytecode execution, freestanding native
-x86 output, and a bytecode-backed language server. HTTP/2 and HTTP/3 providers
+`-Architecture x86`. This SDK defaults `run` to bytecode and includes
+freestanding native x86 output and a bytecode-backed language server. HTTP/2 and HTTP/3 providers
 are available in the Windows x64 and ARM64 packages. The PowerShell CLI
 installer selects the machine architecture and checks the MSI SHA-256 digest.
 
