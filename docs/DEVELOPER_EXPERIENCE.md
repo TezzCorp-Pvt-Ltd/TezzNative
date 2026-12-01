@@ -749,3 +749,23 @@ The VS Code snippet file is part of the DX gate. Snippets should match syntax
 that `tezzc check` accepts today, and aspirational snippets for experimental
 modules should stay out of the default beginner path until they have public
 examples and tests.
+
+## UTF-8 text
+
+Strings use NUL-terminated byte storage. `len`, `str.str_len`, and
+`str.str_byte_len` report bytes. `str.str_byte_at` reports an unsigned byte or
+`-1` for an invalid offset. `str.str_slice` takes byte offsets.
+
+`str.str_utf8_len`, `str.str_utf8_codepoint_at`, and `str.str_utf8_byte_offset`
+use Unicode scalar indices. Combining marks and emoji joiners occupy their own
+indices. The end index maps to the byte length. These APIs return `-1` for
+malformed input or an invalid index. `str.str_utf8_valid` reports validity.
+
+`str.str_utf8_slice` takes a half-open scalar range. `str.str_utf8_from_codepoint`
+encodes one nonzero Unicode scalar. Both allocate strings that the caller frees.
+They return null for invalid inputs. U+0000 is the `str` terminator.
+
+Use `str.str_utf8_cursor` to iterate without rescanning the input. Pass the
+cursor address to `str.str_utf8_next` in an `unsafe` block. The result is a
+scalar, `-1` at the end, or `-2` for malformed input. Keep the source string
+alive and unmodified during iteration.

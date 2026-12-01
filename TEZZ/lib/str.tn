@@ -1,6 +1,9 @@
+// package-file str/utf8.tn 3AF33778
 // str module — comprehensive string utilities for TezzNative
 // All functions return heap-allocated strings that must be free()'d,
 // unless documented otherwise. Null/empty inputs are handled gracefully.
+
+import "str.utf8"
 
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -41,9 +44,120 @@ fn str_dup(s:str) -> str:
   _str_copy(p, s, n)
   ret p as str
 
-// Return string length
+// Return the byte length of a NUL-terminated string.
 fn str_len(s:str) -> int:
   ret _str_len(s)
+
+fn str_byte_len(s:str) -> int:
+  ret _str_len(s)
+
+// Return an unsigned byte at the offset, or -1 when out of bounds.
+fn str_byte_at(s:str, offset:int) -> int:
+  if offset < 0 || offset >= _str_len(s): ret -1
+  ret s[offset] as u8 as int
+
+// Return whether the string is well-formed UTF-8.
+fn str_utf8_valid(s:str) -> bool:
+  ret str_utf8_len(s) >= 0
+
+// Count Unicode scalar values, or return -1 for null or malformed input.
+fn str_utf8_len(s:str) -> int:
+  ret str.utf8.count(s, _str_len(s))
+
+struct Utf8Range:
+  start:int
+  stop:int
+
+fn _str_utf8_range(s:str, first:int, last:int) -> Utf8Range:
+  result:Utf8Range
+  result.start = -1
+  result.stop = -1
+  if s == 0 || first < 0 || last < first: ret result
+  bytes:int = _str_len(s)
+  offset:int = 0
+  index:int = 0
+  while offset < bytes:
+    if index == first: result.start = offset
+    if index == last: result.stop = offset
+    step:int = 0
+    unsafe:
+      step = str.utf8.width((s as *char + offset) as str, bytes - offset)
+    if step == 0:
+      result.start = -1
+      result.stop = -1
+      ret result
+    offset = offset + step
+    index = index + 1
+  if index == first: result.start = offset
+  if index == last: result.stop = offset
+  ret result
+
+// The scalar index immediately past the end returns the string's byte length.
+fn str_utf8_byte_offset(s:str, index:int) -> int:
+  range:Utf8Range = _str_utf8_range(s, index, index)
+  ret range.start
+
+fn str_utf8_codepoint_at(s:str, index:int) -> int:
+  offset:int = str_utf8_byte_offset(s, index)
+  if offset < 0: ret -1
+  unsafe:
+    scalar:Utf8Scalar = str.utf8.decode((s as *char + offset) as str, _str_len(s) - offset)
+    ret scalar.value
+
+// Slice by a half-open scalar range. The caller frees the result.
+fn str_utf8_slice(s:str, first:int, last:int) -> str:
+  range:Utf8Range = _str_utf8_range(s, first, last)
+  if range.start < 0 || range.stop < 0: ret 0 as str
+  ret str_slice(s, range.start, range.stop)
+
+// Encode a nonzero scalar as a NUL-terminated string. The caller frees it.
+fn str_utf8_from_codepoint(value:int) -> str:
+  if value <= 0 || value > 1114111 || (value >= 55296 && value <= 57343): ret 0 as str
+  size:int = 1
+  lead:int = 0
+  if value >= 65536:
+    size = 4
+    lead = 240
+  else if value >= 2048:
+    size = 3
+    lead = 224
+  else if value >= 128:
+    size = 2
+    lead = 192
+  out:*char = _str_alloc(size)
+  if out == 0: ret 0 as str
+  i:int = size - 1
+  unsafe:
+    while i > 0:
+      out[i] = (128 + (value & 63)) as char
+      value = value >> 6
+      i = i - 1
+    out[0] = (lead + value) as char
+  ret out as str
+
+struct Utf8Cursor:
+  text:str
+  offset:int
+  length:int
+
+// The source string must stay alive and unmodified during iteration.
+fn str_utf8_cursor(s:str) -> Utf8Cursor:
+  cursor:Utf8Cursor
+  cursor.text = s
+  cursor.offset = 0
+  cursor.length = _str_len(s)
+  ret cursor
+
+// Return a scalar, -1 at end, or -2 at malformed input without advancing.
+fn str_utf8_next(cursor:*Utf8Cursor) -> int:
+  if cursor == 0 || cursor.text == 0: ret -2
+  if cursor.offset < 0 || cursor.offset > cursor.length: ret -2
+  if cursor.offset == cursor.length: ret -1
+  unsafe:
+    scalar:Utf8Scalar = str.utf8.decode((cursor.text as *char + cursor.offset) as str, cursor.length - cursor.offset)
+    if scalar.size == 0: ret -2
+    cursor.offset = cursor.offset + scalar.size
+    ret scalar.value
 
 // Return 1 if s is null or empty
 fn str_empty(s:str) -> int:
@@ -176,7 +290,7 @@ fn str_ends_with(s:str, suffix:str) -> int:
 // Slice & extract
 // ---------------------------------------------------------------------------
 
-// Return a slice of s from [start, end) — caller frees
+// Return a byte slice of s from [start, end) — caller frees
 fn str_slice(s:str, start:int, end2:int) -> str:
   n:int = _str_len(s)
   if s == 0:

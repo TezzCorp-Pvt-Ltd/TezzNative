@@ -1,0 +1,51 @@
+import "str"
+
+fn scalar_roundtrip(code:int, width:int) -> bool:
+  text:str = str.str_utf8_from_codepoint(code)
+  if text == 0: ret false
+  unsafe:
+    defer free(text)
+    ret str.str_byte_len(text) == width && str.str_utf8_len(text) == 1 && str.str_utf8_codepoint_at(text, 0) == code
+
+fn reject_bytes(text:str) -> bool:
+  if str.str_utf8_valid(text) || str.str_utf8_len(text) != -1: ret false
+  if str.str_utf8_byte_offset(text, 0) != -1 || str.str_utf8_codepoint_at(text, 0) != -1: ret false
+  ret str.str_utf8_slice(text, 0, 0) == 0
+
+fn main() -> int:
+  text:str = "Aé中😀é"
+  if str.str_byte_len(text) != 13 || str.str_len(text) != 13 || str.str_utf8_len(text) != 6: ret 1
+  if str.str_byte_at(text, 1) != 195 || str.str_byte_at(text, 13) != -1 || str.str_byte_at(text, -1) != -1: ret 2
+  if str.str_utf8_byte_offset(text, 3) != 6 || str.str_utf8_byte_offset(text, 6) != 13: ret 3
+  if str.str_utf8_byte_offset(text, 7) != -1 || str.str_utf8_codepoint_at(text, 6) != -1: ret 4
+  if str.str_utf8_codepoint_at(text, 1) != 233 || str.str_utf8_codepoint_at(text, 3) != 128512: ret 5
+  if str.str_utf8_codepoint_at(text, 5) != 769: ret 6
+  unsafe:
+    if str.str_utf8_len(0 as str) != -1: ret 6
+    slice:str = str.str_utf8_slice(text, 1, 4)
+    defer free(slice)
+    if !str.str_eq(slice, "é中😀") || str.str_utf8_slice(text, 2, 1) != 0: ret 7
+    empty:str = str.str_utf8_slice(text, 6, 6)
+    defer free(empty)
+    if empty == 0 || str.str_utf8_len(empty) != 0: ret 8
+  if !scalar_roundtrip(127, 1) || !scalar_roundtrip(128, 2) || !scalar_roundtrip(2047, 2): ret 9
+  if !scalar_roundtrip(2048, 3) || !scalar_roundtrip(65535, 3) || !scalar_roundtrip(65536, 4): ret 10
+  if !scalar_roundtrip(1114111, 4) || str.str_utf8_from_codepoint(1114112) != 0: ret 11
+  if str.str_utf8_from_codepoint(55296) != 0 || str.str_utf8_from_codepoint(0) != 0: ret 12
+  cursor:Utf8Cursor = str.str_utf8_cursor(text)
+  unsafe:
+    if str.str_utf8_next(&cursor) != 65 || str.str_utf8_next(&cursor) != 233: ret 13
+    if str.str_utf8_next(&cursor) != 20013 || str.str_utf8_next(&cursor) != 128512: ret 14
+    if str.str_utf8_next(&cursor) != 101 || str.str_utf8_next(&cursor) != 769: ret 15
+    if str.str_utf8_next(&cursor) != -1 || cursor.offset != 13: ret 16
+  overlong:[char;3] = [192 as char, 128 as char, 0 as char]
+  truncated:[char;3] = [226 as char, 130 as char, 0 as char]
+  surrogate:[char;4] = [237 as char, 160 as char, 128 as char, 0 as char]
+  out_of_range:[char;5] = [244 as char, 144 as char, 128 as char, 128 as char, 0 as char]
+  stray:[char;3] = [65 as char, 128 as char, 0 as char]
+  unsafe:
+    if !reject_bytes((&overlong[0]) as str) || !reject_bytes((&truncated[0]) as str) || !reject_bytes((&surrogate[0]) as str): ret 17
+    if !reject_bytes((&out_of_range[0]) as str) || !reject_bytes((&stray[0]) as str): ret 18
+    bad:Utf8Cursor = str.str_utf8_cursor((&stray[0]) as str)
+    if str.str_utf8_next(&bad) != 65 || str.str_utf8_next(&bad) != -2 || bad.offset != 1: ret 19
+  ret 0

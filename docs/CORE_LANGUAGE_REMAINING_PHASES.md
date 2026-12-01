@@ -111,7 +111,7 @@ to check concrete layout and exported function contracts.
 
 ## Phase 4: Generics, collections, and text
 
-Phase 4 is in progress. [Associated types in traits](DEVELOPER_EXPERIENCE.md#associated-types-in-traits)
+Phase 4 implementation is complete. [Associated types in traits](DEVELOPER_EXPERIENCE.md#associated-types-in-traits)
 are inferred from concrete method signatures and resolved during generic
 specialization. Regressions cover nested projections, inherited methods,
 source-template packages, and conflicting or ambiguous associated types.
@@ -130,7 +130,10 @@ is live. The documentation also specifies invalidation for the manual
 custom hash/equality functions, and owned text keys. Regressions cover
 collisions, growth, deletion, replacement, and detached snapshots.
 
-- Add Unicode-aware text operations with explicit byte and character semantics.
+[UTF-8 text operations](DEVELOPER_EXPERIENCE.md#utf-8-text) cover byte access,
+scalar validation, counting, slicing, encoding, and cursor iteration. JSON
+shares the bounded UTF-8 validator. Regressions cover malformed sequences,
+supplementary-plane characters, combining marks, and scalar boundaries.
 
 ## Phase 5: Backend and release parity
 
