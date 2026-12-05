@@ -91,6 +91,31 @@ documented in `docs/PACKAGE_TRUST.md`. The LLM production-readiness boundary is
 documented in `docs/LLM_PRODUCTION_PATH.md`. Actor and OTP-like runtime
 boundaries are documented in `docs/ACTOR_RUNTIME.md`.
 
+## AI and inference benchmarks
+
+Development builds have measured CPU and CUDA inference and QLoRA fine-tuning.
+The AI backends remain experimental. Deployment coverage varies by model and device.
+
+The RTX 3060 serving test used Qwen2.5-0.5B, four request slots, 256- and
+768-token prompts, and up to 32 generated tokens per request. Both engines
+matched the expected token IDs and met p95 limits of 2,000 ms to first token and
+150 ms between tokens.
+
+| Engine | Weight format | Requests/s | Output tokens/s | Peak VRAM above idle |
+| --- | --- | ---: | ---: | ---: |
+| TezzNative | Packed Q8 | 2.4 | 76.23 | 1,343 MiB |
+| llama.cpp | Same Q8 values expanded to FP32 | 4.0 | 126.76 | 2,132 MiB |
+
+TezzNative used 789 MiB less VRAM in these runs, and llama.cpp served more
+tokens per second. The runs used different resident weight formats and request
+rates. A packed-Q8 VRAM comparison at the same request rate remains open.
+
+In a separate RTX 3060 test with the same Q8_0 source weights, Qwen3-0.6B
+single-stream decode reached 181.20?182.34 tokens/s in TezzNative and
+237.18?239.00 tokens/s in llama.cpp. All 32 generated token IDs matched on each
+of the two prompts. See the [AI benchmarks on tezznative.org](https://tezznative.org/docs/benchmarks#ai-benchmarks)
+for the latency and CPU/CUDA training results.
+
 ## Quick Example
 
 ```tn
