@@ -61,22 +61,28 @@ too slow or C is too noisy.
 
 ## Status
 
-TezzNative is active and ambitious, but the stable core is intentionally smaller
-than the full repository surface.
+The stable compatibility contract covers core language syntax and bytecode
+development. Native targets, tooling, and libraries have their own verification
+scope.
 
 | Area | Status | Notes |
 | --- | --- | --- |
-| Core syntax | Stable (gated) | Functions, variables, control flow, structs, arrays, imports, `sizeof`/`alignof`, and unsafe pointer blocks |
-| Static type checking | Stable/Beta (gated core) | Type mismatch, named unknown name/module/function, arity, and unsafe diagnostics are snippet checked; common errors now include actionable help lines |
-| Native executable flow | Beta (gated x64) | Windows/Linux SDKs build and run hello, loops/math module, many-argument calls, strings/transforms, structs, raw/wrapped/line/stream file IO, directory lifecycle, direct `dir_list`, raw/public recursive listing and glob, portable paths, vectors, arenas, process run/output, time clock/sleep/UTC/local-date helpers, deterministic net/HTTP URL parsing, Windows/Linux x64 TCP loopback sockets, IPv4 literal socket bind handling, localhost connect/bind wrappers, keep-alive HTTP response reads, local HTTP client/server loopback, reproducible native output fixtures, and fail-closed unsupported targets |
-| Bytecode run flow | Stable/Beta | Useful for development and compatibility |
-| C ABI / extern calls | Beta (gated starter) | Header/structured ABI dump checks cover pointers, arrays, nested structs, scalar mixes, fixed-width integer C mappings, field offsets, and extern signatures |
-| Python bridge | Beta (gated scaffold) | `tezzc pyext` generates CPython wrapper C, ABI declarations, setup metadata, ownership docs, and deterministic wrapped/skipped manifests for primitive and buffer hot paths |
-| Package trust | Stable/Beta (gated first-party set) | `tezz init/add/remove/update/lock/publish/test/build --release`, SemVer package pins, lock/registry parity, package checksums, generated package inventory docs, and first-party package promotion rules are gated |
-| Stable stdlib candidates | Stable/Beta (edge gated) | Core imports plus native math, string, raw/wrapped/line/stream file IO, directory lifecycle, direct `dir_list`, raw/public recursive listing and glob, portable path, vector, arena, process run/output capture, `time` clock/sleep/UTC/local-date smoke, and focused stdlib edge gates for math, strings, vectors, and arenas |
-| Networking and TLS | Beta | Windows and Linux checks cover TCP, UDP, TLS, HTTP/1.1, WebSocket clients and servers, and HTTP/2 and HTTP/3 clients and listeners. |
-| Actor runtime / OTP-like apps | Beta foundation | Local in-process `actor` module provides spawn/send/receive, mailbox matching, restart supervision, node metadata with fail-closed remote sends, hot version tags, and OTP-style app helpers; distributed scheduling and hot code replacement are planned gates, not production claims yet |
-| GPU/NPU/LLM/kernel modules | Experimental | `llm_core` now has gated CPU f64/f32 API lanes, f16/bf16 storage-lane matmul, int8/uint8/q4 quantized matmul, tensor/KV descriptors, tokenizer byte fixtures, fail-closed GPU/NPU gates, and an LLM benchmark source; TezzMind has Windows-native forward/training/checkpoint evaluation fixtures, while Linux native TezzMind lowering remains a tracked backend blocker. Production LLM training/serving and reasoning-AI claims still need real model formats, tokenizer compatibility, backend acceleration, held-out evaluation, and published benchmark results |
+| Core syntax | Stable | Conformance covers functions, indentation-based blocks, control flow, structs, arrays, imports, `sizeof`/`alignof`, and unsafe pointer operations. |
+| Static type checking | Stable core, beta extensions | Core checks cover type mismatches, unresolved names and imports, call arity, and unsafe operations. Regressions cover generic specialization, associated types, and scoped ownership rules. |
+| Classes and async | Beta | Classes support virtual dispatch, checked construction, and scoped cleanup. `async fn` and `await` support typed futures, suspending tasks, async methods, cooperative cancellation, and offloading blocking calls. |
+| Native executables | Beta | Windows and Linux x64 are the primary verified targets. Windows ARM64 and Linux ARM64 under WSL have packaged native profiles. Windows x86 native output has a narrower runtime surface, and macOS x64 and ARM64 verification covers cross-built binaries. |
+| Bytecode run flow | Stable | `tezzc check` and bytecode-backed `tezzc run` support development on hosted targets. The installed Windows x86 CLI uses bytecode for ordinary `run` commands. |
+| Self-hosting bootstrap | In development | The compiler source under `TEZZ/compiler/` tokenizes TezzNative files. Parsing, semantic analysis, code generation, and a repeatable self-hosted build remain open. |
+| C ABI and extern calls | Beta | `extern fn`, C header emission, and structured ABI checks cover pointers, arrays, nested structs, fixed-width scalars, field offsets, and function signatures. |
+| Python bridge | Beta scaffold | `tezzc pyext` generates CPython wrappers and packaging metadata for supported primitive and borrowed-buffer signatures. Its manifest records wrapped and skipped functions. |
+| Package trust | Stable/Beta for first-party packages | Release gates cover the `tezz` package workflow, SemVer pins, registry and lockfile agreement, package checksums, and first-party package inventory. |
+| Standard library candidates | Stable/Beta | Native checks cover math, strings, file and directory I/O, paths, vectors, arenas, subprocesses, and time helpers. The library also includes UTF-8 scalar operations and bounded JSON parsing, mutation, and serialization. |
+| Networking and TLS | Beta | Windows and Linux checks cover TCP, UDP, TLS, HTTP/1.1–3, and WebSocket clients and servers. HTTP/2 and HTTP/3 depend on the runtime providers bundled for the target. `tezz serve` and `tezzc serve` support local web testing. |
+| Actor runtime | Beta foundation | In-process actors support mailboxes, restart supervision, and OTP-style application helpers. Distributed actor transport, scheduling, and hot module replacement remain open. |
+| Tensors and neural networks | Experimental, CPU and CUDA tested | Typed tensors support runtime dimensions, strided views, mixed precision, autograd, and optimizers. Model checks cover dense, convolutional, recurrent, and attention layers, plus CPU, CUDA, and combined training on tested configurations. |
+| LLM inference and fine-tuning | Experimental, benchmarked | Selected GGUF models can be exported to `.tnmodel` for offline CPU or CUDA inference. Tests cover quantized weights, cached and batched generation, and QLoRA checkpoint resume. Production-scale serving and broader model coverage remain open. [AI benchmark results](#ai-and-inference-benchmarks) |
+| GPU and NPU backends | Experimental, device-specific | CUDA has device tests on RTX 3060 and GTX 1650. Windows Direct3D 12 and DirectML cover selected operators and model paths. A Snapdragon X Elite NPU passed a quantized inference fixture. NPU training and same-host multi-CUDA verification are deferred. |
+| TezzMind and speech | Experimental | TezzMind has Windows-native training and checkpoint fixtures, with Linux-native lowering still tracked. Native speech synthesis and recognition have prototype workflows and limited quality validation. |
 
 See `docs/STABILITY.md` for the full stability map.
 See `docs/PLATFORM_SUPPORT.md` for target support and
@@ -92,6 +98,10 @@ integrity and privacy policies are documented in `docs/RELEASE_ENGINEERING.md`,
 documented in `docs/PACKAGE_TRUST.md`. The LLM production-readiness boundary is
 documented in `docs/LLM_PRODUCTION_PATH.md`. Actor and OTP-like runtime
 boundaries are documented in `docs/ACTOR_RUNTIME.md`.
+
+See the [tensor core reference](docs/TEZZC_TENSOR_CORE.md),
+[Tensor and NN implementation plan](docs/TENSOR_NN_IMPLEMENTATION_PLAN.md),
+and [NPU provider verification](docs/NPU_PROVIDERS.md) for device and model coverage.
 
 ## AI and inference benchmarks
 
