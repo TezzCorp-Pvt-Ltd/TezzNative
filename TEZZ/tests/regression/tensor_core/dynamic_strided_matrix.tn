@@ -1,0 +1,132 @@
+import "tensor"
+import "tztensor"
+
+extern fn get_env(name:str) -> str
+
+fn batched(cuda:bool) -> int:
+  values:[[[f32; 4]; 2]; 3] = [[[1.0, 91.0, 2.0, 92.0], [3.0, 93.0, 4.0, 94.0]], [[90.0, 90.0, 90.0, 90.0], [90.0, 90.0, 90.0, 90.0]], [[5.0, 95.0, 6.0, 96.0], [7.0, 97.0, 8.0, 98.0]]]
+  weights:[[f32; 4]; 2] = [[2.0, 99.0, 1.0, 99.0], [1.0, 99.0, 2.0, 99.0]]
+  x32 = tensor_from_array(values)
+  w32 = tensor_from_array(weights)
+  dev_x = tensor_retain(x32)
+  dev_w = tensor_retain(w32)
+  if cuda:
+    tensor_free(dev_x)
+    tensor_free(dev_w)
+    dev_x = tensor_cuda(x32, 0)
+    dev_w = tensor_cuda(w32, 0)
+  defer tensor_free(x32)
+  defer tensor_free(w32)
+  defer tensor_free(dev_x)
+  defer tensor_free(dev_w)
+  x = tensor_track(tensor_cast<f16>(dev_x))
+  w = tensor_track(tensor_cast<bf16>(dev_w))
+  batches = tensor_slice(x, 0, 0, 3, 2)
+  input = tensor_slice(batches, 2, 0, 4, 2)
+  coefficients = tensor_slice(w, 1, 0, 4, 2)
+  vec:Tensor<f32, [2, 2, 2]> = tensor_matmul(input, coefficients)
+  defer tensor_free(x)
+  defer tensor_free(w)
+  defer tensor_free(batches)
+  defer tensor_free(input)
+  defer tensor_free(coefficients)
+  defer tensor_free(vec)
+  plain = tensor_detach(vec)
+  result = tensor_cpu(plain)
+  defer tensor_free(plain)
+  defer tensor_free(result)
+  if result[0, 0, 0] != 4.0 || result[0, 1, 1] != 11.0 || result[1, 0, 0] != 16.0 || result[1, 1, 1] != 23.0: ret 2
+  if tensor_backprop(vec) != 0: ret 3
+  dx = tensor_adjoint(x)
+  dw = tensor_adjoint(w)
+  hx = tensor_cpu(dx)
+  hw = tensor_cpu(dw)
+  defer tensor_free(dx)
+  defer tensor_free(dw)
+  defer tensor_free(hx)
+  defer tensor_free(hw)
+  if hx[0, 0, 0] != 3.0 || hx[2, 1, 2] != 3.0 || hx[1, 0, 0] != 0.0 || hx[0, 0, 1] != 0.0: ret 4
+  if hw[0, 0] != 16.0 || hw[1, 2] != 20.0 || hw[1, 1] != 0.0: ret 5
+  ret 0
+
+fn biased(cuda:bool) -> int:
+  inputs:[[f64; 2]; 1] = [[1.0, 2.0]]
+  weights:[[f64; 2]; 2] = [[2.0, 1.0], [1.0, 2.0]]
+  offsets:[f64; 4] = [10.0, 91.0, 20.0, 92.0]
+  hx = tensor_from_array(inputs)
+  hw = tensor_from_array(weights)
+  hb = tensor_from_array(offsets)
+  x = tensor_retain(hx)
+  w = tensor_retain(hw)
+  b = tensor_retain(hb)
+  if cuda:
+    tensor_free(x)
+    tensor_free(w)
+    tensor_free(b)
+    x = tensor_cuda(hx, 0)
+    w = tensor_cuda(hw, 0)
+    b = tensor_cuda(hb, 0)
+  defer tensor_free(hx)
+  defer tensor_free(hw)
+  defer tensor_free(hb)
+  defer tensor_free(x)
+  defer tensor_free(w)
+  defer tensor_free(b)
+  bias = tensor_slice(b, 0, 0, 4, 2)
+  y = tensor_linear(x, w, bias)
+  result = tensor_cpu(y)
+  defer tensor_free(bias)
+  defer tensor_free(y)
+  defer tensor_free(result)
+  if result[0, 0] != 14.0 || result[0, 1] != 25.0: ret 6
+  ret 0
+
+fn padded_backward() -> int:
+  let raw_x = tztensor.tensor_new_2d(384, 272, 0)
+  let raw_w = tztensor.tensor_new_2d(256, 528, 0)
+  defer tztensor.tensor_free(raw_x)
+  defer tztensor.tensor_free(raw_w)
+  if raw_x == 0 || raw_w == 0: ret 7
+  if tztensor.tensor_fill(raw_x, 0.5 as f32) != 0 || tztensor.tensor_fill(raw_w, 0.25 as f32) != 0: ret 7
+  let host_x = tensor_import_f32<Tensor<f32, [384, 272]>>(raw_x)
+  let host_w = tensor_import_f32<Tensor<f32, [256, 528]>>(raw_w)
+  defer tensor_free(host_x)
+  defer tensor_free(host_w)
+  let dev_x = tensor_cuda(host_x, 0)
+  let dev_w = tensor_cuda(host_w, 0)
+  defer tensor_free(dev_x)
+  defer tensor_free(dev_w)
+  let x = tensor_track(tensor_cast<f16>(dev_x))
+  let w = tensor_track(tensor_cast<bf16>(dev_w))
+  let input = tensor_slice(x, 1, 0, 256, 1)
+  let weights = tensor_slice(w, 1, 0, 512, 1)
+  let product:Tensor<f32, [384, 512]> = tensor_matmul(input, weights)
+  defer tensor_free(x)
+  defer tensor_free(w)
+  defer tensor_free(input)
+  defer tensor_free(weights)
+  defer tensor_free(product)
+  if tensor_backprop(product) != 0: ret 7
+  let dx = tensor_adjoint(x)
+  let dw = tensor_adjoint(w)
+  let hx = tensor_cpu(dx)
+  let hw = tensor_cpu(dw)
+  defer tensor_free(dx)
+  defer tensor_free(dw)
+  defer tensor_free(hx)
+  defer tensor_free(hw)
+  if hx[0, 0] != 128.0 || hx[383, 255] != 128.0 || hx[383, 256] != 0.0: ret 8
+  if hw[0, 0] != 192.0 || hw[255, 511] != 192.0 || hw[255, 512] != 0.0: ret 9
+  ret 0
+
+fn main() -> int:
+  let setting = get_env("TEZZ_TEST_REQUIRE_CUDA")
+  let cuda = setting != 0 && strcmp(setting, "1") == 0
+  if args_count() > 0 && strcmp(arg(0), "--cuda") == 0: cuda = true
+  if cuda && tensor_cuda_count() < 1: ret 1
+  status:int = batched(cuda)
+  if status != 0: ret status
+  status = biased(cuda)
+  if status != 0: ret status
+  if cuda: ret padded_backward()
+  ret 0

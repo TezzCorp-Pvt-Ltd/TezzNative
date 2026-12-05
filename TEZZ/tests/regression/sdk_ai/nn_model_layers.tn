@@ -1,0 +1,1112 @@
+import "nn.model"
+import "nn.generation"
+import "nn.sampling"
+import "nn.serving"
+import "nn.training"
+import "nn.checkpoint"
+import "nn.q8"
+import "io"
+import "math"
+import "str"
+import "tztensor"
+import "tzautodiff"
+import "tzgpu"
+import "../../../lib/vector.tn"
+
+extern fn get_env(name:str) -> str
+extern fn tn_dyn_tensor_adjoint_buffer(t:*char) -> *char
+extern fn tn_dyn_tensor_free(t:*char) -> int
+
+fn owned_parameter(value:int, trainable:bool) -> *Parameter:
+  defer tztensor.tensor_free(value)
+  ret nn.model.parameter(value, trainable)
+
+fn gradient(parameter:*Parameter) -> int:
+  let raw = tn_dyn_tensor_adjoint_buffer(nn.model.parameter_value(parameter))
+  defer tn_dyn_tensor_free(raw)
+  ret tztensor._compiler_f32_export(raw)
+
+fn test_embedding(device:int) -> int:
+  let weights:[[f32;2];3] = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+  let host = tensor_from_array(weights)
+  defer tensor_free(host)
+  let weight = owned_parameter(tensor_export_f32(host), true)
+  defer nn.model.parameter_release(weight)
+  let layer = nn.model.embedding(weight)
+  defer nn.model.free_module(layer)
+  if nn.model.place(layer, device, nn.model.fp32()) != 0 || nn.model.zero_and_track(layer) != 0: ret 10
+  let indices:[i32;3] = [2, 0, 2]
+  let output = 0
+  unsafe:
+    output = nn.model.forward_indices(layer, &indices[0], 3)
+  if output == 0: ret 11
+  defer tztensor.tensor_free(output)
+  let out = tensor_import_f32<Tensor<f32, [3, 2]>>(output)
+  defer tensor_free(out)
+  let plain = tensor_detach(out)
+  defer tensor_free(plain)
+  let actual = tensor_cpu(plain)
+  defer tensor_free(actual)
+  if actual[0, 0] != 5.0 || actual[1, 1] != 2.0 || actual[2, 1] != 6.0: ret 12
+  if tensor_backprop(out) != 0: ret 13
+  let exported = gradient(weight)
+  defer tztensor.tensor_free(exported)
+  let grad = tensor_import_f32<Tensor<f32, [3,2]>>(exported)
+  defer tensor_free(grad)
+  let expected = tensor_cpu(grad)
+  defer tensor_free(expected)
+  if expected[0, 0] != 1.0 || expected[1, 0] != 0.0 || expected[2, 1] != 2.0: ret 14
+  ret 0
+
+fn test_token_embedding(device:int) -> int:
+  let weights:[[f32;2];3] = [[1.0,2.0],[3.0,4.0],[5.0,6.0]]
+  let tokens:[[[f32;1];2];2] = [[[2.0],[0.0]],[[1.0],[2.0]]]
+  let bad:[[[f32;1];1];1] = [[[1.5]]]
+  let table = tensor_from_array(weights)
+  let ids = tensor_from_array(tokens)
+  let fractional = tensor_from_array(bad)
+  defer tensor_free(table)
+  defer tensor_free(ids)
+  defer tensor_free(fractional)
+  let weight = owned_parameter(tensor_export_f32(table),true)
+  defer nn.model.parameter_release(weight)
+  let layer = nn.model.token_embedding(weight)
+  defer nn.model.free_module(layer)
+  if nn.model.place(layer,device,nn.model.fp32()) != 0 || nn.model.zero_and_track(layer) != 0: ret 15
+  let x = tensor_export_f32(ids)
+  let invalid = tensor_export_f32(fractional)
+  defer tztensor.tensor_free(x)
+  defer tztensor.tensor_free(invalid)
+  if device >= 0 && (tztensor.tensor_cuda(x) == 0 || tztensor.tensor_cuda(invalid) == 0): ret 16
+  let unexpected = nn.model.forward(layer,invalid)
+  defer tztensor.tensor_free(unexpected)
+  if unexpected != 0: ret 17
+  let output = nn.model.forward(layer,x)
+  defer tztensor.tensor_free(output)
+  let out = tensor_import_f32<Tensor<f32,[2,2,2]>>(output)
+  defer tensor_free(out)
+  let plain = tensor_detach(out)
+  defer tensor_free(plain)
+  let host = tensor_cpu(plain)
+  defer tensor_free(host)
+  if host[0,0,0] != 5.0 || host[0,1,1] != 2.0 || host[1,0,0] != 3.0 || host[1,1,1] != 6.0: ret 18
+  if tensor_backprop(out) != 0: ret 19
+  let exported = gradient(weight)
+  defer tztensor.tensor_free(exported)
+  let grad = tensor_import_f32<Tensor<f32,[3,2]>>(exported)
+  defer tensor_free(grad)
+  let counted = tensor_cpu(grad)
+  defer tensor_free(counted)
+  if counted[0,0] != 1.0 || counted[1,0] != 1.0 || counted[2,0] != 2.0: ret 77
+  ret 0
+
+fn test_conv1d(device:int) -> int:
+  let pixels:[[[f32;4];1];1] = [[[1.0, 2.0, 3.0, 4.0]]]
+  let weights:[[[f32;2];1];1] = [[[2.0, 1.0]]]
+  let biases:[f32;1] = [1.0]
+  let host = tensor_from_array(pixels)
+  let w = tensor_from_array(weights)
+  let b = tensor_from_array(biases)
+  defer tensor_free(host)
+  defer tensor_free(w)
+  defer tensor_free(b)
+  let weight = owned_parameter(tensor_export_f32(w), true)
+  let bias = owned_parameter(tensor_export_f32(b), true)
+  defer nn.model.parameter_release(weight)
+  defer nn.model.parameter_release(bias)
+  let layer = nn.model.conv1d(weight, bias, 1)
+  defer nn.model.free_module(layer)
+  if nn.model.place(layer, device, nn.model.fp32()) != 0 || nn.model.zero_and_track(layer) != 0: ret 20
+  let input = tensor_retain(host)
+  if device >= 0:
+    tensor_free(input)
+    input = tensor_cuda(host, device)
+  defer tensor_free(input)
+  let x = tensor_export_f32(input)
+  defer tztensor.tensor_free(x)
+  let output = nn.model.forward(layer, x)
+  if output == 0: ret 21
+  defer tztensor.tensor_free(output)
+  let out = tensor_import_f32<Tensor<f32, [1, 1, 3]>>(output)
+  defer tensor_free(out)
+  let plain = tensor_detach(out)
+  defer tensor_free(plain)
+  let actual = tensor_cpu(plain)
+  defer tensor_free(actual)
+  if actual[0, 0, 0] != 5.0 || actual[0, 0, 2] != 11.0: ret 22
+  if tensor_backprop(out) != 0: ret 23
+  let exported = gradient(weight)
+  defer tztensor.tensor_free(exported)
+  let grad = tensor_import_f32<Tensor<f32,[1,1,2]>>(exported)
+  defer tensor_free(grad)
+  let expected = tensor_cpu(grad)
+  defer tensor_free(expected)
+  if expected[0, 0, 0] != 6.0 || expected[0, 0, 1] != 9.0: ret 24
+  let outside = nn.model.conv1d_config(weight, bias, 1, 1, 1, 2)
+  defer nn.model.free_module(outside)
+  if outside == 0 || nn.model.place(outside, device, nn.model.bf16()) == 0: ret 28
+  let configured_weight = owned_parameter(tensor_export_f32(w), true)
+  let configured_bias = owned_parameter(tensor_export_f32(b), true)
+  defer nn.model.parameter_release(configured_weight)
+  defer nn.model.parameter_release(configured_bias)
+  let configured = nn.model.conv1d_config(configured_weight, configured_bias, 1, 1, 1, 2)
+  defer nn.model.free_module(configured)
+  nn.model.train(configured, false)
+  if nn.model.place(configured, device, nn.model.bf16()) != 0: ret 25
+  let configured_output = nn.model.forward(configured, x)
+  if configured_output == 0: ret 26
+  defer tztensor.tensor_free(configured_output)
+  let configured_tensor = tensor_import_f32<Tensor<f32,[1,1,4]>>(configured_output)
+  defer tensor_free(configured_tensor)
+  let frame = tensor_cpu(configured_tensor)
+  defer tensor_free(frame)
+  if frame[0,0,0] != 3.0 || frame[0,0,1] != 6.0 || frame[0,0,2] != 9.0 || frame[0,0,3] != 7.0: ret 27
+  ret 0
+
+fn test_attention(device:int) -> int:
+  let values:[[f32;2];2] = [[1.0, 0.0], [0.0, 1.0]]
+  let host = tensor_from_array(values)
+  let zero = tensor_new<f32>(2)
+  defer tensor_free(host)
+  defer tensor_free(zero)
+  let weight = owned_parameter(tensor_export_f32(host), true)
+  let bias = owned_parameter(tensor_export_f32(zero), false)
+  defer nn.model.parameter_release(weight)
+  defer nn.model.parameter_release(bias)
+  let layer = nn.model.attention(true)
+  defer nn.model.free_module(layer)
+  if nn.model.add(layer, "query", nn.model.linear(weight, bias)) != 0: ret 30
+  if nn.model.add(layer, "key", nn.model.linear(weight, bias)) != 0: ret 31
+  if nn.model.add(layer, "value", nn.model.linear(weight, bias)) != 0: ret 32
+  if nn.model.place(layer, device, nn.model.fp32()) != 0 || nn.model.zero_and_track(layer) != 0: ret 33
+  let input = tensor_retain(host)
+  if device >= 0:
+    tensor_free(input)
+    input = tensor_cuda(host, device)
+  defer tensor_free(input)
+  let x = tensor_export_f32(input)
+  defer tztensor.tensor_free(x)
+  let output = nn.model.forward(layer, x)
+  if output == 0: ret 34
+  defer tztensor.tensor_free(output)
+  let out = tensor_import_f32<Tensor<f32, [2, 2]>>(output)
+  defer tensor_free(out)
+  let plain = tensor_detach(out)
+  defer tensor_free(plain)
+  let actual = tensor_cpu(plain)
+  defer tensor_free(actual)
+  if actual[0, 0] != 1.0 || actual[0, 1] != 0.0 || !(actual[1, 1] > 0.6 && actual[1, 1] < 0.7): ret 35
+  if tensor_backprop(out) != 0: ret 36
+  let exported = gradient(weight)
+  defer tztensor.tensor_free(exported)
+  let grad = tensor_import_f32<Tensor<f32, [2,2]>>(exported)
+  defer tensor_free(grad)
+  let expected = tensor_cpu(grad)
+  defer tensor_free(expected)
+  if !(expected[0, 0] > 1.0 && expected[0, 0] < 2.0): ret 37
+  let allowed:[u8;4] = [0, 0, 1, 0]
+  let masked = 0
+  unsafe:
+    masked = nn.model.forward_attention_mask(layer, x, &allowed[0], 4)
+  if masked == 0: ret 38
+  defer tztensor.tensor_free(masked)
+  let selected = tensor_import_f32<Tensor<f32, [2, 2]>>(masked)
+  defer tensor_free(selected)
+  let selected_plain = tensor_detach(selected)
+  defer tensor_free(selected_plain)
+  let selected_host = tensor_cpu(selected_plain)
+  defer tensor_free(selected_host)
+  if selected_host[0, 0] != 0.0 || selected_host[0, 1] != 0.0 || selected_host[1, 0] != 1.0 || selected_host[1, 1] != 0.0: ret 39
+  if tensor_backprop(selected) != 0: ret 40
+  ret 0
+
+fn decoder_projection(inputs:int, outputs:int) -> *Module:
+  let values = tensor_new<f32>(inputs,outputs)
+  let zeros = tensor_new<f32>(outputs)
+  defer tensor_free(values)
+  defer tensor_free(zeros)
+  for column = 0; column < outputs; column++:
+    values[column % inputs,column] = 0.5
+  let weight = owned_parameter(tensor_export_f32(values),true)
+  let bias = owned_parameter(tensor_export_f32(zeros),true)
+  defer nn.model.parameter_release(weight)
+  defer nn.model.parameter_release(bias)
+  ret nn.model.linear(weight,bias)
+
+fn decoder_norm(width:int) -> *Module:
+  let values = tensor_new<f32>(width)
+  defer tensor_free(values)
+  for i = 0; i < width; i++: values[i] = 1.0
+  let weight = owned_parameter(tensor_export_f32(values),true)
+  defer nn.model.parameter_release(weight)
+  ret nn.model.rms_norm(weight,0.00001)
+
+fn add_decoder_layer(block:*Module, name:str, layer:*Module) -> bool:
+  if nn.model.add(block,name,layer) == 0: ret true
+  nn.model.free_module(layer)
+  ret false
+
+fn make_decoder_block(wide:bool, width:int) -> *Module:
+  let head_width = width/2
+  if wide: head_width = width
+  let block = nn.model.transformer_decoder(2,1,head_width,10000.0)
+  let none:*Module
+  let names:[str;9] = ["attention_norm","query","key","value","projection","feedforward_norm","gate","up","down"]
+  let hidden = width+1
+  let inputs:[int;9] = [width,width,width,width,2*head_width,width,width,width,hidden]
+  let outputs:[int;9] = [width,2*head_width,head_width,head_width,width,width,hidden,hidden,width]
+  for i = 0; i < 9; i++:
+    let child:*Module
+    if i == 0 || i == 5: child = decoder_norm(width)
+    else: child = decoder_projection(inputs[i],outputs[i])
+    if !add_decoder_layer(block,names[i],child):
+      nn.model.free_module(block)
+      ret none
+  if wide && (!add_decoder_layer(block,"query_norm",decoder_norm(head_width)) || !add_decoder_layer(block,"key_norm",decoder_norm(head_width))):
+    nn.model.free_module(block)
+    ret none
+  ret block
+
+fn test_decoder_head_masks(device:int) -> int:
+  let block = make_decoder_block(false,4)
+  defer nn.model.free_module(block)
+  if block == 0: ret 85
+  if nn.model.place(block,device,nn.model.fp32()) != 0: ret 86
+  nn.model.train(block,false)
+  let samples:[[[f32;4];2];1] = [[[1.0,0.25,0.75,0.5],[0.0,1.0,0.5,0.25]]]
+  let tensor = tensor_from_array(samples)
+  defer tensor_free(tensor)
+  let input = tensor_export_f32(tensor)
+  defer tztensor.tensor_free(input)
+  if device >= 0 && tztensor.tensor_cuda(input) == 0: ret 87
+  let expected = nn.model.forward(block,input)
+  defer tztensor.tensor_free(expected)
+  let mask:[u8;8] = [1,1,1,1,1,1,1,1]
+  let actual = 0
+  unsafe:
+    actual = nn.model.forward_attention_mask(block,input,&mask[0],8)
+  defer tztensor.tensor_free(actual)
+  if expected == 0 || actual == 0: ret 88
+  let loss:float
+  unsafe:
+    if nn.training.mean_squared_error(expected,actual,&loss) != 0 || loss > 0.000000000001: ret 89
+  // Suppress only the first head's second query.
+  mask[2] = 0 as u8
+  mask[3] = 0 as u8
+  let changed = 0
+  unsafe:
+    changed = nn.model.forward_attention_mask(block,input,&mask[0],8)
+  defer tztensor.tensor_free(changed)
+  unsafe:
+    if changed == 0 || nn.training.mean_squared_error(actual,changed,&loss) != 0 || loss < 0.00001: ret 90
+  ret 0
+
+struct GenerationTokens:
+  count:int
+  stop:int
+  tokens:[int;4]
+
+fn collect_token(token:int, context:int) -> int:
+  unsafe:
+    let output = context as *GenerationTokens
+    output.tokens[output.count] = token
+    output.count = output.count+1
+    if output.count == output.stop: ret 1
+  ret 0
+
+fn test_packed_greedy_head(device:int, width:int) -> int:
+  let model = nn.model.sequential()
+  defer nn.model.free_module(model)
+  if !add_decoder_layer(model,"embedding",decoder_projection(514,width)) || !add_decoder_layer(model,"decoder",make_decoder_block(false,width)) || !add_decoder_layer(model,"norm",decoder_norm(width)): ret 222
+  let bytes:[char;52428]
+  let blocks = width/32
+  for column in [512,513]:
+    for block = 0; block < blocks; block++:
+      let start = (column*blocks+block)*34
+      bytes[start+1] = (60-4*(block%2)) as char
+      bytes[start+4] = 1 as char
+      bytes[start+32] = 2 as char
+      bytes[start+33] = (-3) as char
+  let raw:*char
+  unsafe: raw = nn.q8.create(&bytes[0],514,width)
+  let weight = nn.model._inference_parameter_q8_output_rows(raw,width,514,false)
+  defer nn.model.parameter_release(weight)
+  let values = tensor_new<f32>(514)
+  defer tensor_free(values)
+  values[512] = 3.0
+  values[513] = 3.0
+  let bias = owned_parameter(tensor_export_f32(values),false)
+  defer nn.model.parameter_release(bias)
+  if !add_decoder_layer(model,"logits",nn.model.linear(weight,bias)) || nn.model.place(model,device,nn.model.fp32()) != 0: ret 223
+  nn.model.train(model,false)
+  let prompt:[i32;1] = [2]
+  let buffer:GenerationTokens
+  let options = GenerationOptions{context:8,new_tokens:3,eos:-1,host_limit:-1,cuda_limit:-1,cpu_threads:1,cuda_graph:true}
+  unsafe:
+    let result = nn.generation.generate(model,&prompt[0],1,options,collect_token,(&buffer) as int)
+    if result.status != 0 || result.graph_steps != 2 || buffer.count != 3: ret 224
+  for i = 0; i < buffer.count; i++:
+    if buffer.tokens[i] != 512: ret 225
+  options.cuda_graph = false
+  options.page_rows = 2
+  options.half_cache = true
+  buffer.count = 0
+  unsafe:
+    let result = nn.generation.generate(model,&prompt[0],1,options,collect_token,(&buffer) as int)
+    if result.status != 0 || buffer.count != 3: ret 226
+  for i = 0; i < buffer.count; i++:
+    if buffer.tokens[i] != 512: ret 227
+  ret 0
+
+fn test_paged_generation(model:*Module, prompt:*i32, count:int, options:GenerationOptions, device:int) -> int:
+  options.page_rows = 3
+  let buffer:GenerationTokens
+  unsafe:
+    for format = 0; format < 3; format++:
+      buffer.count = 0
+      options.half_cache = format == 1
+      options.int8_cache = format == 2
+      let paged = nn.generation.generate(model,prompt,count,options,collect_token,(&buffer) as int)
+      let page_bytes = 384
+      if format == 1: page_bytes = 192
+      if paged.status != 0 || paged.generated != 3 || paged.cache_bytes != page_bytes: ret 125
+      for step = 0; step < 3; step++:
+        if buffer.tokens[step] != (prompt[count+step] as int): ret 126
+    options.int8_cache = false
+    options.context = 1024
+    options.new_tokens = 1000
+    options.host_limit = 10000
+    options.cuda_limit = 10000
+    buffer.count = 0
+    buffer.stop = 1
+    let short = nn.generation.generate(model,prompt,count,options,collect_token,(&buffer) as int)
+    if short.status != 2 || short.generated != 1 || short.cache_bytes != 336 || short.host_peak > 10000 || short.cuda_peak > 10000: ret 127
+    options.context = 24
+    options.new_tokens = 3
+    if device < 0: options.host_limit = 300
+    else: options.cuda_limit = 300
+    buffer.count = 0
+    buffer.stop = 0
+    let capped = nn.generation.generate(model,prompt,count,options,collect_token,(&buffer) as int)
+    if capped.status != -3 || capped.generated != 0: ret 128
+    if (device < 0 && capped.host_peak > 300) || (device >= 0 && capped.cuda_peak > 300): ret 129
+    options.cuda_graph = true
+    let incompatible = nn.generation.generate(model,prompt,count,options,collect_token,(&buffer) as int)
+    if incompatible.status != -5 || incompatible.generated != 0: ret 130
+  ret 0
+
+fn generation_model(device:int, force_token:int, wide:bool) -> *Module:
+  let none:*Module
+  let model = nn.model.sequential()
+  if !add_decoder_layer(model,"embedding",decoder_projection(5,4)) || !add_decoder_layer(model,"decoder",make_decoder_block(wide,4)) || !add_decoder_layer(model,"norm",decoder_norm(4)):
+    nn.model.free_module(model)
+    ret none
+  let logits:*Module
+  if force_token < 0: logits = decoder_projection(4,5)
+  else:
+    let zeros = tensor_new<f32>(4,5)
+    let scores = tensor_new<f32>(5)
+    defer tensor_free(zeros)
+    defer tensor_free(scores)
+    scores[force_token] = 1.0
+    let w = owned_parameter(tensor_export_f32(zeros),false)
+    let b = owned_parameter(tensor_export_f32(scores),false)
+    defer nn.model.parameter_release(w)
+    defer nn.model.parameter_release(b)
+    logits = nn.model.linear(w,b)
+  if !add_decoder_layer(model,"logits",logits) || nn.model.place(model,device,nn.model.fp32()) != 0:
+    nn.model.free_module(model)
+    ret none
+  nn.model.train(model,false)
+  ret model
+
+fn test_speculation(model:*Module, prompt:*i32, count:int, options:GenerationOptions, device:int) -> int:
+  options.int8_cache = true
+  options.page_rows = 3
+  let buffer:GenerationTokens
+  unsafe:
+    let accepted = nn.generation.generate_speculative(model,model,4,prompt,count,options,collect_token,(&buffer) as int)
+    if accepted.status != 0 || accepted.generated != 3 || accepted.draft_proposed != 1 || accepted.draft_accepted != 1 || accepted.verification_steps != 1: ret 131
+    for i = 0; i < 3; i++:
+      if buffer.tokens[i] != (prompt[count+i] as int): ret 132
+    let draft = generation_model(device,(prompt[count+1] as int+1)%5,false)
+    defer nn.model.free_module(draft)
+    if draft == 0: ret 133
+    buffer.count = 0
+    let rejected = nn.generation.generate_speculative(model,draft,4,prompt,count,options,collect_token,(&buffer) as int)
+    if rejected.status != 0 || rejected.generated != 3 || rejected.draft_proposed != 1 || rejected.draft_accepted != 0 || rejected.verification_steps != 2: ret 134
+    for i = 0; i < 3; i++:
+      if buffer.tokens[i] != (prompt[count+i] as int): ret 135
+    buffer.count = 0
+    buffer.stop = 1
+    let cancelled = nn.generation.generate_speculative(model,draft,4,prompt,count,options,collect_token,(&buffer) as int)
+    if cancelled.status != 2 || cancelled.generated != 1 || cancelled.verification_steps != 0 || cancelled.draft_ns != 0 || cancelled.cache_bytes != 336: ret 136
+  ret 0
+
+fn test_lookup(options:GenerationOptions, device:int) -> int:
+  let draftless = generation_model(device,1,false)
+  defer nn.model.free_module(draftless)
+  if draftless == 0: ret 151
+  options.new_tokens = 4
+  options.page_rows = 4
+  let repeat:[i32;12] = [1,1,1,1,1,1,1,1,1,1,1,1]
+  let output:GenerationTokens
+  unsafe:
+    let fast = nn.generation.generate_lookup(draftless,3,&repeat[0],12,options,collect_token,(&output) as int)
+    if fast.status != 0 || fast.generated != 4 || fast.draft_proposed != 2 || fast.draft_accepted != 2 || fast.verification_steps != 1: ret 152
+    for i = 0; i < 4; i++:
+      if output.tokens[i] != 1: ret 153
+    output.count = 0
+    let unique:[i32;4] = [2,3,4,0]
+    let slow = nn.generation.generate_lookup(draftless,3,&unique[0],4,options,collect_token,(&output) as int)
+    if slow.status != 0 || slow.generated != 4 || slow.draft_proposed != 0 || slow.verification_steps != 3: ret 154
+    for i = 0; i < 4; i++:
+      if output.tokens[i] != 1: ret 155
+  ret 0
+
+struct ServingFixture:
+  prompts:[[i32;24];3]
+  scratch:[i32;24]
+  mutable_prompt:bool
+  lengths:[int;3]
+  received:int
+  third_peers:int
+  output:[GenerationTokens;3]
+  statuses:[int;4]
+  completions:[int;4]
+  streams:[int;3]
+  nested_workspace:bool
+  nested_device:int
+  nested_status:int
+
+fn receive_request(context:int, active:int, request:*GenerationRequest) -> int:
+  unsafe:
+    let fixture = context as *ServingFixture
+    let id = fixture.received
+    if id >= 4: ret 2
+    fixture.received = id+1
+    if id == 3:
+      *request = GenerationRequest{id:id,prompt:&fixture.prompts[0][0],length:21,new_tokens:4}
+      ret 1
+    if id == 2: fixture.third_peers = active
+    *request = GenerationRequest{id:id,prompt:&fixture.prompts[id][0],length:fixture.lengths[id],new_tokens:3,sampling_stream:fixture.streams[id]}
+    if fixture.mutable_prompt:
+      for i = 0; i < request.length; i++: fixture.scratch[i] = request.prompt[i]
+      request.prompt = &fixture.scratch[0]
+  ret 1
+
+fn emit_request(context:int, id:int, token:int) -> int:
+  unsafe:
+    let fixture = context as *ServingFixture
+    if id < 0 || id >= 3: ret 1
+    let output = &fixture.output[id]
+    output.tokens[output.count] = token
+    output.count = output.count+1
+    if id == 0 && output.count == 1 && fixture.nested_workspace:
+      let workspace = nn.generation.tn_dyn_tensor_workspace_new(fixture.nested_device,64)
+      if workspace == 0: fixture.nested_status = -1
+      else if nn.generation.tn_dyn_tensor_workspace_begin(workspace) != 0:
+        nn.generation.tn_dyn_tensor_workspace_free(workspace)
+        fixture.nested_status = -1
+      else: fixture.nested_status = nn.generation._end_workspace(workspace)
+    if id == 1 && output.count == 2: ret 1
+  ret 0
+
+fn complete_request(context:int, id:int, status:int, generated:int) -> int:
+  unsafe:
+    let fixture = context as *ServingFixture
+    fixture.completions[id] = fixture.completions[id]+1
+    fixture.statuses[id] = status
+    if id < 3 && generated != fixture.output[id].count: fixture.statuses[id] = -99
+  ret 0
+
+fn test_serving(model:*Module, options:GenerationOptions) -> int:
+  let fixture:ServingFixture
+  fixture.lengths = [21,16,10]
+  for id = 0; id < 3; id++:
+    for i = 0; i < fixture.lengths[id]; i++: fixture.prompts[id][i] = ((i*7+i/3+id)%5) as i32
+  options.page_rows = 3
+  options.prefill_rows = 2
+  unsafe:
+    let callbacks = ServingCallbacks{receive:receive_request,emit:emit_request,complete:complete_request,user:(&fixture) as int}
+    for format = 0; format < 3; format++:
+      fixture.received = 0
+      fixture.third_peers = 0
+      fixture.completions = [0,0,0,0]
+      for id = 0; id < 3; id++: fixture.output[id].count = 0
+      options.int8_cache = format == 2
+      options.half_cache = format == 1
+      let report = nn.serving.serve(model,2,options,callbacks)
+      if report.status != 0 || report.requests != 4 || report.generated != 8 || report.widest_batch != 2 || fixture.third_peers != 1 || report.prefill_chunks != 32: ret 137
+      if nn.model.device(model) >= 0 && report.workspace_hits < 1: ret 217
+      if fixture.statuses[0] != 0 || fixture.statuses[1] != 2 || fixture.statuses[2] != 0 || fixture.statuses[3] != -2: ret 138
+      for id = 0; id < 4; id++:
+        if fixture.completions[id] != 1: ret 139
+      for id = 0; id < 3; id++:
+        let expected:GenerationTokens
+        let single = nn.generation.generate(model,&fixture.prompts[id][0],fixture.lengths[id],options,collect_token,(&expected) as int)
+        if single.status != 0 || expected.count != 3: ret 140
+        for i = 0; i < fixture.output[id].count; i++:
+          if fixture.output[id].tokens[i] != expected.tokens[i]: ret 141
+    fixture.received = 0
+    fixture.completions = [0,0,0,0]
+    for id = 0; id < 3; id++: fixture.output[id].count = 0
+    options.host_limit = 16
+    options.cuda_limit = 16
+    let limited = nn.serving.serve(model,2,options,callbacks)
+    if limited.status != 0 || limited.requests != 4 || limited.generated != 0 || limited.host_peak > 16 || limited.cuda_peak > 16 || limited.budget_flags == 0: ret 142
+    for id = 0; id < 3; id++:
+      if fixture.statuses[id] != -3 || fixture.completions[id] != 1: ret 143
+  ret 0
+
+fn test_serving_cache(model:*Module, options:GenerationOptions) -> int:
+  let fixture:ServingFixture
+  fixture.lengths = [21,21,19]
+  for id = 0; id < 3; id++:
+    for i = 0; i < fixture.lengths[id]; i++: fixture.prompts[id][i] = ((i*7+i/3)%5) as i32
+  fixture.prompts[2][18] = ((fixture.prompts[2][18] as int+1)%5) as i32
+  options.page_rows = 3
+  unsafe:
+    let callbacks = ServingCallbacks{receive:receive_request,emit:emit_request,complete:complete_request,user:(&fixture) as int}
+    for format = 0; format < 3; format++:
+      fixture.received = 0
+      fixture.completions = [0,0,0,0]
+      for i = 0; i < 3; i++: fixture.output[i].count = 0
+      options.int8_cache = format == 2
+      options.half_cache = format == 1
+      let bytes = 420
+      if options.half_cache: bytes = 252
+      let storage = ServingCacheOptions{prefix_bytes:bytes,idle_pages:2}
+      let report = nn.serving.serve_cached(model,2,options,storage,callbacks)
+      if report.status != 0 || report.requests != 4 || report.generated != 8 || report.widest_batch != 2: ret 144
+      if report.prefix_hits != 2 || report.prefix_full_hits != 1 || report.prefix_rows != 39: ret 145
+      if report.prefix_evictions != 1 || report.prefix_peak_bytes != bytes || report.recycled_pages < 1: ret 146
+      if fixture.statuses[0] != 0 || fixture.statuses[1] != 2 || fixture.statuses[2] != 0 || fixture.statuses[3] != -2: ret 147
+      for id = 0; id < 4; id++:
+        if fixture.completions[id] != 1: ret 148
+      for id = 0; id < 3; id++:
+        let expected:GenerationTokens
+        let single = nn.generation.generate(model,&fixture.prompts[id][0],fixture.lengths[id],options,collect_token,(&expected) as int)
+        if single.status != 0 || expected.count != 3: ret 149
+        for i = 0; i < fixture.output[id].count; i++:
+          if fixture.output[id].tokens[i] != expected.tokens[i]: ret 150
+    // A budget that fits each request on its own must still work when an
+    // idle prefix from a different prompt is retained. Measure the live
+    // requirement with a zero-capacity workspace so idle scratch cannot
+    // raise the limit and hide the prefix pressure.
+    let host_limit = 0
+    let cuda_limit = 0
+    let calibration = nn.generation.tn_dyn_tensor_workspace_new(nn.model.device(model),0)
+    if calibration == 0: ret 156
+    if nn.generation.tn_dyn_tensor_workspace_begin(calibration) != 0:
+      nn.generation.tn_dyn_tensor_workspace_free(calibration)
+      ret 156
+    let calibrated = true
+    for id = 0; id < 3; id++:
+      fixture.prompts[id][0] = id as i32
+      let expected:GenerationTokens
+      let single = nn.generation.generate(model,&fixture.prompts[id][0],fixture.lengths[id],options,collect_token,(&expected) as int)
+      if single.status != 0:
+        calibrated = false
+        break
+      if single.host_peak > host_limit: host_limit = single.host_peak
+      if single.cuda_peak > cuda_limit: cuda_limit = single.cuda_peak
+      fixture.output[id].count = 0
+    if nn.generation._end_workspace(calibration) != 0 || !calibrated: ret 156
+    fixture.received = 0
+    options.host_limit = host_limit
+    options.cuda_limit = cuda_limit
+    let pressure = nn.serving.serve_cached(model,1,options,ServingCacheOptions{prefix_bytes:10000},callbacks)
+    if pressure.status != 0 || pressure.requests != 4 || pressure.generated != 8 || pressure.budget_flags == 0 || pressure.prefix_evictions < 1:
+      say "prefix pressure",pressure.status,pressure.requests,pressure.generated,pressure.budget_flags,pressure.prefix_evictions,pressure.cuda_peak,cuda_limit
+      ret 157
+    if pressure.host_peak > host_limit || pressure.cuda_peak > cuda_limit: ret 158
+  ret 0
+
+fn test_interleaved_prefill(model:*Module, options:GenerationOptions) -> int:
+  let fixture = ServingFixture{lengths:[3,21,18],mutable_prompt:true,streams:[7,11,13]}
+  options.prefill_rows = 2
+  options.page_rows = 3
+  options.sampling = SamplingOptions{temperature:0.9,top_k:4,top_p:0.8,seed:773}
+  for id = 0; id < 3; id++:
+    for i = 0; i < fixture.lengths[id]; i++: fixture.prompts[id][i] = ((i*7+i/3+id)%5) as i32
+  unsafe:
+    let callbacks = ServingCallbacks{receive:receive_request,emit:emit_request,complete:complete_request,user:(&fixture) as int}
+    let storage = ServingCacheOptions{prefill_chunks_per_wave:1,prefix_bytes:420,idle_pages:2}
+    let report = nn.serving.serve_cached(model,2,options,storage,callbacks)
+    if report.status != 0 || report.requests != 4 || report.generated != 8 || report.interleaved_prefill_chunks < 1: ret 199
+    if fixture.statuses[0] != 0 || fixture.statuses[1] != 2 || fixture.statuses[2] != 0 || fixture.statuses[3] != -2: ret 200
+    for id = 0; id < 4; id++:
+      if fixture.completions[id] != 1: ret 201
+    let original_seed = options.sampling.seed
+    for id = 0; id < 3; id++:
+      let expected:GenerationTokens
+      options.sampling.seed = original_seed ^ fixture.streams[id]
+      let single = nn.generation.generate(model,&fixture.prompts[id][0],fixture.lengths[id],options,collect_token,(&expected) as int)
+      if single.status != 0 || expected.count != 3: ret 202
+      for i = 0; i < fixture.output[id].count; i++:
+        if fixture.output[id].tokens[i] != expected.tokens[i]: ret 203
+    fixture.received = 0
+    fixture.completions = [0,0,0,0]
+    for i = 0; i < 3; i++: fixture.output[i].count = 0
+    options.host_limit = 8
+    options.cuda_limit = 8
+    let limited = nn.serving.serve_cached(model,2,options,storage,callbacks)
+    if limited.status != 0 || limited.requests != 4 || limited.generated != 0 || limited.host_peak > 8 || limited.cuda_peak > 8 || limited.budget_flags == 0: ret 204
+    for id = 0; id < 3; id++:
+      if fixture.statuses[id] != -3 || fixture.completions[id] != 1: ret 205
+  ret 0
+
+fn test_sampling_distribution() -> int:
+  let scores:[f32;4] = [0.0,0.69314718,1.38629436,2.07944154]
+  let ties:[f32;4] = [1.0,1.0,1.0,1.0]
+  let options = SamplingOptions{temperature:1.0}
+  let histogram:[int;4]
+  let expected:[int;4] = [546,1092,2185,4369]
+  unsafe:
+    if nn.sampling.sample(&scores[0],4,options,0.1) != 1: ret 160
+    if nn.sampling.sample(&scores[0],4,options,0.25) != 2: ret 161
+    if nn.sampling.sample(&scores[0],4,options,0.7) != 3: ret 162
+    for i = 0; i < 8192; i++:
+      let token = nn.sampling.sample(&scores[0],4,options,nn.sampling._unit(124,i))
+      if token < 0 || token >= 4: ret 163
+      histogram[token] = histogram[token]+1
+    for i = 0; i < 4; i++:
+      if histogram[i] < expected[i]-160 || histogram[i] > expected[i]+160: ret 164
+    options.top_k = 2
+    if nn.sampling.sample(&ties[0],4,options,0.6) != 1: ret 165
+    if nn.sampling.sample(&scores[0],4,options,0.8) != 2: ret 166
+    options.top_p = 0.65
+    if nn.sampling.sample(&scores[0],4,options,0.99) != 3: ret 167
+    options.top_k = 0
+    if nn.sampling.sample(&scores[0],4,options,0.99) != 2: ret 168
+    options.temperature = 0.5
+    options.top_p = 0.0
+    if nn.sampling.sample(&scores[0],4,options,0.25) != 3: ret 169
+    options.temperature = 0.0
+    if nn.sampling.sample(&ties[0],4,options,0.99) != 0: ret 170
+    if nn.sampling.sample(&ties[0],4,options,1.0) != -1: ret 171
+    if nn.sampling.valid(SamplingOptions{temperature:1.0,top_p:1.01}): ret 172
+  ret 0
+
+fn test_device_sampling() -> int:
+  let logits:[f32;513]
+  for i = 0; i < 513; i++: logits[i] = (((i*17)%33-16) as float / 64.0) as f32
+  let input = tzgpu.tz_cuda_malloc(513*4)
+  let output = tzgpu.tz_cuda_malloc(4)
+  defer tzgpu.tz_cuda_free(input)
+  defer tzgpu.tz_cuda_free(output)
+  if input == 0 || output == 0: ret 189
+  unsafe:
+    if tzgpu.tz_cuda_memcpy(input,(&logits[0]) as int,513*4,1) != 0: ret 190
+    let profiles:[SamplingOptions;4] = [
+      SamplingOptions{temperature:0.8,seed:1729},
+      SamplingOptions{temperature:0.8,top_k:257,seed:1729},
+      SamplingOptions{temperature:0.8,top_p:0.95,seed:1729},
+      SamplingOptions{temperature:0.8,top_k:257,top_p:0.9,seed:1729}]
+    let settings = CudaSampling{temperature:0.8,top_k:257,top_p:0.9,seed:1729}
+    let words = tzgpu.tz_gpu_sample_words(513,(&settings) as int)
+    if words <= 1: ret 191
+    let scratch = tzgpu.tz_cuda_malloc(words*4)
+    defer tzgpu.tz_cuda_free(scratch)
+    if scratch == 0: ret 192
+    if tzgpu.tz_gpu_sample_f32(input,output,513,scratch,words-1,(&settings) as int,0) == 0: ret 193
+    let selected:i32
+    for i = 0; i < 4; i++:
+      let options = profiles[i]
+      settings.top_k = options.top_k
+      settings.top_p = options.top_p
+      for position = 0; position < 16; position++:
+        let expected = nn.sampling.sample(&logits[0],513,options,nn.sampling._unit(options.seed,position))
+        if tzgpu.tz_gpu_sample_f32(input,output,513,scratch,words,(&settings) as int,position) != 0: ret 194
+        if tzgpu.tz_cuda_memcpy((&selected) as int,output,4,2) != 0 || selected != expected:
+          say "Sampling mismatch for profile ",i," position ",position," CPU ",expected," CUDA ",selected
+          ret 195
+    logits[512] = math.INF() as f32
+    if tzgpu.tz_cuda_memcpy(input,(&logits[0]) as int,513*4,1) != 0: ret 196
+    for i = 0; i < 4; i++:
+      settings.top_k = profiles[i].top_k
+      settings.top_p = profiles[i].top_p
+      if tzgpu.tz_gpu_sample_f32(input,output,513,scratch,words,(&settings) as int,0) != 0: ret 197
+      if tzgpu.tz_cuda_memcpy((&selected) as int,output,4,2) != 0 || selected != -1: ret 198
+  ret 0
+
+fn test_graph_serving(model:*Module, options:GenerationOptions, device:int) -> int:
+  let fixture:ServingFixture
+  fixture.lengths = [21,16,10]
+  fixture.mutable_prompt = true
+  fixture.nested_workspace = true
+  fixture.nested_device = device
+  for id = 0; id < 3; id++:
+    for i = 0; i < fixture.lengths[id]; i++: fixture.prompts[id][i] = ((i*7+i/3+id)%5) as i32
+  options.cuda_graph = true
+  options.page_rows = 0
+  options.prefill_rows = 4
+  options.half_cache = false
+  options.int8_cache = false
+  unsafe:
+    let callbacks = ServingCallbacks{receive:receive_request,emit:emit_request,complete:complete_request,user:(&fixture) as int}
+    let storage = ServingCacheOptions{prefill_chunks_per_wave:1}
+    let report = nn.serving.serve_cached(model,2,options,storage,callbacks)
+    if device < 0:
+      if report.status != -1 || fixture.received != 0: ret 210
+      ret 0
+    if report.status != 0 || report.requests != 4 || report.generated != 8 || report.graph_steps != 5 || report.widest_batch != 1: ret 211
+    if fixture.nested_status != 0 || report.workspace_hits < 1: ret 221
+    if fixture.statuses[0] != 0 || fixture.statuses[1] != 2 || fixture.statuses[2] != 0 || fixture.statuses[3] != -2: ret 212
+    for id = 0; id < 4; id++:
+      if fixture.completions[id] != 1: ret 213
+    options.cuda_graph = false
+    for id = 0; id < 3; id++:
+      let expected:GenerationTokens
+      let single = nn.generation.generate(model,&fixture.prompts[id][0],fixture.lengths[id],options,collect_token,(&expected) as int)
+      if single.status != 0 || expected.count != 3: ret 214
+      for i = 0; i < fixture.output[id].count; i++:
+        if fixture.output[id].tokens[i] != expected.tokens[i]: ret 215
+  ret 0
+
+fn test_sampled_serving(model:*Module, options:GenerationOptions) -> int:
+  let fixture:ServingFixture
+  fixture.lengths = [21,21,21]
+  fixture.streams = [0,46,87]
+  for id = 0; id < 3; id++:
+    for i = 0; i < 21; i++: fixture.prompts[id][i] = ((i*7+i/3)%5) as i32
+  options.page_rows = 3
+  options.sampling = SamplingOptions{temperature:0.9,top_k:4,top_p:0.8,seed:773}
+  unsafe:
+    let callbacks = ServingCallbacks{receive:receive_request,emit:emit_request,complete:complete_request,user:(&fixture) as int}
+    let report = nn.serving.serve_cached(model,2,options,ServingCacheOptions{prefix_bytes:420,idle_pages:2},callbacks)
+    if report.status != 0 || report.generated != 8 || report.prefix_hits != 2 || report.prefix_rows != 36 || report.prefix_full_hits != 0 || report.widest_batch != 2: ret 173
+    let seed = options.sampling.seed
+    for id = 0; id < 3; id++:
+      let expected:GenerationTokens
+      options.sampling.seed = seed ^ fixture.streams[id]
+      let single = nn.generation.generate(model,&fixture.prompts[id][0],21,options,collect_token,(&expected) as int)
+      if single.status != 0 || expected.count != 3: ret 174
+      for i = 0; i < fixture.output[id].count; i++:
+        if expected.tokens[i] != fixture.output[id].tokens[i]: ret 175
+    let output:GenerationTokens
+    let ordinary:GenerationTokens
+    let base = nn.generation.generate(model,&fixture.prompts[0][0],21,options,collect_token,(&ordinary) as int)
+    if base.status != 0 || ordinary.count != 3: ret 176
+    let lookup = nn.generation.generate_lookup(model,2,&fixture.prompts[0][0],21,options,collect_token,(&output) as int)
+    if lookup.status != 0 || output.count != 3: ret 177
+    for i = 0; i < 3; i++:
+      if ordinary.tokens[i] != output.tokens[i]: ret 178
+    output.count = 0
+    let same = nn.generation.generate_speculative(model,model,2,&fixture.prompts[0][0],21,options,collect_token,(&output) as int)
+    if same.status != 0 || same.draft_proposed != 1 || same.draft_accepted != 1 || output.count != 3: ret 179
+    for i = 0; i < 3; i++:
+      if ordinary.tokens[i] != output.tokens[i]: ret 180
+    options.sampling.top_k = 1
+    ordinary.count = 0
+    if nn.generation.generate(model,&fixture.prompts[0][0],21,options,collect_token,(&ordinary) as int).status != 0: ret 182
+    let draft = generation_model(nn.model.device(model),(ordinary.tokens[1]+1)%5,false)
+    defer nn.model.free_module(draft)
+    if draft == 0: ret 181
+    output.count = 0
+    let different = nn.generation.generate_speculative(model,draft,2,&fixture.prompts[0][0],21,options,collect_token,(&output) as int)
+    if different.status != 0 || different.draft_proposed != 1 || different.draft_accepted != 0 || output.count != 3: ret 183
+    for i = 0; i < 3; i++:
+      if ordinary.tokens[i] != output.tokens[i]: ret 184
+    options.sampling.top_k = 4
+    options.page_rows = 0
+    ordinary.count = 0
+    if nn.generation.generate(model,&fixture.prompts[0][0],21,options,collect_token,(&ordinary) as int).status != 0: ret 185
+    options.cuda_graph = true
+    output.count = 0
+    let graph = nn.generation.generate(model,&fixture.prompts[0][0],21,options,collect_token,(&output) as int)
+    if nn.model.device(model) < 0:
+      if graph.status != -5 || output.count != 0: ret 186
+    else:
+      if graph.status != 0 || output.count != 3 || graph.graph_steps != 2: ret 187
+      for i = 0; i < 3; i++:
+        if ordinary.tokens[i] != output.tokens[i]: ret 188
+  ret 0
+
+fn test_generation(device:int) -> int:
+  let model = generation_model(device,-1,false)
+  defer nn.model.free_module(model)
+  if model == 0: ret 91
+  let count = 21
+  let prompt:[i32;24]
+  for i = 0; i < count; i++: prompt[i] = ((i*7+i/3)%5) as i32
+  let options = GenerationOptions{context:24,new_tokens:3,eos:-1,host_limit:-1,cuda_limit:-1,cpu_threads:1}
+  let buffer:GenerationTokens
+  unsafe:
+    let result = nn.generation.generate(model,&prompt[0],count,options,collect_token,(&buffer) as int)
+    if result.status != 0 || result.generated != 3 || result.cache_bytes != 368: ret 93
+    for step = 0; step < 3; step++:
+      let full = tensor_new<f32>(1,count+step,5)
+      defer tensor_free(full)
+      for i = 0; i < count+step; i++: full[0,i,prompt[i] as int] = 1.0
+      let input = tensor_export_f32(full)
+      defer tztensor.tensor_free(input)
+      if device >= 0 && tztensor.tensor_cuda(input) == 0: ret 94
+      let expected = nn.model.forward(model,input)
+      defer tztensor.tensor_free(expected)
+      if expected == 0 || tztensor.tensor_cpu(expected) == 0: ret 95
+      let scores = tztensor.tensor_data(expected) as *f32
+      let offset = (count+step-1)*5
+      let best = 0
+      for i = 1; i < 5; i++:
+        if scores[offset+i] > scores[offset+best]: best = i
+      if buffer.tokens[step] != best: ret 96
+      prompt[count+step] = best as i32
+    options.eos = buffer.tokens[0]
+    buffer.count = 0
+    let eos = nn.generation.generate(model,&prompt[0],count,options,collect_token,(&buffer) as int)
+    if eos.status != 1 || buffer.count != 0 || eos.first_token_ns != 0: ret 97
+    options.eos = -1
+    options.half_cache = true
+    let reduced = nn.generation.generate(model,&prompt[0],count,options,collect_token,(&buffer) as int)
+    if reduced.status != 0 || reduced.generated != 3 || reduced.cache_bytes != 184 || reduced.prefill_chunks != 2: ret 101
+    for step = 0; step < 3; step++:
+      if buffer.tokens[step] != (prompt[count+step] as int): ret 102
+    options.half_cache = false
+    options.int8_cache = true
+    options.prefill_rows = 7
+    buffer.count = 0
+    let quantized = nn.generation.generate(model,&prompt[0],count,options,collect_token,(&buffer) as int)
+    if quantized.status != 0 || quantized.generated != 3 || quantized.cache_bytes != 368 || quantized.prefill_chunks != 3: ret 103
+    for step = 0; step < 3; step++:
+      if buffer.tokens[step] != (prompt[count+step] as int): ret 104
+    let pages = test_paged_generation(model,&prompt[0],count,options,device)
+    if pages != 0: ret pages
+    let speculation = test_speculation(model,&prompt[0],count,options,device)
+    if speculation != 0: ret speculation
+    let lookup = test_lookup(options,device)
+    if lookup != 0: ret lookup
+    let serving = test_serving(model,options)
+    if serving != 0: ret serving
+    let captured = test_graph_serving(model,options,device)
+    if captured != 0: ret captured
+    let wide = generation_model(device,-1,true)
+    defer nn.model.free_module(wide)
+    if wide == 0 || nn.generation.layout(wide).layers != 1: ret 216
+    let wide_capture = test_graph_serving(wide,options,device)
+    if wide_capture != 0: ret wide_capture
+    let cached_serving = test_serving_cache(model,options)
+    if cached_serving != 0: ret cached_serving
+    let interleaved = test_interleaved_prefill(model,options)
+    if interleaved != 0: ret interleaved
+    let sampled = test_sampled_serving(model,options)
+    if sampled != 0: ret sampled
+    options.cuda_graph = true
+    for format = 0; format < 3; format++:
+      buffer.count = 0
+      options.half_cache = format == 1
+      options.int8_cache = format == 2
+      let replay = nn.generation.generate(model,&prompt[0],count,options,collect_token,(&buffer) as int)
+      if device < 0:
+        if replay.status != -5 || buffer.count != 0: ret 105
+      else:
+        if replay.status != 0 || replay.generated != 3 || replay.graph_steps != 2 || replay.graph_workspace_bytes <= 0: ret 106
+        for step = 0; step < 3; step++:
+          if buffer.tokens[step] != (prompt[count+step] as int): ret 107
+    options.cuda_graph = false
+    options.prefer_cuda_graph = true
+    buffer.count = 0
+    let preferred = nn.generation.generate(model,&prompt[0],count,options,collect_token,(&buffer) as int)
+    if preferred.status != 0 || preferred.generated != 3: ret 218
+    if (device >= 0 && preferred.graph_steps != 2) || (device < 0 && preferred.graph_steps != 0): ret 219
+    for step = 0; step < 3; step++:
+      if buffer.tokens[step] != (prompt[count+step] as int): ret 220
+    options.prefer_cuda_graph = false
+    options.cuda_graph = device >= 0
+    options.half_cache = false
+    options.int8_cache = false
+    buffer.count = 0
+    buffer.stop = 1
+    let cancelled = nn.generation.generate(model,&prompt[0],count,options,collect_token,(&buffer) as int)
+    if cancelled.status != 2 || cancelled.generated != 1 || cancelled.first_token_ns <= 0 || cancelled.graph_steps != 0 || cancelled.graph_workspace_bytes != 0 || cancelled.graph_setup_ns != 0: ret 98
+    options.prefill_rows = 257
+    let invalid_prefill = nn.generation.generate(model,&prompt[0],count,options,collect_token,(&buffer) as int)
+    if invalid_prefill.status != -1 || invalid_prefill.prefill_chunks != 0 || buffer.count != 1: ret 108
+    options.prefill_rows = 0
+    options.context = 23
+    let too_long = nn.generation.generate(model,&prompt[0],count,options,collect_token,(&buffer) as int)
+    if too_long.status != -2 || too_long.available != 2: ret 99
+    options.context = 24
+    if device < 0: options.host_limit = 360
+    else: options.cuda_limit = 360
+    let too_large = nn.generation.generate(model,&prompt[0],count,options,collect_token,(&buffer) as int)
+    if too_large.status != -3 || too_large.available != 2: ret 100
+  ret 0
+
+fn test_grouped_conv(device:int) -> int:
+  let pixels:[[[[f32;3];3];2];1] = [[[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]], [[10.0, 20.0, 30.0], [40.0, 50.0, 60.0], [70.0, 80.0, 90.0]]]]
+  let weights:[[[[f32;2];2];1];2] = [[[[1.0, 0.0], [0.0, 1.0]]], [[[0.0, 2.0], [3.0, 0.0]]]]
+  let biases:[f32;2] = [0.5, 1.0]
+  let host = tensor_from_array(pixels)
+  let w = tensor_from_array(weights)
+  let b = tensor_from_array(biases)
+  defer tensor_free(host)
+  defer tensor_free(w)
+  defer tensor_free(b)
+  let weight = owned_parameter(tensor_export_f32(w), true)
+  let bias = owned_parameter(tensor_export_f32(b), true)
+  defer nn.model.parameter_release(weight)
+  defer nn.model.parameter_release(bias)
+  let input = tensor_retain(host)
+  if device >= 0:
+    tensor_free(input)
+    input = tensor_cuda(host, device)
+  defer tensor_free(input)
+  let x = tensor_export_f32(input)
+  defer tztensor.tensor_free(x)
+  let layer = nn.model.conv2d_config(weight, bias, 0, 1, 2, 2)
+  defer nn.model.free_module(layer)
+  if nn.model.place(layer, device, nn.model.fp32()) != 0 || nn.model.zero_and_track(layer) != 0: ret 60
+  let output = nn.model.forward(layer, x)
+  if output == 0: ret 61
+  defer tztensor.tensor_free(output)
+  let out = tensor_import_f32<Tensor<f32, [1, 2, 1, 1]>>(output)
+  defer tensor_free(out)
+  let plain = tensor_detach(out)
+  defer tensor_free(plain)
+  let actual = tensor_cpu(plain)
+  defer tensor_free(actual)
+  if actual[0, 0, 0, 0] != 10.5 || actual[0, 1, 0, 0] != 271.0: ret 62
+  if tensor_backprop(out) != 0: ret 63
+  let exported = gradient(weight)
+  defer tztensor.tensor_free(exported)
+  let grad = tensor_import_f32<Tensor<f32,[2,1,2,2]>>(exported)
+  defer tensor_free(grad)
+  let expected = tensor_cpu(grad)
+  defer tensor_free(expected)
+  if expected[0, 0, 0, 0] != 1.0 || expected[0, 0, 1, 1] != 9.0: ret 64
+  if expected[1, 0, 0, 0] != 10.0 || expected[1, 0, 1, 1] != 90.0: ret 65
+  let padded = nn.model.conv2d_config(weight, bias, 1, 2, 2, 2)
+  defer nn.model.free_module(padded)
+  nn.model.train(padded, false)
+  let padded_output = nn.model.forward(padded, x)
+  if padded_output == 0: ret 66
+  defer tztensor.tensor_free(padded_output)
+  let padded_tensor = tensor_import_f32<Tensor<f32,[1,2,2,2]>>(padded_output)
+  defer tensor_free(padded_tensor)
+  let frame = tensor_cpu(padded_tensor)
+  defer tensor_free(frame)
+  if frame[0,0,0,0] != 5.5 || frame[0,0,0,1] != 0.5 || frame[0,0,1,1] != 5.5: ret 67
+  if frame[0,1,0,1] != 151.0 || frame[0,1,1,0] != 101.0 || frame[0,1,1,1] != 1.0: ret 68
+  let grouped = nn.model.conv2d_config(weight, bias, 0, 2, 2, 1)
+  defer nn.model.free_module(grouped)
+  nn.model.train(grouped, false)
+  let grouped_output = nn.model.forward(grouped, x)
+  if grouped_output == 0: ret 69
+  defer tztensor.tensor_free(grouped_output)
+  let grouped_tensor = tensor_import_f32<Tensor<f32,[1,2,1,1]>>(grouped_output)
+  defer tensor_free(grouped_tensor)
+  let grouped_values = tensor_cpu(grouped_tensor)
+  defer tensor_free(grouped_values)
+  if grouped_values[0,0,0,0] != 6.5 || grouped_values[0,1,0,0] != 161.0: ret 70
+  ret 0
+
+fn test_batch_norm(device:int) -> int:
+  let values:[[[f32;2];2];2] = [[[1.0, 3.0], [2.0, 4.0]], [[5.0, 7.0], [6.0, 8.0]]]
+  let weight_values:[f32;2] = [1.0, 1.0]
+  let host = tensor_from_array(values)
+  let gamma = tensor_from_array(weight_values)
+  let beta = tensor_new<f32>(2)
+  defer tensor_free(host)
+  defer tensor_free(gamma)
+  defer tensor_free(beta)
+  let weight = owned_parameter(tensor_export_f32(gamma), true)
+  let bias = owned_parameter(tensor_export_f32(beta), true)
+  defer nn.model.parameter_release(weight)
+  defer nn.model.parameter_release(bias)
+  let layer = nn.model.batch_norm(weight, bias, 0.00001, 0.5)
+  defer nn.model.free_module(layer)
+  if nn.model.place(layer, device, nn.model.fp32()) != 0 || nn.model.zero_and_track(layer) != 0: ret 50
+  let input = tensor_retain(host)
+  if device >= 0:
+    tensor_free(input)
+    input = tensor_cuda(host, device)
+  defer tensor_free(input)
+  let x = tensor_export_f32(input)
+  defer tztensor.tensor_free(x)
+  let output = nn.model.forward(layer, x)
+  if output == 0: ret 51
+  defer tztensor.tensor_free(output)
+  let out = tensor_import_f32<Tensor<f32, [2, 2, 2]>>(output)
+  defer tensor_free(out)
+  let plain = tensor_detach(out)
+  defer tensor_free(plain)
+  let actual = tensor_cpu(plain)
+  defer tensor_free(actual)
+  if !(actual[0, 0, 0] > -1.342 && actual[0, 0, 0] < -1.341): ret 52
+  if tensor_backprop(out) != 0: ret 53
+  let exported = gradient(bias)
+  defer tztensor.tensor_free(exported)
+  let grad = tensor_import_f32<Tensor<f32, [2]>>(exported)
+  defer tensor_free(grad)
+  let expected = tensor_cpu(grad)
+  defer tensor_free(expected)
+  if expected[0] != 4.0 || expected[1] != 4.0: ret 54
+  let states = nn.model.state(layer)
+  defer nn.model.free_state(states)
+  if states.len != 4: ret 55
+  let variance = vector.vector_get<NamedState>(states, 3).parameter
+  if nn.model.place(layer, device, nn.model.bf16()) != 0 || nn.model.parameter_precision(variance) != nn.model.fp32(): ret 56
+  nn.model.train(layer, false)
+  let evaluation = nn.model.forward(layer, x)
+  if evaluation == 0: ret 57
+  defer tztensor.tensor_free(evaluation)
+  let result = tensor_import_f32<Tensor<f32, [2, 2, 2]>>(evaluation)
+  defer tensor_free(result)
+  let measured = tensor_cpu(result)
+  defer tensor_free(measured)
+  if !(measured[0, 0, 0] > -0.582 && measured[0, 0, 0] < -0.573): ret 58
+  let optimizer = nn.training.optimizer(layer, nn.training.sgd(0.01, 0.0, 0.0), 0.0)
+  defer nn.training.free_optimizer(optimizer)
+  let path = "nn_model_batch_norm.ckpt"
+  defer io.file_delete(path)
+  let progress:Progress
+  if nn.checkpoint.save(path, optimizer, progress) != 0: ret 71
+  if nn.training.train_mean_squared_error(optimizer, x, 0) == 0: ret 72
+  let rolled_back = nn.model.forward(layer, x)
+  defer tztensor.tensor_free(rolled_back)
+  let restored_output = tensor_import_f32<Tensor<f32,[2,2,2]>>(rolled_back)
+  defer tensor_free(restored_output)
+  let restored_frame = tensor_cpu(restored_output)
+  defer tensor_free(restored_frame)
+  if restored_frame[0,0,0] != measured[0,0,0] || optimizer.step != 0: ret 73
+  nn.model.train(layer, true)
+  if nn.model.zero_and_track(layer) != 0: ret 79
+  let changed = nn.model.forward(layer, x)
+  defer tztensor.tensor_free(changed)
+  if changed == 0: ret 74
+  // The checkpoint cannot be applied while the changed graph is still live.
+  unsafe:
+    if nn.checkpoint.load(path, optimizer, &progress) == 0: ret 75
+  tzautodiff.autodiff_reset()
+  unsafe:
+    if nn.checkpoint.load(path, optimizer, &progress) != 0: ret 76
+  if nn.model.is_training(layer): ret 77
+  let restored = nn.model.forward(layer, x)
+  defer tztensor.tensor_free(restored)
+  let restored_tensor = tensor_import_f32<Tensor<f32,[2,2,2]>>(restored)
+  defer tensor_free(restored_tensor)
+  let restored_values = tensor_cpu(restored_tensor)
+  defer tensor_free(restored_values)
+  if restored_values[0,0,0] != measured[0,0,0]: ret 78
+  ret 0
+
+fn main() -> int:
+  let device = -1
+  if str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"), "1") != 0:
+    if tensor_cuda_count() < 1: ret 1
+    device = 0
+  let status = test_embedding(device)
+  if status == 0: status = test_token_embedding(device)
+  if status == 0: status = test_conv1d(device)
+  if status == 0: status = test_attention(device)
+  if status == 0: status = test_decoder_head_masks(device)
+  if status == 0: status = test_sampling_distribution()
+  if status == 0 && device >= 0: status = test_device_sampling()
+  if status == 0 && device >= 0: status = test_packed_greedy_head(device,64)
+  if status == 0 && device >= 0: status = test_packed_greedy_head(device,96)
+  if status == 0: status = test_generation(device)
+  if status == 0: status = test_batch_norm(device)
+  if status == 0: status = test_grouped_conv(device)
+  ret status

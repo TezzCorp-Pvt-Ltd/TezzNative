@@ -1,6 +1,14 @@
 #!/bin/sh
 set -eu
-directory=$(CDPATH='' cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)
+launcher=$0
+while [ -L "$launcher" ]; do
+  link=$(readlink "$launcher")
+  case "$link" in
+    /*) launcher=$link ;;
+    *) launcher="$(dirname "$launcher")/$link" ;;
+  esac
+done
+directory=$(CDPATH='' cd -P -- "$(dirname -- "$launcher")" && pwd)
 bin=$directory
 if [ ! -x "$bin/tezzc" ]; then
   bin="$directory/bin"
@@ -8,7 +16,7 @@ fi
 root=$(dirname "$bin")
 export TEZZ_SDK_ROOT="$root"
 case "${1:-help}" in
-  serve|server|run|check|fmt|lint|buildexe|buildir|ir|abidump|abiverify|cheader|pyext|packgen)
+  serve|server|run|check|fmt|lint|buildexe|buildir|ir|abidump|abiverify|cheader|pyext|packgen|lsp)
     exec "$bin/tezzc" "$@"
     ;;
 esac

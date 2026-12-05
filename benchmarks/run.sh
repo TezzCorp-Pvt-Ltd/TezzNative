@@ -35,11 +35,6 @@ ITERATIONS=3
 OUT_PATH="$ROOT/benchmarks/results/latest-linux.csv"
 TIMEOUT_SECONDS=60
 TARGET="${TN_NATIVE_TARGET:-}"
-if [[ -z "$TARGET" ]]; then
-  case "$(uname -s)" in
-    Linux*) TARGET="linux" ;;
-  esac
-fi
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -91,6 +86,8 @@ csv_escape() {
 bench_category() {
   case "$1" in
     startup) echo "startup" ;;
+    llm_decoder|llm_device_decoder) echo "decoder" ;;
+    dense_classifier|cnn_classifier) echo "training" ;;
     *file*|*io*) echo "file-io" ;;
     *string*|*scan*|*text*) echo "string-processing" ;;
     *sum*|*loop*|*numeric*|*math*) echo "numeric-loop" ;;
@@ -215,7 +212,7 @@ for file in benchmarks/tezz/*.tn; do
 
   i=1
   while [[ "$i" -le "$ITERATIONS" ]]; do
-    if ! measure_run "$bench" "tezznative" "bytecode" "run" "$i" 0 "$TEZZC" run "$file" --bc; then
+    if ! measure_run "$bench" "tezznative" "bytecode" "run" "$i" 0 "$TEZZC" run "$file" --bc --; then
       echo "FAIL benchmark/$name bytecode"
       FAILED=$((FAILED + 1))
       break

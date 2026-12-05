@@ -1,0 +1,607 @@
+import "str"
+import "tztensor"
+
+extern fn get_env(name:str) -> str
+
+fn move4(x:Tensor<f32, 4>, device:int) -> Tensor<f32, 4>:
+  if device < 0: ret tensor_retain(x)
+  ret tensor_cuda(x, device)
+
+fn move2(x:Tensor<f32, 2>, device:int) -> Tensor<f32, 2>:
+  if device < 0: ret tensor_retain(x)
+  ret tensor_cuda(x, device)
+
+fn verify_convolution(device:int) -> int:
+  pixels:[[[[f32; 3]; 3]; 1]; 1] = [[[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]]]
+  weights:[[[[f32; 2]; 2]; 1]; 1] = [[[[1.0, 0.0], [0.0, 1.0]]]]
+  seeds:[[[[f32; 2]; 2]; 1]; 1] = [[[[1.0, 2.0], [3.0, 4.0]]]]
+  bias:[f32; 1] = [0.5]
+  host_x = tensor_from_array(pixels)
+  host_w = tensor_from_array(weights)
+  host_dy = tensor_from_array(seeds)
+  host_b = tensor_from_array(bias)
+  defer tensor_free(host_x)
+  defer tensor_free(host_w)
+  defer tensor_free(host_dy)
+  defer tensor_free(host_b)
+  x = move4(host_x, device)
+  w = move4(host_w, device)
+  dy = move4(host_dy, device)
+  b = tensor_retain(host_b)
+  if device >= 0:
+    tensor_free(b)
+    b = tensor_cuda(host_b, device)
+  defer tensor_free(x)
+  defer tensor_free(w)
+  defer tensor_free(dy)
+  defer tensor_free(b)
+  plain = tensor_conv2d(x, w, 0, 1)
+  explicit_x = tensor_conv2d_input_grad(x, w, dy, 0, 1)
+  explicit_w = tensor_conv2d_weight_grad(x, w, dy, 0, 1)
+  explicit_b = tensor_conv2d_bias_grad(dy)
+  defer tensor_free(plain)
+  defer tensor_free(explicit_x)
+  defer tensor_free(explicit_w)
+  defer tensor_free(explicit_b)
+  px = tensor_cpu(plain)
+  ex = tensor_cpu(explicit_x)
+  ew = tensor_cpu(explicit_w)
+  eb = tensor_cpu(explicit_b)
+  defer tensor_free(px)
+  defer tensor_free(ex)
+  defer tensor_free(ew)
+  defer tensor_free(eb)
+  if px[0, 0, 0, 0] != 6.0 || px[0, 0, 1, 1] != 14.0: ret 10
+  if ex[0, 0, 1, 1] != 5.0 || ew[0, 0, 0, 1] != 47.0 || eb[0] != 10.0: ret 11
+  tensor_track(x)
+  tensor_track(w)
+  tensor_track(b)
+  out:Tensor<f32, [1, 1, 2, 2]> = tensor_conv2d(x, w, b, 0, 1)
+  defer tensor_free(out)
+  copy = tensor_detach(out)
+  conv = tensor_cpu(copy)
+  defer tensor_free(copy)
+  defer tensor_free(conv)
+  if tensor_device_index(out) != device || conv[0, 0, 1, 1] != 14.5: ret 12
+  loss = tensor_mul(out, dy)
+  defer tensor_free(loss)
+  if tensor_backprop(loss) != 0: ret 13
+  dx = tensor_adjoint(x)
+  dw = tensor_adjoint(w)
+  db = tensor_adjoint(b)
+  defer tensor_free(dx)
+  defer tensor_free(dw)
+  defer tensor_free(db)
+  gx = tensor_cpu(dx)
+  gw = tensor_cpu(dw)
+  gb = tensor_cpu(db)
+  defer tensor_free(gx)
+  defer tensor_free(gw)
+  defer tensor_free(gb)
+  if gx[0, 0, 0, 0] != 1.0 || gx[0, 0, 1, 1] != 5.0 || gx[0, 0, 2, 2] != 4.0: ret 14
+  if gw[0, 0, 0, 0] != 37.0 || gw[0, 0, 1, 1] != 77.0 || gb[0] != 10.0: ret 15
+  ret 0
+
+fn verify_pool(device:int) -> int:
+  pixels:[[[[f32; 3]; 3]; 1]; 1] = [[[[1.0, 4.0, 1.0], [3.0, 9.0, 9.0], [1.0, 9.0, 2.0]]]]
+  seeds:[[[[f32; 2]; 2]; 1]; 1] = [[[[1.0, 2.0], [3.0, 4.0]]]]
+  host_x = tensor_from_array(pixels)
+  host_dy = tensor_from_array(seeds)
+  defer tensor_free(host_x)
+  defer tensor_free(host_dy)
+  x = move4(host_x, device)
+  dy = move4(host_dy, device)
+  defer tensor_free(x)
+  defer tensor_free(dy)
+  explicit = tensor_maxpool2d_grad(x, dy, 2, 2, 1)
+  expected = tensor_cpu(explicit)
+  defer tensor_free(explicit)
+  defer tensor_free(expected)
+  if expected[0, 0, 1, 1] != 10.0 || expected[0, 0, 1, 2] != 0.0: ret 20
+  tensor_track(x)
+  y = tensor_maxpool2d(x, 2, 2, 1)
+  loss = tensor_mul(y, dy)
+  tensor_free(y)
+  defer tensor_free(loss)
+  if device < 0: x[0, 0, 1, 1] = -8.0
+  if tensor_backprop(loss) != 0: ret 21
+  grad = tensor_adjoint(x)
+  dx = tensor_cpu(grad)
+  defer tensor_free(grad)
+  defer tensor_free(dx)
+  if dx[0, 0, 1, 1] != 10.0 || dx[0, 0, 1, 2] != 0.0 || dx[0, 0, 2, 1] != 0.0: ret 22
+  ret 0
+
+fn verify_cpu_reduced_pool() -> int:
+  pixels:[[[[f32; 3]; 3]; 1]; 1] = [[[[1.0, 4.0, 1.0], [3.0, 9.0, 9.0], [1.0, 9.0, 2.0]]]]
+  seeds:[[[[f32; 2]; 2]; 1]; 1] = [[[[2048.0, 1.0], [-2048.0, 1.0]]]]
+  host_x = tensor_from_array(pixels)
+  host_dy = tensor_from_array(seeds)
+  x = tensor_cast<f16>(host_x)
+  dy = tensor_cast<f16>(host_dy)
+  defer tensor_free(host_x)
+  defer tensor_free(host_dy)
+  defer tensor_free(x)
+  defer tensor_free(dy)
+  direct:Tensor<f16, [1, 1, 3, 3]> = tensor_maxpool2d_grad(x, dy, 2, 2, 1)
+  mixed:Tensor<f32, [1, 1, 3, 3]> = tensor_maxpool2d_grad(x, host_dy, 2, 2, 1)
+  defer tensor_free(direct)
+  defer tensor_free(mixed)
+  if (direct[0, 0, 1, 1] as f32) != 2.0 || (direct[0, 0, 1, 2] as f32) != 0.0: ret 72
+  if mixed[0, 0, 1, 1] != 2.0 || mixed[0, 0, 2, 1] != 0.0: ret 73
+  tensor_track(x)
+  pooled = tensor_maxpool2d(x, 2, 2, 1)
+  weighted = tensor_mul(pooled, dy)
+  defer tensor_free(pooled)
+  defer tensor_free(weighted)
+  if (pooled[0, 0, 1, 1] as f32) != 9.0: ret 74
+  x[0, 0, 1, 1] = -8.0
+  if tensor_backprop(weighted) != 0: ret 75
+  grad = tensor_adjoint(x)
+  defer tensor_free(grad)
+  if grad[0, 0, 1, 1] != 2.0 || grad[0, 0, 1, 2] != 0.0 || grad[0, 0, 2, 1] != 0.0: ret 76
+  ret 0
+
+fn verify_cpu_wide_convolution() -> int:
+  pixels:[[[[f32; 35]; 1]; 1]; 1]
+  let col = 0
+  while col < 35:
+    pixels[0][0][0][col] = (col + 1) as f32
+    col = col + 1
+  weights:[[[[f32; 3]; 1]; 1]; 1] = [[[[1.0, 2.0, -1.0]]]]
+  biases:[f32; 1] = [0.5]
+  x = tensor_from_array(pixels)
+  w = tensor_from_array(weights)
+  b = tensor_from_array(biases)
+  defer tensor_free(x)
+  defer tensor_free(w)
+  defer tensor_free(b)
+  tensor_track(x)
+  tensor_track(w)
+  tensor_track(b)
+  y:Tensor<f32, [1, 1, 3, 35]> = tensor_conv2d(x, w, b, 1, 1)
+  defer tensor_free(y)
+  col = 0
+  while col < 35:
+    if y[0, 0, 0, col] != 0.5 || y[0, 0, 2, col] != 0.5: ret 23
+    expected:f32 = (2 * col) as f32 + 0.5
+    if col == 34: expected = 104.5
+    if y[0, 0, 1, col] != expected: ret 24
+    col = col + 1
+  if tensor_backprop(y) != 0: ret 25
+  dx = tensor_adjoint(x)
+  dw = tensor_adjoint(w)
+  db = tensor_adjoint(b)
+  defer tensor_free(dx)
+  defer tensor_free(dw)
+  defer tensor_free(db)
+  col = 0
+  while col < 35:
+    expected:f32 = 2.0
+    if col == 0: expected = 3.0
+    if col == 34: expected = 1.0
+    if dx[0, 0, 0, col] != expected: ret 26
+    col = col + 1
+  if dw[0, 0, 0, 0] != 595.0 || dw[0, 0, 0, 1] != 630.0 || dw[0, 0, 0, 2] != 629.0: ret 27
+  if db[0] != 105.0: ret 28
+  ret 0
+
+fn verify_cpu_mixed_convolution() -> int:
+  x = tensor_new<f16>(2, 2, 1, 35)
+  w = tensor_new<bf16>(2, 2, 1, 3)
+  bias = tensor_new<f32>(2)
+  defer tensor_free(x)
+  defer tensor_free(w)
+  defer tensor_free(bias)
+  let batch = 0
+  while batch < 2:
+    let col = 0
+    while col < 35:
+      x[batch, 0, 0, col] = (col + 1) as f16
+      x[batch, 1, 0, col] = (2 * (col + 1)) as f16
+      col = col + 1
+    batch = batch + 1
+  w[0, 0, 0, 0] = 1.0
+  w[0, 0, 0, 1] = 2.0
+  w[0, 0, 0, 2] = -1.0
+  w[0, 1, 0, 1] = 1.0
+  w[1, 0, 0, 1] = -1.0
+  w[1, 1, 0, 0] = 1.0
+  tensor_track(x)
+  tensor_track(w)
+  tensor_track(bias)
+  output = tensor_conv2d(x, w, bias, 1, 1)
+  defer tensor_free(output)
+  if tensor_backprop(output) != 0: ret 63
+  dx = tensor_adjoint(x)
+  dw = tensor_adjoint(w)
+  db = tensor_adjoint(bias)
+  defer tensor_free(dx)
+  defer tensor_free(dw)
+  defer tensor_free(db)
+  batch = 0
+  while batch < 2:
+    let col = 0
+    while col < 35:
+      first:f32 = 1.0
+      second:f32 = 2.0
+      if col == 0: first = 2.0
+      if col == 34:
+        first = 0.0
+        second = 1.0
+      if dx[batch, 0, 0, col] != first || dx[batch, 1, 0, col] != second: ret 64
+      col = col + 1
+    batch = batch + 1
+  let channel = 0
+  while channel < 2:
+    if dw[channel, 0, 0, 0] != 1190.0 || dw[channel, 0, 0, 1] != 1260.0: ret 65
+    if dw[channel, 0, 0, 2] != 1258.0 || dw[channel, 1, 0, 2] != 2516.0: ret 66
+    if db[channel] != 210.0: ret 67
+    channel = channel + 1
+  ret 0
+
+fn verify_cpu_conv2d_strip_boundary() -> int:
+  x = tensor_new<f16>(1, 1, 105, 79)
+  w = tensor_new<bf16>(1, 1, 3, 3)
+  defer tensor_free(x)
+  defer tensor_free(w)
+  let row = 0
+  while row < 105:
+    let col = 0
+    while col < 79:
+      x[0, 0, row, col] = (row + 1) as f16
+      col = col + 1
+    row = row + 1
+  row = 0
+  while row < 3:
+    let col = 0
+    while col < 3:
+      w[0, 0, row, col] = 1.0
+      col = col + 1
+    row = row + 1
+  tensor_track(x)
+  tensor_track(w)
+  output = tensor_conv2d(x, w, 1, 1)
+  defer tensor_free(output)
+  if output[0, 0, 50, 1] != 459.0 || output[0, 0, 51, 1] != 468.0 || output[0, 0, 102, 1] != 927.0: ret 77
+  if output[0, 0, 0, 0] != 6.0 || output[0, 0, 104, 78] != 418.0: ret 78
+  if tensor_backprop(output) != 0: ret 68
+  dx = tensor_adjoint(x)
+  dw = tensor_adjoint(w)
+  defer tensor_free(dx)
+  defer tensor_free(dw)
+  if dw[0, 0, 0, 0] != 425880.0 || dw[0, 0, 1, 1] != 439635.0 || dw[0, 0, 2, 2] != 433992.0: ret 69
+  if dx[0, 0, 50, 1] != 9.0 || dx[0, 0, 51, 1] != 9.0 || dx[0, 0, 102, 1] != 9.0: ret 70
+  if dx[0, 0, 0, 0] != 4.0 || dx[0, 0, 104, 78] != 4.0: ret 71
+  ret 0
+
+fn verify_cpu_wide_reduced_conv() -> int:
+  x = tensor_new<f16>(1, 1, 7, 1025)
+  w = tensor_new<f16>(1, 1, 3, 1)
+  bias = tensor_new<f16>(1)
+  defer tensor_free(x)
+  defer tensor_free(w)
+  defer tensor_free(bias)
+  let row = 0
+  while row < 7:
+    x[0, 0, row, 0] = (row + 1) as f16
+    x[0, 0, row, 1024] = (row + 1) as f16
+    row = row + 1
+  w[0, 0, 0, 0] = 1.0
+  w[0, 0, 1, 0] = 1.0
+  w[0, 0, 2, 0] = 1.0
+  bias[0] = 0.5
+  y:Tensor<f16, [1, 1, 5, 1025]> = tensor_conv2d(x, w, bias, 0, 1)
+  defer tensor_free(y)
+  if (y[0, 0, 0, 0] as f32) != 6.5 || (y[0, 0, 4, 1024] as f32) != 18.5: ret 79
+  if (y[0, 0, 4, 1] as f32) != 0.5: ret 80
+  ret 0
+
+fn verify_cpu_reduced_conv_gradients() -> int:
+  x = tensor_new<f16>(4, 1, 1, 3)
+  w = tensor_new<f16>(4, 1, 1, 1)
+  dy = tensor_new<f16>(4, 4, 1, 3)
+  defer tensor_free(x)
+  defer tensor_free(w)
+  defer tensor_free(dy)
+  let i = 0
+  while i < 4:
+    x[i, 0, 0, 1] = 1.0
+    w[i, 0, 0, 0] = 1.0
+    i = i + 1
+  dy[0, 0, 0, 0] = 2048.0
+  dy[0, 1, 0, 0] = 1.0
+  dy[0, 2, 0, 0] = -2048.0
+  dy[0, 3, 0, 0] = 1.0
+  dy[0, 0, 0, 1] = 2048.0
+  dy[1, 0, 0, 1] = 1.0
+  dy[2, 0, 0, 1] = -2048.0
+  dy[3, 0, 0, 1] = 1.0
+  dx:Tensor<f16, [4, 1, 1, 3]> = tensor_conv2d_input_grad(x, w, dy, 0, 1)
+  dw:Tensor<f16, [4, 1, 1, 1]> = tensor_conv2d_weight_grad(x, w, dy, 0, 1)
+  db:Tensor<f16, [4]> = tensor_conv2d_bias_grad(dy)
+  defer tensor_free(dx)
+  defer tensor_free(dw)
+  defer tensor_free(db)
+  if (dx[0, 0, 0, 0] as f32) != 2.0 || (dx[0, 0, 0, 1] as f32) != 2048.0: ret 81
+  if (dw[0, 0, 0, 0] as f32) != 2.0 || (dw[1, 0, 0, 0] as f32) != 0.0: ret 82
+  if (db[0] as f32) != 2050.0 || (db[2] as f32) != -2048.0: ret 83
+  seed32 = tensor_cast<f32>(dy)
+  defer tensor_free(seed32)
+  dx32:Tensor<f32, [4, 1, 1, 3]> = tensor_conv2d_input_grad(x, w, seed32, 0, 1)
+  dw32:Tensor<f32, [4, 1, 1, 1]> = tensor_conv2d_weight_grad(x, w, seed32, 0, 1)
+  defer tensor_free(dx32)
+  defer tensor_free(dw32)
+  if dx32[0, 0, 0, 0] != 2.0 || dw32[0, 0, 0, 0] != 2.0: ret 84
+  ret 0
+
+fn verify_cpu_conv_input_tile_boundary() -> int:
+  x = tensor_new<bf16>(1, 1, 3, 8195)
+  w = tensor_new<bf16>(3, 1, 1, 3)
+  dy = tensor_new<bf16>(1, 3, 5, 8195)
+  defer tensor_free(x)
+  defer tensor_free(w)
+  defer tensor_free(dy)
+  w[0, 0, 0, 0] = 1.0
+  w[0, 0, 0, 1] = 2.0
+  w[0, 0, 0, 2] = 3.0
+  w[1, 0, 0, 1] = 1.0
+  w[2, 0, 0, 1] = 1.0
+  let col = 0
+  while col < 8195:
+    dy[0, 0, 2, col] = 1.0
+    dy[0, 1, 2, col] = 2048.0
+    dy[0, 2, 2, col] = -2048.0
+    col = col + 1
+  dx:Tensor<bf16, [1, 1, 3, 8195]> = tensor_conv2d_input_grad(x, w, dy, 1, 1)
+  defer tensor_free(dx)
+  if (dx[0, 0, 1, 0] as f32) != 3.0 || (dx[0, 0, 1, 8194] as f32) != 5.0: ret 85
+  if (dx[0, 0, 1, 8191] as f32) != 6.0 || (dx[0, 0, 1, 8192] as f32) != 6.0: ret 86
+  if (dx[0, 0, 0, 8192] as f32) != 0.0 || (dx[0, 0, 2, 8192] as f32) != 0.0: ret 87
+  ret 0
+
+fn verify_cpu_large_weight_gradient(channels:int, width:int) -> int:
+  x = tensor_new<f16>(4, channels, 1, width)
+  w = tensor_new<f16>(1, channels, 1, width)
+  dy = tensor_new<f16>(4, 1, 1, 1)
+  defer tensor_free(x)
+  defer tensor_free(w)
+  defer tensor_free(dy)
+  let batch = 0
+  while batch < 4:
+    x[batch, 0, 0, 0] = 1.0
+    x[batch, channels - 1, 0, width - 1] = 3.0
+    batch = batch + 1
+  dy[0, 0, 0, 0] = 2048.0
+  dy[1, 0, 0, 0] = 1.0
+  dy[2, 0, 0, 0] = -2048.0
+  dy[3, 0, 0, 0] = 1.0
+  dw = tensor_conv2d_weight_grad(x, w, dy, 0, 1)
+  defer tensor_free(dw)
+  if (dw[0, 0, 0, 0] as f32) != 2.0: ret 88
+  if (dw[0, channels - 1, 0, width - 1] as f32) != 6.0: ret 89
+  if (dw[0, channels - 1, 0, width - 2] as f32) != 0.0: ret 90
+  ret 0
+
+fn verify_cpu_strided_conv_forward() -> int:
+  input = tensor_new<f16>(2, 2, 3, 39)
+  weights = tensor_new<bf16>(4, 2, 1, 2)
+  bias = tensor_new<f32>(4)
+  defer tensor_free(input)
+  defer tensor_free(weights)
+  defer tensor_free(bias)
+  let col = 0
+  while col < 19:
+    input[1, 1, 1, 1 + 2 * col] = (col + 1) as f16
+    col = col + 1
+  weights[1, 1, 0, 1] = 2.0
+  weights[3, 1, 0, 1] = -1.0
+  bias[1] = 0.5
+  bias[3] = -2.0
+  xb = tensor_slice(input, 0, 1, 2, 1)
+  xc = tensor_slice(xb, 1, 1, 2, 1)
+  xh = tensor_slice(xc, 2, 1, 2, 1)
+  x = tensor_slice(xh, 3, 1, 39, 2)
+  wo = tensor_slice(weights, 0, 1, 4, 2)
+  wc = tensor_slice(wo, 1, 1, 2, 1)
+  w = tensor_slice(wc, 3, 1, 2, 1)
+  b = tensor_slice(bias, 0, 1, 4, 2)
+  defer tensor_free(xb)
+  defer tensor_free(xc)
+  defer tensor_free(xh)
+  defer tensor_free(x)
+  defer tensor_free(wo)
+  defer tensor_free(wc)
+  defer tensor_free(w)
+  defer tensor_free(b)
+  y:Tensor<f32, [1, 2, 1, 19]> = tensor_conv2d(x, w, b, 0, 1)
+  defer tensor_free(y)
+  col = 0
+  while col < 19:
+    if y[0, 0, 0, col] != (2 * (col + 1)) as f32 + 0.5: ret 91
+    if y[0, 1, 0, col] != (-(col + 1)) as f32 - 2.0: ret 92
+    col = col + 1
+  ret 0
+
+fn verify_mixed(device:int) -> int:
+  values:[[f32; 2]; 2] = [[1.00048828125, 2.0], [3.0, 4.0]]
+  factors:[[f32; 2]; 2] = [[2.0, 0.0], [0.0, 2.0]]
+  host_x = tensor_from_array(values)
+  host_w = tensor_from_array(factors)
+  defer tensor_free(host_x)
+  defer tensor_free(host_w)
+  master = tensor_track(move2(host_x, device))
+  plain = move2(host_w, device)
+  defer tensor_free(master)
+  defer tensor_free(plain)
+  low = tensor_cast<f16>(master)
+  weight = tensor_track(tensor_cast<bf16>(plain))
+  defer tensor_free(low)
+  defer tensor_free(weight)
+  y:Tensor<f32, [2, 2]> = tensor_matmul(low, weight)
+  defer tensor_free(y)
+  detached = tensor_detach(y)
+  observed = tensor_cpu(detached)
+  defer tensor_free(detached)
+  defer tensor_free(observed)
+  if observed[0, 0] != 2.0 || observed[1, 1] != 8.0: ret 30
+  if tensor_backprop(y) != 0: ret 31
+  d_master = tensor_adjoint(master)
+  d_weight:Tensor<f32, [2, 2]> = tensor_adjoint(weight)
+  gx = tensor_cpu(d_master)
+  gw = tensor_cpu(d_weight)
+  defer tensor_free(d_master)
+  defer tensor_free(d_weight)
+  defer tensor_free(gx)
+  defer tensor_free(gw)
+  if gx[0, 0] != 2.0 || gx[1, 1] != 2.0: ret 32
+  if gw[0, 0] != 4.0 || gw[1, 1] != 6.0: ret 33
+
+  // The second graph keeps f16 output storage and f32 adjoints.
+  square:Tensor<f16, 2> = tensor_mul(low, low)
+  shaped:Tensor<f16, [4]> = tensor_flatten(square)
+  scalar_input = tensor_cast<f32>(shaped)
+  defer tensor_free(square)
+  defer tensor_free(shaped)
+  defer tensor_free(scalar_input)
+  if tensor_backprop(scalar_input) != 0: ret 34
+  d_low = tensor_adjoint(low)
+  accumulated = tensor_cpu(d_low)
+  defer tensor_free(d_low)
+  defer tensor_free(accumulated)
+  if accumulated[0, 0] != 4.0 || accumulated[1, 1] != 10.0: ret 35
+  if device >= 0:
+    local = tensor_cast<f16>(host_x)
+    gpu = tensor_cuda(local, device)
+    back = tensor_cpu(gpu)
+    defer tensor_free(local)
+    defer tensor_free(gpu)
+    defer tensor_free(back)
+    if (back[0, 0] as float) != 1.0 || (back[1, 1] as float) != 4.0: ret 36
+  ret 0
+
+fn verify_mixed_linear(device:int) -> int:
+  inputs:[[f32; 2]; 2] = [[1.0, 2.0], [3.0, 4.0]]
+  weights:[[f32; 2]; 2] = [[2.0, 0.0], [0.0, 2.0]]
+  offsets:[f32; 2] = [0.5, -1.0]
+  host_x = tensor_from_array(inputs)
+  host_w = tensor_from_array(weights)
+  host_bias = tensor_from_array(offsets)
+  defer tensor_free(host_x)
+  defer tensor_free(host_w)
+  defer tensor_free(host_bias)
+  local_x = move2(host_x, device)
+  local_w = move2(host_w, device)
+  local_bias = tensor_retain(host_bias)
+  if device >= 0:
+    tensor_free(local_bias)
+    local_bias = tensor_cuda(host_bias, device)
+  defer tensor_free(local_x)
+  defer tensor_free(local_w)
+  defer tensor_free(local_bias)
+  x = tensor_track(tensor_cast<f16>(local_x))
+  w = tensor_track(tensor_cast<f16>(local_w))
+  bias = tensor_track(tensor_cast<f16>(local_bias))
+  value:Tensor<f16, [2, 2]> = tensor_linear(x, w, bias)
+  defer tensor_free(x)
+  defer tensor_free(w)
+  defer tensor_free(bias)
+  defer tensor_free(value)
+  detached = tensor_detach(value)
+  observed = tensor_cpu(detached)
+  defer tensor_free(detached)
+  defer tensor_free(observed)
+  if (observed[0, 0] as float) != 2.5 || (observed[1, 1] as float) != 7.0: ret 40
+  if tensor_backprop(value) != 0: ret 41
+  adjoint = tensor_adjoint(bias)
+  grad = tensor_cpu(adjoint)
+  defer tensor_free(adjoint)
+  defer tensor_free(grad)
+  if grad[0] != 2.0 || grad[1] != 2.0: ret 42
+  ret 0
+
+fn verify_mixed_broadcast(device:int) -> int:
+  inputs:[[[[f32; 2]; 1]; 1]; 2] = [[[[1.0, 2.0]]], [[[3.0, 4.0]]]]
+  weights:[[[[f32; 1]; 2]; 2]; 1] = [[[[2.0], [0.0]], [[0.0], [3.0]]]]
+  host_x = tensor_from_array(inputs)
+  host_w = tensor_from_array(weights)
+  defer tensor_free(host_x)
+  defer tensor_free(host_w)
+  local_x = move4(host_x, device)
+  local_w = move4(host_w, device)
+  defer tensor_free(local_x)
+  defer tensor_free(local_w)
+  x = tensor_track(tensor_cast<f16>(local_x))
+  w = tensor_track(tensor_cast<bf16>(local_w))
+  value:Tensor<f32, [2, 2, 1, 1]> = tensor_matmul(x, w)
+  defer tensor_free(x)
+  defer tensor_free(w)
+  defer tensor_free(value)
+  detached = tensor_detach(value)
+  observed = tensor_cpu(detached)
+  defer tensor_free(detached)
+  defer tensor_free(observed)
+  if observed[0, 0, 0, 0] != 2.0 || observed[1, 1, 0, 0] != 12.0: ret 50
+  if tensor_backprop(value) != 0: ret 51
+  dx = tensor_adjoint(x)
+  dw = tensor_adjoint(w)
+  gx = tensor_cpu(dx)
+  gw = tensor_cpu(dw)
+  defer tensor_free(dx)
+  defer tensor_free(dw)
+  defer tensor_free(gx)
+  defer tensor_free(gw)
+  if gx[1, 0, 0, 0] != 2.0 || gx[0, 0, 0, 1] != 3.0: ret 52
+  if gw[0, 0, 0, 0] != 4.0 || gw[0, 1, 1, 0] != 6.0: ret 53
+  ret 0
+
+fn verify_reduced_ops(device:int) -> int:
+  values:[[f32; 3]; 2] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+  upstream:[[f32; 2]; 3] = [[1.0, 3.0], [5.0, 1.0], [0.0, 2.0]]
+  hx = tensor_from_array(values)
+  hs = tensor_from_array(upstream)
+  x = move2(hx, device)
+  seeds = move2(hs, device)
+  low = tensor_track(tensor_cast<bf16>(x))
+  changed = tensor_transpose(low)
+  probabilities = tensor_softmax(changed)
+  root = tensor_mul(probabilities, seeds)
+  defer tensor_free(hx)
+  defer tensor_free(hs)
+  defer tensor_free(x)
+  defer tensor_free(seeds)
+  defer tensor_free(low)
+  defer tensor_free(changed)
+  defer tensor_free(probabilities)
+  defer tensor_free(root)
+  if tensor_backprop(root) != 0: ret 60
+  grad = tensor_adjoint(low)
+  got = tensor_cpu(grad)
+  defer tensor_free(grad)
+  defer tensor_free(got)
+  if got[0, 0] != -0.5 || got[0, 1] != 1.0 || got[0, 2] != -0.5: ret 61
+  if got[1, 0] != 0.5 || got[1, 1] != -1.0 || got[1, 2] != 0.5: ret 62
+  ret 0
+
+fn main() -> int:
+  device:int = -1
+  if str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"), "1") != 0:
+    if tensor_cuda_count() < 1: ret 1
+    device = 0
+  status:int = verify_convolution(device)
+  if status == 0 && device < 0: status = verify_cpu_wide_convolution()
+  if status == 0 && device < 0: status = verify_cpu_mixed_convolution()
+  if status == 0 && device < 0: status = verify_cpu_conv2d_strip_boundary()
+  if status == 0 && device < 0: status = verify_cpu_wide_reduced_conv()
+  if status == 0 && device < 0: status = verify_cpu_reduced_conv_gradients()
+  if status == 0 && device < 0: status = verify_cpu_conv_input_tile_boundary()
+  if status == 0 && device < 0: status = verify_cpu_large_weight_gradient(2, 4097)
+  if status == 0 && device < 0: status = verify_cpu_large_weight_gradient(1, 8201)
+  if status == 0 && device < 0: status = verify_cpu_strided_conv_forward()
+  if status == 0: status = verify_pool(device)
+  if status == 0 && device < 0: status = verify_cpu_reduced_pool()
+  if status == 0: status = verify_mixed(device)
+  if status == 0: status = verify_mixed_linear(device)
+  if status == 0: status = verify_mixed_broadcast(device)
+  if status == 0: status = verify_reduced_ops(device)
+  ret status

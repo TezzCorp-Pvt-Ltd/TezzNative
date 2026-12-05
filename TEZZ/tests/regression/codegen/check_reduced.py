@@ -1,8 +1,4 @@
-"""Execute generated C/CUDA-host reduced floats against independent bit oracles.
-
-The CUDA-host lane is compiled as C++ with an attribute shim; it does not
-establish GPU execution. All conversion inputs reach generated Tezz functions.
-"""
+"""Execute generated C and CUDA reduced floats against independent bit oracles."""
 import argparse
 import bisect
 import hashlib
@@ -10,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 
@@ -160,13 +157,56 @@ KERNEL_ENTRY = ENTRY.replace("int status=(int)tn_language_main();", r'''
 ''')
 
 
+DEVICE_ENTRY = ENTRY.replace("int status=(int)tn_language_main();", "int status=run_reduced_device();")
+
+
+def check_device(compiler, output, args, execute, vectors, extra_count):
+    source = SUPPORT / "reduced_kernel.tn"
+    generated = output / "reduced_kernel.cu"
+    executable = output / ("reduced_device.exe" if os.name == "nt" else "reduced_device")
+    binary = output / "cuda-device-results.bin"
+    execute([compiler, "buildir", source, generated, "--target", "cuda", "--freestanding", "--experimental-gpu"])
+    standalone = output / "reduced_device.cu"
+    shutil.copyfile(SUPPORT / "reduced_cuda_device.cuh", output / "reduced_cuda_device.cuh")
+    entry = DEVICE_ENTRY.replace("int main(int argc,char** argv){",
+                                 '#include "reduced_cuda_device.cuh"\nint main(int argc,char** argv){')
+    standalone.write_text("#define main tn_language_main\n" + generated.read_text(encoding="utf-8") +
+                          entry, encoding="utf-8")
+    arch = ["-arch", args.cuda_arch] if args.cuda_arch else []
+    execute([args.nvcc, *arch, "-O2", standalone, "-o", executable], timeout=240)
+    execute([executable, vectors, binary])
+    checks = compare_records(binary, (65536 + extra_count) * 8)
+    print(f"PASS generated CUDA kernel on device, {checks} conversion checks", flush=True)
+    return {"lane": "cuda_device", "fixture": source.stem, "status": "pass", "checks": checks}
+
+
+def compare_records(binary, required):
+    data = binary.read_bytes()
+    if len(data) != required * 12:
+        raise RuntimeError(f"Expected {required} conversion records, got {len(data)} bytes")
+    mismatches = []
+    for operation, raw, actual in struct.iter_unpack("<III", data):
+        answer = expected(operation, raw)
+        good = valid_nan(operation, raw, actual) if answer is None else actual == answer
+        if not good and len(mismatches) < 12:
+            mismatches.append([operation, raw, actual, answer])
+    if mismatches:
+        raise RuntimeError(json.dumps(mismatches))
+    return required
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, required=True)
     parser.add_argument("--cc", default="gcc")
     parser.add_argument("--cxx", default="g++")
+    parser.add_argument("--nvcc", help="Run the emitted kernel on an NVIDIA device with this compiler")
+    parser.add_argument("--cuda-arch", help="Architecture passed to nvcc, e.g. sm_86")
+    parser.add_argument("--device-only", action="store_true", help="Run only the nvcc/device lane")
     parser.add_argument("--out", type=Path, default=ROOT/"build/verification/reduced-codegen")
     args = parser.parse_args()
+    if (args.device_only or args.cuda_arch) and not args.nvcc:
+        parser.error("--device-only and --cuda-arch require --nvcc")
     compiler, output = args.compiler.resolve(), args.out.resolve()
     output.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, TEZZ_SDK_ROOT=str(ROOT))
@@ -183,6 +223,13 @@ def main():
         if result.returncode:
             raise RuntimeError(json.dumps(item))
         return item
+
+    if args.nvcc:
+        records.append(check_device(compiler, output, args, execute, vectors, len(extra)))
+    if args.device_only:
+        (output/"results.json").write_text(json.dumps({"cuda_device_execution": True, "results": records},
+                                                     indent=2)+"\n", encoding="utf-8")
+        return 0
 
     # Exercise emitter APIs with deliberately unlowered IR. This cannot occur
     # in the normal frontend path, but must never silently generate wrong code.
@@ -235,18 +282,8 @@ def main():
                 if record["steps"][-1]["stderr"]:
                     raise RuntimeError("Unexpected executable stderr: "+record["steps"][-1]["stderr"])
                 if numeric:
-                    data = binary.read_bytes()
                     required = (65536+len(extra))*8 if fixture == "reduced_kernel" else 393728 + len(extra)*4
-                    if len(data) != required*12:
-                        raise RuntimeError(f"Expected {required} conversion records, got {len(data)} bytes")
-                    mismatches = []
-                    for operation, raw, actual in struct.iter_unpack("<III", data):
-                        answer = expected(operation, raw)
-                        good = valid_nan(operation, raw, actual) if answer is None else actual == answer
-                        if not good and len(mismatches) < 12:
-                            mismatches.append([operation, raw, actual, answer])
-                    if mismatches:
-                        raise RuntimeError(json.dumps(mismatches))
+                    compare_records(binary, required)
                     record.update(checks=required, exhaustive_decode_patterns=131584, extra_input_patterns=len(extra))
                 record.update(status="pass", source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
                               generated_sha256=hashlib.sha256(generated.read_bytes()).hexdigest())
@@ -255,7 +292,7 @@ def main():
             records.append(record)
             print(lane, fixture, record["status"], flush=True)
     report = {"compiler": str(compiler), "compiler_sha256": hashlib.sha256(compiler.read_bytes()).hexdigest(),
-              "cuda_device_execution": False, "results": records,
+              "cuda_device_execution": bool(args.nvcc), "results": records,
               "summary": {"pass": sum(row["status"] == "pass" for row in records),
                           "fail": sum(row["status"] != "pass" for row in records)}}
     (output/"results.json").write_text(json.dumps(report, indent=2)+"\n", encoding="utf-8")

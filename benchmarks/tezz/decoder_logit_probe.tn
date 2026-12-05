@@ -1,0 +1,61 @@
+import "nn.generation"
+import "nn.inference"
+import "nn.sentencepiece"
+import "str"
+import "tzcpu"
+import "tzgpu"
+
+extern fn tn_dyn_tensor_free(value:*char) -> int
+extern fn tn_dyn_tensor_tape_values(value:*char) -> *char
+extern fn tn_tensor_storage_data(storage:*char) -> *char
+extern fn tn_tensor_storage_release(storage:*char) -> int
+
+fn greedy(model:*Module, layout:DecoderLayout, hidden:*char, step:int, first:int, second:int) -> int:
+  let scores = nn.generation._logits(model,layout,hidden)
+  defer tn_dyn_tensor_free(scores)
+  if scores == 0: ret -1
+  let host = nn.model._device(scores,-1)
+  defer tn_dyn_tensor_free(host)
+  let storage = tn_dyn_tensor_tape_values(host)
+  defer tn_tensor_storage_release(storage)
+  if storage == 0: ret -1
+  let bytes = tn_tensor_storage_data(storage)
+  unsafe:
+    let token = tzcpu.tz_cpu_argmax_f32(bytes as int,layout.vocabulary)
+    let values = bytes as *f32
+    say "logits",step,values[first],values[second]
+    say "token",token
+    ret token
+
+fn main() -> int:
+  if args_count() != 6: ret 1
+  let ordinal = -1
+  if str.str_eq(arg(1),"cuda") != 0:
+    ordinal = 0
+    if tzgpu.tz_cuda_set_device(ordinal) != 0: ret 2
+  else if str.str_eq(arg(1),"cpu") == 0: ret 1
+  let limit = str.str_to_int(arg(2))
+  let first = str.str_to_int(arg(4))
+  let second = str.str_to_int(arg(5))
+  let bundle = nn.inference.load_bundle(arg(0),ordinal)
+  defer nn.inference.free_bundle(bundle)
+  if bundle.model == 0 || bundle.tokenizer == 0: ret 3
+  let layout = nn.generation.layout(bundle.model)
+  if layout.layers < 1 || limit < 1 || limit > 127 || first < 0 || first >= layout.vocabulary || second < 0 || second >= layout.vocabulary: ret 1
+  let ids:[i32;128]
+  unsafe:
+    let count = nn.sentencepiece.encode(bundle.tokenizer,arg(3),&ids[0],128)
+    if count < 1 || count+limit > 128 || count+limit > bundle.tokenizer.context: ret 1
+    let cache = nn.generation._new_cache(layout,128,0)
+    defer nn.generation._free_cache(cache.layers)
+    let report:GenerationReport
+    for pos = 0; pos < count+limit-1; pos++:
+      if !nn.generation._ensure_cache_page(bundle.model,&cache,pos,&report): ret 4
+      let hidden = nn.generation._advance_hidden(bundle.model,layout,&cache,&ids[pos],pos,1)
+      defer tn_dyn_tensor_free(hidden)
+      if hidden == 0: ret 4
+      if pos >= count-1:
+        let next = greedy(bundle.model,layout,hidden,pos-count+2,first,second)
+        if next < 0: ret 4
+        ids[pos+1] = next as i32
+  ret 0

@@ -13,9 +13,10 @@ def string(value):
 
 
 def model(*, version=3, shape=(2,), offset=0, name=b"weights", metadata=(), alignment=32):
-    header = b"GGUF" + struct.pack("<IQQ", version, 1, len(metadata)) + b"".join(metadata)
-    header += string(name) + struct.pack("<I", len(shape))
-    header += b"".join(struct.pack("<Q", value) for value in shape)
+    count = "I" if version == 1 else "Q"
+    header = b"GGUF" + struct.pack("<I" + count * 2, version, 1, len(metadata)) + b"".join(metadata)
+    header += struct.pack("<" + count, len(name)) + name + struct.pack("<I", len(shape))
+    header += b"".join(struct.pack("<" + count, value) for value in shape)
     header += struct.pack("<IQ", 0, offset)
     return header + b"\0" * (-len(header) % alignment) + struct.pack("<ff", 1.25, -2.5)
 
@@ -24,6 +25,8 @@ def fixtures():
     align = string(b"general.alignment") + struct.pack("<II", 4, 128)
     return {
         "valid": (model(), True),
+        "legacy_v1": (model(version=1), True),
+        "legacy_v1_truncated": (model(version=1)[:-1], False),
         "alignment": (model(metadata=(align,), alignment=128), True),
         "truncated_header": (b"GGUF", False),
         "unsupported_version": (model(version=99), False),

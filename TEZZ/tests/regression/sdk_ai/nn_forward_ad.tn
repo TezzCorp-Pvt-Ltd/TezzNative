@@ -1,0 +1,280 @@
+import "nn.forward_ad"
+import "nn.tensor_ops"
+import "str"
+import "tztensor"
+import "tzautodiff"
+
+extern fn get_env(name:str) -> str
+extern fn tn_dyn_tensor_device(value:*char) -> int
+extern fn tn_dyn_tensor_adjoint_buffer(value:*char) -> *char
+extern fn tn_dyn_tensor_free(value:*char) -> int
+
+fn custom_value(x:*char) -> *char:
+  ret nn.tensor_ops.mul(nn.tensor_ops.on(true,tn_dyn_tensor_device(x)),x,x)
+
+fn custom_rule(x:*char, dx:*char, value:*char) -> *char:
+  let ops = nn.tensor_ops.on(true,tn_dyn_tensor_device(x))
+  let one_side = nn.tensor_ops.mul(ops,x,dx)
+  defer tn_dyn_tensor_free(one_side)
+  ret nn.tensor_ops.add(ops,one_side,one_side)
+
+fn polynomial(input:DualTensor) -> DualTensor:
+  let square = nn.forward_ad.custom_unary(input,custom_value,custom_rule)
+  defer nn.forward_ad.free_dual(square)
+  let cube = nn.forward_ad.mul(square,input)
+  defer nn.forward_ad.free_dual(cube)
+  ret nn.forward_ad.add(cube,square)
+
+fn quadratic(input:DualTensor) -> DualTensor:
+  ret nn.forward_ad.matmul(input,input)
+
+fn logistic(input:DualTensor) -> DualTensor:
+  ret nn.forward_ad.sigmoid(input)
+
+fn softmax_first(input:DualTensor) -> DualTensor:
+  let soft = nn.forward_ad.softmax(input)
+  defer nn.forward_ad.free_dual(soft)
+  let ops = nn.tensor_ops.on(true,tn_dyn_tensor_device(input.value))
+  let dims:[int;1] = [2]
+  let coefficients:[f32;2] = [1.0,0.0]
+  let mask:*char
+  unsafe: mask = nn.tensor_ops.from_host(ops,3,1,&dims[0],(&coefficients[0]) as *char)
+  defer tn_dyn_tensor_free(mask)
+  let selected = DualTensor{value:nn.tensor_ops.mul(ops,soft.value,mask),tangent:nn.tensor_ops.mul(ops,soft.tangent,mask)}
+  defer nn.forward_ad.free_dual(selected)
+  ret nn.forward_ad.sum(selected)
+
+fn relu_loss(input:DualTensor) -> DualTensor:
+  let positive = nn.forward_ad.relu(input)
+  defer nn.forward_ad.free_dual(positive)
+  let squared = nn.forward_ad.mul(positive,positive)
+  defer nn.forward_ad.free_dual(squared)
+  ret nn.forward_ad.mean(squared)
+
+fn reciprocal(input:DualTensor) -> DualTensor:
+  let ops = nn.tensor_ops.on(true,tn_dyn_tensor_device(input.value))
+  let numerator = DualTensor{value:nn.tensor_ops.scalar(ops,1.0),tangent:nn.tensor_ops.scalar(ops,0.0)}
+  defer nn.forward_ad.free_dual(numerator)
+  ret nn.forward_ad.div(numerator,input)
+
+fn silu_rule(input:DualTensor) -> DualTensor:
+  ret nn.forward_ad.silu(input)
+
+fn tanh_rule(input:DualTensor) -> DualTensor:
+  ret nn.forward_ad.tanh(input)
+
+fn norm_first(input:DualTensor) -> DualTensor:
+  let ops = nn.tensor_ops.on(true,tn_dyn_tensor_device(input.value))
+  let weight = DualTensor{value:nn.tensor_ops.scalar(ops,1.0),tangent:nn.tensor_ops.scalar(ops,0.0)}
+  let bias = DualTensor{value:nn.tensor_ops.scalar(ops,0.0),tangent:nn.tensor_ops.scalar(ops,0.0)}
+  defer nn.forward_ad.free_dual(weight)
+  defer nn.forward_ad.free_dual(bias)
+  let normalized = nn.forward_ad.layer_norm(input,weight,bias,3.0)
+  defer nn.forward_ad.free_dual(normalized)
+  let first = nn.forward_ad.slice(normalized,0,0,1,1)
+  defer nn.forward_ad.free_dual(first)
+  ret nn.forward_ad.sum(first)
+
+fn gather_loss(input:DualTensor) -> DualTensor:
+  let ops = nn.tensor_ops.on(true,tn_dyn_tensor_device(input.value))
+  let dims:[int;1] = [3]
+  let ids:[i32;3] = [2,0,2]
+  let indices:*char
+  unsafe: indices = nn.tensor_ops.from_host(ops,5,1,&dims[0],(&ids[0]) as *char)
+  defer tn_dyn_tensor_free(indices)
+  let selected = nn.forward_ad.gather(input,0,indices)
+  defer nn.forward_ad.free_dual(selected)
+  let squared = nn.forward_ad.mul(selected,selected)
+  defer nn.forward_ad.free_dual(squared)
+  ret nn.forward_ad.sum(squared)
+
+fn convolution_loss(input:DualTensor) -> DualTensor:
+  let shape:[int;4] = [1,1,1,1]
+  let bias_shape:[int;1] = [1]
+  unsafe:
+    let spatial = nn.forward_ad.reshape(input,4,&shape[0])
+    let bias = nn.forward_ad.reshape(input,1,&bias_shape[0])
+    defer nn.forward_ad.free_dual(spatial)
+    defer nn.forward_ad.free_dual(bias)
+    let output = nn.forward_ad.conv2d(spatial,spatial,bias,0,1)
+    defer nn.forward_ad.free_dual(output)
+    ret nn.forward_ad.sum(output)
+
+fn incomplete(input:DualTensor) -> DualTensor:
+  let computed = polynomial(input)
+  tn_dyn_tensor_free(computed.tangent)
+  ret DualTensor{value:computed.value}
+
+fn adjoint(value:int, rank:int) -> int:
+  let input = tztensor._compiler_f32_import(value,rank)
+  defer tn_dyn_tensor_free(input)
+  let gradient = tn_dyn_tensor_adjoint_buffer(input)
+  defer tn_dyn_tensor_free(gradient)
+  ret tztensor._compiler_f32_export(gradient)
+
+fn test(x:int, direction:int, matrix:bool) -> int:
+  if tztensor.tensor_set_requires_grad(x,1) != 0: ret 1
+  let before = tzautodiff._autodiff_node_count()
+  let rejected = nn.forward_ad.jvp(x,direction,incomplete)
+  if rejected.value != 0 || rejected.tangent != 0 || tzautodiff._autodiff_node_count() != before: ret 2
+  let output:JvpResult
+  if matrix: output = nn.forward_ad.jvp(x,direction,quadratic)
+  else: output = nn.forward_ad.jvp(x,direction,polynomial)
+  defer tztensor.tensor_free(output.value)
+  defer tztensor.tensor_free(output.tangent)
+  if output.value == 0 || output.tangent == 0 || tztensor.tensor_backward(output.tangent) != 0: ret 3
+  let rank = tztensor.tensor_ndim(x)
+  let gradient = adjoint(x,rank)
+  defer tztensor.tensor_free(gradient)
+  if tztensor.tensor_cpu(output.value) == 0 || tztensor.tensor_cpu(output.tangent) == 0 || tztensor.tensor_cpu(gradient) == 0: ret 4
+  let expected_value:[f32;4] = [-4.0,0.0,2.0,12.0]
+  let expected_tangent:[f32;4] = [8.0,0.0,-10.0,32.0]
+  let expected_hessian:[f32;4] = [-10.0,6.0,-16.0,28.0]
+  if matrix:
+    expected_value = [7.0,10.0,15.0,22.0]
+    expected_tangent = [14.0,20.0,30.0,44.0]
+    expected_hessian = [7.0,11.0,9.0,13.0]
+  unsafe:
+    let primal = tztensor.tensor_data(output.value) as *f32
+    let tangent = tztensor.tensor_data(output.tangent) as *f32
+    let hvp = tztensor.tensor_data(gradient) as *f32
+    for i = 0; i < 4; i++:
+      if primal[i] != expected_value[i] || tangent[i] != expected_tangent[i] || hvp[i] != expected_hessian[i]: ret 5+i
+  ret 0
+
+fn test_sigmoid(cuda:bool) -> int:
+  let values:[f32;2] = [0.0,1.098612289]
+  let seed:[f32;2] = [2.0,4.0]
+  let x = tensor_from_array(values)
+  let v = tensor_from_array(seed)
+  defer tensor_free(x)
+  defer tensor_free(v)
+  let input = tensor_export_f32(x)
+  let direction = tensor_export_f32(v)
+  defer tztensor.tensor_free(input)
+  defer tztensor.tensor_free(direction)
+  if cuda && (tztensor.tensor_cuda(input) == 0 || tztensor.tensor_cuda(direction) == 0): ret 11
+  if tztensor.tensor_set_requires_grad(input,1) != 0: ret 12
+  let result = nn.forward_ad.jvp(input,direction,logistic)
+  defer tztensor.tensor_free(result.value)
+  defer tztensor.tensor_free(result.tangent)
+  if result.value == 0 || result.tangent == 0 || tztensor.tensor_backward(result.tangent) != 0: ret 13
+  let gradient = adjoint(input,1)
+  defer tztensor.tensor_free(gradient)
+  if tztensor.tensor_cpu(result.value) == 0 || tztensor.tensor_cpu(result.tangent) == 0 || tztensor.tensor_cpu(gradient) == 0: ret 14
+  unsafe:
+    let primal = tztensor.tensor_data(result.value) as *f32
+    let tangent = tztensor.tensor_data(result.tangent) as *f32
+    let hvp = tztensor.tensor_data(gradient) as *f32
+    if primal[0] != 0.5 || primal[1] < 0.74999 || primal[1] > 0.75001: ret 15
+    if tangent[0] != 0.5 || tangent[1] < 0.74999 || tangent[1] > 0.75001: ret 16
+    if hvp[0] != 0.0 || hvp[1] < -0.37501 || hvp[1] > -0.37499: ret 17
+  ret 0
+
+fn test_activations(cuda:bool,soft:bool) -> int:
+  let points:[f32;2] = [-1.0,2.0]
+  let directions:[f32;2] = [2.0,-1.0]
+  if soft: points = [1.098612289,0.0]
+  let x = tensor_from_array(points)
+  let v = tensor_from_array(directions)
+  defer tensor_free(x)
+  defer tensor_free(v)
+  let input = tensor_export_f32(x)
+  let direction = tensor_export_f32(v)
+  defer tztensor.tensor_free(input)
+  defer tztensor.tensor_free(direction)
+  if cuda && (tztensor.tensor_cuda(input) == 0 || tztensor.tensor_cuda(direction) == 0): ret 18
+  if tztensor.tensor_set_requires_grad(input,1) != 0: ret 19
+  let result:JvpResult
+  if soft: result = nn.forward_ad.jvp(input,direction,softmax_first)
+  else: result = nn.forward_ad.jvp(input,direction,relu_loss)
+  defer tztensor.tensor_free(result.value)
+  defer tztensor.tensor_free(result.tangent)
+  if result.value == 0 || result.tangent == 0 || tztensor.tensor_backward(result.tangent) != 0: ret 20
+  let gradient = adjoint(input,1)
+  defer tztensor.tensor_free(gradient)
+  if tztensor.tensor_cpu(result.value) == 0 || tztensor.tensor_cpu(result.tangent) == 0 || tztensor.tensor_cpu(gradient) == 0: ret 21
+  unsafe:
+    let primal = (tztensor.tensor_data(result.value) as *f32)[0]
+    let tangent = (tztensor.tensor_data(result.tangent) as *f32)[0]
+    let hvp = tztensor.tensor_data(gradient) as *f32
+    if soft:
+      if primal < 0.74999 || primal > 0.75001 || tangent < 0.56249 || tangent > 0.56251: ret 22
+      if hvp[0] < -0.28126 || hvp[0] > -0.28124 || hvp[1] < 0.28124 || hvp[1] > 0.28126: ret 23
+    else:
+      if primal != 2.0 || tangent != -2.0 || hvp[0] != 0.0 || hvp[1] != -1.0: ret 24
+  ret 0
+
+fn near(actual:f32, expected:f32) -> bool:
+  ret actual >= expected-0.00001 && actual <= expected+0.00001
+
+fn check_rule(cuda:bool, points:[f32;3], direction:[f32;3], count:int, function:fn(DualTensor)->DualTensor, value:f32, tangent:f32, hessian:[f32;3]) -> int:
+  let a = tensor_new<f32>(count)
+  let b = tensor_new<f32>(count)
+  defer tensor_free(a)
+  defer tensor_free(b)
+  for i = 0; i < count; i++:
+    a[i] = points[i]
+    b[i] = direction[i]
+  let x = tensor_export_f32(a)
+  let v = tensor_export_f32(b)
+  defer tztensor.tensor_free(x)
+  defer tztensor.tensor_free(v)
+  if cuda && (tztensor.tensor_cuda(x) == 0 || tztensor.tensor_cuda(v) == 0): ret 25
+  if tztensor.tensor_set_requires_grad(x,1) != 0: ret 26
+  let result = nn.forward_ad.jvp(x,v,function)
+  defer tztensor.tensor_free(result.value)
+  defer tztensor.tensor_free(result.tangent)
+  if result.value == 0 || result.tangent == 0 || tztensor.tensor_backward(result.tangent) != 0: ret 27
+  let gradient = adjoint(x,1)
+  defer tztensor.tensor_free(gradient)
+  if tztensor.tensor_cpu(result.value) == 0 || tztensor.tensor_cpu(result.tangent) == 0 || tztensor.tensor_cpu(gradient) == 0: ret 28
+  unsafe:
+    let y = tztensor.tensor_data(result.value) as *f32
+    let dy = tztensor.tensor_data(result.tangent) as *f32
+    let hvp = tztensor.tensor_data(gradient) as *f32
+    if !near(y[0],value) || !near(dy[0],tangent): ret 29
+    for i = 0; i < count; i++:
+      if !near(hvp[i],hessian[i]): ret 30
+  ret 0
+
+fn main() -> int:
+  let x = tensor_from_array([-2.0 as f32,0.0 as f32,1.0 as f32,2.0 as f32])
+  let v = tensor_from_array([1.0 as f32,3.0 as f32,-2.0 as f32,2.0 as f32])
+  let matrix:[[f32;2];2] = [[1.0,2.0],[3.0,4.0]]
+  let vector:[[f32;2];2] = [[1.0,2.0],[3.0,4.0]]
+  let a = tensor_from_array(matrix)
+  let b = tensor_from_array(vector)
+  defer tensor_free(x)
+  defer tensor_free(v)
+  defer tensor_free(a)
+  defer tensor_free(b)
+  let values:[int;4] = [tensor_export_f32(x),tensor_export_f32(v),tensor_export_f32(a),tensor_export_f32(b)]
+  let cuda = strcmp(get_env("TEZZ_TEST_REQUIRE_CUDA"),"1") == 0
+  for i = 0; i < 4; i++:
+    if cuda && tztensor.tensor_cuda(values[i]) == 0: ret 10
+  defer tztensor.tensor_free(values[0])
+  defer tztensor.tensor_free(values[1])
+  defer tztensor.tensor_free(values[2])
+  defer tztensor.tensor_free(values[3])
+  let status = test(values[0],values[1],false)
+  if status != 0: ret status
+  status = test(values[2],values[3],true)
+  if status != 0: ret status
+  status = test_sigmoid(cuda)
+  if status != 0: ret status
+  status = test_activations(cuda,true)
+  if status != 0: ret status
+  status = test_activations(cuda,false)
+  if status != 0: ret status
+  status = check_rule(cuda,[2.0,0.0,0.0],[3.0,0.0,0.0],1,reciprocal,0.5,-0.75,[0.75,0.0,0.0])
+  if status != 0: ret 40+status
+  status = check_rule(cuda,[1.0,3.0,0.0],[1.0,-1.0,0.0],2,norm_first,-0.5,0.375,[0.140625,-0.140625,0.0])
+  if status != 0: ret 80+status
+  status = check_rule(cuda,[2.0,4.0,3.0],[1.0,2.0,4.0],3,gather_loss,22.0,52.0,[2.0,0.0,16.0])
+  if status != 0: ret 120+status
+  status = check_rule(cuda,[2.0,0.0,0.0],[3.0,0.0,0.0],1,convolution_loss,6.0,15.0,[6.0,0.0,0.0])
+  if status != 0: ret 160+status
+  status = check_rule(cuda,[0.0,0.0,0.0],[2.0,0.0,0.0],1,silu_rule,0.0,1.0,[1.0,0.0,0.0])
+  if status != 0: ret 200+status
+  ret check_rule(cuda,[0.0,0.0,0.0],[2.0,0.0,0.0],1,tanh_rule,0.0,2.0,[0.0,0.0,0.0])

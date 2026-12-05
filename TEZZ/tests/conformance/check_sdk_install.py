@@ -1,7 +1,10 @@
 """Verify a fresh release SDK, its matching native libraries and both CLI names."""
 
 import argparse
+import io
+import json
 import os
+import platform as host_platform
 import shutil
 import subprocess
 import sys
@@ -12,7 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tools/release"))
 from sdk_payload import (
-    BINARIES, CURL_LIBRARY, DEPENDENCIES, LAUNCHERS, MANIFEST,
+    BINARIES, CURL_LIBRARY, DEPENDENCIES, LAUNCHERS, LSP_PROTOCOL, MANIFEST,
     check_client_provider, verify_checksum, verify_payload,
 )
 
@@ -33,7 +36,8 @@ def msi(action, artifact, out, *properties):
 def environment(install):
     env = os.environ.copy()
     for name in ("TEZZ_HOME", "TEZZ_SDK_ROOT", "TEZZ_SDK_DIR", "TEZZ_LIB_PATH", "TEZZC",
-                 "TN_OPENSSL_DIR", "TN_LIBCURL_PATH", "LD_LIBRARY_PATH", "LD_PRELOAD"):
+                 "TN_OPENSSL_DIR", "TN_LIBCURL_PATH", "LD_LIBRARY_PATH", "LD_PRELOAD",
+                 "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES"):
         env.pop(name, None)
     entries = env.get("PATH", "").split(os.pathsep)
     system = [item for item in entries if "tezz" not in item.lower() and item]
@@ -71,11 +75,73 @@ def verify_linux_linkage(install, env):
                     raise ValueError(f"{name} used {path} instead of its packaged {dependency}")
 
 
+def exercise_macos(install, scratch, env):
+    bin_dir = install / "bin"
+    probe = scratch / "args-probe.tn"
+    probe.write_text(
+        'fn main() -> int:\n'
+        '  if args_count() != 2: ret 1\n'
+        '  if strcmp(arg(0), "argument with spaces") != 0: ret 2\n'
+        '  if len(arg(1)) != 0: ret 3\n'
+        '  ret 0\n',
+        encoding="utf-8",
+    )
+    for name in ("tezzc", "tezz"):
+        launcher = bin_dir / name
+        location = shutil.which(name, path=env["PATH"])
+        if not location or Path(location).resolve() != launcher:
+            raise ValueError(f"{name} does not resolve to the installed SDK")
+        run([launcher, "--version"], scratch, env)
+        run([launcher, "run", probe, "--", "argument with spaces", ""], scratch, env)
+
+    def frame(method, identifier=None, params=None):
+        message = {"jsonrpc": "2.0", "method": method}
+        if identifier is not None:
+            message["id"] = identifier
+        if params is not None:
+            message["params"] = params
+        body = json.dumps(message).encode("utf-8")
+        return f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
+
+    traffic = (frame("initialize", 1, {"capabilities": {}}) +
+               frame("initialized", params={}) + frame("shutdown", 2) + frame("exit"))
+    replies = subprocess.run([bin_dir / "tezz_lsp"], cwd=scratch, env=env, input=traffic,
+                             capture_output=True, timeout=30, check=True)
+    responses = {}
+    stream = io.BytesIO(replies.stdout)
+    while line := stream.readline():
+        name, value = line.strip().split(b":", 1)
+        if name.lower() != b"content-length" or stream.readline() != b"\r\n":
+            raise ValueError(f"Invalid installed language server framing: {replies.stdout!r}")
+        reply = json.loads(stream.read(int(value)))
+        if "id" in reply:
+            responses[reply["id"]] = reply
+    if ("capabilities" not in responses.get(1, {}).get("result", {}) or
+            "result" not in responses.get(2, {}) or responses[2]["result"] is not None):
+        raise ValueError(f"Installed language server initialize/shutdown failed: {responses!r}")
+
+    executable = scratch / "linked-runtime"
+    run(["xcrun", "clang", "-DTN_NATIVE_X64_ABI=1", "-I", ROOT / "TEZZC/include",
+         ROOT / "TEZZ/tests/conformance/native/macos_sdk_runtime.c",
+         bin_dir / "libtnrt-native.dylib", bin_dir / "libtzcpu-native.dylib",
+         "-Xlinker", "-rpath", "-Xlinker", bin_dir, "-o", executable], scratch, env)
+    run([executable, "argument with spaces", ""], scratch, env)
+    print("PASS macOS CLI, language server and dynamically linked runtime", flush=True)
+
+
 def exercise(install, scratch, out, platform, arch, revision, require_http3_client=False):
     manifest = verify_payload(install, platform, arch)
-    if revision and manifest["compiler_revision"] != revision:
-        raise ValueError("Installed SDK compiler revision does not match the checked-out TEZZC commit")
+    if revision and (manifest["compiler_revision"] != revision or manifest.get("compiler_worktree_dirty")):
+        raise ValueError("Installed SDK requires a clean build from the requested TEZZC commit")
     env = environment(install)
+    if manifest.get("lsp_protocol") == LSP_PROTOCOL:
+        run([sys.executable, Path(__file__).with_name("check_lsp.py").resolve(), "--sdk", install], scratch, env)
+    if platform == "macos":
+        if require_http3_client:
+            raise ValueError("The macOS SDK archive does not bundle an HTTP/3 provider")
+        exercise_macos(install, scratch, env)
+        print(f"PASS installed macOS-{arch} SDK {manifest['version']} ({manifest['compiler_revision']})")
+        return
     compiler = install / "bin" / BINARIES[platform][0]
     tezz = install / "bin" / LAUNCHERS[platform]
     if platform == "linux":
@@ -100,6 +166,15 @@ def exercise(install, scratch, out, platform, arch, revision, require_http3_clie
         if located is None or Path(located).resolve() != launcher.resolve():
             raise ValueError(f"{launcher.name} does not resolve to the installed SDK")
         run([launcher, "run", probe], scratch, env)
+    if platform == "linux":
+        # The first build leaves runtime sidecars in the project directory.
+        # Rebuilding there must leave both native programs runnable.
+        first = scratch / "probe-first"
+        second = scratch / "probe-second"
+        for program in (first, second):
+            run([compiler, "buildexe", probe, program, "--verify"], scratch, env)
+        for program in (first, second):
+            run([program], scratch, env)
     fixture = scratch / "http_listener.tn"
     shutil.copyfile(NET / "support/http_listener.tn", fixture)
     run([sys.executable, NET / "check_serve.py", "--compiler", compiler,
@@ -181,9 +256,14 @@ def main():
                     raise ValueError(f"Expected one SDK manifest in the MSI payload, found {len(roots)}")
                 exercise(roots[0].parent, scratch, out, "windows", args.arch, args.revision, args.require_http3_client)
         else:
+            platform = "macos" if sys.platform == "darwin" else "linux"
+            if platform == "macos":
+                host_arch = {"x86_64": "x64", "arm64": "arm64"}.get(host_platform.machine())
+                if host_arch != args.arch:
+                    parser.error(f"macOS SDK execution requires a matching {args.arch} runner")
             with tarfile.open(artifact, "r:gz") as stream:
                 stream.extractall(install, filter="data")
-            exercise(install / "sdk", scratch, out, "linux", args.arch, args.revision, args.require_http3_client)
+            exercise(install / "sdk", scratch, out, platform, args.arch, args.revision, args.require_http3_client)
 
 
 if __name__ == "__main__":

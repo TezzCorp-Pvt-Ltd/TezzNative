@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -21,6 +22,7 @@ from resolve_hashes import hash8_text
 BINARIES = {
     "windows": ("tezzc.exe", "tnrt.dll", "tzcpu.dll", "tezzhttp.dll"),
     "linux": ("tezzc", "libtnrt-native.so", "libtzcpu-native.so", "libtezzhttp.so"),
+    "macos": ("tezzc", "libtnrt-native.dylib", "libtzcpu-native.dylib"),
 }
 DEPENDENCIES = {
     "windows": ("libnghttp2-14.dll", "libnghttp3-9.dll"),
@@ -36,6 +38,7 @@ WINDOWS_TLS_PAIRS = (
 OPTIONAL = {
     "windows": ("zlib1.dll", "libzstd.dll", "libwinpthread-1.dll"),
     "linux": ("libz.so.1", "libzstd.so.1"),
+    "macos": (),
 }
 CURL_LIBRARY = {"windows": "libcurl.dll", "linux": "libcurl.so.4"}
 CURL_DEPENDENCIES = {
@@ -45,12 +48,24 @@ CURL_DEPENDENCIES = {
 ARCHITECTURES = {
     "windows": {0x014C: "x86", 0x8664: "x64", 0xAA64: "arm64"},
     "linux": {62: "x64", 183: "arm64"},
+    "macos": {0x01000007: "x64", 0x0100000C: "arm64"},
 }
 MANIFEST = "sdk-manifest.json"
+LSP_PROTOCOL = "tezz-lsp-v1"
 LAUNCHERS = {
     "windows": "tezz.cmd",
     "linux": "tezz",
+    "macos": "tezz",
 }
+INFERENCE_RUNNERS = {"windows": "tezz-generate.exe", "linux": "tezz-generate"}
+CUDA_PLUGINS = {"windows": "tzgpu.dll", "linux": "libtzgpu-native.so"}
+
+MACOS_LSP_LAUNCHER = """#!/bin/sh
+set -eu
+bin=$(CDPATH='' cd -P -- "$(dirname -- "$0")" && pwd)
+export TEZZ_SDK_ROOT="$(dirname "$bin")"
+exec "$bin/tezzc" run --bc "$TEZZ_SDK_ROOT/tools/tezz_lsp.tn" -- "$@"
+"""
 
 
 def architecture(path, platform):
@@ -63,6 +78,10 @@ def architecture(path, platform):
                 return ARCHITECTURES[platform].get(int.from_bytes(header[4:6], "little"))
         if platform == "linux" and header[:6] == b"\x7fELF\x02\x01" and len(header) >= 20:
             return ARCHITECTURES[platform].get(int.from_bytes(header[18:20], "little"))
+        if platform == "macos" and len(header) >= 32 and header[:4] == b"\xcf\xfa\xed\xfe":
+            machine, _, file_type = struct.unpack_from("<III", header, 4)
+            if file_type == (6 if path.suffix == ".dylib" else 2):
+                return ARCHITECTURES[platform].get(machine)
     return None
 
 
@@ -72,6 +91,45 @@ def require_architecture(path, platform, expected):
     actual = architecture(path, platform)
     if actual != expected:
         raise ValueError(f"{path} has architecture {actual}, expected {platform}-{expected}")
+
+
+def verify_macos_dependencies(path):
+    with path.open("rb") as stream:
+        header = stream.read(32)
+        count, size = struct.unpack_from("<II", header, 16)
+        if size > path.stat().st_size - len(header) or count > size // 8:
+            raise ValueError(f"Invalid Mach-O load commands in {path}")
+        commands = stream.read(size)
+    offset = 0
+    install_name = None
+    for _ in range(count):
+        if offset + 8 > size:
+            raise ValueError(f"Truncated Mach-O load command in {path}")
+        command, length = struct.unpack_from("<II", commands, offset)
+        if length < 8 or offset + length > size:
+            raise ValueError(f"Invalid Mach-O load command in {path}")
+        # LC_ID_DYLIB and the regular, weak, re-exported, lazy, and upward imports.
+        kind = command & 0x7fffffff
+        if kind in (0xc, 0xd, 0x18, 0x1f, 0x20, 0x23):
+            if length < 24:
+                raise ValueError(f"Truncated Mach-O dylib command in {path}")
+            name_offset, = struct.unpack_from("<I", commands, offset + 8)
+            if not 24 <= name_offset < length:
+                raise ValueError(f"Invalid Mach-O dylib name in {path}")
+            name, terminator, _ = commands[offset + name_offset:offset + length].partition(b"\0")
+            if not terminator or not name:
+                raise ValueError(f"Missing Mach-O dylib name in {path}")
+            if kind == 0xd:
+                if install_name is not None:
+                    raise ValueError(f"Duplicate Mach-O install name in {path}")
+                install_name = name
+            elif not name.startswith((b"/usr/lib/", b"/System/Library/")):
+                raise ValueError(f"{path} depends on a non-system dylib: {os.fsdecode(name)}")
+        offset += length
+    if offset != size:
+        raise ValueError(f"Unexpected bytes in Mach-O load commands in {path}")
+    if path.suffix == ".dylib" and install_name != os.fsencode(f"@rpath/{path.name}"):
+        raise ValueError(f"Expected a relocatable install name for {path}")
 
 
 def digest(path):
@@ -90,14 +148,14 @@ def library_path(name, directories, system):
 
 
 def sdk_binaries(platform, arch):
-    # The x86 SDK runs the language server as bytecode and uses the Windows TLS stack.
+    # The Windows x86 SDK omits the HTTP/2 and HTTP/3 server provider.
     return BINARIES[platform][:-1] if platform == "windows" and arch == "x86" else BINARIES[platform]
 
 
 def sdk_dependencies(platform, arch, directories):
     if platform == "linux":
         return DEPENDENCIES[platform]
-    if arch == "x86":
+    if platform == "macos" or arch == "x86":
         return ()
     return (*DEPENDENCIES[platform], *windows_tls_pair(directories))
 
@@ -183,7 +241,8 @@ def stage_sources(target):
         stage_registry(target, name)
 
 
-def stage_payload(target, native, platform, arch, dependencies, curl_library=None, curl_notices=None):
+def stage_payload(target, native, platform, arch, dependencies, curl_library=None, curl_notices=None,
+                  openssl_license=None):
     if target.exists() and any(target.iterdir()):
         raise ValueError(f"Stage into an empty directory: {target}")
     if (curl_library is None) != (curl_notices is None):
@@ -198,6 +257,19 @@ def stage_payload(target, native, platform, arch, dependencies, curl_library=Non
         origin = native / name
         require_architecture(origin, platform, arch)
         shutil.copy2(origin, output_bin / name)
+    for optional_binary in (INFERENCE_RUNNERS.get(platform), CUDA_PLUGINS.get(platform)):
+        if optional_binary and (native / optional_binary).is_file():
+            require_architecture(native / optional_binary, platform, arch)
+            shutil.copy2(native / optional_binary, output_bin / optional_binary)
+
+    if platform == "macos":
+        for binary in sdk_binaries(platform, arch):
+            verify_macos_dependencies(output_bin / binary)
+        if openssl_license is None or not openssl_license.is_file() or not openssl_license.stat().st_size:
+            raise ValueError("Supply the license for the statically linked OpenSSL with --openssl-license")
+        notices = target / "licenses/openssl"
+        notices.mkdir(parents=True)
+        shutil.copyfile(openssl_license, notices / "LICENSE.txt")
 
     system = platform_libraries() if platform == "linux" else {}
     parts = {}
@@ -212,28 +284,40 @@ def stage_payload(target, native, platform, arch, dependencies, curl_library=Non
         require_architecture(origin, platform, arch)
         shutil.copy2(origin, output_bin / name)
         parts[name] = origin
-    stage_notices(platform, parts, target / "licenses")
+    if parts:
+        stage_notices(platform, parts, target / "licenses")
     if curl_library:
         shutil.copyfile(curl_library, output_bin / CURL_LIBRARY[platform])
         shutil.copytree(curl_notices, target / "licenses/curl-client")
     shutil.copyfile(ROOT / "TEZZC/LICENSE", target / "TEZZC-LICENSE.txt")
+    jsmn_license = target / "licenses/jsmn/LICENSE"
+    jsmn_license.parent.mkdir(parents=True)
+    shutil.copyfile(ROOT / "TEZZC/third_party/jsmn/LICENSE", jsmn_license)
+    voice_license = target / "licenses/whackintalk/LICENSE"
+    voice_license.parent.mkdir(parents=True)
+    shutil.copyfile(ROOT / "TEZZC/runtime/speech/LICENSE-whackintalk.txt", voice_license)
     stage_sources(target)
     launcher = output_bin / LAUNCHERS[platform]
-    shutil.copyfile(ROOT / "tools/release" / ("tezz-sdk.cmd" if platform == "windows" else "tezz-sdk.sh"), launcher)
+    if platform == "windows":
+        shutil.copyfile(ROOT / "tools/release/tezz-sdk.cmd", launcher)
+    else:
+        launcher.write_text((ROOT / "tools/release/tezz-sdk.sh").read_text(encoding="utf-8"),
+                            encoding="utf-8", newline="\n")
     launcher.chmod(0o755)
 
     compiler = output_bin / BINARIES[platform][0]
     if platform == "linux":
         shutil.copy2(compiler, output_bin / f"tezzc-linux-{arch}")
         shutil.copy2(launcher, target / "tezz")
+    elif platform == "macos":
+        compiler.chmod(0o755)
     lsp = output_bin / ("tezz_lsp.exe" if platform == "windows" else "tezz_lsp")
-    env = dict(os.environ, TEZZ_SDK_ROOT=str(target))
-    if arch == "x86":
-        subprocess.run([compiler, "check", target / "tools/tezz_lsp.tn"], check=True, cwd=target, env=env)
-        shutil.copy2(compiler, lsp)
-    else:
-        subprocess.run([compiler, "buildexe", target / "tools/tezz_lsp.tn", lsp, "--verify"], check=True, cwd=target, env=env)
-    require_architecture(lsp, platform, arch)
+    shutil.copy2(compiler, lsp)
+    if platform != "macos":
+        env = dict(os.environ, TEZZ_SDK_ROOT=str(target))
+        protocol = subprocess.check_output([lsp, "--capabilities"], cwd=target, env=env, text=True, timeout=15)
+        if protocol.strip() != LSP_PROTOCOL:
+            raise ValueError("The compiler build does not provide the native language server")
     if curl_library:
         check_client_provider(target, compiler, platform)
     manifest = {
@@ -241,9 +325,13 @@ def stage_payload(target, native, platform, arch, dependencies, curl_library=Non
         "version": json.loads((target / "version.json").read_text(encoding="utf-8"))["version"],
         "platform": platform,
         "architecture": arch,
+        "lsp_protocol": LSP_PROTOCOL,
         "compiler_revision": subprocess.check_output(["git", "-C", str(ROOT / "TEZZC"), "rev-parse", "HEAD"], text=True).strip(),
         "files": {path.relative_to(target).as_posix(): digest(path) for path in sorted(target.rglob("*")) if path.is_file()},
     }
+    if platform == "macos":
+        edits = subprocess.check_output(["git", "-C", ROOT / "TEZZC", "status", "--porcelain"], text=True)
+        manifest["compiler_worktree_dirty"] = bool(edits.strip())
     (target / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
     verify_payload(target, platform, arch)
 
@@ -259,18 +347,39 @@ def verify_payload(target, platform, arch):
         raise ValueError(f"SDK content failed SHA-256 verification: {', '.join(changed[:10])}")
     for name in (*sdk_binaries(platform, arch), *sdk_dependencies(platform, arch, [target / "bin"])):
         require_architecture(target / "bin" / name, platform, arch)
+        if platform == "macos":
+            verify_macos_dependencies(target / "bin" / name)
     for name in OPTIONAL[platform]:
         optional = target / "bin" / name
         if optional.exists():
             require_architecture(optional, platform, arch)
-    curl = target / "bin" / CURL_LIBRARY[platform]
-    if curl.exists():
+    for optional_binary in (INFERENCE_RUNNERS.get(platform), CUDA_PLUGINS.get(platform)):
+        if optional_binary and (target / "bin" / optional_binary).exists():
+            require_architecture(target / "bin" / optional_binary, platform, arch)
+    curl_name = CURL_LIBRARY.get(platform)
+    if curl_name and (target / "bin" / curl_name).exists():
+        curl = target / "bin" / curl_name
         require_architecture(curl, platform, arch)
         for name in CURL_DEPENDENCIES[platform]:
             require_architecture(target / "bin" / name, platform, arch)
         if not any(path.is_file() for path in (target / "licenses/curl-client").rglob("*")):
             raise ValueError("SDK is missing libcurl redistribution notices")
-    require_architecture(target / "bin" / ("tezz_lsp.exe" if platform == "windows" else "tezz_lsp"), platform, arch)
+    lsp = target / "bin" / ("tezz_lsp.exe" if platform == "windows" else "tezz_lsp")
+    protocol = manifest.get("lsp_protocol")
+    if protocol is not None:
+        compiler_key = (Path("bin") / BINARIES[platform][0]).as_posix()
+        if protocol != LSP_PROTOCOL or files.get(lsp.relative_to(target).as_posix()) != files[compiler_key]:
+            raise ValueError("The SDK language server must use the packaged compiler")
+        require_architecture(lsp, platform, arch)
+        if "licenses/jsmn/LICENSE" not in files:
+            raise ValueError("SDK is missing the jsmn redistribution notice")
+    elif platform == "macos":
+        if lsp.read_bytes() != MACOS_LSP_LAUNCHER.encode("utf-8"):
+            raise ValueError("SDK is missing the macOS language server launcher")
+    else:
+        require_architecture(lsp, platform, arch)
+    if platform == "macos" and not (target / "licenses/openssl/LICENSE.txt").is_file():
+        raise ValueError("SDK is missing the OpenSSL redistribution notice")
     if not (target / "bin" / LAUNCHERS[platform]).is_file():
         raise ValueError("SDK is missing the tezz launcher")
     return manifest
@@ -310,15 +419,22 @@ def verify_checksum(artifact):
         raise ValueError(f"SDK archive failed SHA-256 verification: {artifact}")
 
 
-def linux_archive(target, args):
+def sdk_archive(target, args):
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="tezz-sdk-", dir=target.parent) as directory:
         work = Path(directory).resolve()
         payload = work / "sdk"
-        stage_payload(payload, args.native_dir, "linux", args.arch, args.dependency_dir, args.curl_library, args.curl_notices)
+        stage_payload(payload, args.native_dir, args.platform, args.arch, args.dependency_dir,
+                      args.curl_library, args.curl_notices, args.openssl_license)
         archive = work / target.name
+
+        def archive_mode(item):
+            if args.platform == "macos" and item.name in ("sdk/bin/tezz", "sdk/bin/tezzc", "sdk/bin/tezz_lsp"):
+                item.mode |= 0o111
+            return item
+
         with tarfile.open(archive, "w:gz") as stream:
-            stream.add(payload, arcname=payload.name)
+            stream.add(payload, arcname=payload.name, filter=archive_mode)
         checksum(archive)
         archive.replace(target)
         archive.with_name(archive.name + ".sha256").replace(target.with_name(target.name + ".sha256"))
@@ -326,26 +442,34 @@ def linux_archive(target, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("stage", "linux-archive"))
+    parser.add_argument("mode", choices=("stage", "linux-archive", "macos-archive"))
     parser.add_argument("--platform", choices=BINARIES, required=True)
     parser.add_argument("--arch", choices=("x86", "x64", "arm64"), required=True)
     parser.add_argument("--native-dir", type=Path, required=True)
     parser.add_argument("--dependency-dir", type=Path, action="append", default=[])
     parser.add_argument("--curl-library", type=Path, help="bundle a native HTTP/2 and HTTP/3 libcurl")
     parser.add_argument("--curl-notices", type=Path, help="directory of libcurl and its embedded dependencies' licenses")
+    parser.add_argument("--openssl-license", type=Path, help="OpenSSL license for a macOS SDK archive")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.arch not in ARCHITECTURES[args.platform].values():
         parser.error(f"unsupported SDK architecture for {args.platform}: {args.arch}")
     if bool(args.curl_library) != bool(args.curl_notices):
         parser.error("--curl-library and --curl-notices must be supplied together")
-    if args.mode == "linux-archive":
-        if args.platform != "linux":
-            parser.error("linux-archive requires --platform linux")
-        linux_archive(args.output.resolve(), args)
+    if args.platform == "macos":
+        if args.dependency_dir or args.curl_library:
+            parser.error("macOS SDK staging requires statically linked OpenSSL and system dylibs")
+        if not args.openssl_license:
+            parser.error("macOS SDK staging requires --openssl-license")
+    elif args.openssl_license:
+        parser.error("--openssl-license applies to macOS SDK staging")
+    if args.mode != "stage":
+        if args.mode != f"{args.platform}-archive":
+            parser.error(f"{args.mode} requires --platform {args.mode.removesuffix('-archive')}")
+        sdk_archive(args.output.resolve(), args)
     else:
         stage_payload(args.output.resolve(), args.native_dir, args.platform, args.arch, args.dependency_dir,
-                      args.curl_library, args.curl_notices)
+                      args.curl_library, args.curl_notices, args.openssl_license)
     print(f"Verified SDK payload for {args.platform}-{args.arch}: {args.output}")
 
 

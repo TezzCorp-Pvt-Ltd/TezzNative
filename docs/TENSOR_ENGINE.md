@@ -52,9 +52,14 @@ struct Tensor:
   requires_grad:int
   grad:*Tensor
   node_id:int
+  storage:*char
 ```
 
 ### Strided Indexing Formula
+
+The rank-specific getters return `0.0` for an invalid coordinate or an
+empty tensor, and the setters return `-1` without writing. For a scalar
+tensor, use the rank-one accessor at index zero.
 
 For any N-dimensional coordinate $(c_0, c_1, \dots, c_{d-1})$, the flat 1D memory offset in `data` is calculated in $O(1)$ time:
 
@@ -81,12 +86,23 @@ $$\text{Index} = \text{offset} + \sum_{i=0}^{\text{ndim}-1} c_i \cdot \text{stri
 | `tensor_ones_1d` .. `4d` | `(...) -> Tensor` | Allocates tensor pre-filled with `1.0`. |
 | `tensor_randn_2d` | `(d0:int, d1:int, mean:float, std:float) -> Tensor` | Generates normal distribution via Box-Muller transform. |
 | `tensor_clone` | `(t:Tensor) -> Tensor` | Deep copy of tensor data and descriptors. |
-| `tensor_free_tensor` | `(t:Tensor) -> int` | Frees underlying heap memory if `is_view == 0`. |
+| `tensor_free_tensor` | `(t:Tensor) -> int` | Releases the descriptor's ownership reference. Storage is freed after the last reference. |
+| `tensor_retain` | `(t:Tensor) -> Tensor` | Creates a separately releasable shallow descriptor for managed storage. |
 
 ### Zero-Copy View Transformations
 
-- **Transpose (`tensor_transpose(t, axis0, axis1)`):** Swaps `shape` and `stride` along the two specified axes. Marks `is_view = 1`. Memory allocation is zero bytes.
+- **Transpose (`tensor_transpose(t, axis0, axis1)`):** Swaps `shape` and `stride` along the two specified axes. Marks `is_view = 1` and retains the existing storage.
 - **Slicing (`tensor_slice(t, axis, start, end, step)`):** Creates a sub-tensor view along `axis` from `start` to `end` with stride multiplication `step * stride`. Computes new `offset = offset + start * stride`.
+
+Managed views can outlive the parent descriptor. Release each tensor, view,
+or gradient returned by `tensor_get_grad` exactly once. Use `tensor_retain`
+when a second variable needs an independent lifetime. Struct assignment
+copies the descriptor fields without incrementing the reference count.
+The `storage` field is an opaque runtime handle.
+
+`tensor_from_data_2d` borrows its external `TensorData` buffer, which must
+outlive the borrowed tensor and its views. `tensor_to_data_2d` returns
+an independent, contiguous copy released with `tensor_free`.
 - **4D Permutation (`tensor_permute4(t, d0, d1, d2, d3)`):** Permutes arbitrary 4D dimensions (e.g., Attention transposition $[B, S, H, D] \to [B, H, S, D]$ with `tensor_permute4(t, 0, 2, 1, 3)`).
 - **Reshape (`tensor_reshape(t, ndim, d0, d1, d2, d3)`):** Reinterprets dimensions if the tensor is contiguous and total element count matches.
 - **Squeeze & Unsqueeze:**
@@ -94,6 +110,35 @@ $$\text{Index} = \text{offset} + \sum_{i=0}^{\text{ndim}-1} c_i \cdot \text{stri
   - `tensor_unsqueeze(t, axis)`: Inserts a unit dimension (`shape = 1`, `stride = stride[axis]`).
 - **Flatten (`tensor_flatten(t)`):** Flattens any tensor to a contiguous 1D tensor.
 - **Python / PyTorch-Style Console Output (`tensor_print_py(t)` or `tensor_show(t)`):** Prints tensors using Python's standard multi-line bracketed format with aligned columns and `, requires_grad=True` annotations.
+
+### CPU and CUDA ownership in `tztensor`
+
+`tztensor.tensor_retain(handle)` returns a separately releasable f32 descriptor
+sharing its current data and gradient buffers. Release each owning handle with
+`tztensor.tensor_free`. `tensor_data` and `tensor_grad` expose borrowed pointers
+whose lifetime is bounded by the owning descriptor and its next device transfer.
+`tensor_device_index` returns the CUDA ordinal for GPU tensors and `-1` for CPU.
+
+`tensor_cuda` and `tensor_cpu` stage both buffers before updating the descriptor.
+A retained descriptor keeps its original buffers and device when another handle
+moves. CUDA buffers are released on their owning device. The f32 autograd tape
+pins graph handles and owns a separate copy of each max-pool mask until
+successful backward or `autodiff_reset`. Callers can reuse their mask buffers
+between forward calls. A pinned handle cannot change devices. The tape
+identifies a recorded value by its shared gradient buffer. Independently
+retained descriptors and compiler-typed f32 tensors can continue that graph
+while they share its gradient storage.
+
+`tensor_backward` supports CUDA for leaf tensors, addition, subtraction,
+multiplication, ReLU, GELU, linear layers with optional bias, matrix
+multiplication, softmax, weighted cross-entropy, reshape, rank-four slicing,
+NCHW convolution, and max pooling. Reachable operands must reside on the same
+device. These CUDA operations keep inputs, outputs, and gradients resident.
+Convolution accumulates input, weight, and optional bias gradients. Max pooling
+chooses the first maximum in row-major window order, matching the CPU kernel.
+Overlapping CUDA pooling windows use atomic gradient additions, so floating
+point rounding can vary with execution order. The tape accumulates leaf
+gradients across calls and consumes the graph after each successful backward.
 
 ---
 
@@ -104,7 +149,8 @@ $$\text{Index} = \text{offset} + \sum_{i=0}^{\text{ndim}-1} c_i \cdot \text{stri
 1. **2D Matrix Multiplication (`tensor_matmul(a, b)`):**
    - Matrix shapes: $A[M, K] \times B[K, N] \to C[M, N]$.
    - Supports non-contiguous inputs: handles $B^T$ transposed views seamlessly via internal strided dereferencing.
-   - Inner dot product uses an 8-wide unrolled SIMD accumulator loop:
+   - Contiguous f64 matrices use TEZZC's tiled C runtime kernel. The
+     strided path uses an eight-way unrolled dot product:
      ```tezz
      while k <= K - 8:
        sum0 = sum0 + a.data[off_a + k] * b.data[off_b0 + k * s_bk]
@@ -134,9 +180,11 @@ $$\text{Index} = \text{offset} + \sum_{i=0}^{\text{ndim}-1} c_i \cdot \text{stri
   - `tensor_max_all(a) -> float`
   - `tensor_min_all(a) -> float`
   - `tensor_norm(a) -> float`: $L_2$ Euclidean norm ($\sqrt{\sum x_i^2}$).
-- **Axis Reductions (`tensor_sum_axis`, `tensor_mean_axis`, `tensor_max_axis`):**
-  - Reduces along any axis $0 \le \text{axis} < \text{ndim}$.
-  - Supports `keepdim = 1` (keeps reduced axis as size 1) or `keepdim = 0` (squeezes reduced axis).
+- **Axis Reductions (`tensor_sum`, `tensor_mean`, `tensor_max`, `tensor_min`):**
+  - Accepts zero-based axis indices and negative indices counted from the end.
+  - Supports `keepdim = 1` (keeps the reduced axis at size 1) or
+    `keepdim = 0` (removes it). Reducing a vector without `keepdim` gives
+    a scalar tensor with one element.
 
 ---
 
@@ -169,18 +217,62 @@ $$m = \max_j(x_j), \quad p_i = \frac{e^{x_i - m}}{\sum_j e^{x_j - m}}$$
 
 ### Rotary Position Embeddings (RoPE)
 
+For training, use `tensor_rotary(t, offset, base)`. It returns a new
+contiguous tensor with the same shape as its input and accepts rank
+2–8, including strided views. Positions run along the penultimate axis,
+with adjacent features paired along the final axis. Rotate query and key
+tensors separately to use different head counts. The tape accumulates
+input gradients with the inverse rotation and retains only the offset,
+base, and gradient buffers for this operation. Invalid inputs or a
+failed allocation return an empty tensor.
+
+The in-place APIs rotate query and key together:
+
 - `tensor_rope_2d(q, k, offset, base)`: Applies 2D rotary embeddings $[S, D]$.
 - `tensor_rope_4d(q, k, offset, base)`: Applies multi-head rotary embeddings $[B, H, S, D]$.
+- `tensor_rope(q, k, offset, base)`: Dispatches by rank and also accepts $[B, S, D]$.
+
+These in-place functions accept strided views and rotate each key head
+once, including when the query has more heads than the key. An empty
+key tensor applies the rotation to the query alone. Query and key
+must match in batch, sequence, and feature dimensions. The final
+dimension must be positive and even, and the base must be finite and
+positive. When both arguments identify the same view, it is rotated
+once. Distinct views with overlapping storage ranges and tracked
+tensors during tape recording return `-1` before mutation.
+
 - For each coordinate pair $(x_{2i}, x_{2i+1})$ at token position $p$:
   $$\theta_i = \text{base}^{-2i/d}, \quad \begin{pmatrix} x'_{2i} \\ x'_{2i+1} \end{pmatrix} = \begin{pmatrix} \cos(p\theta_i) & -\sin(p\theta_i) \\ \sin(p\theta_i) & \cos(p\theta_i) \end{pmatrix} \begin{pmatrix} x_{2i} \\ x_{2i+1} \end{pmatrix}$$
 
 ### Scaled Dot-Product Attention (SDPA) (`tensor_sdpa(q, k, v, is_causal)`)
 
-Computes full multi-head attention:
+Computes scaled dot-product attention for rank 2–4 tensors, including
+strided views:
 
 $$\text{Attention}(Q, K, V) = \text{softmax}\left(\frac{Q K^T}{\sqrt{d_k}} + M\right) V$$
 
-- **Causal Masking:** When `is_causal = 1`, all positions where $\text{col} > \text{row}$ are set to $-10000.0$, strictly preventing attention to future tokens.
+- **Causal Masking:** When `is_causal` is nonzero, softmax normalizes over
+  keys through the current query row. Both sequences start at position
+  zero. Future keys have zero probability and their masked scores
+  receive zero gradient.
+- **Grouped Query Heads:** In rank 4, each consecutive group of query
+  heads uses one key/value head. Key and value share a head count, and
+  that count divides the query head count. Batches and query/key feature
+  widths match. Key/value sequence lengths match. The output uses the
+  query sequence length and the value feature width.
+- **Training:** The tape records attention as one operation. It saves
+  the input values and recomputes probabilities row by row during
+  backward, accumulating gradients for query, key, and value.
+- **CUDA:** Call `tensor.tensor_sdpa_cuda(q, k, v, is_causal)` for f64
+  CPU tensors. When all inputs are contiguous, their storage ranges
+  transfer directly. Otherwise the inputs are packed before upload. The result owns CPU storage. The
+  tape dispatches backward to CUDA and accumulates the returned
+  gradients into the existing CPU gradient buffers. Forward returns
+  an empty tensor on CUDA failure, and backward returns an error if
+  its CUDA call fails. The explicit CUDA path has no CPU fallback.
+  For contiguous buffers already on the GPU, `tzgpu.tz_gpu_sdpa_f64`
+  executes directly on the selected CUDA device. The CUDA kernel
+  requires compute capability 6.0 or higher for f64 atomic addition.
 
 ---
 

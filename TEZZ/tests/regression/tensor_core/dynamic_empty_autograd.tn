@@ -1,0 +1,131 @@
+import "str"
+import "tensor"
+import "tztensor"
+
+extern fn get_env(name:str) -> str
+
+fn empty_shape(t:Tensor<f32, [?, 0]>) -> int:
+  ret tensor_shape(t, 1)
+
+fn verify_cpu_f64() -> int:
+  a = tensor_new<f64>(2, 0)
+  w = tensor_new<f64>(0, 2)
+  b = tensor_new<f64>(2)
+  defer tensor_free(a)
+  defer tensor_free(w)
+  defer tensor_free(b)
+  b[0] = 3.0
+  b[1] = 7.0
+  tensor_track(a)
+  tensor_track(w)
+  tensor_track(b)
+  out = tensor_linear(a, w, b)
+  defer tensor_free(out)
+  if out[1, 0] != 3.0 || out[1, 1] != 7.0 || tensor_backprop(out) != 0: ret 20
+  da = tensor_adjoint(a)
+  db = tensor_adjoint(b)
+  defer tensor_free(da)
+  defer tensor_free(db)
+  if tensor_numel(da) != 0 || db[0] != 2.0 || db[1] != 2.0: ret 21
+  tensor.tape_reset()
+
+  values:[[f64; 2]; 1] = [[3.0, 5.0]]
+  coefficients:[[f64; 1]; 2] = [[2.0], [4.0]]
+  source = tensor_from_array(values)
+  filters = tensor_from_array(coefficients)
+  bias = tensor_new<f64>(1)
+  defer tensor_free(source)
+  defer tensor_free(filters)
+  defer tensor_free(bias)
+  tensor_track(source)
+  tensor_track(filters)
+  result = tensor_linear(source, filters, bias)
+  defer tensor_free(result)
+  source[0, 1] = -5.0
+  if result[0, 0] != 26.0 || tensor_backprop(result) != 0: ret 22
+  dx = tensor_adjoint(source)
+  df = tensor_adjoint(filters)
+  defer tensor_free(dx)
+  defer tensor_free(df)
+  if dx[0, 0] != 2.0 || dx[0, 1] != 4.0 || df[1, 0] != 5.0: ret 23
+  let drop:[[bool; 2]; 1] = [[false, false]]
+  mask = tensor_from_array(drop)
+  selection = tensor_mask_select(source, mask)
+  defer tensor_free(mask)
+  defer tensor_free(selection)
+  if tensor_numel(selection) != 0 || tensor_backprop(selection) != 0 || dx[0, 1] != 4.0: ret 24
+  ret tensor.tape_reset()
+
+fn main() -> int:
+  cuda:bool = str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"), "1") != 0
+  if cuda && tensor_cuda_count() < 1: ret 1
+
+  seed = tensor_scalar(3.0 as f64)
+  defer tensor_free(seed)
+  x = tensor_retain(seed)
+  if cuda:
+    tensor_free(x)
+    x = tensor_cuda(seed, 0)
+  defer tensor_free(x)
+  tensor_track(x)
+  squared:Tensor<f64, []> = tensor_mul(x, x)
+  defer tensor_free(squared)
+  if tensor_backprop(squared) != 0: ret 2
+  dx = tensor_adjoint(x)
+  dx_host = tensor_cpu(dx)
+  defer tensor_free(dx)
+  defer tensor_free(dx_host)
+  if tensor_item(dx_host) != 6.0: ret 3
+
+  inputs = tensor_new<f32>(3, 0)
+  weights = tensor_new<f32>(0, 2)
+  bias_data:[f32; 2] = [2.0, 5.0]
+  bias = tensor_from_array(bias_data)
+  defer tensor_free(inputs)
+  defer tensor_free(weights)
+  defer tensor_free(bias)
+  a = tensor_retain(inputs)
+  w = tensor_retain(weights)
+  b = tensor_retain(bias)
+  if cuda:
+    tensor_free(a)
+    tensor_free(w)
+    tensor_free(b)
+    a = tensor_cuda(inputs, 0)
+    w = tensor_cuda(weights, 0)
+    b = tensor_cuda(bias, 0)
+  defer tensor_free(a)
+  defer tensor_free(w)
+  defer tensor_free(b)
+  if empty_shape(a) != 0: ret 4
+  tensor_track(a)
+  tensor_track(w)
+  tensor_track(b)
+  output = tensor_linear(a, w, b)
+  defer tensor_free(output)
+  if tensor_backprop(output) != 0: ret 5
+  output_value = tensor_detach(output)
+  actual = tensor_cpu(output_value)
+  defer tensor_free(output_value)
+  defer tensor_free(actual)
+  if actual[2, 0] != 2.0 || actual[2, 1] != 5.0: ret 6
+  da = tensor_adjoint(a)
+  dw = tensor_adjoint(w)
+  db = tensor_adjoint(b)
+  hb = tensor_cpu(db)
+  defer tensor_free(da)
+  defer tensor_free(dw)
+  defer tensor_free(db)
+  defer tensor_free(hb)
+  if tensor_numel(da) != 0 || tensor_numel(dw) != 0: ret 7
+  if hb[0] != 3.0 || hb[1] != 3.0: ret 8
+  empty_view = tensor_slice(a, 0, 1, 3, 1)
+  empty_loss = tensor_loss_sum(empty_view)
+  defer tensor_free(empty_view)
+  defer tensor_free(empty_loss)
+  loss_value = tensor_detach(empty_loss)
+  defer tensor_free(loss_value)
+  if tensor_sum(loss_value) != 0.0: ret 9
+  if tensor_backprop(empty_loss) != 0: ret 10
+  if !cuda: ret verify_cpu_f64()
+  ret 0

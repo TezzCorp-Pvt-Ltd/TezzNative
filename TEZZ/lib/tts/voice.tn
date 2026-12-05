@@ -1,0 +1,194 @@
+import "tts.lexicon"
+
+extern fn speech_word_phones(word:*u8, length:int, phones:*int, capacity:int) -> int
+
+fn _is_word_character(c:int) -> bool:
+  ret c >= 97 && c <= 122 || c == 39
+
+fn _word_is(word:*u8, expected:*u8) -> bool:
+  if word == 0: ret false
+  let i = 0
+  while expected[i] != 0:
+    if word[i] != expected[i]: ret false
+    i = i + 1
+  ret !_is_word_character(word[i] as int)
+
+fn _open_question(word:*u8) -> bool:
+  ret _word_is(word, "how") || _word_is(word, "what") || _word_is(word, "when") || _word_is(word, "where") || _word_is(word, "which") || _word_is(word, "who") || _word_is(word, "whom") || _word_is(word, "whose") || _word_is(word, "why")
+
+// Resolve common heteronyms from their immediate context. A missing variant
+// falls through to the lexicon's first pronunciation.
+fn _variant(word:*u8, previous:*u8, following:*u8) -> int:
+  let infinitive = _word_is(previous, "to")
+  let determiner = _word_is(previous, "a") || _word_is(previous, "the") || _word_is(previous, "this") || _word_is(previous, "that") || _word_is(previous, "my") || _word_is(previous, "your")
+  if _word_is(word, "read"):
+    if _word_is(previous, "have") || _word_is(previous, "has") || _word_is(previous, "had") || _word_is(following, "yesterday"): ret 0
+    ret 1
+  if _word_is(word, "lead"):
+    if _word_is(following, "pipe") || _word_is(following, "paint") || _word_is(following, "poisoning"): ret 0
+    ret 1
+  if _word_is(word, "wind"):
+    if infinitive || _word_is(following, "up") || _word_is(following, "down"): ret 0
+    ret 1
+  if _word_is(word, "live"):
+    if _word_is(following, "show") || _word_is(following, "stream") || _word_is(following, "music") || _word_is(following, "broadcast") || _word_is(previous, "is"): ret 0
+    ret 1
+  if _word_is(word, "record") && determiner: ret 1
+  if _word_is(word, "use") && !determiner: ret 1
+  if _word_is(word, "close") && (infinitive || _word_is(following, "the") || _word_is(previous, "please")): ret 1
+  if infinitive && (_word_is(word, "object") || _word_is(word, "project") || _word_is(word, "present")): ret 1
+  ret 0
+
+fn pronunciation(word:*u8, size:int, previous:*u8, following:*u8) -> *u8:
+  if _word_is(word, "tezz"): ret "tE1z"
+  if _word_is(word, "tezznative"): ret "tE2znF1tI0v"
+  if _word_is(word, "tezzvoice"): ret "tE2zvX1s"
+  if _word_is(word, "tezzcorp"): ret "tE2zkO1rp"
+  if _word_is(word, "ai"): ret "F1 Y1"
+  if _word_is(word, "api"): ret "F1 pY1 L1"
+  if _word_is(word, "cpu"): ret "sY1 pY1 yU1"
+  if _word_is(word, "gpu"): ret "JY1 pY1 yU1"
+  if _word_is(word, "sdk"): ret "E1s dY1 kF1"
+  if _word_is(word, "github"): ret "gI1thV2b"
+  if _word_is(word, "vsix"): ret "vY1sI2ks"
+  if _word_is(word, "mondal"): ret "mO1ndO0l"
+  if previous != 0 && _word_is(word, "it"): ret "I0t"
+  if _word_is(word, "the"):
+    if following != 0 && _is_vowel(following[0] as int): ret "DY0"
+    ret "DH0"
+  if following != 0 && _is_word_character(following[0] as int):
+    if _word_is(word, "and"): ret "H0nd"
+    if _word_is(word, "of"): ret "H0v"
+    if _word_is(word, "from"): ret "frH0m"
+    if _word_is(word, "to") && !_is_vowel(following[0] as int): ret "tH0"
+  let variant = _variant(word, previous, following)
+  let entry:*u8 = tts.lexicon.lookup(word, size, variant)
+  if entry == 0 && variant != 0: entry = tts.lexicon.lookup(word, size, 0)
+  if entry == 0 && size > 2 && word[0] == 39 as u8 && word[size - 1] == 39 as u8:
+    entry = tts.lexicon.lookup(word + 1, size - 2, 0)
+  ret entry
+
+struct VoicePlan:
+  phones:*int
+  capacity:int
+  length:int
+
+fn _emit(plan:*VoicePlan, code:int, stress:int) -> int:
+  let i = (*plan).length
+  if i >= (*plan).capacity: ret -1
+  (*plan).phones[i] = code | ((stress + 1) << 8)
+  (*plan).length = i + 1
+  ret 0
+
+fn _emit_sequence(plan:*VoicePlan, phones:*u8) -> int:
+  let i = 0
+  while phones[i] != 0 && phones[i] != 124 as u8 && phones[i] != 59 as u8:
+    let code = phones[i] as int
+    i = i + 1
+    let stress = -1
+    if phones[i] >= 48 as u8 && phones[i] <= 50 as u8:
+      stress = phones[i] as int - 48
+      i = i + 1
+    if _emit(plan, code, stress) != 0: ret -1
+  ret 0
+
+// The packed units use ASCII phone codes and store stress plus one above
+// the low byte. The extra syllabic codes are shared with formant_phones.inc.
+fn _is_vowel_phone(code:int) -> bool:
+  let vowels = "AEFGHIKLOQRUVWXY" as *u8
+  let i = 0
+  while vowels[i] != 0:
+    if vowels[i] as int == code: ret true
+    i = i + 1
+  ret false
+
+fn _syllabic_trigger(code:int) -> bool:
+  let consonants = "bCdDfgJkpsStTvzZ" as *u8
+  let i = 0
+  while consonants[i] != 0:
+    if consonants[i] as int == code: ret true
+    i = i + 1
+  ret false
+
+fn _syllabify(plan:*VoicePlan, start:int):
+  let phones = (*plan).phones
+  let end = (*plan).length
+  let read = start
+  let write = start
+  while read < end:
+    let unit = phones[read]
+    if unit == (72 | 256) && write > start && read + 1 < end && _syllabic_trigger(phones[write - 1] & 255):
+      let next = phones[read + 1] & 255
+      let syllabic = 0
+      if next == 108: syllabic = 91
+      else if next == 109: syllabic = 77
+      else if next == 110: syllabic = 80
+      if syllabic != 0 && (read + 2 == end || !_is_vowel_phone(phones[read + 2] & 255)):
+        unit = syllabic | 256
+        read = read + 1
+    phones[write] = unit
+    write = write + 1
+    read = read + 1
+  (*plan).length = write
+
+fn _connected_speech(phones:*int, length:int):
+  let i = 1
+  while i + 1 < length:
+    let unit = phones[i]
+    if unit == 116 || unit == 100:
+      let left = phones[i - 1] & 255
+      let right = phones[i + 1] & 255
+      if _is_vowel_phone(left) || left == 114:
+        if right == 91 || (phones[i + 1] >> 8 == 1 && _is_vowel_phone(right)):
+          phones[i] = 66
+    i = i + 1
+
+fn _is_vowel(c:int) -> bool:
+  ret c == 97 || c == 101 || c == 105 || c == 111 || c == 117
+
+fn _rule_word(plan:*VoicePlan, word:*u8, size:int) -> int:
+  let used = (*plan).length
+  let length = speech_word_phones(word, size, (*plan).phones + used, (*plan).capacity - used)
+  if length < 0: ret -1
+  (*plan).length = used + length
+  ret 0
+
+fn plan(text:*u8, phones:*int, capacity:int) -> int:
+  let state:VoicePlan
+  state.phones = phones
+  state.capacity = capacity
+  state.length = 0
+  let previous:*u8 = 0 as *u8
+  let sentence_start = true
+  let open_question = false
+  let i = 0
+  while text[i] != 0:
+    let c = text[i] as int
+    if _is_word_character(c):
+      let begin = i
+      if sentence_start:
+        open_question = _open_question(text + begin)
+        sentence_start = false
+      i = i + 1
+      while _is_word_character(text[i] as int):
+        i = i + 1
+      let following = i
+      while text[following] == 32 as u8:
+        following = following + 1
+      let pronunciation_data = pronunciation(text + begin, i - begin, previous, text + following)
+      let word_start = state.length
+      if pronunciation_data != 0:
+        if _emit_sequence(&state, pronunciation_data) != 0: ret -1
+      else if _rule_word(&state, text + begin, i - begin) != 0: ret -1
+      _syllabify(&state, word_start)
+      previous = text + begin
+    else:
+      if c != 32:
+        previous = 0 as *u8
+        let terminal = c
+        if c == 63 && open_question: terminal = 46
+        if _emit(&state, terminal, -1) != 0: ret -1
+        if c == 46 || c == 33 || c == 63: sentence_start = true
+      i = i + 1
+  _connected_speech(phones, state.length)
+  ret state.length

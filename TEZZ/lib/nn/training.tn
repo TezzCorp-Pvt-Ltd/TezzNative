@@ -1,0 +1,465 @@
+// Model optimizers and supervised training steps.
+import "nn.model"
+import "../vector.tn"
+import "../tzoptim.tn"
+import "math"
+import "str"
+import "tztensor"
+import "tzautodiff"
+
+extern fn tn_dyn_tensor_apply(op:int, dtype:int, a:*char, b:*char, c:*char) -> *char
+extern fn tn_dyn_tensor_create(dtype:int, rank:int, dims:*int, values:*char) -> *char
+extern fn tn_dyn_tensor_file_f32(source:*char, count:int) -> *char
+extern fn tn_dyn_tensor_detach(t:*char) -> *char
+extern fn tn_dyn_tensor_device(t:*char) -> int
+extern fn tn_dyn_tensor_free(t:*char) -> int
+extern fn tn_dyn_tensor_adjoint_buffer(t:*char) -> *char
+extern fn tn_dyn_tensor_reduce(op:int, a:*char, b:*char, result:*float) -> int
+extern fn tn_dyn_tensor_optimizer_step(op:int, parameter:*char, gradient:*char, first:*char, second:*char, options:*char) -> int
+extern fn tn_dyn_tensor_optimizer_host_pages(op:int, parameter:*char, gradient:*char, first:*char, second:*char, page:int, options:*char) -> int
+
+let _CAST:int = 1
+let _MUL:int = 4
+let _SUM:int = 13
+let _MSE:int = 15
+let _TENSOR_SGD:int = 18
+let _CROSS_ENTROPY:int = 22
+let _LOSS_MSE:int = 150
+let _LOSS_CROSS_ENTROPY:int = 151
+let _FP32:int = 3
+let _FP64:int = 4
+let SGD:int = 1
+let ADAMW:int = 2
+
+fn _adam_algorithm() -> int:
+  ret ADAMW
+
+fn has_moments(group:*Group) -> bool:
+  ret group.algorithm == ADAMW || group.beta1 != 0.0 || group.decay != 0.0
+
+struct Group:
+  algorithm:int
+  rate:float
+  decay:float
+  beta1:float
+  beta2:float
+  epsilon:float
+  schedule_interval:int
+  schedule_factor:float
+
+struct OptimizerEntry:
+  parameter:*Parameter
+  group:int
+  steps:int
+  first:*char
+  second:*char
+
+struct Optimizer:
+  module:*Module
+  groups:*Vector<Group>
+  entries:*Vector<OptimizerEntry>
+  step:int
+  clip:float
+  host_moments:bool
+  moment_page:int
+  file_moments:bool
+
+struct Update:
+  entry:*OptimizerEntry
+  value:*char
+  first:*char
+  second:*char
+
+fn sgd(rate:float, momentum:float, decay:float) -> Group:
+  ret Group{algorithm:SGD, rate:rate, decay:decay, beta1:momentum, schedule_factor:1.0}
+
+fn adamw(rate:float, beta1:float, beta2:float, epsilon:float, decay:float) -> Group:
+  ret Group{algorithm:ADAMW, rate:rate, decay:decay, beta1:beta1, beta2:beta2, epsilon:epsilon, schedule_factor:1.0}
+
+fn _valid(group:Group) -> bool:
+  if group.algorithm != SGD && group.algorithm != ADAMW: ret false
+  if !(group.rate >= 0.0 && group.rate <= 3.4028234663852886e38): ret false
+  if !(group.decay >= 0.0 && group.decay <= 3.4028234663852886e38): ret false
+  if !(group.beta1 >= 0.0 && (group.beta1 as f32) < 1.0): ret false
+  if group.schedule_interval < 0 || !(group.schedule_factor > 0.0 && group.schedule_factor <= 1.0): ret false
+  if group.algorithm == SGD: ret true
+  ret group.beta2 >= 0.0 && (group.beta2 as f32) < 1.0 && (group.epsilon as f32) > 0.0 && group.epsilon <= 3.4028234663852886e38
+
+fn add_group(optimizer:*Optimizer, group:Group) -> int:
+  if optimizer == 0 || !_valid(group): ret -1
+  let index = optimizer.groups.len
+  unsafe:
+    if vector.vector_push<Group>(optimizer.groups, &group) != 0: ret -1
+  ret index
+
+fn free_optimizer(optimizer:*Optimizer):
+  if optimizer == 0: ret
+  if optimizer.entries != 0:
+    for i = 0; i < optimizer.entries.len; i++:
+      let entry = vector.vector_get<OptimizerEntry>(optimizer.entries, i)
+      tn_dyn_tensor_free(entry.first)
+      tn_dyn_tensor_free(entry.second)
+      nn.model.parameter_release(entry.parameter)
+  vector.vector_free<Group>(optimizer.groups)
+  vector.vector_free<OptimizerEntry>(optimizer.entries)
+  free(optimizer as *char)
+
+fn optimizer(module:*Module, group:Group, clip:float) -> *Optimizer:
+  if module == 0 || !(clip >= 0.0 && clip <= 3.4028234663852886e38) || !_valid(group): ret 0 as *Optimizer
+  let states = nn.model.state(module)
+  if states == 0: ret 0 as *Optimizer
+  defer nn.model.free_state(states)
+  let opt = malloc(sizeof(Optimizer)) as *Optimizer
+  if opt == 0: ret opt
+  opt.module = module
+  opt.groups = vector.vector_new<Group>()
+  opt.entries = vector.vector_new<OptimizerEntry>()
+  opt.step = 0
+  opt.clip = clip
+  opt.host_moments = false
+  opt.moment_page = 0
+  opt.file_moments = false
+  if opt.groups == 0 || opt.entries == 0 || add_group(opt, group) != 0:
+    free_optimizer(opt)
+    ret 0 as *Optimizer
+  for i = 0; i < states.len; i++:
+    let value = vector.vector_get<NamedState>(states, i)
+    if value.canonical != i || !nn.model.parameter_trainable(value.parameter): continue
+    if nn.model.parameter_retain(value.parameter) != 0:
+      free_optimizer(opt)
+      ret 0 as *Optimizer
+    let entry = OptimizerEntry{parameter:value.parameter}
+    unsafe:
+      if vector.vector_push<OptimizerEntry>(opt.entries, &entry) != 0:
+        nn.model.parameter_release(value.parameter)
+        free_optimizer(opt)
+        ret 0 as *Optimizer
+  ret opt
+
+// Configure placement before the first update or checkpoint load.
+fn set_host_moments(optimizer:*Optimizer, enabled:bool) -> int:
+  if optimizer == 0 || optimizer.step != 0: ret -1
+  optimizer.host_moments = enabled
+  optimizer.moment_page = 0
+  optimizer.file_moments = false
+  ret 0
+
+// Reserve at most this many elements per moment on CUDA during each update.
+fn set_moment_page(optimizer:*Optimizer, elements:int) -> int:
+  if elements < 1 || elements > 268435456 || set_host_moments(optimizer,true) != 0: ret -1
+  optimizer.moment_page = elements
+  ret 0
+
+// Store moments in temporary file mappings and use bounded CUDA pages.
+fn set_file_moment_page(optimizer:*Optimizer, elements:int) -> int:
+  if set_moment_page(optimizer,elements) != 0: ret -1
+  optimizer.file_moments = true
+  ret 0
+
+fn moment_device(optimizer:*Optimizer) -> int:
+  if optimizer.host_moments: ret -1
+  ret nn.model.device(optimizer.module)
+
+fn moment_bytes(optimizer:*Optimizer) -> int:
+  if optimizer == 0: ret 0
+  let bytes = 0
+  for i = 0; i < optimizer.entries.len; i++:
+    let entry = vector.vector_get<OptimizerEntry>(optimizer.entries,i)
+    bytes = bytes+4*(nn.model._size(entry.first)+nn.model._size(entry.second))
+  ret bytes
+
+fn assign_group(optimizer:*Optimizer, name:str, group:int) -> int:
+  if optimizer == 0 || vector.vector_get<Group>(optimizer.groups, group) == 0: ret -1
+  let states = nn.model.state(optimizer.module)
+  if states == 0: ret -1
+  defer nn.model.free_state(states)
+  for i = 0; i < states.len; i++:
+    let state = vector.vector_get<NamedState>(states, i)
+    if str.str_eq(state.name, name) == 0: continue
+    for j = 0; j < optimizer.entries.len; j++:
+      let entry = vector.vector_get<OptimizerEntry>(optimizer.entries, j)
+      if entry.parameter == state.parameter:
+        if entry.steps != 0 && entry.group != group: ret -1
+        entry.group = group
+        ret 0
+  ret -1
+
+fn _current(optimizer:*Optimizer) -> bool:
+  let states = nn.model.state(optimizer.module)
+  if states == 0: ret false
+  defer nn.model.free_state(states)
+  let index = 0
+  for i = 0; i < states.len; i++:
+    let item = vector.vector_get<NamedState>(states, i)
+    if item.canonical != i || !nn.model.parameter_trainable(item.parameter): continue
+    let entry = vector.vector_get<OptimizerEntry>(optimizer.entries, index)
+    if entry == 0 || entry.parameter != item.parameter: ret false
+    index = index + 1
+  ret index == optimizer.entries.len
+
+fn _norm_squared(gradient:*char, result:*float) -> int:
+  let widened = tn_dyn_tensor_apply(_CAST, _FP64, gradient, 0 as *char, 0 as *char)
+  if widened == 0: ret -1
+  defer tn_dyn_tensor_free(widened)
+  let squared = tn_dyn_tensor_apply(_MUL, _FP64, widened, widened, 0 as *char)
+  if squared == 0: ret -1
+  defer tn_dyn_tensor_free(squared)
+  ret tn_dyn_tensor_reduce(_SUM, squared, 0 as *char, result)
+
+fn _finite_tensor(value:*char) -> int:
+  if value == 0: ret 0
+  let square:float
+  unsafe:
+    if _norm_squared(value, &square) != 0: ret -1
+  if !(square >= 0.0 && square <= 1.7976931348623157e308): ret -2
+  ret 0
+
+fn _gradient_norm(optimizer:*Optimizer, result:*float) -> int:
+  let sum:float = 0.0
+  for i = 0; i < optimizer.entries.len; i++:
+    let value = nn.model.parameter_value(vector.vector_get<OptimizerEntry>(optimizer.entries, i).parameter)
+    let gradient = tn_dyn_tensor_adjoint_buffer(value)
+    if gradient == 0: ret -1
+    let square:float = 0.0
+    let status = 0
+    unsafe:
+      status = _norm_squared(gradient, &square)
+    tn_dyn_tensor_free(gradient)
+    if status != 0: ret -1
+    if !(square >= 0.0 && square <= 1.7976931348623157e308): ret -2
+    sum = sum + square
+  if !(sum <= 1.7976931348623157e308): ret -2
+  unsafe:
+    *result = math.sqrt(sum)
+  ret 0
+
+fn _state_copy(state:*char, device:int, count:int, file:bool) -> *char:
+  if file: ret tn_dyn_tensor_file_f32(state,count)
+  if state != 0:
+    let placed = nn.model._device(state, device)
+    if placed == 0 || tn_dyn_tensor_device(state) != device: ret placed
+    defer tn_dyn_tensor_free(placed)
+    ret tn_dyn_tensor_apply(_CAST, _FP32, placed, 0 as *char, 0 as *char)
+  let values:[int;1] = [count]
+  unsafe:
+    let host = tn_dyn_tensor_create(_FP32, 1, &values[0], 0 as *char)
+    if host == 0 || device < 0: ret host
+    defer tn_dyn_tensor_free(host)
+    ret nn.model._device(host, device)
+
+fn _free_update(update:*Update):
+  tn_dyn_tensor_free(update.value)
+  tn_dyn_tensor_free(update.first)
+  tn_dyn_tensor_free(update.second)
+
+fn _free_updates(updates:*Vector<Update>):
+  for i = 0; i < updates.len; i++:
+    _free_update(vector.vector_get<Update>(updates, i))
+  vector.vector_free<Update>(updates)
+
+fn _offload_moments(update:*Update) -> int:
+  if update.first == 0 || tn_dyn_tensor_device(update.first) < 0: ret 0
+  let first = nn.model._device(update.first,-1)
+  let second = 0 as *char
+  if update.second != 0: second = nn.model._device(update.second,-1)
+  if first == 0 || (update.second != 0 && second == 0):
+    tn_dyn_tensor_free(first)
+    tn_dyn_tensor_free(second)
+    ret -1
+  tn_dyn_tensor_free(update.first)
+  tn_dyn_tensor_free(update.second)
+  update.first = first
+  update.second = second
+  ret 0
+
+fn _update(optimizer:*Optimizer, entry:*OptimizerEntry, multiplier:*char, target:*Update) -> int:
+  if entry.steps == 9223372036854775807: ret -1
+  let group = vector.vector_get<Group>(optimizer.groups, entry.group)
+  let value = nn.model.parameter_value(entry.parameter)
+  let gradient = tn_dyn_tensor_adjoint_buffer(value)
+  if gradient == 0: ret -1
+  if multiplier != 0:
+    let scaled = tn_dyn_tensor_apply(_MUL, _FP32, gradient, multiplier, 0 as *char)
+    tn_dyn_tensor_free(gradient)
+    gradient = scaled
+  if gradient == 0: ret -1
+  defer tn_dyn_tensor_free(gradient)
+  let device = nn.model.device(optimizer.module)
+  let size = nn.model._size(value)
+  let dtype = nn.model.precision(optimizer.module)
+  let rate = group.rate
+  if group.schedule_interval > 0:
+    rate = rate * math.pow(group.schedule_factor, (optimizer.step / group.schedule_interval) as float)
+  target.entry = entry
+  if !has_moments(group):
+    unsafe:
+      target.value = tn_dyn_tensor_apply(_TENSOR_SGD, dtype, value, gradient, (&rate) as *char)
+    if target.value == 0: ret -1
+    ret 0
+  target.value = tn_dyn_tensor_apply(_CAST, dtype, value, 0 as *char, 0 as *char)
+  let paged = optimizer.moment_page > 0 && device >= 0
+  let staged_device = device
+  if paged: staged_device = -1
+  target.first = _state_copy(entry.first, staged_device, size, optimizer.file_moments)
+  if group.algorithm == ADAMW:
+    target.second = _state_copy(entry.second, staged_device, size, optimizer.file_moments)
+  if target.value == 0 || target.first == 0 || (group.algorithm == ADAMW && target.second == 0): ret -1
+  let settings:OptimizerOptions
+  settings.rate = rate
+  settings.decay = group.decay
+  settings.beta1 = group.beta1
+  settings.beta2 = group.beta2
+  settings.epsilon = group.epsilon
+  settings.step = entry.steps + 1
+  unsafe:
+    if paged: ret tn_dyn_tensor_optimizer_host_pages(group.algorithm,target.value,gradient,target.first,target.second,optimizer.moment_page,(&settings) as *char)
+    ret tn_dyn_tensor_optimizer_step(group.algorithm, target.value, gradient, target.first, target.second, (&settings) as *char)
+
+fn _stage_update(optimizer:*Optimizer, factor:float, validate:bool, updates:*Vector<Update>) -> int:
+  let multiplier = 0 as *char
+  if factor < 1.0:
+    let scalar:f32 = factor as f32
+    unsafe:
+      let host = tn_dyn_tensor_create(_FP32, 0, 0 as *int, (&scalar) as *char)
+      if host == 0: ret -1
+      multiplier = nn.model._device(host, nn.model.device(optimizer.module))
+      tn_dyn_tensor_free(host)
+    if multiplier == 0: ret -1
+  defer tn_dyn_tensor_free(multiplier)
+  if updates == 0: ret -1
+  if vector.vector_reserve<Update>(updates, optimizer.entries.len) != 0: ret -1
+  for i = 0; i < optimizer.entries.len; i++:
+    let staged:Update
+    unsafe:
+      if _update(optimizer, vector.vector_get<OptimizerEntry>(optimizer.entries, i), multiplier, &staged) != 0:
+        _free_update(&staged)
+        ret -1
+      if validate:
+        let status = _finite_tensor(staged.value)
+        if status == 0: status = _finite_tensor(staged.first)
+        if status == 0: status = _finite_tensor(staged.second)
+        if status != 0:
+          _free_update(&staged)
+          ret status
+      if optimizer.host_moments && _offload_moments(&staged) != 0:
+        _free_update(&staged)
+        ret -1
+      if vector.vector_push<Update>(updates, &staged) != 0:
+        _free_update(&staged)
+        ret -1
+  ret 0
+
+fn _commit_staged(optimizer:*Optimizer, updates:*Vector<Update>):
+  for i = 0; i < updates.len; i++:
+    let item = vector.vector_get<Update>(updates, i)
+    nn.model.replace_parameter(item.entry.parameter, item.value)
+    tn_dyn_tensor_free(item.entry.first)
+    tn_dyn_tensor_free(item.entry.second)
+    item.entry.first = item.first
+    item.entry.second = item.second
+    item.entry.steps = item.entry.steps + 1
+    item.value = 0 as *char
+    item.first = 0 as *char
+    item.second = 0 as *char
+  optimizer.step = optimizer.step + 1
+
+fn _commit_update(optimizer:*Optimizer, factor:float, validate:bool) -> int:
+  let updates = vector.vector_new<Update>()
+  if updates == 0: ret -1
+  defer _free_updates(updates)
+  let status = _stage_update(optimizer,factor,validate,updates)
+  if status != 0: ret status
+  _commit_staged(optimizer,updates)
+  ret 0
+
+fn _update_ready(optimizer:*Optimizer) -> bool:
+  ret optimizer != 0 && optimizer.step < 9223372036854775807 && _current(optimizer)
+
+fn update(optimizer:*Optimizer) -> int:
+  if !_update_ready(optimizer): ret -1
+  if optimizer.clip == 0.0: ret _commit_update(optimizer, 1.0, false)
+  let norm:float
+  unsafe:
+    if _gradient_norm(optimizer, &norm) != 0: ret -1
+  if norm <= optimizer.clip: ret _commit_update(optimizer, 1.0, false)
+  ret _commit_update(optimizer, optimizer.clip / norm, false)
+
+fn _scaled_factor(optimizer:*Optimizer, scale:float, factor:*float) -> int:
+  if !_update_ready(optimizer) || factor == 0 || !(scale >= 1.0 && scale <= 3.4028234663852886e38): ret -1
+  let norm:float
+  unsafe:
+    let status = _gradient_norm(optimizer, &norm)
+    if status != 0: ret status
+    *factor = 1.0 / scale
+    if optimizer.clip != 0.0 && norm * (*factor) > optimizer.clip:
+      *factor = optimizer.clip / norm
+  ret 0
+
+// The norm is measured before unscaling. A non-finite gradient returns -2.
+fn update_scaled(optimizer:*Optimizer, scale:float) -> int:
+  let factor:float
+  unsafe:
+    let status = _scaled_factor(optimizer,scale,&factor)
+    if status != 0: ret status
+  ret _commit_update(optimizer,factor,true)
+
+fn _loss_value(operation:int, output:int, labels:int, rank:int, value:*float) -> int:
+  if value == 0 || rank < 0: ret -1
+  let scores = tztensor._compiler_f32_import(output, rank)
+  let targets = tztensor._compiler_f32_import(labels, rank)
+  defer tn_dyn_tensor_free(scores)
+  defer tn_dyn_tensor_free(targets)
+  if scores == 0 || targets == 0: ret -1
+  ret tn_dyn_tensor_reduce(operation, scores, targets, value)
+
+fn cross_entropy(logits:int, labels:int, value:*float) -> int:
+  let rank = tztensor.tensor_ndim(labels)
+  if rank < 2: ret -1
+  ret _loss_value(_CROSS_ENTROPY, logits, labels, rank, value)
+
+fn mean_squared_error(predictions:int, targets:int, value:*float) -> int:
+  ret _loss_value(_MSE, predictions, targets, tztensor.tensor_ndim(targets), value)
+
+// This convenience step owns a fresh tape and restores the caller's train/eval mode.
+fn _train(optimizer:*Optimizer, input:int, labels:int, rank:int, loss_operation:int) -> int:
+  if optimizer == 0 || rank < 0 || tzautodiff._autodiff_node_count() != 0: ret -1
+  if !_current(optimizer): ret -1
+  let snapshot = nn.model.snapshot_forward(optimizer.module)
+  if snapshot.buffers == 0: ret -1
+  let committed = false
+  let completion = 0 as *bool
+  unsafe:
+    completion = &committed
+  defer nn.model.finish_forward(snapshot, completion)
+  let saved_mode = nn.model.is_training(optimizer.module)
+  let grad_mode = tzautodiff.autodiff_grad_mode()
+  if grad_mode < 0 || tzautodiff.autodiff_set_grad_enabled(1) != 0: ret -1
+  defer tzautodiff.autodiff_set_grad_enabled(grad_mode)
+  defer tzautodiff.autodiff_reset()
+  nn.model.train(optimizer.module, true)
+  defer nn.model.train(optimizer.module, saved_mode)
+  if nn.model.zero_and_track(optimizer.module) != 0: ret -1
+  let logits = nn.model.forward(optimizer.module, input)
+  if logits == 0: ret -1
+  defer tztensor.tensor_free(logits)
+  let raw_logits = tztensor._compiler_f32_import(logits, rank)
+  let raw_labels = tztensor._compiler_f32_import(labels, rank)
+  defer tn_dyn_tensor_free(raw_logits)
+  defer tn_dyn_tensor_free(raw_labels)
+  if raw_logits == 0 || raw_labels == 0: ret -1
+  let loss = tn_dyn_tensor_apply(loss_operation, _FP32, raw_logits, raw_labels, 0 as *char)
+  if loss == 0: ret -1
+  defer tn_dyn_tensor_free(loss)
+  if tztensor._compiler_f32_record(loss, raw_logits, raw_labels, 0 as *char, loss_operation) != 0: ret -1
+  if tztensor._compiler_f32_backprop(loss) != 0: ret -1
+  let status = update(optimizer)
+  committed = status == 0
+  ret status
+
+fn train_cross_entropy(optimizer:*Optimizer, input:int, labels:int) -> int:
+  let rank = tztensor.tensor_ndim(labels)
+  if rank < 2: ret -1
+  ret _train(optimizer, input, labels, rank, _LOSS_CROSS_ENTROPY)
+
+fn train_mean_squared_error(optimizer:*Optimizer, input:int, targets:int) -> int:
+  ret _train(optimizer, input, targets, tztensor.tensor_ndim(targets), _LOSS_MSE)

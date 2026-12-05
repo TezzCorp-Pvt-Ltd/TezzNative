@@ -38,7 +38,7 @@ static void ORT_API_CALL allocator_free(OrtAllocator* a,void* p){(void)a;release
 static OrtAllocator allocator={.version=ORT_API_VERSION,.Free=allocator_free};
 static OrtStatus* ORT_API_CALL get_allocator(OrtAllocator** out){CHECKED();*out=&allocator;return NULL;}
 static OrtStatus* ORT_API_CALL register_ep(OrtEnv* env,const char* name,const ORTCHAR_T* path){
-  assert(env&&name&&path);CHECKED();return NULL;
+  assert(env&&name&&!strcmp(name,PROVIDER)&&path);CHECKED();return NULL;
 }
 static OrtStatus* ORT_API_CALL get_devices(const OrtEnv* env,const OrtEpDevice* const** out,size_t* count){
   assert(env&&telemetry_disabled);CHECKED();*out=devices;*count=available?4:3;return NULL;
@@ -154,6 +154,12 @@ int main(void){
   assert(!tn_npu_model_run_f64_1d(h,input,4,input,4));assert(input[0]==0&&input[3]==7);
   assert(!tn_npu_shutdown());assert(!live);rejected(h,input,4,4);
   long long next=tn_npu_model_load((unsigned char*)"model");assert(next>h);assert(!tn_npu_shutdown());assert(!live);
+#ifdef _WIN32
+  assert(_putenv("TN_NPU_EP_LIBRARY=C:/local/provider.dll")==0);
+#else
+  assert(setenv("TN_NPU_EP_LIBRARY","/local/provider.so",1)==0);
+#endif
+  assert(tn_npu_device_count()==1);assert(!tn_npu_shutdown());assert(!live);
   printf("PASS %s contract: selection, no fallback, lifecycle, %d load and %d run failure points (test double; no device)\n",PROVIDER,load_calls,run_calls);
   return 0;
 }

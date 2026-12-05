@@ -1,0 +1,230 @@
+import "str"
+import "tztensor"
+
+extern fn get_env(name:str) -> str
+
+fn close(x:float, y:float, tolerance:float) -> bool:
+  ret x >= y - tolerance && x <= y + tolerance
+
+fn move_1d(t:Tensor<f32, 1>, cuda:bool) -> Tensor<f32, 1>:
+  if cuda: ret tensor_cuda(t, 0)
+  ret tensor_retain(t)
+
+fn move_2d(t:Tensor<f32, 2>, cuda:bool) -> Tensor<f32, 2>:
+  if cuda: ret tensor_cuda(t, 0)
+  ret tensor_retain(t)
+
+fn norm_and_update(cuda:bool) -> int:
+  pixels:[[f32; 2]; 1] = [[3.0, 4.0]]
+  weights:[f32; 2] = [1.0, 2.0]
+  h = tensor_from_array(pixels)
+  hw = tensor_from_array(weights)
+  x32 = move_2d(h, cuda)
+  w32 = move_1d(hw, cuda)
+  x = tensor_track(tensor_cast<f16>(x32))
+  w = tensor_track(tensor_cast<f16>(w32))
+  defer tensor_free(h)
+  defer tensor_free(hw)
+  defer tensor_free(x32)
+  defer tensor_free(w32)
+  defer tensor_free(x)
+  defer tensor_free(w)
+  y:Tensor<f16, 2> = tensor_rmsnorm(x, w, 3.5)
+  plain = tensor_detach(y)
+  loss:Tensor<f32, [1]> = tensor_loss_sum(y)
+  defer tensor_free(y)
+  defer tensor_free(plain)
+  defer tensor_free(loss)
+  if tensor_sum(plain) != 2.75 || tensor_backprop(loss) != 0: ret 10
+  dx = tensor_adjoint(x)
+  dw = tensor_adjoint(w)
+  host_dx = tensor_cpu(dx)
+  host_dw = tensor_cpu(dw)
+  defer tensor_free(dx)
+  defer tensor_free(dw)
+  defer tensor_free(host_dx)
+  defer tensor_free(host_dw)
+  if host_dx[0, 0] != -0.0078125 || host_dx[0, 1] != 0.15625: ret 11
+  if host_dw[0] != 0.75 || host_dw[1] != 1.0: ret 12
+  parameter = tensor_detach(x)
+  step:Tensor<f16, 2> = tensor_sgd(parameter, dx, 1.0)
+  updated = tensor_cpu(step)
+  defer tensor_free(parameter)
+  defer tensor_free(step)
+  defer tensor_free(updated)
+  if (updated[0, 0] as float) != 3.0078125 || (updated[0, 1] as float) != 3.84375: ret 13
+  ret 0
+
+fn layer_and_rotation(cuda:bool) -> int:
+  elements:[[f32; 2]; 1] = [[1.0, 3.0]]
+  weights:[f32; 2] = [1.0, 2.0]
+  offsets:[f32; 2] = [0.5, -0.5]
+  h = tensor_from_array(elements)
+  hw = tensor_from_array(weights)
+  hb = tensor_from_array(offsets)
+  x32 = move_2d(h, cuda)
+  w32 = move_1d(hw, cuda)
+  b32 = move_1d(hb, cuda)
+  x = tensor_track(tensor_cast<f16>(x32))
+  w = tensor_track(tensor_cast<bf16>(w32))
+  bias = tensor_track(tensor_cast<bf16>(b32))
+  defer tensor_free(h)
+  defer tensor_free(hw)
+  defer tensor_free(hb)
+  defer tensor_free(x32)
+  defer tensor_free(w32)
+  defer tensor_free(b32)
+  defer tensor_free(x)
+  defer tensor_free(w)
+  defer tensor_free(bias)
+  output:Tensor<f32, 2> = tensor_layernorm(x, w, bias, 3.0)
+  defer tensor_free(output)
+  if tensor_backprop(output) != 0: ret 20
+  dx = tensor_adjoint(x)
+  db = tensor_adjoint(bias)
+  host_dx = tensor_cpu(dx)
+  host_db = tensor_cpu(db)
+  defer tensor_free(dx)
+  defer tensor_free(db)
+  defer tensor_free(host_dx)
+  defer tensor_free(host_db)
+  if host_dx[0, 0] != -0.1875 || host_dx[0, 1] != 0.1875: ret 21
+  if host_db[0] != 1.0 || host_db[1] != 1.0: ret 22
+  rotated:Tensor<f16, 2> = tensor_rope(x, 1, 10000.0)
+  defer tensor_free(rotated)
+  if tensor_backprop(rotated) != 0: ret 23
+  after_rotation = tensor_cpu(dx)
+  defer tensor_free(after_rotation)
+  if !close(after_rotation[0, 0], 1.19427329, 0.000001): ret 24
+  if !close(after_rotation[0, 1], -0.11366868, 0.000001): ret 25
+  ret 0
+
+fn attention_and_losses(cuda:bool) -> int:
+  query:[[f32; 2]; 1] = [[0.0, 0.0]]
+  keys:[[f32; 2]; 2] = [[1.0, 0.0], [0.0, 1.0]]
+  values:[[f32; 1]; 2] = [[2.0], [6.0]]
+  hq = tensor_from_array(query)
+  hk = tensor_from_array(keys)
+  hv = tensor_from_array(values)
+  q32 = move_2d(hq, cuda)
+  k32 = move_2d(hk, cuda)
+  v32 = move_2d(hv, cuda)
+  q = tensor_track(tensor_cast<f16>(q32))
+  k = tensor_track(tensor_cast<bf16>(k32))
+  v = tensor_track(tensor_cast<bf16>(v32))
+  defer tensor_free(hq)
+  defer tensor_free(hk)
+  defer tensor_free(hv)
+  defer tensor_free(q32)
+  defer tensor_free(k32)
+  defer tensor_free(v32)
+  defer tensor_free(q)
+  defer tensor_free(k)
+  defer tensor_free(v)
+  result:Tensor<f32, [1, 1]> = tensor_sdpa(q, k, v, false)
+  plain = tensor_detach(result)
+  defer tensor_free(result)
+  defer tensor_free(plain)
+  if tensor_sum(plain) != 4.0 || tensor_backprop(result) != 0: ret 30
+  dq = tensor_adjoint(q)
+  dv = tensor_adjoint(v)
+  host_dq = tensor_cpu(dq)
+  host_dv = tensor_cpu(dv)
+  defer tensor_free(dq)
+  defer tensor_free(dv)
+  defer tensor_free(host_dq)
+  defer tensor_free(host_dv)
+  if !close(host_dq[0, 0], -0.70710678, 0.000001) || !close(host_dq[0, 1], 0.70710678, 0.000001): ret 31
+  if host_dv[0, 0] != 0.5 || host_dv[1, 0] != 0.5: ret 32
+
+  target_values:[[f32; 2]; 1] = [[1.0, 3.0]]
+  host_target = tensor_from_array(target_values)
+  target32 = move_2d(host_target, cuda)
+  target = tensor_track(tensor_cast<bf16>(target32))
+  classification:Tensor<f32, [1]> = tensor_loss_cross_entropy(q, target)
+  squared:Tensor<f32, [1]> = tensor_loss_mse(q, target)
+  combined = tensor_add(classification, squared)
+  defer tensor_free(host_target)
+  defer tensor_free(target32)
+  defer tensor_free(target)
+  defer tensor_free(classification)
+  defer tensor_free(squared)
+  defer tensor_free(combined)
+  if tensor_backprop(combined) != 0: ret 33
+  dt = tensor_adjoint(target)
+  actual_q = tensor_cpu(dq)
+  actual_t = tensor_cpu(dt)
+  defer tensor_free(dt)
+  defer tensor_free(actual_q)
+  defer tensor_free(actual_t)
+  if !close(actual_q[0, 0], -1.45710678, 0.000001): ret 34
+  if !close(actual_q[0, 1], -2.54289322, 0.000001): ret 35
+  if actual_t[0, 0] != 1.0 || actual_t[0, 1] != 3.0: ret 36
+  ret 0
+
+fn convolution_and_pool(cuda:bool) -> int:
+  pixels:[[[[f32; 4]; 2]; 1]; 1] = [[[[1.0, 91.0, 2.0, 92.0], [3.0, 93.0, 4.0, 94.0]]]]
+  coefficients:[[[[f32; 1]; 1]; 1]; 1] = [[[[2.0]]]]
+  offsets:[f32; 1] = [1.0]
+  hx = tensor_from_array(pixels)
+  hw = tensor_from_array(coefficients)
+  hb = tensor_from_array(offsets)
+  x32 = tensor_retain(hx)
+  w32 = tensor_retain(hw)
+  b32 = move_1d(hb, cuda)
+  if cuda:
+    tensor_free(x32)
+    tensor_free(w32)
+    x32 = tensor_cuda(hx, 0)
+    w32 = tensor_cuda(hw, 0)
+  defer tensor_free(hx)
+  defer tensor_free(hw)
+  defer tensor_free(hb)
+  defer tensor_free(x32)
+  defer tensor_free(w32)
+  defer tensor_free(b32)
+  x = tensor_track(tensor_cast<f16>(x32))
+  w = tensor_track(tensor_cast<f16>(w32))
+  bias = tensor_track(tensor_cast<bf16>(b32))
+  view = tensor_slice(x, 3, 0, 4, 2)
+  plain_view = tensor_detach(view)
+  view_pool:Tensor<f16, [1, 1, 1, 1]> = tensor_maxpool2d(plain_view, 2, 2, 2)
+  conv:Tensor<f32, [1, 1, 2, 2]> = tensor_conv2d(view, w, bias, 0, 1)
+  lower = tensor_cast<bf16>(conv)
+  pooled:Tensor<bf16, [1, 1, 1, 1]> = tensor_maxpool2d(lower, 2, 2, 2)
+  plain = tensor_detach(pooled)
+  defer tensor_free(x)
+  defer tensor_free(w)
+  defer tensor_free(bias)
+  defer tensor_free(view)
+  defer tensor_free(plain_view)
+  defer tensor_free(view_pool)
+  defer tensor_free(conv)
+  defer tensor_free(lower)
+  defer tensor_free(pooled)
+  defer tensor_free(plain)
+  if tensor_sum(view_pool) != 4.0 || tensor_sum(plain) != 9.0 || tensor_backprop(pooled) != 0: ret 40
+  dx = tensor_adjoint(x)
+  dw = tensor_adjoint(w)
+  db = tensor_adjoint(bias)
+  grad_x = tensor_cpu(dx)
+  grad_w = tensor_cpu(dw)
+  grad_bias = tensor_cpu(db)
+  defer tensor_free(dx)
+  defer tensor_free(dw)
+  defer tensor_free(db)
+  defer tensor_free(grad_x)
+  defer tensor_free(grad_w)
+  defer tensor_free(grad_bias)
+  if grad_x[0, 0, 1, 2] != 2.0 || grad_x[0, 0, 1, 3] != 0.0 || grad_x[0, 0, 0, 0] != 0.0: ret 41
+  if grad_w[0, 0, 0, 0] != 4.0 || grad_bias[0] != 1.0: ret 42
+  ret 0
+
+fn main() -> int:
+  cuda:bool = str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"), "1") != 0
+  if cuda && tensor_cuda_count() <= 0: ret 1
+  status:int = norm_and_update(cuda)
+  if status == 0: status = layer_and_rotation(cuda)
+  if status == 0: status = attention_and_losses(cuda)
+  if status == 0: status = convolution_and_pool(cuda)
+  ret status

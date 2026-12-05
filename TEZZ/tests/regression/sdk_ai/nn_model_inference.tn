@@ -1,0 +1,542 @@
+import "nn.model"
+import "nn.inference"
+import "nn.q8"
+import "nn.checkpoint"
+import "nn.sentencepiece"
+import "nn.training"
+import "str"
+import "io"
+import "tztensor"
+import "../../../lib/vector.tn"
+
+extern fn get_env(name:str) -> str
+extern fn tn_dyn_tensor_q8_linear(input:*char, packed:*char, bias:*char, inner:int) -> *char
+extern fn tn_dyn_tensor_int8_pack(matrix:*char) -> *char
+extern fn tn_dyn_tensor_int8_pack_q8_rows(matrix:*char, inner:int, columns:int) -> *char
+extern fn tn_dyn_tensor_int8_linear(input:*char, packed:*char, bias:*char, inner:int, relu:int) -> *char
+extern fn tn_dyn_tensor_free(value:*char) -> int
+extern fn tn_dyn_tensor_tape_values(value:*char) -> *char
+extern fn tn_tensor_storage_data(storage:*char) -> *char
+extern fn tn_tensor_storage_release(storage:*char) -> int
+extern fn tn_tensor_budget_begin(host:int, cuda:int) -> int
+extern fn tn_tensor_budget_end(peaks:*int) -> int
+
+fn append(model:*Module, name:str, layer:*Module) -> bool:
+  if nn.model.add(model,name,layer) == 0: ret true
+  nn.model.free_module(layer)
+  ret false
+
+fn make_model() -> *Module:
+  let raw:[[f32;2];2] = [[1.0,0.25],[-0.5,2.0]]
+  let data = tensor_from_array(raw)
+  let zeros = tensor_new<f32>(2)
+  defer tensor_free(data)
+  defer tensor_free(zeros)
+  let values = tensor_export_f32(data)
+  let empty = tensor_export_f32(zeros)
+  defer tztensor.tensor_free(values)
+  defer tztensor.tensor_free(empty)
+  let weight = nn.model.parameter(values,true)
+  let bias = nn.model.parameter(empty,true)
+  defer nn.model.parameter_release(weight)
+  defer nn.model.parameter_release(bias)
+  let model = nn.model.sequential()
+  if append(model,"entry",nn.model.linear(weight,bias)) && append(model,"activate",nn.model.relu()) && append(model,"exit",nn.model.linear(weight,bias)):
+    nn.model.train(model,false)
+    ret model
+  nn.model.free_module(model)
+  let failed:*Module
+  ret failed
+
+fn corrupt(path:str) -> bool:
+  let file = io.file_open(path,"r+b")
+  if file == 0: ret false
+  defer io.file_close(file)
+  let byte:[u8;1]
+  unsafe:
+    if io.file_seek(file,-1,io.seek_end()) != 0 || io.file_read(file,(&byte[0]) as *char,1) != 1: ret false
+    byte[0] = byte[0] ^ (1 as u8)
+    if io.file_seek(file,-1,io.seek_end()) != 0: ret false
+    ret io.file_write(file,(&byte[0]) as *char,1) == 1
+
+fn _owned(values:int) -> *Parameter:
+  defer tztensor.tensor_free(values)
+  ret nn.model.parameter(values,true)
+
+fn test_optimized(device:int) -> int:
+  let filters = tensor_new<f32>(2,1,1,1)
+  let bias = tensor_new<f32>(2)
+  let strength = tensor_new<f32>(2)
+  defer tensor_free(filters)
+  defer tensor_free(bias)
+  defer tensor_free(strength)
+  filters[0,0,0,0] = 2.0
+  filters[1,0,0,0] = -0.7
+  bias[0] = 0.4
+  bias[1] = -1.0
+  strength[0] = 0.5
+  strength[1] = 1.25
+  let w = _owned(tensor_export_f32(filters))
+  let b = _owned(tensor_export_f32(bias))
+  let scale = _owned(tensor_export_f32(strength))
+  let shift = _owned(tensor_export_f32(bias))
+  defer nn.model.parameter_release(w)
+  defer nn.model.parameter_release(b)
+  defer nn.model.parameter_release(scale)
+  defer nn.model.parameter_release(shift)
+  let model = nn.model.sequential()
+  defer nn.model.free_module(model)
+  if !append(model,"conv",nn.model.conv2d(w,b,0,1)) || !append(model,"norm",nn.model.batch_norm(scale,shift,0.00001,0.25)) || !append(model,"dropout",nn.model.dropout(0.2,23)): ret 21
+  let data = tensor_new<f32>(1,1,1,3)
+  defer tensor_free(data)
+  data[0,0,0,0] = -1.0
+  data[0,0,0,1] = 2.0
+  data[0,0,0,2] = 0.5
+  let source = tensor_export_f32(data)
+  defer tztensor.tensor_free(source)
+  let training = nn.model.forward(model,source)
+  defer tztensor.tensor_free(training)
+  if training == 0: ret 22
+  nn.model.train(model,false)
+  let expected = nn.model.forward(model,source)
+  defer tztensor.tensor_free(expected)
+  let file = "optimized_model_graph.tnmodel"
+  defer io.file_delete(file)
+  if nn.inference.export_optimized(file,model) != 0 || nn.model.sequential_size(model) != 3: ret 23
+  let loaded = nn.inference.load(file,device)
+  defer nn.model.free_module(loaded)
+  if loaded == 0 || nn.model.sequential_size(loaded) != 1: ret 24
+  if device >= 0 && tztensor.tensor_cuda(source) == 0: ret 25
+  let actual = nn.model.forward(loaded,source)
+  defer tztensor.tensor_free(actual)
+  if expected == 0 || actual == 0 || tztensor.tensor_cpu(actual) == 0: ret 26
+  let difference:float
+  unsafe:
+    if nn.training.mean_squared_error(expected,actual,&difference) != 0 || difference > 0.000000000001: ret 27
+  let plan = nn.model.compile_inference(loaded,source,4096)
+  defer nn.model.free_inference_plan(plan)
+  let planned = nn.model.forward_plan(plan,source)
+  defer tztensor.tensor_free(planned)
+  if planned == 0 || tztensor.tensor_cpu(planned) == 0: ret 59
+  unsafe:
+    if nn.training.mean_squared_error(expected,planned,&difference) != 0 || difference > 0.000000000001: ret 60
+  ret 0
+
+fn test_q8(device:int) -> int:
+  let values = tensor_new<f32>(8,8)
+  let zeros = tensor_new<f32>(8)
+  defer tensor_free(values)
+  defer tensor_free(zeros)
+  for row = 0; row < 8; row++:
+    for column = 0; column < 8; column++:
+      values[row,column] = (((row*19+column*7)%31-15) as f32)*0.2
+  let weight = _owned(tensor_export_f32(values))
+  let bias = _owned(tensor_export_f32(zeros))
+  defer nn.model.parameter_release(weight)
+  defer nn.model.parameter_release(bias)
+  let model = nn.model.sequential()
+  defer nn.model.free_module(model)
+  if !append(model,"tokens",nn.model.token_embedding(weight)) || !append(model,"head",nn.model.linear(weight,bias)): ret 31
+  let tokenizer = nn.sentencepiece._create(8)
+  defer nn.sentencepiece.free_tokenizer(tokenizer)
+  if tokenizer == 0: ret 32
+  tokenizer.context = 16
+  tokenizer.bos = 1
+  tokenizer.eos = 2
+  let pieces:[str;8] = ["<unk>","<s>","</s>","a","b","c","d","e"]
+  unsafe:
+    for i = 0; i < 8; i++:
+      let kind = 1
+      if i == 0: kind = 2
+      else if i < 3: kind = 3
+      tokenizer.pieces[i] = SentencePieceEntry{text:str.str_cat("",pieces[i]), size:len(pieces[i]),kind:kind}
+      if tokenizer.pieces[i].text == 0: ret 32
+  let archive = "model_graph_q8.tnmodel"
+  let legacy = "model_graph_q8_dense.ckpt"
+  defer io.file_delete(archive)
+  defer io.file_delete(legacy)
+  if nn.inference.export_text_q8(archive,model,tokenizer) != 0: ret 33
+  let packed = nn.inference.load(archive,device)
+  defer nn.model.free_module(packed)
+  if packed == 0 || nn.model.storage_bytes(packed) != 100: ret 34
+  let entries = nn.model.state(packed)
+  defer nn.model.free_state(entries)
+  if entries == 0 || entries.len != 3 || vector.vector_get<NamedState>(entries,1).canonical != 0: ret 35
+  if nn.checkpoint.export_inference(legacy,packed) != 0: ret 36
+  let dense = nn.checkpoint.load_inference(legacy,model,-1)
+  defer nn.model.free_module(dense)
+  if dense == 0 || nn.model.storage_bytes(dense) != 288: ret 37
+  let tokens:[[[f32;1];5];1] = [[[1.0],[4.0],[2.0],[0.0],[7.0]]]
+  let x = tensor_from_array(tokens)
+  defer tensor_free(x)
+  let input = tensor_export_f32(x)
+  defer tztensor.tensor_free(input)
+  let expected = nn.model.forward(dense,input)
+  defer tztensor.tensor_free(expected)
+  if device >= 0 && tztensor.tensor_cuda(input) == 0: ret 38
+  let actual = nn.model.forward(packed,input)
+  defer tztensor.tensor_free(actual)
+  if expected == 0 || actual == 0 || tztensor.tensor_cpu(actual) == 0: ret 39
+  let diff:float
+  unsafe:
+    if nn.training.mean_squared_error(expected,actual,&diff) != 0 || diff > 0.00000001: ret 40
+  ret 0
+
+fn test_output_rows(device:int) -> int:
+  let bytes:[char;612]
+  for block = 0; block < 18; block++:
+    bytes[block*34+1] = (56-4*(block%2)) as char
+    for element = 0; element < 32; element++:
+      bytes[block*34+2+element] = ((block*11+element*5)%23-11) as char
+  bytes[2] = (-127) as char
+  bytes[36] = 127 as char
+  bytes[70] = (-128) as char
+  let raw:*char
+  unsafe: raw = nn.q8.create(&bytes[0],9,64)
+  let weight = nn.model._inference_parameter_q8_output_rows(raw,64,9,false)
+  defer nn.model.parameter_release(weight)
+  let bias = tensor_new<f32>(9)
+  defer tensor_free(bias)
+  let offset = _owned(tensor_export_f32(bias))
+  defer nn.model.parameter_release(offset)
+  let model = nn.model.linear(weight,offset)
+  defer nn.model.free_module(model)
+  if model == 0: ret 100
+  let tokenizer = nn.sentencepiece._create(4)
+  defer nn.sentencepiece.free_tokenizer(tokenizer)
+  if tokenizer == 0: ret 101
+  tokenizer.context = 16
+  tokenizer.bos = 1
+  tokenizer.eos = 2
+  let pieces:[str;4] = ["<unk>","<s>","</s>","a"]
+  unsafe:
+    for i = 0; i < 4; i++:
+      let kind = 1
+      if i == 0: kind = 2
+      else if i < 3: kind = 3
+      tokenizer.pieces[i] = SentencePieceEntry{text:str.str_cat("",pieces[i]),size:len(pieces[i]),kind:kind}
+      if tokenizer.pieces[i].text == 0: ret 101
+  let artifact = "model_graph_output_rows.tnmodel"
+  defer io.file_delete(artifact)
+  if nn.inference.export_text_preserve_q8(artifact,model,tokenizer) != 0: ret 102
+  let restored = nn.inference.load(artifact,device)
+  defer nn.model.free_module(restored)
+  if restored == 0 || nn.model._inference_affine_format(restored,64,9) != 4 || nn.model.storage_bytes(restored) != 648: ret 103
+  let dense = nn.model._dense_parameter(weight,-1)
+  defer tn_dyn_tensor_free(dense)
+  let reference_pack = tn_dyn_tensor_int8_pack(dense)
+  defer tn_dyn_tensor_free(reference_pack)
+  let direct_pack = tn_dyn_tensor_int8_pack_q8_rows(raw,64,9)
+  defer tn_dyn_tensor_free(direct_pack)
+  if reference_pack == 0 || direct_pack == 0: ret 114
+  let reference_storage = tn_dyn_tensor_tape_values(reference_pack)
+  defer tn_tensor_storage_release(reference_storage)
+  let direct_storage = tn_dyn_tensor_tape_values(direct_pack)
+  defer tn_tensor_storage_release(direct_storage)
+  if reference_storage == 0 || direct_storage == 0: ret 114
+  unsafe:
+    let reference = tn_tensor_storage_data(reference_storage)
+    let direct = tn_tensor_storage_data(direct_storage)
+    for i = 0; i < 18*36; i++:
+      if reference[i] != direct[i]: ret 115
+  let dense_weight = _owned(tztensor._compiler_f32_export(dense))
+  defer nn.model.parameter_release(dense_weight)
+  let baseline = nn.model.linear(dense_weight,offset)
+  defer nn.model.free_module(baseline)
+  if baseline == 0: ret 104
+  for count in [1,37]:
+    let x = tensor_new<f32>(count,64)
+    defer tensor_free(x)
+    for row = 0; row < count; row++:
+      for column = 0; column < 64; column++: x[row,column] = ((row*3+column*7)%19-9) as f32/16.0
+    let source = tensor_export_f32(x)
+    let placed = tensor_export_f32(x)
+    defer tztensor.tensor_free(source)
+    defer tztensor.tensor_free(placed)
+    if device >= 0 && tztensor.tensor_cuda(placed) == 0: ret 105
+    let expected = nn.model.forward(baseline,source)
+    let actual = nn.model.forward(restored,placed)
+    defer tztensor.tensor_free(expected)
+    defer tztensor.tensor_free(actual)
+    if expected == 0 || actual == 0 || tztensor.tensor_cpu(actual) == 0: ret 106
+    let error:float
+    unsafe:
+      if nn.training.mean_squared_error(expected,actual,&error) != 0 || error != 0.0: ret 107
+  ret 0
+
+fn test_q8_output_rows_tiles(device:int) -> int:
+  let inputs = 256
+  let outputs = 513
+  let blocks = inputs*outputs/32
+  let raw:*char
+  unsafe:
+    let bytes = malloc(blocks*34)
+    defer free(bytes)
+    if bytes == 0: ret 108
+    for block = 0; block < blocks; block++:
+      bytes[block*34] = 0 as char
+      bytes[block*34+1] = 52 as char
+      for k = 0; k < 32; k++: bytes[block*34+2+k] = ((block+k)%13-6) as char
+    raw = nn.q8.create(bytes,outputs,inputs)
+  let weight = nn.model._inference_parameter_q8_output_rows(raw,inputs,outputs,false)
+  defer nn.model.parameter_release(weight)
+  let bias = tensor_new<f32>(outputs)
+  defer tensor_free(bias)
+  for i = 0; i < outputs; i++: bias[i] = (i%7-3) as f32
+  let offset = _owned(tensor_export_f32(bias))
+  defer nn.model.parameter_release(offset)
+  let model = nn.model.linear(weight,offset)
+  defer nn.model.free_module(model)
+  if model == 0: ret 109
+  nn.model.train(model,false)
+  for rows in [1,2,3,4,64,65]:
+    if device < 0 && rows != 3: continue
+    let matrix = tensor_new<f32>(rows,inputs)
+    defer tensor_free(matrix)
+    for row = 0; row < rows; row++:
+      for column = 0; column < inputs; column++: matrix[row,column] = ((row*3+column)%17-8) as f32/8.0
+    if rows == 65: matrix[0,0] = 131072.0
+    let input = tensor_export_f32(matrix)
+    defer tztensor.tensor_free(input)
+    if nn.model.place(model,-1,nn.model.fp32()) != 0: ret 110
+    let expected = nn.model.forward(model,input)
+    defer tztensor.tensor_free(expected)
+    if expected == 0: ret 110
+    if rows == 3:
+      // Check the paired rows and the unpaired tail against the Q8 coefficients.
+      unsafe:
+        let values = tztensor.tensor_data(expected) as *f32
+        if values == 0: ret 110
+        for row = 0; row < rows; row++:
+          for col in [0,outputs-1]:
+            let sum = bias[col] as float
+            for k = 0; k < inputs; k++:
+              let block = (col*inputs+k)/32
+              let code = (block+k%32)%13-6
+              sum = sum+(matrix[row,k] as float)*code*0.25
+            if values[row*outputs+col] != sum as f32: ret 113
+    if device < 0: continue
+    if nn.model.place(model,device,nn.model.fp32()) != 0 || tztensor.tensor_cuda(input) == 0: ret 110
+    let budget = rows*outputs*4
+    let optional = 0
+    if rows >= 64 && str.str_eq(get_env("TEZZ_CUDA_Q8_FP16"),"1") != 0:
+      optional = (rows+outputs)*inputs*2+4
+    for limit in [budget,budget+optional]:
+      if tn_tensor_budget_begin(-1,limit) != 0: ret 111
+      let output = nn.model.forward(model,input)
+      defer tztensor.tensor_free(output)
+      let peaks:[int;2]
+      let error:float
+      unsafe:
+        let status = tn_tensor_budget_end(&peaks[0])
+        if status != 0 || output == 0 || peaks[1] < budget || peaks[1] > limit: ret 112
+        if tztensor.tensor_cpu(output) == 0 || nn.training.mean_squared_error(expected,output,&error) != 0 || error != 0.0: ret 113
+      if optional == 0: break
+  ret 0
+
+fn test_q8_prefill(device:int) -> int:
+  let raw:[char;4420]
+  for block = 0; block < 130; block++:
+    raw[block*34+1] = 60 as char
+    for lane = 0; lane < 32; lane++:
+      raw[block*34+2+lane] = (((block*32+lane)*7)%19-9) as char
+  let host:*char
+  unsafe: host = nn.q8.create(&raw[0],65,64)
+  defer tn_dyn_tensor_free(host)
+  if host == 0: ret 60
+  let matrix = tensor_new<f32>(35,65)
+  let offsets = tensor_new<f32>(64)
+  defer tensor_free(matrix)
+  defer tensor_free(offsets)
+  for row = 0; row < 35; row++:
+    for col = 0; col < 65; col++:
+      matrix[row,col] = ((row*3+col*5)%11-5) as f32
+  for col = 0; col < 64; col++: offsets[col] = ((col%5)-2) as f32
+  let input_sdk = tensor_export_f32(matrix)
+  let bias_sdk = tensor_export_f32(offsets)
+  defer tztensor.tensor_free(input_sdk)
+  defer tztensor.tensor_free(bias_sdk)
+  if device >= 0 && (tztensor.tensor_cuda(input_sdk) == 0 || tztensor.tensor_cuda(bias_sdk) == 0): ret 61
+  let weights = nn.model._device(host,device)
+  let input = tztensor._compiler_f32_import(input_sdk,2)
+  let bias = tztensor._compiler_f32_import(bias_sdk,1)
+  defer tn_dyn_tensor_free(weights)
+  defer tn_dyn_tensor_free(input)
+  defer tn_dyn_tensor_free(bias)
+  let output = tn_dyn_tensor_q8_linear(input,weights,bias,65)
+  defer tn_dyn_tensor_free(output)
+  let actual = tztensor._compiler_f32_export(output)
+  defer tztensor.tensor_free(actual)
+  if actual == 0 || tztensor.tensor_cpu(actual) == 0: ret 62
+  unsafe:
+    let data = tztensor.tensor_data(actual) as *f32
+    for row = 0; row < 35; row++:
+      for col = 0; col < 64; col++:
+        let expected = offsets[col]
+        for k = 0; k < 65; k++: expected = expected+matrix[row,k]*((((k*64+col)*7)%19-9) as f32)
+        if data[row*64+col] != expected: ret 63
+  ret 0
+
+fn test_integer_dot(device:int) -> int:
+  let matrix = tensor_new<f32>(37,5)
+  let tokens = tensor_new<f32>(5,37)
+  let offsets = tensor_new<f32>(5)
+  defer tensor_free(matrix)
+  defer tensor_free(tokens)
+  defer tensor_free(offsets)
+  for k = 0; k < 37; k++:
+    for col = 0; col < 5; col++:
+      matrix[k,col] = ((k*3+col)%17-8) as f32
+      if k%32 == 0: matrix[k,col] = 127.0
+    for row = 0; row < 5; row++:
+      tokens[row,k] = ((k*5+row)%15-7) as f32
+      if k%32 == 0: tokens[row,k] = (-127+254*(row%2)) as f32
+  let weight_sdk = tensor_export_f32(matrix)
+  let input_sdk = tensor_export_f32(tokens)
+  let bias_sdk = tensor_export_f32(offsets)
+  defer tztensor.tensor_free(weight_sdk)
+  defer tztensor.tensor_free(input_sdk)
+  defer tztensor.tensor_free(bias_sdk)
+  let source = tztensor._compiler_f32_import(weight_sdk,2)
+  defer tn_dyn_tensor_free(source)
+  let host = tn_dyn_tensor_int8_pack(source)
+  defer tn_dyn_tensor_free(host)
+  if host == 0: ret 41
+  let weights = nn.model._device(host,device)
+  defer tn_dyn_tensor_free(weights)
+  if device >= 0:
+    if tztensor.tensor_cuda(input_sdk) == 0 || tztensor.tensor_cuda(bias_sdk) == 0: ret 42
+  let input = tztensor._compiler_f32_import(input_sdk,2)
+  let bias = tztensor._compiler_f32_import(bias_sdk,1)
+  defer tn_dyn_tensor_free(input)
+  defer tn_dyn_tensor_free(bias)
+  let out = tn_dyn_tensor_int8_linear(input,weights,bias,37,1)
+  defer tn_dyn_tensor_free(out)
+  let actual = tztensor._compiler_f32_export(out)
+  defer tztensor.tensor_free(actual)
+  if actual == 0 || tztensor.tensor_cpu(actual) == 0: ret 43
+  unsafe:
+    let data = tztensor.tensor_data(actual) as *f32
+    for row = 0; row < 5; row++:
+      for col = 0; col < 5; col++:
+        let expected:f32 = 0.0
+        for k = 0; k < 37; k++: expected = expected+tokens[row,k]*matrix[k,col]
+        if expected < 0.0: expected = 0.0
+        if data[row*5+col] != expected: ret 44
+  ret 0
+
+fn test_affine_relu(device:int) -> int:
+  let source = make_model()
+  defer nn.model.free_module(source)
+  if source == 0 || nn.model.sequential_size(source) != 3: ret 45
+  let path = "model_graph_affine_relu.tnmodel"
+  defer io.file_delete(path)
+  if nn.inference.export_optimized(path,source) != 0: ret 46
+  let fused = nn.inference.load(path,device)
+  defer nn.model.free_module(fused)
+  if fused == 0 || nn.model.sequential_size(fused) != 2 || nn.model.sequential_size(source) != 3: ret 47
+  let layout = nn.model._inference_layout(nn.model.sequential_child(fused,0))
+  if layout.p2 != 1: ret 48
+  let inputs:[[f32;2];3] = [[1.0,-1.0],[-0.75,-1.5],[1.23,0.6]]
+  let x = tensor_from_array(inputs)
+  defer tensor_free(x)
+  let input = tensor_export_f32(x)
+  defer tztensor.tensor_free(input)
+  let expected = nn.model.forward(source,input)
+  defer tztensor.tensor_free(expected)
+  if device >= 0 && tztensor.tensor_cuda(input) == 0: ret 49
+  let actual = nn.model.forward(fused,input)
+  defer tztensor.tensor_free(actual)
+  if expected == 0 || actual == 0 || tztensor.tensor_cpu(actual) == 0: ret 50
+  let difference:float
+  unsafe:
+    if nn.training.mean_squared_error(expected,actual,&difference) != 0 || difference > 0.000000000001: ret 51
+  ret 0
+
+fn test_plan(device:int, input:int, expected:int) -> int:
+  let source = nn.model.sequential()
+  let released = make_model()
+  if !append(source,"nested",released):
+    nn.model.free_module(source)
+    ret 51
+  let plan = nn.model.compile_inference(source,input,4096)
+  nn.model.free_module(source)
+  defer nn.model.free_inference_plan(plan)
+  if plan == 0: ret 52
+  let first = nn.model.forward_plan(plan,input)
+  defer tztensor.tensor_free(first)
+  let alternate = tensor_new<f32>(2,2)
+  let wrong = tensor_new<f32>(1,2)
+  defer tensor_free(alternate)
+  defer tensor_free(wrong)
+  let other = tensor_export_f32(alternate)
+  let wrong_input = tensor_export_f32(wrong)
+  defer tztensor.tensor_free(other)
+  defer tztensor.tensor_free(wrong_input)
+  if device >= 0 && (tztensor.tensor_cuda(other) == 0 || tztensor.tensor_cuda(wrong_input) == 0): ret 53
+  if nn.model.forward_plan(plan,wrong_input) != 0: ret 54
+  let reuses = nn.model.inference_plan_reuses(plan)
+  let second = nn.model.forward_plan(plan,other)
+  defer tztensor.tensor_free(second)
+  if first == 0 || second == 0 || nn.model.inference_plan_reuses(plan) <= reuses: ret 55
+  if tztensor.tensor_cpu(first) == 0 || tztensor.tensor_cpu(second) == 0: ret 56
+  let difference:float
+  unsafe:
+    if nn.training.mean_squared_error(expected,first,&difference) != 0 || difference > 0.000000000001: ret 57
+    if nn.training.mean_squared_error(first,second,&difference) != 0 || difference <= 0.000000000001: ret 58
+  ret 0
+
+fn main() -> int:
+  let device = -1
+  if str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"),"1") != 0:
+    if tensor_cuda_count() < 1: ret 1
+    device = 0
+  let model = make_model()
+  defer nn.model.free_module(model)
+  if model == 0: ret 2
+  let file = "model_graph.tnmodel"
+  defer io.file_delete(file)
+  if nn.inference.export(file,model) != 0 || !nn.inference.is_archive(file): ret 3
+  let loaded = nn.inference.load(file,device)
+  defer nn.model.free_module(loaded)
+  if loaded == 0 || nn.model.is_training(loaded) || nn.model.device(loaded) != device: ret 4
+  let states = nn.model.state(loaded)
+  defer nn.model.free_state(states)
+  if states == 0 || states.len != 4: ret 5
+  if vector.vector_get<NamedState>(states,2).canonical != 0 || vector.vector_get<NamedState>(states,3).canonical != 1: ret 6
+  if nn.model.parameter_trainable(vector.vector_get<NamedState>(states,0).parameter): ret 7
+  let inputs:[[f32;2];2] = [[1.0,-1.0],[0.75,0.5]]
+  let x = tensor_from_array(inputs)
+  defer tensor_free(x)
+  let source = tensor_export_f32(x)
+  let placed = tensor_export_f32(x)
+  defer tztensor.tensor_free(source)
+  defer tztensor.tensor_free(placed)
+  if device >= 0 && tztensor.tensor_cuda(placed) == 0: ret 8
+  let a = nn.model.forward(model,source)
+  let b = nn.model.forward(loaded,placed)
+  defer tztensor.tensor_free(a)
+  defer tztensor.tensor_free(b)
+  if a == 0 || b == 0 || tztensor.tensor_cpu(b) == 0: ret 9
+  let difference:float
+  unsafe:
+    if nn.training.mean_squared_error(a,b,&difference) != 0 || difference > 0.000000000001: ret 10
+  let planned = test_plan(device,placed,a)
+  if planned != 0: ret planned
+  if !corrupt(file): ret 11
+  let rejected = nn.inference.load(file,device)
+  defer nn.model.free_module(rejected)
+  if rejected != 0: ret 12
+  let optimized = test_optimized(device)
+  if optimized != 0: ret optimized
+  let q8_status = test_q8(device)
+  if q8_status != 0: ret q8_status
+  let output_rows = test_output_rows(device)
+  if output_rows != 0: ret output_rows
+  let output_row_tiles = test_q8_output_rows_tiles(device)
+  if output_row_tiles != 0: ret output_row_tiles
+  let prefill = test_q8_prefill(device)
+  if prefill != 0: ret prefill
+  let integer = test_integer_dot(device)
+  if integer != 0: ret integer
+  ret test_affine_relu(device)

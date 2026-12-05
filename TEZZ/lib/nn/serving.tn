@@ -1,0 +1,395 @@
+// Continuous decode of independent requests against one frozen model.
+import "nn.model"
+import "nn.generation"
+import "nn.sampling"
+import "nn.serving_cache"
+import "nn.tensor_ops"
+import "time"
+
+extern fn tn_dyn_tensor_slice(value:*char, axis:int, first:int, end:int, step:int) -> *char
+extern fn tn_dyn_tensor_free(value:*char) -> int
+extern fn tn_tensor_budget_begin_profile(host_bytes:int, cuda_bytes:int, cpu_threads:int) -> int
+extern fn tn_tensor_budget_end(peaks:*int) -> int
+extern fn tn_tensor_storage_alloc_f32(count:int) -> *char
+extern fn tn_tensor_storage_data(storage:*char) -> *char
+extern fn tn_tensor_storage_release(storage:*char) -> int
+
+let _MAX_REQUESTS:int = 32
+
+struct GenerationRequest:
+  id:int
+  prompt:*i32
+  length:int
+  new_tokens:int
+  sampling_stream:int
+
+struct ServingCallbacks:
+  receive:fn(int,int,*GenerationRequest)->int
+  emit:fn(int,int,int)->int
+  complete:fn(int,int,int,int)->int
+  user:int
+
+struct ServingReport:
+  status:int
+  requests:int
+  generated:int
+  decode_steps:int
+  widest_batch:int
+  host_peak:int
+  cuda_peak:int
+  budget_flags:int
+  elapsed_ns:int
+  prefix_hits:int
+  prefix_rows:int
+  prefix_full_hits:int
+  prefix_evictions:int
+  prefix_peak_bytes:int
+  recycled_pages:int
+  prefill_chunks:int
+  interleaved_prefill_chunks:int
+  graph_steps:int
+  graph_setup_ns:int
+  workspace_hits:int
+
+struct _Sequence:
+  id:int
+  position:int
+  token:int
+  output_limit:int
+  generated:int
+  cache:DecoderCache
+  prompt_storage:*char
+  prompt_length:int
+  prefix_rows:int
+  prefill_offset:int
+  replay:DecodeReplay
+
+fn _release_prompt(sequence:*_Sequence):
+  tn_tensor_storage_release(sequence.prompt_storage)
+  sequence.prompt_storage = 0 as *char
+
+fn _finish(sequence:*_Sequence, status:int, callbacks:ServingCallbacks):
+  _release_prompt(sequence)
+  if sequence.replay.handle > 0:
+    nn.generation._destroy_replay(sequence.replay)
+    sequence.replay = DecodeReplay{}
+  nn.generation._recycle_cache(&sequence.cache)
+  sequence.cache = DecoderCache{}
+  let completed = callbacks.complete
+  completed(callbacks.user,sequence.id,status,sequence.generated)
+
+fn _first_token(one:*_Sequence, prompt:*i32, options:GenerationOptions, callbacks:ServingCallbacks, report:*ServingReport, shared:*ServingCacheState) -> bool:
+  if one.token < 0:
+    _finish(one,one.token,callbacks)
+    ret false
+  if one.prefix_rows > 0:
+    report.prefix_hits = report.prefix_hits+1
+    report.prefix_rows = report.prefix_rows+one.prefix_rows
+  if one.prefix_rows == one.prompt_length: report.prefix_full_hits = report.prefix_full_hits+1
+  let reusable = one.token
+  if one.cache.sampling.temperature > 0.0: reusable = -1
+  unsafe: nn.serving_cache._remember(shared,&one.cache,prompt,one.prompt_length,reusable)
+  _release_prompt(one)
+  if one.token == options.eos:
+    _finish(one,GENERATE_EOS,callbacks)
+    ret false
+  one.position = one.prompt_length
+  one.generated = 1
+  report.generated = report.generated+1
+  let emit = callbacks.emit
+  if emit(callbacks.user,one.id,one.token) != 0:
+    _finish(one,GENERATE_CANCELLED,callbacks)
+    ret false
+  if one.generated == one.output_limit:
+    _finish(one,GENERATE_LIMIT,callbacks)
+    ret false
+  ret true
+
+fn _admit(model:*Module, spec:DecoderLayout, one:*_Sequence, request:GenerationRequest, options:GenerationOptions, format:int, callbacks:ServingCallbacks, report:*ServingReport, shared:*ServingCacheState, incremental:bool) -> bool:
+  report.requests = report.requests+1
+  unsafe: *one = _Sequence{id:request.id,prompt_length:request.length,output_limit:request.new_tokens}
+  if request.length < 1 || request.prompt == 0 || request.new_tokens < 1:
+    _finish(one,GENERATE_INVALID,callbacks)
+    ret false
+  if request.length >= options.context || request.new_tokens > options.context-request.length:
+    _finish(one,GENERATE_CONTEXT,callbacks)
+    ret false
+  unsafe:
+    for i = 0; i < request.length; i++:
+      if request.prompt[i] < 0 || request.prompt[i] >= spec.vocabulary:
+        _finish(one,GENERATE_INVALID,callbacks)
+        ret false
+    one.cache = nn.generation._new_cache(spec,options.page_rows,format)
+    one.cache.sampling = options.sampling
+    one.cache.sampling.seed = options.sampling.seed ^ request.sampling_stream
+    one.cache.pool = &shared.pool
+    let cache_report:GenerationReport
+    if !nn.generation._reserve_cache(model,&one.cache,request.length+request.new_tokens-1,&cache_report):
+      _finish(one,GENERATE_MEMORY,callbacks)
+      ret false
+    let prefix = nn.serving_cache._borrow(shared,&one.cache,request.prompt,request.length)
+    one.prefix_rows = prefix.rows
+    one.prefill_offset = prefix.rows
+    one.token = prefix.next_token
+    if prefix.rows < request.length:
+      if incremental:
+        one.prompt_storage = tn_tensor_storage_alloc_f32(request.length)
+        if one.prompt_storage == 0 && nn.serving_cache._clear(shared):
+          one.prompt_storage = tn_tensor_storage_alloc_f32(request.length)
+        if one.prompt_storage == 0:
+          _finish(one,GENERATE_MEMORY,callbacks)
+          ret false
+        let copy = tn_tensor_storage_data(one.prompt_storage) as *i32
+        for i = 0; i < request.length; i++: copy[i] = request.prompt[i]
+        ret true
+      one.token = nn.generation._prefill_from(model,spec,&one.cache,request.prompt,request.length,prefix.rows,options.prefill_rows,&cache_report,true)
+      if one.token < 0 && nn.serving_cache._clear(shared):
+        one.token = nn.generation._prefill_from(model,spec,&one.cache,request.prompt,request.length,prefix.rows,options.prefill_rows,&cache_report,true)
+      report.prefill_chunks = report.prefill_chunks+cache_report.prefill_chunks
+  ret _first_token(one,request.prompt,options,callbacks,report,shared)
+
+fn _prefill_step(model:*Module, spec:DecoderLayout, one:*_Sequence, options:GenerationOptions, callbacks:ServingCallbacks, report:*ServingReport, shared:*ServingCacheState, decoding:bool) -> bool:
+  let offset = one.prefill_offset
+  let chunk = nn.generation._prefill_chunk_rows(&one.cache,one.prompt_length,offset,options.prefill_rows)
+  let end = offset+chunk
+  let final_chunk = end == one.prompt_length
+  let prompt = tn_tensor_storage_data(one.prompt_storage) as *i32
+  let cache_report:GenerationReport
+  unsafe:
+    one.token = nn.generation._prefill_from(model,spec,&one.cache,prompt,end,offset,chunk,&cache_report,final_chunk)
+    if one.token < 0 && nn.serving_cache._clear(shared):
+      one.token = nn.generation._prefill_from(model,spec,&one.cache,prompt,end,offset,chunk,&cache_report,final_chunk)
+  report.prefill_chunks = report.prefill_chunks+cache_report.prefill_chunks
+  if decoding: report.interleaved_prefill_chunks = report.interleaved_prefill_chunks+cache_report.prefill_chunks
+  if one.token < 0 || final_chunk: ret _first_token(one,prompt,options,callbacks,report,shared)
+  one.prefill_offset = end
+  ret true
+
+fn _attention_row(block:*Module, raw:DecoderProjection, one:*_Sequence, layer:int, index:int) -> *char:
+  let q = tn_dyn_tensor_slice(raw.query,2,index,index+1,1)
+  let k = tn_dyn_tensor_slice(raw.key,2,index,index+1,1)
+  let v = tn_dyn_tensor_slice(raw.value,2,index,index+1,1)
+  defer tn_dyn_tensor_free(q)
+  defer tn_dyn_tensor_free(k)
+  defer tn_dyn_tensor_free(v)
+  let query = nn.model._decoder_rotate(block,q,one.position)
+  let key = nn.model._decoder_rotate(block,k,one.position)
+  defer tn_dyn_tensor_free(query)
+  defer tn_dyn_tensor_free(key)
+  if query == 0 || key == 0 || v == 0: ret 0 as *char
+  let projected = DecoderProjection{query:query,key:key,value:v}
+  unsafe:
+    ret nn.generation._cached_attention(block,&one.cache,layer,projected,one.position,1)
+
+fn _layer(block:*Module, input:*char, layer:int, sequences:*_Sequence, count:int) -> *char:
+  let none = 0 as *char
+  let layout = nn.model._inference_layout(block)
+  let raw = nn.model._decoder_project(block,input,0,false)
+  defer nn.model._free_decoder_projection(raw)
+  if raw.query == 0 || raw.key == 0 || raw.value == 0: ret none
+  let shape:[int;4] = [1,layout.p0,count,layout.p2]
+  unsafe:
+    let grouped = nn.tensor_ops.zeros(nn.tensor_ops.on(false,nn.model.device(block)),4,&shape[0])
+    defer tn_dyn_tensor_free(grouped)
+    if grouped == 0: ret none
+    for i = 0; i < count; i++:
+      let row = _attention_row(block,raw,sequences+i,layer,i)
+      let status = nn.generation._append(block,grouped,row,i,false)
+      tn_dyn_tensor_free(row)
+      if status != 0: ret none
+    let mixed = nn.model._decoder_attention_output(block,grouped)
+    defer tn_dyn_tensor_free(mixed)
+    ret nn.model._decoder_residual(block,input,mixed)
+
+fn _decode(model:*Module, spec:DecoderLayout, sequences:*_Sequence, count:int, out:*i32) -> int:
+  let tokens:[i32;32]
+  unsafe:
+    for i = 0; i < count; i++: tokens[i] = sequences[i].token as i32
+    if count == 1:
+      let next = nn.generation._advance(model,spec,&sequences[0].cache,&tokens[0],sequences[0].position,1,true)
+      if next < 0: ret -1
+      out[0] = next as i32
+      ret 0
+    let current = nn.generation._embedding(model,spec,&tokens[0],count)
+    for i = 0; i < spec.layers && current != 0; i++:
+      let next = _layer(nn.model.sequential_child(model,i+1),current,i,sequences,count)
+      tn_dyn_tensor_free(current)
+      current = next
+    defer tn_dyn_tensor_free(current)
+    if current == 0: ret -1
+    let options = sequences[0].cache.sampling
+    let positions:[SamplingPosition;32]
+    if options.temperature > 0.0:
+      for i = 0; i < count; i++:
+        positions[i] = SamplingPosition{seed:sequences[i].cache.sampling.seed,position:sequences[i].position}
+    ret nn.generation._select_rows(model,spec,current,count,out,options,&positions[0])
+
+fn _graph_step(model:*Module, spec:DecoderLayout, one:*_Sequence, next:*i32, report:*ServingReport) -> int:
+  if one.replay.handle == 0:
+    let started = time.monotonic_ns()
+    let capacity = one.prompt_length+one.output_limit-1
+    one.replay = nn.generation._create_replay(model,spec,one.cache.layers,capacity,one.cache.format,one.position,one.token,one.cache.sampling)
+    report.graph_setup_ns = report.graph_setup_ns+time.monotonic_ns()-started
+    if one.replay.handle == 0: ret GENERATE_GRAPH
+  let token = nn.generation._replay_next(one.replay,nn.model.device(model))
+  if token < 0: ret GENERATE_BACKEND
+  unsafe: *next = token as i32
+  report.graph_steps = report.graph_steps+1
+  ret 0
+
+fn _wave(model:*Module, spec:DecoderLayout, sequences:*_Sequence, count:int, options:GenerationOptions, callbacks:ServingCallbacks, report:*ServingReport, shared:*ServingCacheState):
+  let next:[i32;32]
+  let offset = 0
+  let emit = callbacks.emit
+  unsafe:
+    while offset < count:
+      let rows = count-offset
+      let status = 0
+      if options.cuda_graph:
+        rows = 1
+        status = _graph_step(model,spec,sequences+offset,&next[0],report)
+      else:
+        status = _decode(model,spec,sequences+offset,rows,&next[0])
+        if status != 0 && nn.serving_cache._clear(shared):
+          status = _decode(model,spec,sequences+offset,rows,&next[0])
+        while status != 0 && rows > 1:
+          // A smaller batch rewrites the same uncommitted cache positions.
+          rows = rows/2
+          status = _decode(model,spec,sequences+offset,rows,&next[0])
+      if status != 0:
+        if status != GENERATE_GRAPH: status = GENERATE_BACKEND
+        _finish(sequences+offset,status,callbacks)
+      else:
+        report.decode_steps = report.decode_steps+1
+        if rows > report.widest_batch: report.widest_batch = rows
+        for row = 0; row < rows; row++:
+          let one = sequences+offset+row
+          one.token = next[row] as int
+          if one.token == options.eos:
+            _finish(one,GENERATE_EOS,callbacks)
+            continue
+          one.position = one.position+1
+          one.generated = one.generated+1
+          report.generated = report.generated+1
+          if emit(callbacks.user,one.id,one.token) != 0:
+            _finish(one,GENERATE_CANCELLED,callbacks)
+          else if one.generated == one.output_limit:
+            _finish(one,GENERATE_LIMIT,callbacks)
+      offset = offset+rows
+
+fn _serve(model:*Module, spec:DecoderLayout, limit:int, options:GenerationOptions, format:int, callbacks:ServingCallbacks, report:*ServingReport, shared:*ServingCacheState, quanta:int) -> int:
+  let sequences:[_Sequence;32]
+  let prefills:[_Sequence;32]
+  let active = 0
+  let prefilling = 0
+  let cursor = 0
+  let closed = false
+  let receive = callbacks.receive
+  unsafe:
+    while true:
+      let pending = 0
+      for received = 0; received < limit && active+prefilling < limit && !closed; received++:
+        let request:GenerationRequest
+        pending = receive(callbacks.user,active+prefilling,&request)
+        if pending == 0: break
+        if pending == 2:
+          closed = true
+          break
+        if pending != 1:
+          for i = 0; i < active; i++: _finish(&sequences[i],GENERATE_BACKEND,callbacks)
+          for i = 0; i < limit; i++:
+            if prefills[i].prompt_storage != 0: _finish(&prefills[i],GENERATE_BACKEND,callbacks)
+          ret GENERATE_BACKEND
+        let one:_Sequence
+        if _admit(model,spec,&one,request,options,format,callbacks,report,shared,quanta>0):
+          if one.prompt_storage != 0:
+            let slot = 0
+            while prefills[slot].prompt_storage != 0: slot = slot+1
+            prefills[slot] = one
+            prefilling = prefilling+1
+          else:
+            sequences[active] = one
+            active = active+1
+      if active == 0 && prefilling == 0:
+        if pending == 1: continue
+        ret 0
+      let ready = 0
+      for i = 0; i < active; i++:
+        let one = &sequences[i]
+        let cache_report:GenerationReport
+        let ready_page = nn.generation._ensure_cache_page(model,&one.cache,one.position,&cache_report)
+        if !ready_page && nn.serving_cache._clear(shared):
+          ready_page = nn.generation._ensure_cache_page(model,&one.cache,one.position,&cache_report)
+        if !ready_page:
+          _finish(one,GENERATE_MEMORY,callbacks)
+          continue
+        if ready != i:
+          sequences[ready] = sequences[i]
+          sequences[i] = _Sequence{}
+        ready = ready+1
+      _wave(model,spec,&sequences[0],ready,options,callbacks,report,shared)
+      active = 0
+      for i = 0; i < ready; i++:
+        if sequences[i].cache.layers == 0: continue
+        if active != i:
+          sequences[active] = sequences[i]
+          sequences[i] = _Sequence{}
+        active = active+1
+      // Round-robin prompt chunks follow a decode wave. Completed prompts join
+      // the next wave without delaying tokens from already active requests.
+      for chunk = 0; chunk < quanta && prefilling > 0; chunk++:
+        while prefills[cursor].prompt_storage == 0: cursor = (cursor+1)%limit
+        let one = &prefills[cursor]
+        let accepted = _prefill_step(model,spec,one,options,callbacks,report,shared,ready>0)
+        if one.prompt_storage == 0:
+          if accepted:
+            sequences[active] = *one
+            active = active+1
+          *one = _Sequence{}
+          prefilling = prefilling-1
+        cursor = (cursor+1)%limit
+  ret 0
+
+// receive(user, outstanding, request) returns 1 for a request, 0 when none is
+// ready, 2 for end of input, or a negative value for a source error. A prompt
+// stays valid until the caller is polled again or serving returns.
+// emit(user, id, token) cancels that request when it returns nonzero.
+// complete(user, id, status, generated) runs once for every received request.
+fn serve_cached(model:*Module, limit:int, options:GenerationOptions, storage:ServingCacheOptions, callbacks:ServingCallbacks) -> ServingReport:
+  let result = ServingReport{status:GENERATE_INVALID}
+  let spec = nn.generation.layout(model)
+  if spec.layers == 0 || limit < 1 || limit > _MAX_REQUESTS || options.context < 1 || options.context > 1048576 || options.eos < -1 || options.eos >= spec.vocabulary || callbacks.receive == 0 || callbacks.emit == 0 || callbacks.complete == 0: ret result
+  if options.page_rows < 0 || options.page_rows > 256 || (options.half_cache && options.int8_cache): ret result
+  if options.cuda_graph && (options.page_rows != 0 || storage.prefix_bytes != 0 || nn.model.device(model) < 0): ret result
+  if !nn.generation._valid_prefill_rows(options.prefill_rows): ret result
+  if !nn.sampling.valid(options.sampling): ret result
+  if storage.prefix_bytes < 0 || storage.idle_pages < 0 || storage.idle_pages > 4096: ret result
+  if storage.prefill_chunks_per_wave < 0 || storage.prefill_chunks_per_wave > 32: ret result
+  if options.page_rows == 0 && !options.cuda_graph: options.page_rows = 16
+  let format = nn.generation._cache_format(options)
+  if tn_tensor_budget_begin_profile(options.host_limit,options.cuda_limit,options.cpu_threads) != 0:
+    result.status = GENERATE_MEMORY
+    ret result
+  let start = time.monotonic_ns()
+  let workspace = nn.generation._begin_workspace(model)
+  let peaks:[int;2]
+  let shared:ServingCacheState
+  shared.byte_limit = storage.prefix_bytes
+  shared.pool = nn.generation._new_cache_pool(storage.idle_pages)
+  unsafe:
+    result.status = _serve(model,spec,limit,options,format,callbacks,&result,&shared,storage.prefill_chunks_per_wave)
+    result.prefix_evictions = shared.evictions
+    result.prefix_peak_bytes = shared.peak
+    result.recycled_pages = shared.pool.reused
+    nn.serving_cache._clear(&shared)
+    nn.generation._free_cache(shared.pool.layers)
+    result.workspace_hits = nn.generation.tn_dyn_tensor_workspace_hits(workspace)
+    if nn.generation._end_workspace(workspace) != 0 && result.status >= 0: result.status = GENERATE_BACKEND
+    result.budget_flags = tn_tensor_budget_end(&peaks[0])
+  result.host_peak = peaks[0]
+  result.cuda_peak = peaks[1]
+  result.elapsed_ns = time.monotonic_ns()-start
+  ret result
+
+fn serve(model:*Module, limit:int, options:GenerationOptions, callbacks:ServingCallbacks) -> ServingReport:
+  ret serve_cached(model,limit,options,ServingCacheOptions{},callbacks)

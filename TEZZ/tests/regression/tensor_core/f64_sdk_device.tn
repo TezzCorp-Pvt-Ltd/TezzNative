@@ -1,0 +1,71 @@
+import "str"
+import "tensor"
+
+extern fn get_env(name:str) -> str
+
+fn main() -> int:
+  cuda:bool = str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"), "1") != 0
+  initial:[f64; 5] = [1.0, 2.0, 3.0, 4.0, 5.0]
+  host = tensor_from_array(initial)
+  parent = tensor_retain(host)
+  defer tensor_free(host)
+  if cuda:
+    if tensor_cuda_count() < 1: ret 1
+    tensor_free(parent)
+    parent = tensor_cuda(host, 0)
+  tensor_track(parent)
+  owner = tensor_retain(parent)
+  defer tensor_free(owner)
+  defer tensor.tape_reset()
+  exported:Tensor = tensor_export_f64(parent)
+  tensor_free(parent)
+  if exported.size != 5 || exported.requires_grad == 0: ret 2
+  if cuda:
+    if tensor.tensor_device_index_f64(exported) != 0 || exported.data != 0: ret 3
+  else if tensor.tensor_device_index_f64(exported) != -1: ret 4
+  view:Tensor = tensor.tensor_slice(exported, 0, 1, 5, 2)
+  tensor.tensor_free_tensor(exported)
+  alias:Tensor = tensor.tensor_retain(view)
+  tensor.tensor_free_tensor(view)
+  defer tensor.tensor_free_tensor(alias)
+  if alias.size != 2 || alias.offset != 1 || tensor.tensor_stride(alias, 0) != 2 || alias.requires_grad == 0: ret 5
+  if tensor.tensor_fill(alias, 7.0) != 0: ret 6
+  values:Tensor = tensor.tensor_to_cpu_f64(alias)
+  defer tensor.tensor_free_tensor(values)
+  if tensor.tensor_get1(values, 0) != 7.0 || tensor.tensor_get1(values, 1) != 7.0: ret 7
+  detached = tensor_detach(owner)
+  observed = tensor_cpu(detached)
+  defer tensor_free(detached)
+  defer tensor_free(observed)
+  if observed[0] != 1.0 || observed[1] != 7.0 || observed[2] != 3.0 || observed[3] != 7.0: ret 8
+
+  imported = tensor_import_f64<Tensor<f64, [2]>>(alias)
+  loss = tensor_mul(imported, imported)
+  root:Tensor = tensor_export_f64(loss)
+  tensor_free(loss)
+  defer tensor_free(imported)
+  defer tensor.tensor_free_tensor(root)
+  if tensor.tensor_backward(root) != 0: ret 9
+  gradient = tensor_adjoint(owner)
+  host_grad = tensor_cpu(gradient)
+  defer tensor_free(gradient)
+  defer tensor_free(host_grad)
+  if host_grad[0] != 0.0 || host_grad[1] != 14.0 || host_grad[2] != 0.0 || host_grad[3] != 14.0: ret 10
+
+  alias_grad:Tensor = tensor.tensor_get_grad(alias)
+  snapshot:Tensor = tensor.tensor_to_cpu_f64(alias_grad)
+  defer tensor.tensor_free_tensor(alias_grad)
+  defer tensor.tensor_free_tensor(snapshot)
+  if tensor.tensor_get1(snapshot, 0) != 14.0 || tensor.tensor_get1(snapshot, 1) != 14.0: ret 11
+  if tensor.tensor_zero_grad(alias) != 0: ret 12
+  cleared:Tensor = tensor.tensor_to_cpu_f64(alias_grad)
+  defer tensor.tensor_free_tensor(cleared)
+  if tensor.tensor_get1(cleared, 0) != 0.0 || tensor.tensor_get1(cleared, 1) != 0.0: ret 13
+  if cuda:
+    upload:Tensor = tensor.tensor_to_cuda_f64(values, 0)
+    defer tensor.tensor_free_tensor(upload)
+    if tensor.tensor_device_index_f64(upload) != 0 || upload.size != 2: ret 14
+    uploaded = tensor_import_f64<Tensor<f64, [2]>>(upload)
+    defer tensor_free(uploaded)
+    if tensor_sum(uploaded) != 14.0: ret 15
+  ret 0

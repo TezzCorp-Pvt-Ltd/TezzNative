@@ -1,0 +1,57 @@
+import "llm"
+import "llm_core"
+import "time"
+
+// Seeded, untrained CPU fixture. Greedy decoding keeps the workload repeatable.
+fn run_request(model:*float, prompt:int, output:int, timings:bool) -> int:
+  unsafe:
+    let logits:[float;64]
+    let decode_ns:[int;16]
+    let prefill_start = time.monotonic_ns()
+    if prefill_start < 0: ret 5
+    let pos = 0
+    while pos < prompt:
+      if llm.llm_forward_step(model, (3 + pos * 7) % 64, pos, &logits[0]) != 0: ret 1
+      pos = pos + 1
+    let prefill_end = time.monotonic_ns()
+    if prefill_end < prefill_start: ret 5
+    let token = llm_core.tiny_decoder_next_token(&logits[0], 64)
+    if token < 0: ret 2
+    let first_end = time.monotonic_ns()
+    if first_end < prefill_end: ret 5
+    let hash = token + 1
+    let generated = 1
+    while generated < output:
+      let start = time.monotonic_ns()
+      if llm.llm_forward_step(model, token, pos, &logits[0]) != 0: ret 3
+      token = llm_core.tiny_decoder_next_token(&logits[0], 64)
+      if token < 0: ret 4
+      let elapsed = time.monotonic_ns() - start
+      if start < 0 || elapsed < 0: ret 5
+      decode_ns[generated - 1] = elapsed
+      hash = (hash * 131 + token + 1) & 2147483647
+      pos = pos + 1
+      generated = generated + 1
+    say "decoder_cpu_f64", prompt, output, hash
+    if timings:
+      say "prefill_ns", prefill_end - prefill_start
+      say "first_token_ns", first_end - prefill_start
+      let i = 0
+      while i < output - 1:
+        say "decode_ns", decode_ns[i]
+        i = i + 1
+  ret 0
+
+fn main() -> int:
+  let timings = args_count() > 0 && strcmp(arg(0), "--timing") == 0
+  let begin = time.monotonic_ns()
+  if begin < 0: ret 5
+  let model = llm.llm_new(64, 24, 4, 2, 32)
+  if model == 0: ret 1
+  if timings:
+    say "model_init_ns", time.monotonic_ns() - begin
+    say "model_slab_bytes", (llm._llm_i(model, 8) + llm._llm_i(model, 6)) * 8
+  let result = run_request(model, 4, 8, timings)
+  if result == 0: result = run_request(model, 16, 16, timings)
+  llm.llm_free(model)
+  ret result

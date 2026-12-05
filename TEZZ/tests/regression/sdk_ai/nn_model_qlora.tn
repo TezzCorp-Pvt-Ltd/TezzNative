@@ -1,0 +1,191 @@
+import "nn.model"
+import "nn.training"
+import "nn.budget"
+import "nn.checkpoint"
+import "tztensor"
+import "str"
+import "io"
+import "../../../lib/vector.tn"
+
+extern fn get_env(name:str) -> str
+extern fn tn_dyn_tensor_device(value:*char) -> int
+
+struct QuantizedFixture:
+  layer:*Module
+  optimizer:*Optimizer
+
+fn parameter(descriptor:int, trainable:bool) -> *Parameter:
+  defer tztensor.tensor_free(descriptor)
+  ret nn.model.parameter(descriptor, trainable)
+
+fn create(device:int, placeholder:bool) -> QuantizedFixture:
+  let down = tensor_new<f32>(65, 1)
+  let up = tensor_new<f32>(1, 3)
+  let bias = tensor_new<f32>(3)
+  defer tensor_free(down)
+  defer tensor_free(up)
+  defer tensor_free(bias)
+  down[0,0] = 0.25
+  down[1,0] = 0.125
+  let b = parameter(tensor_export_f32(bias), false)
+  let a = parameter(tensor_export_f32(down), true)
+  let c = parameter(tensor_export_f32(up), true)
+  defer nn.model.parameter_release(b)
+  defer nn.model.parameter_release(a)
+  defer nn.model.parameter_release(c)
+  let layer:*Module
+  if placeholder:
+    layer = nn.model.qlora_template(65, 3, b, a, c, 2.0)
+  else:
+    let frozen = tensor_new<f32>(65, 3)
+    defer tensor_free(frozen)
+    frozen[0,0] = 0.5
+    frozen[0,1] = -0.25
+    frozen[1,0] = 0.25
+    frozen[1,1] = 0.5
+    frozen[23,1] = -0.125
+    frozen[64,2] = 0.25
+    let weight = parameter(tensor_export_f32(frozen), false)
+    defer nn.model.parameter_release(weight)
+    layer = nn.model.qlora_linear(weight, b, a, c, 2.0)
+  if layer == 0 || nn.model.place(layer, device, nn.model.bf16()) != 0:
+    nn.model.free_module(layer)
+    ret QuantizedFixture{}
+  nn.model.train(layer, false)
+  let optimizer = nn.training.optimizer(layer, nn.training.adamw(0.05, 0.9, 0.99, 0.000001, 0.0), 1.0)
+  ret QuantizedFixture{layer:layer, optimizer:optimizer}
+
+fn release(fixture:QuantizedFixture):
+  nn.training.free_optimizer(fixture.optimizer)
+  nn.model.free_module(fixture.layer)
+
+fn loss(layer:*Module, input:int, target:int, value:*float) -> int:
+  let output = nn.model.forward(layer, input)
+  defer tztensor.tensor_free(output)
+  if output == 0: ret -1
+  ret nn.training.mean_squared_error(output, target, value)
+
+fn input_gradient(layer:*Module, leaf:Tensor<f32,[3,65]>) -> int:
+  tensor_track(leaf)
+  let data = tensor_export_f32(leaf)
+  defer tztensor.tensor_free(data)
+  let result = nn.model.forward(layer,data)
+  defer tztensor.tensor_free(result)
+  if result == 0: ret -1
+  let out = tensor_import_f32<Tensor<f32,[3,3]>>(result)
+  defer tensor_free(out)
+  ret tensor_backprop(out)
+
+fn test_input_gradient(qlora:*Module, input:Tensor<f32,[3,65]>) -> int:
+  let affine = nn.model.merge_lora(qlora)
+  defer nn.model.free_module(affine)
+  if affine == 0: ret -1
+  nn.model.train(qlora,true)
+  defer nn.model.train(qlora,false)
+  nn.model.train(affine,true)
+  if nn.model.zero_and_track(qlora) != 0: ret -1
+  let a_leaf = tensor_detach(input)
+  let b_leaf = tensor_detach(input)
+  defer tensor_free(a_leaf)
+  defer tensor_free(b_leaf)
+  if input_gradient(qlora,a_leaf) != 0 || input_gradient(affine,b_leaf) != 0: ret -1
+  let actual = tensor_adjoint(a_leaf)
+  let expected = tensor_adjoint(b_leaf)
+  defer tensor_free(actual)
+  defer tensor_free(expected)
+  let a = tensor_export_f32(actual)
+  let b = tensor_export_f32(expected)
+  defer tztensor.tensor_free(a)
+  defer tztensor.tensor_free(b)
+  let difference:float
+  unsafe:
+    if nn.training.mean_squared_error(a,b,&difference) != 0 || difference > 0.000000000001: ret -1
+  ret 0
+
+fn main() -> int:
+  let device = -1
+  if str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"), "1") != 0:
+    if tensor_cuda_count() < 1: ret 1
+    device = 0
+  let host = tensor_new<f32>(3, 65)
+  let raw_targets:[[f32;3];3] = [[1.0, -0.5, 0.25], [0.5, 0.375, 0.125], [1.5, -0.125, 0.375]]
+  let label = tensor_from_array(raw_targets)
+  defer tensor_free(host)
+  defer tensor_free(label)
+  host[0,0] = 1.0
+  host[1,1] = 1.0
+  host[2,0] = 1.0
+  host[2,1] = 1.0
+  let input = tensor_export_f32(host)
+  let target = tensor_export_f32(label)
+  defer tztensor.tensor_free(input)
+  defer tztensor.tensor_free(target)
+  let x = tensor_retain(host)
+  let y = tensor_retain(label)
+  if device >= 0:
+    tensor_free(x)
+    tensor_free(y)
+    x = tensor_cuda(host, device)
+    y = tensor_cuda(label, device)
+  defer tensor_free(x)
+  defer tensor_free(y)
+  let prediction_input = tensor_export_f32(x)
+  let prediction_labels = tensor_export_f32(y)
+  defer tztensor.tensor_free(prediction_input)
+  defer tztensor.tensor_free(prediction_labels)
+  let quantized = create(device, false)
+  let resumed = create(device, true)
+  defer release(quantized)
+  defer release(resumed)
+  if quantized.optimizer == 0 || resumed.optimizer == 0 || quantized.optimizer.entries.len != 2: ret 10
+  let state = nn.model.state(quantized.layer)
+  defer nn.model.free_state(state)
+  if state == 0 || state.len != 4: ret 11
+  let packed = vector.vector_get<NamedState>(state, 0).parameter
+  let payload = nn.model.parameter_value(packed)
+  if tn_dyn_tensor_device(payload) != -1 || nn.model._size(payload) * 4 != 108: ret 12
+  if nn.model.parameter_trainable(packed): ret 13
+  let before:float
+  let after:float
+  let settings = nn.budget.profile(-1, -1, 2, false)
+  let report:TrainingReport
+  let scale = nn.budget.loss_scaler(32.0, 128.0, 5)
+  unsafe:
+    if loss(quantized.layer, prediction_input, prediction_labels, &before) != 0: ret 14
+    for index = 0; index < 12; index++:
+      if nn.budget.train_mean_squared_error(quantized.optimizer, input, target, settings, &scale, &report) != 0: ret 15
+    if loss(quantized.layer, prediction_input, prediction_labels, &after) != 0: ret 16
+  if !(after < before * 0.25): ret 17
+  let path = "nn_model_qlora.ckpt"
+  let merged_path = "nn_model_qlora_inference.ckpt"
+  defer io.file_delete(path)
+  defer io.file_delete(merged_path)
+  let progress:Progress
+  unsafe:
+    if nn.budget.save_scaler(&scale, &progress) != 0: ret 18
+  if nn.checkpoint.save(path, quantized.optimizer, progress) != 0: ret 19
+  let loaded_scale = nn.budget.loss_scaler(1.0, 128.0, 5)
+  unsafe:
+    if nn.checkpoint.load(path, resumed.optimizer, &progress) != 0: ret 20
+    if nn.budget.restore_scaler(&loaded_scale, progress) != 0: ret 21
+    if nn.budget.train_mean_squared_error(resumed.optimizer, input, target, settings, &loaded_scale, &report) != 0: ret 22
+    if nn.budget.train_mean_squared_error(quantized.optimizer, input, target, settings, &scale, &report) != 0: ret 23
+  if resumed.optimizer.step != 13 || scale.scale != loaded_scale.scale: ret 24
+  if nn.model.place(quantized.layer, device, nn.model.fp32()) != 0 || nn.model.place(resumed.layer, device, nn.model.fp32()) != 0: ret 25
+  let original_output = nn.model.forward(quantized.layer, prediction_input)
+  let resumed_output = nn.model.forward(resumed.layer, prediction_input)
+  defer tztensor.tensor_free(original_output)
+  defer tztensor.tensor_free(resumed_output)
+  unsafe:
+    if nn.training.mean_squared_error(original_output, resumed_output, &after) != 0 || after != 0.0: ret 26
+  if nn.checkpoint.export_merged_lora(merged_path, resumed.layer) != 0: ret 27
+  let deployed = nn.checkpoint.load_frozen_linear(merged_path, 65, 3, -1)
+  defer nn.model.free_module(deployed)
+  if deployed == 0: ret 28
+  let cpu_output = nn.model.forward(deployed, input)
+  defer tztensor.tensor_free(cpu_output)
+  if cpu_output == 0 || tztensor.tensor_cpu(resumed_output) == 0: ret 29
+  unsafe:
+    if nn.training.mean_squared_error(cpu_output, resumed_output, &after) != 0 || after > 0.00000000001: ret 30
+  if test_input_gradient(resumed.layer,x) != 0: ret 31
+  ret 0

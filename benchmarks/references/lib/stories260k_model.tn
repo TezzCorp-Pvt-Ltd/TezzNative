@@ -1,0 +1,67 @@
+import "str"
+import "tzcpu"
+
+fn weight_bytes() -> int: ret 1171200
+fn cache_bytes() -> int: ret 5 * 2 * 128 * 32 * 4
+fn layer_bytes() -> int: ret 181760
+
+fn address(p:*f32) -> int:
+  unsafe:
+    ret p as int
+
+fn load_weight(file:int, name:str, dst:int, width:int, rows:int) -> int:
+  let i = 0
+  while i < tzcpu.gguf_num_tensors(file):
+    if strcmp(tzcpu.gguf_tensor_name(file, i), name) == 0:
+      if tzcpu.gguf_tensor_numel(file, i) != width * rows: ret -1
+      if tzcpu.gguf_tensor_shape(file, i, 0) != width || tzcpu.gguf_tensor_shape(file, i, 1) != rows: ret -1
+      ret tzcpu.gguf_read_tensor_f32(file, i, dst)
+    i = i + 1
+  ret -1
+
+fn load_layer_weight(file:int, prefix:str, suffix:str, dst:int, width:int, rows:int) -> int:
+  let name = str.str_cat(prefix, suffix)
+  if name == 0: ret -1
+  unsafe:
+    defer free(name as *char)
+    ret load_weight(file, name, dst, width, rows)
+  ret -1
+
+fn load_model(path:str, base:int) -> int:
+  let file = 0
+  unsafe:
+    file = tzcpu.gguf_open(path as int)
+  if file == 0: ret -1
+  defer tzcpu.gguf_close(file)
+  if load_weight(file, "token_embd.weight", base, 64, 512) != 0: ret -1
+  if load_weight(file, "output_norm.weight", base + 131072, 64, 1) != 0: ret -1
+  if load_weight(file, "output.weight", base + 131328, 64, 512) != 0: ret -1
+  let prefixes:[str; 5] = ["blk.0.", "blk.1.", "blk.2.", "blk.3.", "blk.4."]
+  let layer = 0
+  while layer < 5:
+    let prefix = prefixes[layer]
+    let w = base + 262400 + layer * layer_bytes()
+    if load_layer_weight(file, prefix, "attn_q.weight", w, 64, 64) != 0: ret -1
+    if load_layer_weight(file, prefix, "attn_k.weight", w + 16384, 64, 32) != 0: ret -1
+    if load_layer_weight(file, prefix, "attn_v.weight", w + 24576, 64, 32) != 0: ret -1
+    if load_layer_weight(file, prefix, "attn_output.weight", w + 32768, 64, 64) != 0: ret -1
+    if load_layer_weight(file, prefix, "attn_norm.weight", w + 49152, 64, 1) != 0: ret -1
+    if load_layer_weight(file, prefix, "ffn_gate.weight", w + 49408, 64, 172) != 0: ret -1
+    if load_layer_weight(file, prefix, "ffn_down.weight", w + 93440, 172, 64) != 0: ret -1
+    if load_layer_weight(file, prefix, "ffn_up.weight", w + 137472, 64, 172) != 0: ret -1
+    if load_layer_weight(file, prefix, "ffn_norm.weight", w + 181504, 64, 1) != 0: ret -1
+    layer = layer + 1
+  ret 0
+
+fn parse_count(text:str, limit:int) -> int:
+  let value = 0
+  let i = 0
+  while i < str.str_len(text):
+    unsafe:
+      let digit = (text[i] as int) - 48
+      if digit < 0 || digit > 9: ret -1
+      value = value * 10 + digit
+    if value > limit: ret -1
+    i = i + 1
+  if i == 0: ret -1
+  ret value

@@ -1,0 +1,133 @@
+import "nn.model"
+import "nn.training"
+import "nn.budget"
+import "nn.checkpoint"
+import "tztensor"
+import "str"
+import "io"
+
+extern fn get_env(name:str) -> str
+
+struct AdapterFixture:
+  layer:*Module
+  optimizer:*Optimizer
+  base:*Parameter
+
+fn parameter(descriptor:int, trainable:bool) -> *Parameter:
+  defer tztensor.tensor_free(descriptor)
+  ret nn.model.parameter(descriptor, trainable)
+
+fn create(device:int) -> AdapterFixture:
+  let weight_values:[[f32;2];2] = [[0.5, -0.25], [0.25, 0.5]]
+  let down_values:[[f32;1];2] = [[0.25], [0.125]]
+  let w = tensor_from_array(weight_values)
+  let down = tensor_from_array(down_values)
+  let b = tensor_new<f32>(2)
+  let up = tensor_new<f32>(1, 2)
+  defer tensor_free(w)
+  defer tensor_free(down)
+  defer tensor_free(b)
+  defer tensor_free(up)
+  let base = parameter(tensor_export_f32(w), false)
+  let bias = parameter(tensor_export_f32(b), false)
+  let a = parameter(tensor_export_f32(down), true)
+  let c = parameter(tensor_export_f32(up), true)
+  defer nn.model.parameter_release(bias)
+  defer nn.model.parameter_release(a)
+  defer nn.model.parameter_release(c)
+  let layer = nn.model.lora_linear(base, bias, a, c, 2.0)
+  if layer == 0 || nn.model.place(layer, device, nn.model.fp32()) != 0:
+    nn.model.free_module(layer)
+    nn.model.parameter_release(base)
+    ret AdapterFixture{}
+  nn.model.train(layer, false)
+  let optimizer = nn.training.optimizer(layer, nn.training.adamw(0.05, 0.9, 0.99, 0.000001, 0.0), 1.0)
+  ret AdapterFixture{layer:layer, base:base, optimizer:optimizer}
+
+fn release(fixture:AdapterFixture):
+  nn.training.free_optimizer(fixture.optimizer)
+  nn.model.free_module(fixture.layer)
+  nn.model.parameter_release(fixture.base)
+
+fn loss(layer:*Module, x:int, y:int, result:*float) -> int:
+  let predictions = nn.model.forward(layer, x)
+  defer tztensor.tensor_free(predictions)
+  if predictions == 0: ret -1
+  ret nn.training.mean_squared_error(predictions, y, result)
+
+fn compare(a:*Module, b:*Module, x:int) -> bool:
+  let first = nn.model.forward(a, x)
+  let second = nn.model.forward(b, x)
+  defer tztensor.tensor_free(first)
+  defer tztensor.tensor_free(second)
+  let error:float
+  unsafe:
+    if nn.training.mean_squared_error(first, second, &error) != 0: ret false
+  ret error < 0.00000000001
+
+fn main() -> int:
+  let device = -1
+  if str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"), "1") != 0:
+    if tensor_cuda_count() < 1: ret 1
+    device = 0
+  let values:[[f32;2];3] = [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]
+  let labels:[[f32;2];3] = [[1.0, -0.5], [0.5, 0.375], [1.5, -0.125]]
+  let host_x = tensor_from_array(values)
+  let host_y = tensor_from_array(labels)
+  defer tensor_free(host_x)
+  defer tensor_free(host_y)
+  let x = tensor_retain(host_x)
+  let y = tensor_retain(host_y)
+  if device >= 0:
+    tensor_free(x)
+    tensor_free(y)
+    x = tensor_cuda(host_x, device)
+    y = tensor_cuda(host_y, device)
+  defer tensor_free(x)
+  defer tensor_free(y)
+  let input = tensor_export_f32(x)
+  let target = tensor_export_f32(y)
+  defer tztensor.tensor_free(input)
+  defer tztensor.tensor_free(target)
+  let original = create(device)
+  let resumed = create(device)
+  defer release(original)
+  defer release(resumed)
+  if original.optimizer == 0 || resumed.optimizer == 0 || original.optimizer.entries.len != 2: ret 10
+  let before:float
+  let trained:float
+  let settings = nn.budget.profile(-1, -1, 2, true)
+  let report:TrainingReport
+  unsafe:
+    if loss(original.layer, input, target, &before) != 0: ret 11
+    for i = 0; i < 10; i++:
+      if nn.budget.train_mean_squared_error(original.optimizer, input, target, settings, 0 as *LossScaler, &report) != 0: ret 12
+    if loss(original.layer, input, target, &trained) != 0: ret 13
+  if !(trained < before * 0.25): ret 14
+  let base_desc = nn.model.export_parameter_cpu(original.base)
+  defer tztensor.tensor_free(base_desc)
+  let base = tensor_import_f32<Tensor<f32,[2,2]>>(base_desc)
+  defer tensor_free(base)
+  if base[0,0] != 0.5 || base[0,1] != -0.25 || base[1,0] != 0.25 || base[1,1] != 0.5: ret 15
+  let path = "nn_model_lora.ckpt"
+  defer io.file_delete(path)
+  let progress:Progress
+  if nn.checkpoint.save(path, original.optimizer, progress) != 0: ret 16
+  unsafe:
+    if nn.checkpoint.load(path, resumed.optimizer, &progress) != 0: ret 17
+    if nn.budget.train_mean_squared_error(original.optimizer, input, target, settings, 0 as *LossScaler, &report) != 0: ret 18
+    if nn.budget.train_mean_squared_error(resumed.optimizer, input, target, settings, 0 as *LossScaler, &report) != 0: ret 19
+  if resumed.optimizer.step != 11 || !compare(original.layer, resumed.layer, input): ret 20
+  let merged = nn.model.merge_lora(resumed.layer)
+  defer nn.model.free_module(merged)
+  if merged == 0 || !compare(resumed.layer, merged, input): ret 21
+  let first_row = tensor_slice(x, 0, 0, 1, 1)
+  defer tensor_free(first_row)
+  let vector = tensor_reshape(first_row, 2)
+  defer tensor_free(vector)
+  let vector_desc = tensor_export_f32(vector)
+  defer tztensor.tensor_free(vector_desc)
+  let vector_result = nn.model.forward(resumed.layer, vector_desc)
+  defer tztensor.tensor_free(vector_result)
+  if vector_result == 0 || tztensor.tensor_dim(vector_result, 0) != 2: ret 22
+  ret 0

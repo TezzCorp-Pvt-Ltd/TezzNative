@@ -7,6 +7,10 @@ import "tensor.numeric"
 import "tensor.operators"
 import "tensor.state"
 import "tensor.storage"
+import "tzautodiff"
+
+extern fn tn_tensor_gradient_new(bytes:int, storage:*char) -> *Tensor
+extern fn tn_dyn_tensor_vjp_free(plan:*char) -> int
 
 fn tape_get() -> *TapeNode:
   if (*tensor.state._state__tape_raw()) == 0 as *TapeNode:
@@ -19,23 +23,35 @@ fn tape_init() -> int:
   if tape_get() == 0 as *TapeNode: ret 0 - 1
   ret 0
 
-fn tape_reset() -> int:
+struct LegacyTapeMark:
+  length:int
+  error:int
+
+fn tape_mark() -> LegacyTapeMark:
+  ret LegacyTapeMark{length:(*tensor.state._state__tape_len()),error:(*tensor.state._state__tape_error())}
+
+fn tape_rewind(mark:LegacyTapeMark) -> int:
+  if mark.length < 0 || mark.length > (*tensor.state._state__tape_len()): ret -1
   if (*tensor.state._state__tape_raw()) != 0 as *TapeNode:
-    i:int = 0
+    i:int = mark.length
     while i < (*tensor.state._state__tape_len()):
       node:*TapeNode = (*tensor.state._state__tape_raw()) + i
       _tape_free_saved_tensor((*node).arg0)
       _tape_free_saved_tensor((*node).arg1)
       _tape_free_saved_tensor((*node).arg2)
       _tape_free_saved_tensor((*node).saved_out)
+      if (*node).native_plan != 0: tn_dyn_tensor_vjp_free((*node).native_plan)
       tensor.storage._tensor_gradient_release((*node).out_grad)
       tensor.storage._tensor_gradient_release((*node).arg0_grad)
       tensor.storage._tensor_gradient_release((*node).arg1_grad)
       tensor.storage._tensor_gradient_release((*node).arg2_grad)
       i = i + 1
-  (*tensor.state._state__tape_len()) = 0
-  (*tensor.state._state__tape_error()) = 0
+  (*tensor.state._state__tape_len()) = mark.length
+  (*tensor.state._state__tape_error()) = mark.error
   ret 0
+
+fn tape_reset() -> int:
+  ret tape_rewind(LegacyTapeMark{})
 
 fn tape_set_enabled(en:int) -> int:
   (*tensor.state._state__tape_enabled()) = en
@@ -77,6 +93,8 @@ fn tensor_load_p(p:*Tensor) -> Tensor:
     t.requires_grad = (*p).requires_grad
     t.grad = (*p).grad
     t.node_id = (*p).node_id
+    t.storage = (*p).storage
+    t.device_handle = (*p).device_handle
   ret t
 
 fn tensor_store_p(dst:*Tensor, src:Tensor) -> int:
@@ -106,6 +124,8 @@ fn tensor_store_p(dst:*Tensor, src:Tensor) -> int:
     (*dst).requires_grad = src.requires_grad
     (*dst).grad = src.grad
     (*dst).node_id = src.node_id
+    (*dst).storage = src.storage
+    (*dst).device_handle = src.device_handle
   ret 0
 
 fn _tape_save_tensor(t:Tensor) -> *Tensor:
@@ -141,29 +161,28 @@ fn tensor_ones_raw(ndim:int, d0:int, d1:int, d2:int, d3:int) -> Tensor:
 
 fn tensor_require_grad(t:Tensor) -> Tensor:
   out:Tensor = t
-  if out.data == 0 as *float || out.size <= 0:
+  if out.data == 0 as *float || out.size < 0:
     out.requires_grad = 0
     ret out
   if out.grad == 0 as *Tensor:
-    owner:*TensorGradient = (*TensorGradient)malloc(sizeof(TensorGradient))
-    if owner == 0 as *TensorGradient:
-      (*tensor.state._state__tape_error()) = 1
-      ret out
-    g_ptr:*Tensor = (*Tensor)owner
     value:Tensor = tensor.storage._tensor_zeros_like(out)
     if value.data == 0 as *float:
-      free(g_ptr as *char)
+      (*tensor.state._state__tape_error()) = 1
+      ret out
+    g_ptr:*Tensor = tn_tensor_gradient_new(sizeof(Tensor), value.storage)
+    if g_ptr == 0 as *Tensor:
+      tensor.storage.tensor_free_tensor(value)
       (*tensor.state._state__tape_error()) = 1
       ret out
     tensor_store_p(g_ptr, value)
-    (*owner).refs = 1
+    tensor.storage.tensor_free_tensor(value)
     out.grad = g_ptr
   out.requires_grad = 1
   ret out
 
 fn tensor_get_grad(t:Tensor) -> Tensor:
   if t.grad != 0 as *Tensor:
-    out:Tensor = tensor_load_p(t.grad)
+    out:Tensor = tensor.storage.tensor_retain(tensor_load_p(t.grad))
     out.is_view = 1
     out.grad = 0 as *Tensor
     out.requires_grad = 0
@@ -252,6 +271,8 @@ fn _tape_next() -> *TapeNode:
   (*node).axis = 0
   (*node).keepdim = 0
   (*node).active = 0
+  (*node).sequence = tzautodiff._autodiff_next_sequence()
+  (*node).native_plan = 0 as *char
   (*tensor.state._state__tape_len()) = (*tensor.state._state__tape_len()) + 1
   ret node
 
@@ -262,6 +283,7 @@ fn _tape_save_layout(t:Tensor) -> *Tensor:
     ret p
   layout:Tensor = t
   layout.data = 0 as *float
+  layout.storage = 0 as *char
   layout.grad = 0 as *Tensor
   layout.requires_grad = 0
   layout.is_view = 1
@@ -306,6 +328,39 @@ fn tape_record_unary(op:int, out:Tensor, arg0:Tensor, saved_out:Tensor, s:float,
   if (*tensor.state._state__tape_error()) != 0: ret 0 - 1
   ret 0
 
+// The rotation is linear, so backward needs its parameters and gradient buffers.
+fn _tape_record_rope(out:Tensor, input:Tensor, pos_offset:int, base:float) -> int:
+  if (*tensor.state._state__tape_error()) != 0: ret -1
+  node:*TapeNode = _tape_next()
+  if node == 0 as *TapeNode: ret -1
+  (*node).op_type = (*tensor.state._state_AUTOGRAD_OP_ROPE())
+  (*node).out_grad = out.grad
+  (*node).has_arg0 = 1
+  (*node).arg0_grad = input.grad
+  (*node).scalar_val = base
+  (*node).axis = pos_offset
+  tensor.storage._tensor_gradient_retain(out.grad)
+  tensor.storage._tensor_gradient_retain(input.grad)
+  ret 0
+
+fn _tape_record_native_backward(out:Tensor, a:Tensor, b:Tensor, c:Tensor, plan:*char) -> int:
+  node:*TapeNode = _tape_next()
+  if node == 0 as *TapeNode:
+    tn_dyn_tensor_vjp_free(plan)
+    ret -1
+  (*node).native_plan = plan
+  (*node).op_type = (*tensor.state._state_AUTOGRAD_OP_NATIVE_BACKWARD())
+  (*node).out_grad = out.grad
+  (*node).arg0_grad = a.grad
+  (*node).arg1_grad = b.grad
+  (*node).arg2_grad = c.grad
+  tensor.storage._tensor_gradient_retain(out.grad)
+  tensor.storage._tensor_gradient_retain(a.grad)
+  tensor.storage._tensor_gradient_retain(b.grad)
+  tensor.storage._tensor_gradient_retain(c.grad)
+  if (*tensor.state._state__tape_error()) != 0: ret -1
+  ret 0
+
 // Loss Functions with Autograd Tape Integration
 
 fn _tape_record_ternary(op:int, out:Tensor, a:Tensor, b:Tensor, c:Tensor, scalar:float) -> int:
@@ -316,6 +371,12 @@ fn _tape_record_ternary(op:int, out:Tensor, a:Tensor, b:Tensor, c:Tensor, scalar
   (*node).arg2_grad = c.grad
   tensor.storage._tensor_gradient_retain((*node).arg2_grad)
   if (*tensor.state._state__tape_error()) != 0: ret 0 - 1
+  ret 0
+
+fn _tape_record_sdpa(out:Tensor, q:Tensor, k:Tensor, v:Tensor, causal:float, cuda:int) -> int:
+  if _tape_record_ternary((*tensor.state._state_AUTOGRAD_OP_SDPA()), out, q, k, v, causal) != 0: ret -1
+  node:*TapeNode = tape_get() + ((*tensor.state._state__tape_len()) - 1)
+  (*node).keepdim = cuda
   ret 0
 
 fn _tape_record_view(out:Tensor, parent:Tensor) -> int:

@@ -1,0 +1,219 @@
+// Synchronous replicated training over an ordered sum transport.
+import "nn.model"
+import "nn.training"
+import "nn.budget"
+import "nn.collective"
+import "tztensor"
+import "tzautodiff"
+import "tzgpu"
+import "../vector.tn"
+
+extern fn tn_dyn_tensor_adjoint_buffer(value:*char) -> *char
+extern fn tn_dyn_tensor_tape_values(value:*char) -> *char
+extern fn tn_dyn_tensor_free(value:*char) -> int
+extern fn tn_dyn_tensor_device(value:*char) -> int
+extern fn tn_tensor_storage_data(storage:*char) -> *char
+extern fn tn_tensor_storage_release(storage:*char) -> int
+
+struct DistributedReport:
+  status:int
+  samples:int
+  mean_loss:float
+
+struct BatchPartition:
+  samples:int
+  offset:int
+
+fn _vote(reduction:Reduction, phase:int, accepted:bool, workers:int) -> bool:
+  let count:[float;1] = [0.0]
+  if accepted: count[0] = 1.0
+  unsafe:
+    if nn.collective.sum(reduction,phase,&count[0],1) != 0: ret false
+  ret count[0] == (workers as float)
+
+fn _ready(reduction:Reduction, optimizer:*Optimizer, cross_entropy:bool, workers:int, ranked:bool) -> bool:
+  let signature = nn.model.layout_signature(optimizer.module)
+  let step = optimizer.step as u64
+  let fields:[float;8]
+  fields[0] = ((signature & (0xffffffff as u64)) as int) as float
+  fields[1] = ((signature >> 32) as int) as float
+  fields[2] = ((step & (0xffffffff as u64)) as int) as float
+  fields[3] = ((step >> 32) as int) as float
+  fields[4] = nn.model.precision(optimizer.module) as float
+  fields[5] = (cross_entropy as int) as float
+  fields[6] = nn.collective.chunk_limit(reduction) as float
+  fields[7] = (ranked as int) as float
+  let totals = fields
+  unsafe:
+    if nn.collective.sum(reduction,DISTRIBUTED_READY,&totals[0],8) != 0: ret false
+  let same = true
+  for i = 0; i < 8; i++:
+    if totals[i] != fields[i]*(workers as float): same = false
+  ret _vote(reduction,DISTRIBUTED_READY,same,workers)
+
+fn _sync_gradient(reduction:Reduction, entry:*OptimizerEntry) -> int:
+  let gradient = tn_dyn_tensor_adjoint_buffer(nn.model.parameter_value(entry.parameter))
+  defer tn_dyn_tensor_free(gradient)
+  let storage = tn_dyn_tensor_tape_values(gradient)
+  defer tn_tensor_storage_release(storage)
+  if storage == 0: ret -1
+  let address = tn_tensor_storage_data(storage) as int
+  let count = nn.model._size(gradient)
+  if count == 0: ret 0
+  ret nn.collective.reduce_buffer(reduction,DISTRIBUTED_GRADIENT,address,address,count,tn_dyn_tensor_device(gradient),false)
+
+fn _restore_device(ordinal:int, previous:int):
+  if previous >= 0 && ordinal != previous: tzgpu.tz_cuda_set_device(previous)
+
+fn _same_shapes(reduction:Reduction,input:int,target:int,workers:int) -> bool:
+  let values:[int;2] = [input,target]
+  let shape:[float;18]
+  for i = 0; i < 2; i++:
+    let rank = tztensor.tensor_ndim(values[i])
+    if rank < 1 || rank > 8: ret false
+    shape[i*9] = rank as float
+    for axis = 1; axis < rank; axis++: shape[i*9+axis] = tztensor.tensor_dim(values[i],axis) as float
+  let totals = shape
+  unsafe:
+    if nn.collective.sum(reduction,DISTRIBUTED_READY,&totals[0],18) != 0: ret false
+  let same = true
+  for i = 0; i < 18; i++:
+    if totals[i] != shape[i]*(workers as float): same = false
+  ret _vote(reduction,DISTRIBUTED_READY,same,workers)
+
+// Every replica supplies the same model and optimizer checkpoint and matching
+// feature shapes. The transport must fail pending calls when peers abort.
+// Use step_ranked for dropout so its samples consume a global RNG sequence.
+fn step(optimizer:*Optimizer, input:int, target:int, cross_entropy:bool, workers:int, reduction:Reduction) -> DistributedReport:
+  ret _step(optimizer,input,target,cross_entropy,-1,workers,reduction)
+
+// Worker IDs must be unique in [0,workers). Ascending IDs define the global
+// input order for uneven shards. The optimizer commits the final RNG together
+// with the parameters and BatchNorm statistics.
+fn step_ranked(optimizer:*Optimizer, input:int, target:int, cross_entropy:bool, worker:int, workers:int, reduction:Reduction) -> DistributedReport:
+  let rank = worker
+  if rank < 0: rank = workers
+  ret _step(optimizer,input,target,cross_entropy,rank,workers,reduction)
+
+fn _step(optimizer:*Optimizer, input:int, target:int, cross_entropy:bool, worker:int, workers:int, reduction:Reduction) -> DistributedReport:
+  let failure = DistributedReport{status:-1}
+  if workers < 1 || workers > 1024 || reduction.sum == 0: ret failure
+  let ready = nn.training._update_ready(optimizer) && tzautodiff._autodiff_node_count() == 0 && worker < workers && nn.collective.chunk_limit(reduction) > 0
+  if ready: ready = nn.model.supports_synchronized_batch(optimizer.module)
+  if !_vote(reduction,DISTRIBUTED_READY,ready,workers): ret failure
+  if !_ready(reduction,optimizer,cross_entropy,workers,worker >= 0): ret failure
+  let input_rank = tztensor.tensor_ndim(input)
+  let target_rank = tztensor.tensor_ndim(target)
+  if !_vote(reduction,DISTRIBUTED_READY,input_rank >= 1 && input_rank <= 8 && target_rank >= 1 && target_rank <= 8,workers): ret failure
+  if !_same_shapes(reduction,input,target,workers): ret failure
+  let module = optimizer.module
+  let ordinal = nn.model.device(module)
+  let previous = -1
+  let active = true
+  if ordinal >= 0:
+    previous = tzgpu.tz_cuda_current_device()
+    active = previous >= 0 && (previous == ordinal || tzgpu.tz_cuda_set_device(ordinal) == 0)
+  defer _restore_device(ordinal,previous)
+  let operation = 150
+  if cross_entropy: operation = 151
+  let batch = nn.budget._to_batch(input,target,ordinal,operation)
+  defer tn_dyn_tensor_free(batch.input)
+  defer tn_dyn_tensor_free(batch.target)
+  let snapshot = nn.model.snapshot_forward(module)
+  let slots:*Vector<GradientSlot> = vector.vector_new<GradientSlot>()
+  let committed = false
+  unsafe:
+    if snapshot.buffers == 0 || slots == 0:
+      nn.model.free_forward_state(snapshot)
+      if slots != 0: nn.budget._free_gradient_slots(slots)
+      _vote(reduction,DISTRIBUTED_READY,false,workers)
+      ret failure
+    defer nn.model.finish_forward(snapshot,&committed)
+    defer nn.budget._free_gradient_slots(slots)
+    let prepared = active && batch.input != 0 && (worker >= 0 || snapshot.random.len == 0) && nn.budget._prepare_gradients(optimizer,slots) == 0
+    if prepared:
+      defer nn.budget._finish_gradients(slots,&committed)
+      ret _train(optimizer,batch,operation,worker,workers,reduction,snapshot.random,&committed)
+    _vote(reduction,DISTRIBUTED_READY,false,workers)
+  ret failure
+
+fn _partition(reduction:Reduction, samples:int, rank:int, workers:int) -> BatchPartition:
+  let invalid:BatchPartition
+  if rank >= 0:
+    let counts:[float;2048]
+    counts[rank] = samples as float
+    counts[workers+rank] = 1.0
+    unsafe:
+      if nn.collective.sum(reduction,DISTRIBUTED_PARTITION,&counts[0],workers*2) != 0: ret invalid
+    let result:BatchPartition
+    for i = 0; i < workers; i++:
+      if counts[workers+i] != 1.0 || counts[i] < 1.0 || counts[i] > 2147483647.0: ret invalid
+      let rows = counts[i] as int
+      if (rows as float) != counts[i] || result.samples > 2147483647-rows: ret invalid
+      if i < rank: result.offset = result.offset+rows
+      result.samples = result.samples+rows
+    if counts[rank] != (samples as float): ret invalid
+    ret result
+  let total:[float;1] = [samples as float]
+  unsafe:
+    if nn.collective.sum(reduction,DISTRIBUTED_SAMPLES,&total[0],1) != 0: ret invalid
+  if total[0] < (samples as float) || total[0] > 2147483647.0 || ((total[0] as int) as float) != total[0]: ret invalid
+  ret BatchPartition{samples:total[0] as int}
+
+fn _match_random(reduction:Reduction, random:*Vector<RandomState>, workers:int) -> bool:
+  let agreed = true
+  for i = 0; i < random.len; i++:
+    let state = vector.vector_get<RandomState>(random,i)
+    let seed:[float;1] = [nn.model._random_value(state) as float]
+    let expected = seed[0]*(workers as float)
+    unsafe:
+      if nn.collective.sum(reduction,DISTRIBUTED_RANDOM,&seed[0],1) != 0: ret false
+    if seed[0] != expected: agreed = false
+  ret _vote(reduction,DISTRIBUTED_READY,agreed,workers)
+
+fn _finish_random(reduction:Reduction, random:*Vector<RandomState>, last_worker:bool) -> bool:
+  for i = 0; i < random.len; i++:
+    let state = vector.vector_get<RandomState>(random,i)
+    let final:[float;1]
+    if last_worker: final[0] = nn.model._random_value(state) as float
+    unsafe:
+      if nn.collective.sum(reduction,DISTRIBUTED_RANDOM,&final[0],1) != 0: ret false
+    if final[0] < 1.0 || final[0] > 4294967295.0 || (final[0] as int as float) != final[0]: ret false
+    nn.model._replace_random_value(state,final[0] as int)
+  ret true
+
+fn _train(optimizer:*Optimizer, batch:TrainingBatch, operation:int, worker:int, workers:int, reduction:Reduction, random:*Vector<RandomState>, committed:*bool) -> DistributedReport:
+  let failure = DistributedReport{status:-1}
+  if !_vote(reduction,DISTRIBUTED_READY,true,workers): ret failure
+  let partition = _partition(reduction,batch.samples,worker,workers)
+  if !_vote(reduction,DISTRIBUTED_READY,partition.samples > 0,workers): ret failure
+  let weight = (batch.samples as float)/(partition.samples as float)
+  if random.len > 0 && !_match_random(reduction,random,workers): ret failure
+  let module = optimizer.module
+  nn.model._set_batch_reduction(module,reduction)
+  defer nn.model._set_batch_reduction(module,Reduction{})
+  let training:TrainingReport
+  training.microbatch = batch.samples
+  nn.model.partition_random_state(random,partition.offset)
+  defer nn.model.clear_random_partition(random)
+  unsafe:
+    if nn.budget._accumulate_range(module,batch,0,batch.samples,operation,weight,&training) != 0: ret failure
+  if !_finish_random(reduction,random,worker == workers-1): ret failure
+  let losses:[float;1] = [training.mean_loss*weight]
+  unsafe:
+    if nn.collective.sum(reduction,DISTRIBUTED_LOSS,&losses[0],1) != 0: ret failure
+  for i = 0; i < optimizer.entries.len; i++:
+    if _sync_gradient(reduction,vector.vector_get<OptimizerEntry>(optimizer.entries,i)) != 0: ret failure
+  let updates:*Vector<Update> = vector.vector_new<Update>()
+  let factor:float
+  let staged = -1
+  unsafe:
+    if updates != 0 && nn.training._scaled_factor(optimizer,1.0,&factor) == 0:
+      staged = nn.training._stage_update(optimizer,factor,true,updates)
+  let accepted = _vote(reduction,DISTRIBUTED_COMMIT,staged == 0,workers)
+  if accepted:
+    nn.training._commit_staged(optimizer,updates)
+    unsafe: *committed = true
+  if updates != 0: nn.training._free_updates(updates)
+  if !accepted: ret failure
+  ret DistributedReport{status:0,samples:partition.samples,mean_loss:losses[0]}

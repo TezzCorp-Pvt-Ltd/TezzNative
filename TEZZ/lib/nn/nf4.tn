@@ -1,0 +1,158 @@
+// NF4 codes in 64-value blocks, with uint8 scales grouped in sets of 256.
+// A second-level FP32 maximum describes each group of quantized scales.
+
+extern fn tn_tensor_storage_alloc_f32(count:int) -> *char
+extern fn tn_tensor_storage_data(storage:*char) -> *char
+extern fn tn_tensor_storage_release(storage:*char) -> int
+extern fn tn_dyn_tensor_read_shape(value:*char, dims:*int) -> int
+extern fn tn_dyn_tensor_tape_values(value:*char) -> *char
+extern fn tn_dyn_tensor_device(value:*char) -> int
+extern fn tn_dyn_tensor_share_f32(rank:int, dims:*int, storage:*char, gradient:*char) -> *char
+
+// Values of the NormalFloat codebook, in ascending index order.
+let _NORMAL:[f32;16] = [-1.0, -0.6961928, -0.52507305, -0.3949175, -0.28444138, -0.18477343, -0.09105004, 0.0, 0.0795803, 0.1609302, 0.2461123, 0.33791524, 0.44070983, 0.562617, 0.72295684, 1.0]
+
+struct NF4Layout:
+  count:int
+  blocks:int
+  scale_start:int
+  maxima_start:int
+  groups:int
+
+fn _layout(count:int) -> NF4Layout:
+  let blocks = (count + 63) / 64
+  let scale_start = (count + 7) / 8
+  let maxima_start = scale_start + (blocks + 3) / 4
+  ret NF4Layout{count:count, blocks:blocks, scale_start:scale_start, maxima_start:maxima_start, groups:(blocks + 255) / 256}
+
+fn _count(rows:int, columns:int) -> int:
+  if rows < 1 || columns < 1 || columns > 268435456 / rows: ret 0
+  ret rows * columns
+
+fn empty(rows:int, columns:int) -> *char:
+  let none = 0 as *char
+  let count = _count(rows, columns)
+  if count == 0: ret none
+  let layout = _layout(count)
+  let words = layout.maxima_start + layout.groups
+  let storage = tn_tensor_storage_alloc_f32(words)
+  if storage == 0: ret none
+  defer tn_tensor_storage_release(storage)
+  let shape:[int;1] = [words]
+  unsafe:
+    ret tn_dyn_tensor_share_f32(1, &shape[0], storage, none)
+
+fn valid(packed:*char, rows:int, columns:int) -> bool:
+  let count = _count(rows,columns)
+  if count == 0 || tn_dyn_tensor_device(packed) >= 0: ret false
+  let layout = _layout(count)
+  let dims:[int;8]
+  unsafe:
+    if tn_dyn_tensor_read_shape(packed,&dims[0]) != 1 || dims[0] != layout.maxima_start+layout.groups: ret false
+  let storage = tn_dyn_tensor_tape_values(packed)
+  defer tn_tensor_storage_release(storage)
+  if storage == 0: ret false
+  unsafe:
+    let maxima = (tn_tensor_storage_data(storage)+4*layout.maxima_start) as *f32
+    for i = 0; i < layout.groups; i++:
+      let maximum = maxima[i] as float
+      if !(maximum >= 0.0 && maximum <= 3.4028234663852886e38): ret false
+  ret true
+
+fn _code(value:float) -> int:
+  let lo = 0
+  let hi = 15
+  while lo < hi:
+    let middle = (lo + hi) / 2
+    let boundary = ((_NORMAL[middle] as float) + (_NORMAL[middle + 1] as float)) / 2.0
+    if value > boundary: lo = middle + 1
+    else: hi = middle
+  ret lo
+
+fn _encode_group(input:*f32, packed:*u8, maxima:*f32, layout:NF4Layout, group:int) -> int:
+  let scales:[float;256]
+  let first_block = group * 256
+  let end_block = first_block + 256
+  if end_block > layout.blocks: end_block = layout.blocks
+  let maximum:float = 0.0
+  unsafe:
+    for block = first_block; block < end_block; block++:
+      let end = (block + 1) * 64
+      if end > layout.count: end = layout.count
+      let max_value:float = 0.0
+      for index = block * 64; index < end; index++:
+        let absolute = input[index] as float
+        if absolute < 0.0: absolute = 0.0 - absolute
+        if !(absolute <= 3.4028234663852886e38): ret -1
+        if absolute > max_value: max_value = absolute
+      scales[block - first_block] = max_value
+      if max_value > maximum: maximum = max_value
+    maxima[group] = maximum as f32
+    for block = first_block; block < end_block; block++:
+      let scale = scales[block - first_block]
+      let q = 0
+      if maximum > 0.0: q = (255.0 * scale / maximum + 0.5) as int
+      packed[layout.scale_start * 4 + block] = q as u8
+      let end = (block + 1) * 64
+      if end > layout.count: end = layout.count
+      for index = block * 64; index < end; index++:
+        let code = 7
+        if scale > 0.0: code = _code((input[index] as float) / scale)
+        let byte = index / 2
+        let shift = 4 * (index % 2)
+        packed[byte] = ((packed[byte] as int) | (code << shift)) as u8
+  ret 0
+
+fn encode(matrix:*char, rows:int, columns:int) -> *char:
+  let none = 0 as *char
+  let count = _count(rows, columns)
+  if count == 0 || tn_dyn_tensor_device(matrix) >= 0: ret none
+  let dims:[int;8]
+  unsafe:
+    if tn_dyn_tensor_read_shape(matrix, &dims[0]) != 2 || dims[0] != rows || dims[1] != columns: ret none
+  let input = tn_dyn_tensor_tape_values(matrix)
+  if input == 0: ret none
+  defer tn_tensor_storage_release(input)
+  let layout = _layout(count)
+  let words = layout.maxima_start + layout.groups
+  let storage = tn_tensor_storage_alloc_f32(words)
+  if storage == 0: ret none
+  defer tn_tensor_storage_release(storage)
+  let from = tn_tensor_storage_data(input) as *f32
+  let bytes = tn_tensor_storage_data(storage) as *u8
+  unsafe:
+    let maxima = (bytes + layout.maxima_start * 4) as *f32
+    for group = 0; group < layout.groups; group++:
+      if _encode_group(from, bytes, maxima, layout, group) != 0: ret none
+    let shape:[int;1] = [words]
+    ret tn_dyn_tensor_share_f32(1, &shape[0], storage, none)
+
+fn decode(packed:*char, rows:int, columns:int) -> *char:
+  let none = 0 as *char
+  let count = _count(rows, columns)
+  if count == 0 || tn_dyn_tensor_device(packed) >= 0: ret none
+  let layout = _layout(count)
+  let dims:[int;8]
+  unsafe:
+    if tn_dyn_tensor_read_shape(packed, &dims[0]) != 1 || dims[0] != layout.maxima_start + layout.groups: ret none
+  let source = tn_dyn_tensor_tape_values(packed)
+  if source == 0: ret none
+  defer tn_tensor_storage_release(source)
+  let storage = tn_tensor_storage_alloc_f32(count)
+  if storage == 0: ret none
+  defer tn_tensor_storage_release(storage)
+  let values = tn_tensor_storage_data(storage) as *f32
+  let bytes = tn_tensor_storage_data(source) as *u8
+  unsafe:
+    let maxima = (bytes + layout.maxima_start * 4) as *f32
+    for block = 0; block < layout.blocks; block++:
+      let maximum = maxima[block / 256] as float
+      if !(maximum >= 0.0 && maximum <= 3.4028234663852886e38): ret none
+      let scale = maximum * ((bytes[layout.scale_start * 4 + block] as float) / 255.0)
+      let end = (block + 1) * 64
+      if end > count: end = count
+      for index = block * 64; index < end; index++:
+        let code = ((bytes[index / 2] as int) >> (4 * (index % 2))) & 15
+        values[index] = ((_NORMAL[code] as float) * scale) as f32
+    let shape:[int;2] = [rows, columns]
+    ret tn_dyn_tensor_share_f32(2, &shape[0], storage, none)

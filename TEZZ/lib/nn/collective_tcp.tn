@@ -1,0 +1,156 @@
+// Ordered FP64 sums over connected TCP sockets on a trusted training network.
+// The wire fields use little-endian integers and IEEE 754 binary64 values.
+import "nn.collective"
+import "net"
+import "math"
+import "tzcpu"
+
+let _HEADER_BYTES:int = 16
+let _MAX_PEERS:int = 1024
+
+struct TcpReduction:
+  priv socket:int
+  priv capacity:int
+  priv packet:*char
+  priv sequence:int
+  priv failed:bool
+
+struct TcpSumGroup:
+  priv sockets:*int
+  priv peers:int
+  priv capacity:int
+  priv packet:*char
+  priv incoming:*char
+  priv sequence:int
+  priv failed:bool
+
+fn _capacity(elements:int) -> bool:
+  ret elements > 0 && elements <= nn.collective.max_chunk_elements()
+
+fn _write_header(packet:*char, sequence:int, phase:int, count:int):
+  unsafe:
+    (packet as *int)[0] = sequence
+    (packet as *i32)[2] = phase as i32
+    (packet as *i32)[3] = count as i32
+
+fn _phase(packet:*char) -> int:
+  unsafe: ret (packet as *i32)[2] as int
+
+fn _count(packet:*char) -> int:
+  unsafe: ret (packet as *i32)[3] as int
+
+fn _header_matches(packet:*char, sequence:int, phase:int, count:int) -> bool:
+  unsafe: ret (packet as *int)[0] == sequence && _phase(packet) == phase && _count(packet) == count
+
+// The handle borrows a connected socket for its lifetime. Use one caller
+// per handle. A broken frame shuts the socket down to wake its peer.
+fn worker(socket:int, capacity:int) -> *TcpReduction:
+  let result:*TcpReduction
+  if socket < 0 || !_capacity(capacity): ret result
+  unsafe:
+    let packet = malloc(_HEADER_BYTES+capacity*8)
+    if packet == 0: ret result
+    result = malloc(sizeof(TcpReduction)) as *TcpReduction
+    if result == 0:
+      free(packet)
+      ret result
+    *result = TcpReduction{socket:socket,capacity:capacity,packet:packet,sequence:1}
+  ret result
+
+fn free_worker(worker:*TcpReduction):
+  if worker == 0: ret
+  unsafe:
+    free(worker.packet)
+    free(worker as *char)
+
+fn _fail_worker(worker:*TcpReduction) -> int:
+  worker.failed = true
+  net.shutdown(worker.socket,net.shutdown_both())
+  ret -1
+
+fn _sum(context:int, phase:int, values:*float, count:int) -> int:
+  unsafe:
+    let worker = context as *TcpReduction
+    if worker == 0 || worker.failed: ret -1
+    if values == 0 || count < 1 || count > worker.capacity || phase < 0 || phase > 2147483647 || worker.sequence == 9223372036854775807:
+      ret _fail_worker(worker)
+    let bytes = count*8
+    let total = _HEADER_BYTES+bytes
+    let packet = worker.packet
+    _write_header(packet,worker.sequence,phase,count)
+    if tzcpu.tz_cpu_memcpy((packet+_HEADER_BYTES) as int,values as int,bytes) != 0: ret _fail_worker(worker)
+    if net.tcp_send_all(worker.socket,packet,total) != total: ret _fail_worker(worker)
+    if net._recv_exact(worker.socket,packet,_HEADER_BYTES) != _HEADER_BYTES || !_header_matches(packet,worker.sequence,phase,count): ret _fail_worker(worker)
+    if net._recv_exact(worker.socket,packet+_HEADER_BYTES,bytes) != bytes: ret _fail_worker(worker)
+    if tzcpu.tz_cpu_memcpy(values as int,(packet+_HEADER_BYTES) as int,bytes) != 0: ret _fail_worker(worker)
+    worker.sequence = worker.sequence+1
+  ret 0
+
+fn reduction(worker:*TcpReduction) -> Reduction:
+  if worker == 0: ret Reduction{}
+  ret Reduction{sum:_sum,context:worker as int,chunk_elements:worker.capacity}
+
+// Sockets are borrowed and supplied in a stable rank order. The group owns
+// a copy of the socket array and two bounded buffers, independent of peers.
+fn group(sockets:*int, peers:int, capacity:int) -> *TcpSumGroup:
+  let none:*TcpSumGroup
+  if sockets == 0 || peers < 1 || peers > _MAX_PEERS || !_capacity(capacity): ret none
+  unsafe:
+    for i = 0; i < peers; i++:
+      if sockets[i] < 0: ret none
+      for earlier = 0; earlier < i; earlier++:
+        if sockets[earlier] == sockets[i]: ret none
+    let result = malloc(sizeof(TcpSumGroup)) as *TcpSumGroup
+    if result == 0: ret none
+    *result = TcpSumGroup{peers:peers,capacity:capacity,sequence:1}
+    result.sockets = malloc(peers*8) as *int
+    result.packet = malloc(_HEADER_BYTES+capacity*8)
+    result.incoming = malloc(_HEADER_BYTES+capacity*8)
+    if result.sockets == 0 || result.packet == 0 || result.incoming == 0:
+      free_group(result)
+      ret none
+    for i = 0; i < peers; i++: result.sockets[i] = sockets[i]
+    ret result
+
+fn free_group(group:*TcpSumGroup):
+  if group == 0: ret
+  unsafe:
+    free(group.sockets as *char)
+    free(group.packet)
+    free(group.incoming)
+    free(group as *char)
+
+fn _fail_group(group:*TcpSumGroup) -> int:
+  group.failed = true
+  unsafe:
+    for i = 0; i < group.peers; i++: net.shutdown(group.sockets[i],net.shutdown_both())
+  ret -1
+
+// Process one sum. Mismatched sequence, phase or size fails the whole group.
+// The caller controls group lifetime and socket timeouts.
+fn sum_next(group:*TcpSumGroup) -> int:
+  if group == 0 || group.failed: ret -1
+  if group.sequence == 9223372036854775807: ret _fail_group(group)
+  unsafe:
+    let packet = group.packet
+    if net._recv_exact(group.sockets[0],packet,_HEADER_BYTES) != _HEADER_BYTES: ret _fail_group(group)
+    let phase = _phase(packet)
+    let count = _count(packet)
+    if phase < 0 || count < 1 || count > group.capacity || !_header_matches(packet,group.sequence,phase,count): ret _fail_group(group)
+    let bytes = count*8
+    if net._recv_exact(group.sockets[0],packet+_HEADER_BYTES,bytes) != bytes: ret _fail_group(group)
+    let sum = (packet+_HEADER_BYTES) as *float
+    let incoming = group.incoming
+    let rhs = (incoming+_HEADER_BYTES) as *float
+    for i = 1; i < group.peers; i++:
+      let socket = group.sockets[i]
+      if net._recv_exact(socket,incoming,_HEADER_BYTES) != _HEADER_BYTES || !_header_matches(incoming,group.sequence,phase,count): ret _fail_group(group)
+      if net._recv_exact(socket,incoming+_HEADER_BYTES,bytes) != bytes: ret _fail_group(group)
+      for index = 0; index < count; index++: sum[index] = sum[index]+rhs[index]
+    for index = 0; index < count; index++:
+      if !(sum[index] > 0.0-math.INF() && sum[index] < math.INF()): ret _fail_group(group)
+    let total = _HEADER_BYTES+bytes
+    for i = 0; i < group.peers; i++:
+      if net.tcp_send_all(group.sockets[i],packet,total) != total: ret _fail_group(group)
+    group.sequence = group.sequence+1
+  ret 0

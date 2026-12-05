@@ -1,0 +1,112 @@
+import "tzgpu"
+
+fn matrices(a:Tensor<f32, [2, 1, 2, 3]>, b:Tensor<f32, [1, 2, 3, 2]>) -> Tensor<f32, [2, 2, 2, 2]>:
+  ret tensor_matmul(a, b)
+
+fn close(a:Tensor<f32, 4>, b:Tensor<f32, 4>) -> bool:
+  x = tensor_flatten(a)
+  defer tensor_free(x)
+  y = tensor_flatten(b)
+  defer tensor_free(y)
+  if tensor_numel(x) != tensor_numel(y): ret false
+  i:int = 0
+  while i < tensor_numel(x):
+    delta:float = (x[i] as float) - (y[i] as float)
+    if !(delta > -0.00002 && delta < 0.00002): ret false
+    i = i + 1
+  ret true
+
+fn main() -> int:
+  count:int = tensor_cuda_count()
+  if count < 1 || tzgpu.tz_cuda_set_device(0) != 0: ret 1
+  device:int = 0
+  if count > 1: device = 1
+  av:[f32; 12] = [1.0, -2.0, 3.0, 2.0, 4.0, -1.0, 4.0, 1.0, 2.0, 0.0, -3.0, 5.0]
+  bv:[f32; 12] = [1.0, 2.0, 0.0, 5.0, 3.0, -2.0, 1.0, -1.0, 3.0, 5.0, 2.0, -3.0]
+  af = tensor_from_array(av)
+  defer tensor_free(af)
+  bf = tensor_from_array(bv)
+  defer tensor_free(bf)
+  a = tensor_reshape(af, 2, 1, 2, 3)
+  defer tensor_free(a)
+  b = tensor_reshape(bf, 1, 2, 3, 2)
+  defer tensor_free(b)
+  ag = tensor_cuda(a, device)
+  bg = tensor_cuda(b, device)
+  defer tensor_free(bg)
+  ar = tensor_retain(ag)
+  tensor_free(ag)
+  defer tensor_free(ar)
+  if tensor_device_index(a) != -1 || tensor_device_index(ar) != device: ret 2
+  actual = matrices(ar, bg)
+  defer tensor_free(actual)
+  expected = matrices(a, b)
+  defer tensor_free(expected)
+  observed = tensor_cpu(actual)
+  defer tensor_free(observed)
+  if tensor_device_index(actual) != device || tensor_device_index(observed) != -1 || !close(observed, expected): ret 3
+  vector_values:[f32; 2] = [2.0, 4.0]
+  v = tensor_from_array(vector_values)
+  defer tensor_free(v)
+  vg = tensor_cuda(v, device)
+  defer tensor_free(vg)
+  scaled = tensor_div(actual, vg)
+  defer tensor_free(scaled)
+  added = tensor_add(scaled, vg)
+  defer tensor_free(added)
+  subtracted = tensor_sub(added, vg)
+  defer tensor_free(subtracted)
+  back = tensor_mul(subtracted, vg)
+  defer tensor_free(back)
+  back_cpu = tensor_cpu(back)
+  defer tensor_free(back_cpu)
+  if !close(back_cpu, expected): ret 4
+  transpose = tensor_transpose(scaled)
+  defer tensor_free(transpose)
+  reshape_gpu = tensor_reshape(transpose, 2, 2, 2, 2)
+  defer tensor_free(reshape_gpu)
+  if tensor_device_index(reshape_gpu) != device || tensor_shape(reshape_gpu, 3) != 2: ret 5
+  division_cpu = tensor_div(expected, v)
+  defer tensor_free(division_cpu)
+  transpose_cpu = tensor_transpose(division_cpu)
+  defer tensor_free(transpose_cpu)
+  relu_gpu = tensor_relu(reshape_gpu)
+  defer tensor_free(relu_gpu)
+  relu_cpu = tensor_relu(transpose_cpu)
+  defer tensor_free(relu_cpu)
+  gelu_gpu = tensor_gelu(relu_gpu)
+  defer tensor_free(gelu_gpu)
+  gelu_cpu = tensor_gelu(relu_cpu)
+  defer tensor_free(gelu_cpu)
+  sigmoid_gpu = tensor_sigmoid(gelu_gpu)
+  defer tensor_free(sigmoid_gpu)
+  sigmoid_cpu = tensor_sigmoid(gelu_cpu)
+  defer tensor_free(sigmoid_cpu)
+  softmax_gpu = tensor_softmax(sigmoid_gpu)
+  defer tensor_free(softmax_gpu)
+  softmax_cpu = tensor_softmax(sigmoid_cpu)
+  defer tensor_free(softmax_cpu)
+  out = tensor_cpu(softmax_gpu)
+  defer tensor_free(out)
+  if tensor_device_index(softmax_gpu) != device || !close(softmax_cpu, out): ret 6
+  values:[[f32; 2]; 3] = [[1.0, 0.0], [0.0, 1.0], [1.0, -1.0]]
+  w = tensor_from_array(values)
+  defer tensor_free(w)
+  wg = tensor_cuda(w, device)
+  defer tensor_free(wg)
+  dense_gpu = tensor_linear(ar, wg, vg)
+  defer tensor_free(dense_gpu)
+  dense = tensor_linear(a, w, v)
+  defer tensor_free(dense)
+  dense_cpu = tensor_cpu(dense_gpu)
+  defer tensor_free(dense_cpu)
+  if tensor_device_index(dense_gpu) != device || !close(dense, dense_cpu): ret 7
+  same = tensor_cuda(dense_gpu, device)
+  defer tensor_free(same)
+  copy = tensor_cast<f32>(same)
+  defer tensor_free(copy)
+  copied = tensor_cpu(copy)
+  defer tensor_free(copied)
+  if tensor_device_index(copy) != device || !close(dense, copied): ret 8
+  if tzgpu.tz_cuda_current_device() != 0: ret 9
+  ret 0

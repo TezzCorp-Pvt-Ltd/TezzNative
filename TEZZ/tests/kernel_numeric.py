@@ -88,6 +88,39 @@ def run_case(library, case):
         at = floats(1, 4, 2, 5, 3, 6)
         fn("gemm_tn_f32", [i] * 6 + [d, d])(ptr(at), ptr(b), ptr(out), 2, 3, 2, 1, 0)
         close(out, [58, 64, 139, 154])
+
+        inner, cols = 27, 67
+        a = floats(*((k % 9 - 4) / 8 for k in range(inner)))
+        b = floats(*(((k * 7) % 19 - 9) / 8 for k in range(inner * cols)))
+        residual = [(j % 11 - 5) / 8 for j in range(cols)]
+        out = floats(*residual)
+        products = [sum(a[k] * b[k * cols + j] for k in range(inner)) for j in range(cols)]
+        gemm = fn("gemm_f32", [i] * 6 + [d, d])
+        assert gemm(ptr(a), ptr(b), ptr(out), 1, inner, cols, 0.75, -0.5) == 0
+        close(out, [0.75 * product - 0.5 * old for product, old in zip(products, residual)])
+        out = floats(*([math.nan] * cols))
+        assert gemm(ptr(a), ptr(b), ptr(out), 1, inner, cols, 1, 0) == 0
+        close(out, products)
+
+        rows = 9
+        a = floats(*((k % 13 - 6) / 8 for k in range(rows * inner)))
+        previous = [(j % 17 - 8) / 8 for j in range(rows * cols)]
+        products = [sum(a[row * inner + k] * b[k * cols + j] for k in range(inner))
+                    for row in range(rows) for j in range(cols)]
+        at = floats(*(a[row * inner + k] for k in range(inner) for row in range(rows)))
+        bt = floats(*(b[k * cols + j] for j in range(cols) for k in range(inner)))
+        for name, left, right in (("gemm_f32", a, b), ("gemm_nt_f32", a, bt), ("gemm_tn_f32", at, b)):
+            product = fn(name, [i] * 6 + [d, d])
+            left = floats(99, *left)
+            right = floats(99, *right)
+            out = floats(77, *previous)
+            pointers = tuple(ptr(buffer) + c.sizeof(c.c_float) for buffer in (left, right, out))
+            assert product(*pointers, rows, inner, cols, 0.75, -0.5) == 0
+            close(out[1:], [0.75 * value - 0.5 * old for value, old in zip(products, previous)])
+            out[1:] = [math.nan] * (rows * cols)
+            assert product(*pointers, rows, inner, cols, 1, 0) == 0
+            close(out[1:], products)
+            assert out[0] == 77
     elif case in ("rmsnorm_weight_only", "rmsnorm_input_only"):
         x, w, gout, dx, dw = floats(1, 2), floats(1, 1), floats(1, 1), floats(0, 0), floats(0, 0)
         dxp = 0 if case == "rmsnorm_weight_only" else ptr(dx)

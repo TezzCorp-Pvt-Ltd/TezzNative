@@ -1,0 +1,578 @@
+// Fixed-shape inference for a directed acyclic graph of frozen NN layers.
+import "nn.model"
+import "nn.tensor_ops"
+import "tztensor"
+import "tzgpu"
+import "../vector.tn"
+
+extern fn tn_dyn_tensor_workspace_new(ordinal:int, max_bytes:int) -> *char
+extern fn tn_dyn_tensor_workspace_begin(workspace:*char) -> int
+extern fn tn_dyn_tensor_workspace_end(workspace:*char) -> int
+extern fn tn_dyn_tensor_workspace_free(workspace:*char) -> int
+extern fn tn_dyn_tensor_free(value:*char) -> int
+extern fn tn_dyn_tensor_device_copy(value:*char, ordinal:int) -> *char
+extern fn tn_dyn_tensor_read_shape(value:*char, dims:*int) -> int
+extern fn tn_dyn_tensor_f32_storage(value:*char, adjoint:int) -> *char
+extern fn tn_dyn_tensor_tape_storage(value:*char, adjoint:int) -> *char
+extern fn tn_tensor_storage_data(storage:*char) -> *char
+extern fn tn_tensor_budget_current() -> *char
+
+let _LAYER:int = 0
+let _INPUT:int = -1
+let _CONSTANT:int = -2
+let _CAST:int = 1
+let _ADD:int = 2
+let _SUB:int = 3
+let _MUL:int = 4
+let _MATMUL:int = 6
+let _LINEAR:int = 7
+let _RELU:int = 9
+let _GELU:int = 10
+let _SIGMOID:int = 11
+let _SOFTMAX:int = 12
+let _MAX_INPUTS:int = 32
+let _MAX_NODES:int = 4096
+
+struct GraphNode:
+  operation:int
+  left:int
+  right:int
+  layer:*Module
+  value:int
+
+struct Graph:
+  priv inputs:int
+  priv nodes:*Vector<GraphNode>
+
+struct GraphShape:
+  rank:int
+  dims:[int;8]
+  count:int
+
+struct GraphStep:
+  operation:int
+  left:int
+  right:int
+  layer:*Module
+  owns_layer:bool
+  value:int
+  shape:GraphShape
+  last_use:int
+  readers:int
+
+struct GraphPlan:
+  priv inputs:int
+  priv output:int
+  priv ordinal:int
+  priv steps:*Vector<GraphStep>
+  priv workspace:*char
+  priv replay:int
+  priv buffers:*Vector<ReplayBuffer>
+  priv bindings:*Vector<int>
+  priv transfers:[ReplayCopy;32]
+  priv replay_bytes:int
+  priv launches:int
+  priv folded:int
+
+struct ReplayBuffer:
+  tensor:int
+  count:int
+  last_use:int
+
+// These records match the native CUDA provider's graph command and copy records.
+struct ReplayCommand:
+  operation:int
+  left:int
+  right:int
+  bias:int
+  output:int
+  rows:int
+  inner:int
+  columns:int
+  relu:int
+  packed_q8:int
+
+struct ReplayCopy:
+  source:int
+  destination:int
+  bytes:int
+
+fn graph_new(inputs:int) -> *Graph:
+  let failed:*Graph
+  if inputs < 0 || inputs > _MAX_INPUTS: ret failed
+  let graph = malloc(sizeof(Graph)) as *Graph
+  if graph == 0: ret failed
+  graph.inputs = inputs
+  graph.nodes = vector.vector_new<GraphNode>()
+  if graph.nodes == 0:
+    free(graph as *char)
+    ret failed
+  ret graph
+
+// The builder borrows each layer until the graph is compiled.
+fn graph_free(graph:*Graph):
+  if graph == 0: ret
+  vector.vector_free<GraphNode>(graph.nodes)
+  free(graph as *char)
+
+fn _append(graph:*Graph, operation:int, a:int, b:int, layer:*Module, value:int) -> int:
+  if graph == 0: ret -1
+  let id = graph.inputs+graph.nodes.len
+  if id >= _MAX_NODES || (operation != _CONSTANT && (a < 0 || a >= id || b >= id)): ret -1
+  let node = GraphNode{operation:operation,left:a,right:b,layer:layer,value:value}
+  unsafe:
+    if vector.vector_push<GraphNode>(graph.nodes,&node) != 0: ret -1
+  ret id
+
+// The tensor is borrowed until compilation, when the plan takes a snapshot.
+fn constant(graph:*Graph, value:int) -> int:
+  if _shape(value).rank == 0: ret -1
+  ret _append(graph,_CONSTANT,-1,-1,0 as *Module,value)
+
+fn layer(graph:*Graph, module:*Module, input:int) -> int:
+  if module == 0: ret -1
+  ret _append(graph,_LAYER,input,-1,module,0)
+
+fn _binary(graph:*Graph, operation:int, left:int, right:int) -> int:
+  if right < 0: ret -1
+  ret _append(graph,operation,left,right,0 as *Module,0)
+
+fn add(graph:*Graph, left:int, right:int) -> int:
+  ret _binary(graph,_ADD,left,right)
+
+fn sub(graph:*Graph, left:int, right:int) -> int:
+  ret _binary(graph,_SUB,left,right)
+
+fn mul(graph:*Graph, left:int, right:int) -> int:
+  ret _binary(graph,_MUL,left,right)
+
+fn matmul(graph:*Graph, left:int, right:int) -> int:
+  ret _binary(graph,_MATMUL,left,right)
+
+fn relu(graph:*Graph, input:int) -> int:
+  ret _append(graph,_RELU,input,-1,0 as *Module,0)
+
+fn gelu(graph:*Graph, input:int) -> int:
+  ret _append(graph,_GELU,input,-1,0 as *Module,0)
+
+fn sigmoid(graph:*Graph, input:int) -> int:
+  ret _append(graph,_SIGMOID,input,-1,0 as *Module,0)
+
+fn softmax(graph:*Graph, input:int) -> int:
+  ret _append(graph,_SOFTMAX,input,-1,0 as *Module,0)
+
+fn _shape(value:int) -> GraphShape:
+  let shape:GraphShape
+  shape.rank = tztensor.tensor_ndim(value)
+  shape.count = tztensor.tensor_numel(value)
+  if shape.rank < 1 || shape.rank > 8 || shape.count < 1 || shape.count > 268435456: ret GraphShape{}
+  for axis = 0; axis < shape.rank; axis++:
+    shape.dims[axis] = tztensor.tensor_dim(value,axis)
+    if shape.dims[axis] < 1: ret GraphShape{}
+  ret shape
+
+fn _same(a:GraphShape, b:GraphShape) -> bool:
+  if a.rank != b.rank || a.count != b.count: ret false
+  for axis = 0; axis < a.rank; axis++:
+    if a.dims[axis] != b.dims[axis]: ret false
+  ret true
+
+fn _arguments_valid(plan:*GraphPlan, inputs:*int, length:int) -> bool:
+  if plan == 0 || (length > 0 && inputs == 0) || length != plan.inputs: ret false
+  unsafe:
+    for i = 0; i < length; i++:
+      let step = vector.vector_get<GraphStep>(plan.steps,i)
+      if tztensor.tensor_device_index(inputs[i]) != plan.ordinal || !_same(_shape(inputs[i]),step.shape): ret false
+  ret true
+
+fn _snapshot(value:int, ordinal:int) -> int:
+  let input = tztensor._compiler_f32_import(value,tztensor.tensor_ndim(value))
+  defer tn_dyn_tensor_free(input)
+  if input == 0: ret 0
+  // A cast allocates contiguous storage even when the source is already FP32.
+  let copy = nn.tensor_ops.apply(nn.tensor_ops.on(false,ordinal),_CAST,input,0 as *char)
+  defer tn_dyn_tensor_free(copy)
+  let placed = tn_dyn_tensor_device_copy(copy,ordinal)
+  defer tn_dyn_tensor_free(placed)
+  ret tztensor._compiler_f32_export(placed)
+
+fn _run(step:*GraphStep, frame:*int, ordinal:int) -> int:
+  let a = 0
+  let b = 0
+  unsafe:
+    a = frame[step.left]
+    if step.right >= 0: b = frame[step.right]
+  if step.layer != 0: ret nn.model.forward(step.layer,a)
+  let left = tztensor._compiler_f32_import(a,tztensor.tensor_ndim(a))
+  defer tn_dyn_tensor_free(left)
+  if left == 0: ret 0
+  let right:*char
+  if b != 0:
+    right = tztensor._compiler_f32_import(b,tztensor.tensor_ndim(b))
+    if right == 0: ret 0
+  defer tn_dyn_tensor_free(right)
+  let result = nn.tensor_ops.apply(nn.tensor_ops.on(false,ordinal),step.operation,left,right)
+  defer tn_dyn_tensor_free(result)
+  ret tztensor._compiler_f32_export(result)
+
+fn _release_frame(frame:*int, count:int):
+  unsafe:
+    for i = 0; i < count; i++: tztensor.tensor_free(frame[i])
+  free(frame as *char)
+
+fn _release_edge(plan:*GraphPlan, frame:*int, edge:int, at:int):
+  if edge < 0 || vector.vector_get<GraphStep>(plan.steps,edge).last_use != at: ret
+  unsafe:
+    tztensor.tensor_free(frame[edge])
+    frame[edge] = 0
+
+fn _eager(plan:*GraphPlan, inputs:*int, infer:bool) -> int:
+  let size = plan.steps.len
+  let frame = malloc(size*8) as *int
+  if frame == 0: ret 0
+  unsafe:
+    for i = 0; i < size; i++: frame[i] = 0
+    defer _release_frame(frame,size)
+    for i = 0; i < plan.inputs; i++:
+      if vector.vector_get<GraphStep>(plan.steps,i).last_use >= 0:
+        frame[i] = tztensor.tensor_retain(inputs[i])
+        if frame[i] == 0: ret 0
+    for i = plan.inputs; i < size; i++:
+      let step = vector.vector_get<GraphStep>(plan.steps,i)
+      if step.last_use < 0: continue
+      if step.operation == _CONSTANT: frame[i] = tztensor.tensor_retain(step.value)
+      else: frame[i] = _run(step,frame,plan.ordinal)
+      if frame[i] == 0: ret 0
+      let observed = _shape(frame[i])
+      if observed.rank == 0 || (!infer && !_same(observed,step.shape)): ret 0
+      if infer: step.shape = observed
+      _release_edge(plan,frame,step.left,i)
+      _release_edge(plan,frame,step.right,i)
+      if infer && step.left >= 0 && vector.vector_get<GraphStep>(plan.steps,step.left).operation == _CONSTANT:
+        if step.right < 0 || vector.vector_get<GraphStep>(plan.steps,step.right).operation == _CONSTANT:
+          step.value = tztensor.tensor_retain(frame[i])
+          if step.value == 0: ret 0
+          step.operation = _CONSTANT
+          step.left = -1
+          step.right = -1
+          plan.folded = plan.folded+1
+    let output = frame[plan.output]
+    if vector.vector_get<GraphStep>(plan.steps,plan.output).operation == _CONSTANT:
+      if infer: ret tztensor.tensor_retain(output)
+      ret _snapshot(output,plan.ordinal)
+    frame[plan.output] = 0
+    ret output
+
+fn _free_buffers(buffers:*Vector<ReplayBuffer>):
+  if buffers == 0: ret
+  for i = 0; i < buffers.len; i++:
+    tztensor.tensor_free(vector.vector_get<ReplayBuffer>(buffers,i).tensor)
+  vector.vector_free<ReplayBuffer>(buffers)
+
+fn free_plan(plan:*GraphPlan):
+  if plan == 0: ret
+  if tn_dyn_tensor_workspace_free(plan.workspace) != 0: ret
+  if plan.replay > 0: tzgpu.tz_gpu_graph_free(plan.replay)
+  _free_buffers(plan.buffers)
+  vector.vector_free<int>(plan.bindings)
+  if plan.steps != 0:
+    for i = 0; i < plan.steps.len; i++:
+      let step = vector.vector_get<GraphStep>(plan.steps,i)
+      tztensor.tensor_free(step.value)
+      if step.owns_layer: nn.model.free_module(step.layer)
+  vector.vector_free<GraphStep>(plan.steps)
+  free(plan as *char)
+
+fn _mark_live(plan:*GraphPlan):
+  for i = 0; i < plan.steps.len; i++:
+    let step = vector.vector_get<GraphStep>(plan.steps,i)
+    step.last_use = -1
+    step.readers = 0
+  vector.vector_get<GraphStep>(plan.steps,plan.output).last_use = plan.steps.len
+  let index = plan.steps.len-1
+  while index >= plan.inputs:
+    let step = vector.vector_get<GraphStep>(plan.steps,index)
+    if step.last_use >= 0 && step.left >= 0:
+      let left = vector.vector_get<GraphStep>(plan.steps,step.left)
+      left.readers = left.readers+1
+      if left.last_use < index: left.last_use = index
+      if step.right >= 0:
+        let right = vector.vector_get<GraphStep>(plan.steps,step.right)
+        right.readers = right.readers+1
+        if right.last_use < index: right.last_use = index
+    index = index-1
+
+fn _prune_folded(plan:*GraphPlan):
+  _mark_live(plan)
+  for i = plan.inputs; i < plan.steps.len; i++:
+    let step = vector.vector_get<GraphStep>(plan.steps,i)
+    if step.last_use < 0:
+      tztensor.tensor_free(step.value)
+      step.value = 0
+    if !step.owns_layer || (step.last_use >= 0 && step.operation != _CONSTANT): continue
+    for j = plan.inputs; j < plan.steps.len; j++:
+      let use = vector.vector_get<GraphStep>(plan.steps,j)
+      if use.layer == step.layer && use.last_use >= 0 && use.operation == _LAYER:
+        use.owns_layer = true
+        step.owns_layer = false
+        break
+    if step.owns_layer: nn.model.free_module(step.layer)
+    step.owns_layer = false
+    step.layer = 0 as *Module
+
+fn _initialize(plan:*GraphPlan, graph:*Graph, examples:*int) -> bool:
+  unsafe:
+    for i = 0; i < plan.inputs; i++:
+      let input = GraphStep{operation:_INPUT,left:-1,right:-1,shape:_shape(examples[i]),last_use:-1}
+      if input.shape.rank == 0 || tztensor.tensor_device_index(examples[i]) != plan.ordinal: ret false
+      if vector.vector_push<GraphStep>(plan.steps,&input) != 0: ret false
+    for i = 0; i < graph.nodes.len; i++:
+      let node = vector.vector_get<GraphNode>(graph.nodes,i)
+      let step = GraphStep{operation:node.operation,left:node.left,right:node.right,last_use:-1}
+      if vector.vector_push<GraphStep>(plan.steps,&step) != 0: ret false
+    _mark_live(plan)
+    for i = plan.inputs; i < plan.steps.len; i++:
+      let step = vector.vector_get<GraphStep>(plan.steps,i)
+      if step.last_use < 0: continue
+      let node = vector.vector_get<GraphNode>(graph.nodes,i-plan.inputs)
+      if step.operation == _CONSTANT:
+        step.value = _snapshot(node.value,plan.ordinal)
+        if step.value == 0: ret false
+      if step.operation != _LAYER: continue
+      let source = node.layer
+      for j = plan.inputs; j < i && step.layer == 0; j++:
+        if vector.vector_get<GraphNode>(graph.nodes,j-plan.inputs).layer == source:
+          step.layer = vector.vector_get<GraphStep>(plan.steps,j).layer
+      if step.layer != 0: continue
+      step.layer = nn.model.inference_replica(source,plan.ordinal)
+      step.owns_layer = true
+      if step.layer == 0 || nn.model._optimize_inference(step.layer) != 0: ret false
+  ret true
+
+// Input IDs are 0 through count-1. Other IDs must refer to earlier nodes.
+fn compile(graph:*Graph, examples:*int, count:int, output:int, workspace_bytes:int) -> *GraphPlan:
+  let failed:*GraphPlan
+  if graph == 0 || (count > 0 && examples == 0) || count != graph.inputs || output < 0 || output >= count+graph.nodes.len || workspace_bytes < 0: ret failed
+  let plan = malloc(sizeof(GraphPlan)) as *GraphPlan
+  if plan == 0: ret failed
+  unsafe:
+    *plan = GraphPlan{inputs:count,output:output,ordinal:-1}
+    if count > 0: plan.ordinal = tztensor.tensor_device_index(examples[0])
+  plan.steps = vector.vector_new<GraphStep>()
+  plan.workspace = tn_dyn_tensor_workspace_new(plan.ordinal,workspace_bytes)
+  if plan.steps == 0 || plan.workspace == 0 || !_initialize(plan,graph,examples):
+    free_plan(plan)
+    ret failed
+  let sample = _eager(plan,examples,true)
+  if sample == 0:
+    free_plan(plan)
+    ret failed
+  tztensor.tensor_free(sample)
+  _prune_folded(plan)
+  ret plan
+
+fn folded_nodes(plan:*GraphPlan) -> int:
+  if plan == 0: ret 0
+  ret plan.folded
+
+fn _append_module(graph:*Graph, module:*Module, input:int) -> int:
+  let children = nn.model.sequential_size(module)
+  if children < 0: ret layer(graph,module,input)
+  let current = input
+  for i = 0; i < children && current >= 0; i++:
+    current = _append_module(graph,nn.model.sequential_child(module,i),current)
+  ret current
+
+fn compile_module(module:*Module, example:int, workspace_bytes:int) -> *GraphPlan:
+  let graph = graph_new(1)
+  if graph == 0: ret 0 as *GraphPlan
+  defer graph_free(graph)
+  let output = _append_module(graph,module,0)
+  unsafe:
+    ret compile(graph,&example,1,output,workspace_bytes)
+
+fn _value_address(value:*char, packed:bool) -> int:
+  let storage = tn_dyn_tensor_f32_storage(value,0)
+  if packed: storage = tn_dyn_tensor_tape_storage(value,0)
+  if storage == 0: ret 0
+  unsafe:
+    ret tn_tensor_storage_data(storage) as int
+
+fn _buffer_address(buffers:*Vector<ReplayBuffer>, bindings:*Vector<int>, index:int) -> int:
+  let id = *vector.vector_get<int>(bindings,index)
+  ret tztensor.tensor_data(vector.vector_get<ReplayBuffer>(buffers,id).tensor)
+
+fn _operand_address(plan:*GraphPlan, buffers:*Vector<ReplayBuffer>, bindings:*Vector<int>, index:int) -> int:
+  let step = vector.vector_get<GraphStep>(plan.steps,index)
+  if step.operation != _CONSTANT: ret _buffer_address(buffers,bindings,index)
+  let value = tztensor._compiler_f32_import(step.value,step.shape.rank)
+  defer tn_dyn_tensor_free(value)
+  ret _value_address(value,false)
+
+fn _assign_buffer(buffers:*Vector<ReplayBuffer>, count:int, last_use:int, index:int, ordinal:int, available:int, used:*int) -> int:
+  for i = 0; i < buffers.len; i++:
+    let slot = vector.vector_get<ReplayBuffer>(buffers,i)
+    if slot.last_use < index && slot.count == count:
+      slot.last_use = last_use
+      ret i
+  let bytes = count*4
+  if bytes > available: ret -1
+  let slot = ReplayBuffer{count:count,last_use:last_use}
+  slot.tensor = tztensor._tensor_new_on(1,slot.count,1,1,1,0,ordinal)
+  if slot.tensor == 0: ret -1
+  unsafe:
+    if vector.vector_push<ReplayBuffer>(buffers,&slot) != 0:
+      tztensor.tensor_free(slot.tensor)
+      ret -1
+    *used = *used+bytes
+  ret buffers.len-1
+
+fn _affine_relu_pair(plan:*GraphPlan, index:int) -> bool:
+  if index < plan.inputs || index+1 >= plan.steps.len: ret false
+  let affine = vector.vector_get<GraphStep>(plan.steps,index)
+  if affine.operation != _LAYER || affine.last_use != index+1 || affine.readers != 1: ret false
+  let activation = vector.vector_get<GraphStep>(plan.steps,index+1)
+  if activation.left != index: ret false
+  if activation.operation != _RELU:
+    if activation.operation != _LAYER: ret false
+    let relu_layout = nn.model._inference_layout(activation.layer)
+    if relu_layout.kind != _RELU || relu_layout.dtype != nn.model.fp32() || relu_layout.compute_dtype != 0: ret false
+  let settings = nn.model._inference_layout(affine.layer)
+  ret settings.kind == _LINEAR && settings.dtype == nn.model.fp32() && settings.compute_dtype == 0
+
+fn _command(plan:*GraphPlan, index:int, buffers:*Vector<ReplayBuffer>, bindings:*Vector<int>) -> ReplayCommand:
+  let step = vector.vector_get<GraphStep>(plan.steps,index)
+  let fused = _affine_relu_pair(plan,index-1)
+  if fused: step = vector.vector_get<GraphStep>(plan.steps,index-1)
+  let lhs = vector.vector_get<GraphStep>(plan.steps,step.left).shape
+  let columns = step.shape.dims[step.shape.rank-1]
+  let args = ReplayCommand{operation:step.operation,left:_operand_address(plan,buffers,bindings,step.left),output:_buffer_address(buffers,bindings,index),rows:step.shape.count/columns,columns:columns}
+  if args.left == 0: ret ReplayCommand{}
+  if step.layer != 0:
+    let layout = nn.model._inference_layout(step.layer)
+    if layout.dtype != nn.model.fp32() || layout.compute_dtype != 0: ret ReplayCommand{}
+    args.operation = layout.kind
+    if args.operation == _LINEAR:
+      let slots = nn.model._inference_slots(step.layer)
+      if slots.len != 2: ret ReplayCommand{}
+      let weight = nn.model._slot_value(step.layer,0)
+      let bias = nn.model._slot_value(step.layer,1)
+      let dims:[int;8]
+      args.inner = lhs.dims[lhs.rank-1]
+      args.packed_q8 = nn.model._inference_affine_format(step.layer,args.inner,columns)
+      if args.packed_q8 < 0 || args.packed_q8 > 1: ret ReplayCommand{}
+      unsafe:
+        if args.packed_q8 == 0:
+          if tn_dyn_tensor_read_shape(weight,&dims[0]) != 2 || dims[0] != args.inner || dims[1] != columns: ret ReplayCommand{}
+        if tn_dyn_tensor_read_shape(bias,&dims[0]) != 1 || dims[0] != columns: ret ReplayCommand{}
+      args.right = _value_address(weight,args.packed_q8 != 0)
+      args.bias = _value_address(bias,false)
+      args.relu = layout.p2
+      if fused: args.relu = 1
+      if args.right == 0 || args.bias == 0: ret ReplayCommand{}
+      ret args
+  if step.right >= 0:
+    let rhs = vector.vector_get<GraphStep>(plan.steps,step.right).shape
+    if args.operation == _MATMUL:
+      if lhs.rank != 2 || rhs.rank != 2 || step.shape.rank != 2: ret ReplayCommand{}
+      args.inner = lhs.dims[1]
+    else if !_same(lhs,step.shape) || !_same(rhs,step.shape): ret ReplayCommand{}
+    args.right = _operand_address(plan,buffers,bindings,step.right)
+    if args.right == 0: ret ReplayCommand{}
+  else if !_same(lhs,step.shape): ret ReplayCommand{}
+  if args.operation != _ADD && args.operation != _SUB && args.operation != _MUL && args.operation != _MATMUL && args.operation != _RELU && args.operation != _GELU && args.operation != _SIGMOID && args.operation != _SOFTMAX: ret ReplayCommand{}
+  ret args
+
+fn _build_replay(plan:*GraphPlan, limit:int, buffers:*Vector<ReplayBuffer>, bindings:*Vector<int>) -> int:
+  let program = vector.vector_new<ReplayCommand>()
+  if program == 0: ret -1
+  defer vector.vector_free<ReplayCommand>(program)
+  let used = 0
+  unsafe:
+    for i = 0; i < plan.steps.len; i++:
+      let step = vector.vector_get<GraphStep>(plan.steps,i)
+      let buffer = -1
+      let fused = _affine_relu_pair(plan,i)
+      if step.last_use >= 0 && step.operation != _CONSTANT && !fused:
+        let last_use = step.last_use
+        if _affine_relu_pair(plan,last_use): last_use = last_use+1
+        buffer = _assign_buffer(buffers,step.shape.count,last_use,i,plan.ordinal,limit-used,&used)
+        if buffer < 0: ret -1
+      if vector.vector_push<int>(bindings,&buffer) != 0: ret -1
+      if i < plan.inputs || step.last_use < 0 || step.operation == _CONSTANT || fused: continue
+      let command = _command(plan,i,buffers,bindings)
+      if command.operation == 0 || vector.vector_push<ReplayCommand>(program,&command) != 0: ret -1
+    let replay = tzgpu.tz_gpu_graph_create(program.data as int,program.len)
+    if replay <= 0: ret -1
+    plan.replay = replay
+    plan.replay_bytes = used
+  ret 0
+
+fn _enable_on_device(plan:*GraphPlan, limit:int) -> int:
+  let buffers = vector.vector_new<ReplayBuffer>()
+  let bindings = vector.vector_new<int>()
+  if buffers == 0 || bindings == 0 || _build_replay(plan,limit,buffers,bindings) != 0:
+    _free_buffers(buffers)
+    vector.vector_free<int>(bindings)
+    ret -1
+  plan.buffers = buffers
+  plan.bindings = bindings
+  ret 0
+
+// The limit covers persistent input and temporary buffers reserved for replay.
+fn enable_cuda_replay(plan:*GraphPlan, limit:int) -> int:
+  if plan == 0 || plan.ordinal < 0 || limit < 1 || tn_tensor_budget_current() != 0: ret -1
+  let output = vector.vector_get<GraphStep>(plan.steps,plan.output)
+  if output.shape.rank > 4 || plan.output < plan.inputs || output.operation == _CONSTANT: ret -1
+  if tn_dyn_tensor_workspace_begin(plan.workspace) != 0: ret -1
+  defer tn_dyn_tensor_workspace_end(plan.workspace)
+  if plan.replay > 0:
+    if limit < plan.replay_bytes: ret -1
+    ret 0
+  let previous = tzgpu.tz_cuda_current_device()
+  if previous < 0 || (previous != plan.ordinal && tzgpu.tz_cuda_set_device(plan.ordinal) != 0): ret -1
+  defer tzgpu.tz_cuda_set_device(previous)
+  ret _enable_on_device(plan,limit)
+
+fn replay_workspace_bytes(plan:*GraphPlan) -> int:
+  if plan == 0: ret 0
+  ret plan.replay_bytes
+
+fn replay_count(plan:*GraphPlan) -> int:
+  if plan == 0: ret 0
+  ret plan.launches
+
+fn _launch(plan:*GraphPlan, inputs:*int) -> int:
+  let used = 0
+  unsafe:
+    for i = 0; i < plan.inputs; i++:
+      let step = vector.vector_get<GraphStep>(plan.steps,i)
+      if step.last_use < 0: continue
+      let address = tztensor.tensor_data(inputs[i])
+      if address == 0: ret _eager(plan,inputs,false)
+      plan.transfers[used] = ReplayCopy{source:address,destination:_buffer_address(plan.buffers,plan.bindings,i),bytes:step.shape.count*4}
+      used = used+1
+  let previous = tzgpu.tz_cuda_current_device()
+  if previous < 0 || (previous != plan.ordinal && tzgpu.tz_cuda_set_device(plan.ordinal) != 0): ret 0
+  defer tzgpu.tz_cuda_set_device(previous)
+  let shape = vector.vector_get<GraphStep>(plan.steps,plan.output).shape
+  let dims:[int;4] = [1,1,1,1]
+  for i = 0; i < shape.rank; i++: dims[i] = shape.dims[i]
+  let output = tztensor._tensor_new_on(shape.rank,dims[0],dims[1],dims[2],dims[3],0,plan.ordinal)
+  if output == 0: ret 0
+  unsafe:
+    let source = _buffer_address(plan.buffers,plan.bindings,plan.output)
+    if tzgpu.tz_gpu_graph_run(plan.replay,(&plan.transfers[0]) as int,used,source,tztensor.tensor_data(output),shape.count*4) != 0:
+      tztensor.tensor_free(output)
+      ret 0
+  plan.launches = plan.launches+1
+  ret output
+
+fn forward(plan:*GraphPlan, inputs:*int, count:int) -> int:
+  if !_arguments_valid(plan,inputs,count) || tn_dyn_tensor_workspace_begin(plan.workspace) != 0: ret 0
+  let output = 0
+  if plan.replay > 0: output = _launch(plan,inputs)
+  else: output = _eager(plan,inputs,false)
+  if tn_dyn_tensor_workspace_end(plan.workspace) == 0: ret output
+  tztensor.tensor_free(output)
+  ret 0

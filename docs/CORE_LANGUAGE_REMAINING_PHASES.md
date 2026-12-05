@@ -140,13 +140,110 @@ supplementary-plane characters, combining marks, and scalar boundaries.
 - Build and package macOS shared runtime imports. Complete Windows x86 unsigned 64-bit operations and decide its runtime import support. Verify advertised generated-C and GPU subsets with positive and rejection tests.
 - Keep the support matrix tied to actual execution and fresh installation tests on each supported release target.
 
+Windows x86 executables support unsigned 64-bit division, remainder, and
+logical shifts. The regression also covers wide multiplication, signed
+comparisons, arithmetic shifts, and calls after parameter optimization. It
+passes on the Intel x64 PC through WOW64. Native x86 programs that need shared
+TezzNative runtime imports receive a build diagnostic. The x86 SDK supplies
+those services through the bytecode and IR execution paths.
+
+Generated C and the CUDA host lane pass conversion, aggregate, function
+pointer, and UTF-8 checks under UBSan on x64 and ARM64 Linux. Invalid emitter
+input fails before an artifact is written. An emitted CUDA kernel passed
+542,400 conversion checks on the RTX 3060, including thread-indexed memory
+access. The HLSL fixture compiles to DXIL with DXC. Unsupported HLSL syntax
+produces a source-located diagnostic before emission.
+
+The [platform support matrix](PLATFORM_SUPPORT.md#compiler-and-runtime) records
+the completed installation and execution checks for the five Windows and
+Linux packages. Apple Silicon and Intel macOS SDK archives now pass
+cross-build, architecture, relocation and checksum checks. `buildexe` links
+hosted programs against architecture-matched SDK dylibs for both macOS
+targets. The cross-link gate covers globals, direct and indirect foreign
+calls, async runtime imports, packaged runtime relocation and diagnostic
+paths that preserve prior outputs.
+
+Phase 5 implementation is complete. Execution and clean-install testing on
+macOS are deferred because there is no macOS test host. The macOS packages
+remain preview artifacts.
+
 ## Phase 6: Language server
 
 - Reuse compiler symbol and type information for contextual completion, hover, diagnostics, and navigation across modules. Add end-to-end LSP checks through the installed VS Code extension.
+
+VS Code extension 2.1.1 and the SDK's `tezzc lsp`, `tezz lsp`, and
+`tezz_lsp` entry points use the same native stdio server. Completion uses
+the compiler's active scope and receiver type. Hover and Go to Definition
+use resolved declarations and signatures. Diagnostics use UTF-16 columns
+and reflect open buffers for both the entry file and its imports. Each
+compiler check stops at its first fatal diagnostic.
+
+The stdio conformance test checks unsaved imports, completion recovery,
+navigation, diagnostic ranges and clearing, and initialization and
+shutdown. It runs from CTest when the workspace has the conformance suite
+and as part of the SDK install check. On the Intel Core i5-12400F, Windows
+x64 and x86 MSI payloads and the Linux x64 SDK archive passed these
+checks. The installed VSIX passed end-to-end on Windows x64 and ARM64.
+The extension can launch an explicitly configured stdio server or fall
+back to `tezz_lsp` in an older SDK.
+
+## Tensor and machine learning work before Phase 7
+
+TEZZC's contiguous f64 matmul now uses a shared tiled C kernel in the native
+runtime and the VM. The public tensor library uses exact causal masking,
+checks indices per axis, and supports scalar and strided extrema
+reductions. TEZZC also lowers field reads on returned aggregate values.
+
+The [TEZZC tensor intrinsics](TEZZC_TENSOR_CORE.md) add compile-time
+shape checking and mixed f16, bf16, f32, and f64 CPU execution over
+fixed arrays. They cover matrix multiplication, dense layers,
+activations, reductions, classification and regression loss,
+explicit gradients, and SGD.
+
+Elementwise arithmetic and matrix batch dimensions now broadcast using
+compiler-computed strides. Explicit gradients can use `tensor_sum_to`
+to reduce broadcast axes with compensated f64 accumulation.
+RMSNorm and LayerNorm now have mixed-precision CPU forward kernels and
+explicit gradients for inputs and affine parameters. Finite-difference
+tests exercise the backward kernels.
+Fixed arrays now support rotary position embeddings and their explicit
+input gradients. The dynamic tensor library uses the same C rotation
+kernel for rank 2–4 and strided views, including distinct query and
+key head counts. The combined tensor smoke test also exposed an ARM64
+native float-printing stack overwrite, fixed on Windows and Linux.
+The dynamic `tensor_rotary` operation also supports rank 2–8 views and
+accumulates its input gradient through the existing tape without saving
+the forward tensor values.
+Scaled dot-product attention now has CPU forward and explicit gradient
+intrinsics for fixed arrays. The dynamic library records one attention
+operation and uses the same kernels for strided inputs, causal masks,
+and grouped query heads. Forward and backward use row-sized probability
+scratch space.
+
+| Area | Current contract | Remaining work |
+| --- | --- | --- |
+| Storage and ownership | Managed tensors use reference-counted storage and CUDA allocations record their owning ordinal. The f32 and f64 SDK bridges share values, offsets, strides, and gradient storage on CPU and CUDA. | Expand CUDA dispatch for legacy f64 SDK numerical operations. |
+| Compiler-visible dynamic shapes | `Tensor<dtype, rank>` checks rank and dtype. Shape annotations constrain individual axes. TEZZC infers literal slice extents, checks known conflicts at compile time, and validates dynamic slice bounds on CPU and CUDA. | Extend typed dynamic tensors to more kernels and devices. |
+| Autograd | Tracked casts propagate between f64 and the f32 family on both devices. f16 and bf16 training uses f32 adjoints. f64 convolution and pooling use f64 adjoints on CPU and CUDA. Typed slice backward maps gradients into the original tensor. Typed AdamW and momentum SGD update dense and strided parameters on CPU and CUDA. | Extend the typed optimizer suite. |
+| Accelerator dispatch and backward | CUDA reads strided operands directly in elementwise arithmetic, transpose, activations, matrix multiplication, linear layers, convolution, and pooling for all four floating-point dtypes. Slice gradients scatter into the parent. Eligible f16 and bf16 forward GEMM uses Tensor Cores for strided inputs and partial tiles. | Extend direct strided dispatch to more kernels and integrate a training-capable NPU provider. |
 
 ## Phase 7: Self-hosting in TEZZ
 
 - Build the TezzNative compiler front end, IR, and initial backend under `TEZZ/`. Use TEZZC to compile the first stage and have that stage compile the next stage.
 - Run the same language conformance corpus against both stages and document the remaining C runtime and bootstrap dependencies. Require repeatable bootstrap builds before advertising self-hosting.
+
+The first component is a TezzNative lexer under `TEZZ/compiler/`. Its
+tokens carry the kind, byte offset, length, and one-based source location.
+The bootstrap executable exposes `lex <source.tn>`, and the lexer
+conformance test compares token kinds, locations, and lengths against
+TEZZC. Literal value decoding, parsing, type checking, IR, code generation,
+and a repeatable compiler-to-compiler bootstrap remain Phase 7 work.
+
+Use the TEZZC host compiler to inspect the bootstrap's tokens. The bytecode
+command also works on Windows x86.
+
+```sh
+tezzc run TEZZ/compiler/tezz.tn --bc -- lex benchmarks/tezz/startup.tn
+```
 
 Each phase closes with documented contracts, positive and negative tests, and passing gates for the backends and packages it advertises.

@@ -4,8 +4,9 @@ NPU support is opt-in. Default builds report no backend and fail execution
 explicitly. Intel, AMD and Qualcomm adapters have been compiled against pinned
 official C APIs and tested with real vendor runtimes on a machine without an
 NPU. Provider-contract test doubles cover successful inference and failure
-cleanup. **No physical NPU execution has been verified.** These are experimental
-model adapters, not complete device-family certification.
+cleanup. The Qualcomm adapter has also run an owned quantized ReLU model on a
+physical Snapdragon X Elite Hexagon NPU. Device verification for the other
+providers remains open.
 
 ## Model and precision contract
 
@@ -26,6 +27,11 @@ shutdown and never recycled during the process lifetime.
 The adapters serialize lifecycle and inference calls. Raw `alloc`, transfer,
 kernel launch and DXIL functions remain unsupported; they do not allocate CPU
 memory while presenting it as NPU memory. `smart_matmul` remains unavailable.
+
+The current Qualcomm adapter runs exported inference models. The QNN API
+supports inference of trained graphs and leaves training to a separate
+framework. The adapter exposes no tape, parameter update, or training
+session interface. [Qualcomm AI Engine Direct API overview](https://docs.qualcomm.com/nav/home/QNN_general_overview.html?product=924033590759186372)
 
 ## Intel first
 
@@ -80,6 +86,32 @@ Without that flag, absence is tested and reported as `unverified_no_hardware`.
 Installing generic ONNX Runtime alone does not install an AMD/Qualcomm NPU
 plugin or establish device support. The test-generated ReLU ONNX contains no
 downloaded weights.
+
+### Windows ARM64 device verification
+
+The Snapdragon X Elite X1E78100 passed the QDQ ReLU fixture with standalone
+ONNX Runtime 1.32.0 and Qualcomm QNN Plugin 2.7.0, both ARM64. The graph
+uses f32 ports and executes through HTP with CPU fallback disabled. The
+`npu` module passed bytecode, IR, and native execution using the same
+fixture. The Windows ML 1.23.5 runtime with the installed QNN package
+enumerated the NPU but terminated during session creation in this test.
+
+The standalone ONNX Runtime 1.32.0 DLL returned null for `GetTrainingApi`
+at every API version from 1 through 23. The installed Snapdragon lane
+verifies inference. NPU training requires a compatible training-enabled
+runtime and provider. [ONNX Runtime training build documentation](https://onnxruntime.ai/docs/build/training.html)
+
+Run the following from an ARM64 Python environment with an ARM64 Clang
+or GCC. Use the pinned C headers for API 23 and the compatible standalone
+ARM64 runtime and plugin when reproducing the successful device lane.
+
+```powershell
+python TEZZ/tests/regression/npu/check_ort.py --provider QNN --headers $headers --runtime $ortRuntime --plugin $qnnPlugin --require-device --out build/verification/qnn-device
+```
+
+The corresponding [ONNX Runtime package](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.32.0)
+and [Qualcomm QNN plugin package](https://www.nuget.org/packages/Qualcomm.ML.OnnxRuntime.QNN/2.7.0)
+provide the ARM64 binaries used in this run.
 
 ## Raspberry Pi attached Hailo accelerators
 

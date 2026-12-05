@@ -7,6 +7,7 @@ import "tensor.numeric"
 import "tensor.state"
 import "tensor.storage"
 import "tensor.tape"
+import "tzgpu"
 
 fn _tensor_relu_raw(a:Tensor) -> Tensor:
   c:Tensor = tensor.storage._tensor_clone_raw(a)
@@ -227,6 +228,7 @@ fn tensor_tanh_inplace(a:Tensor) -> int:
 // RMSNorm: y = x / sqrt(mean(x^2) + eps) * weight
 
 fn tensor_rmsnorm(x:Tensor, weight:Tensor, eps:float) -> Tensor:
+  if weight.device_handle != 0: ret tensor.storage.tensor_empty_raw(0, 0, 0, 0, 0)
   d:int = tensor.storage.tensor_shape(x, x.ndim - 1)
   if x.data == 0 as *float || d <= 0 || x.size <= 0 || eps < 0.0:
     ret tensor.storage.tensor_empty_raw(0, 0, 0, 0, 0)
@@ -257,6 +259,7 @@ fn tensor_rmsnorm(x:Tensor, weight:Tensor, eps:float) -> Tensor:
   ret out
 
 fn tensor_rmsnorm_inplace(x:Tensor, weight:Tensor, eps:float) -> int:
+  if x.data == 0 as *float || weight.device_handle != 0: ret -1
   // In-place graph versioning is unsupported; use an out-of-place operation.
   if (*tensor.state._state__tape_enabled()) != 0 && (x.requires_grad != 0 || weight.requires_grad != 0):
     ret 0 - 1
@@ -303,6 +306,7 @@ fn tensor_rmsnorm_inplace(x:Tensor, weight:Tensor, eps:float) -> int:
 // LayerNorm: y = (x - mean) / sqrt(var + eps) * gamma + beta
 
 fn tensor_layernorm(x:Tensor, gamma:Tensor, beta:Tensor, eps:float) -> Tensor:
+  if gamma.device_handle != 0 || beta.device_handle != 0: ret tensor.storage.tensor_empty_raw(0, 0, 0, 0, 0)
   d:int = tensor.storage.tensor_shape(x, x.ndim - 1)
   if x.data == 0 as *float || d <= 0 || x.size <= 0 || eps < 0.0:
     ret tensor.storage.tensor_empty_raw(0, 0, 0, 0, 0)
@@ -340,6 +344,7 @@ fn tensor_layernorm(x:Tensor, gamma:Tensor, beta:Tensor, eps:float) -> Tensor:
   ret out
 
 fn tensor_layernorm_inplace(x:Tensor, gamma:Tensor, beta:Tensor, eps:float) -> int:
+  if x.data == 0 as *float || gamma.device_handle != 0 || beta.device_handle != 0: ret -1
   // In-place graph versioning is unsupported; use an out-of-place operation.
   if (*tensor.state._state__tape_enabled()) != 0 && (x.requires_grad != 0 || gamma.requires_grad != 0 || beta.requires_grad != 0):
     ret 0 - 1
@@ -400,44 +405,62 @@ fn tensor_layernorm_inplace(x:Tensor, gamma:Tensor, beta:Tensor, eps:float) -> i
 // Numerically Stable Softmax
 // -------------------------------------------------------------
 
-fn tensor_softmax(t:Tensor, axis:int) -> Tensor:
+fn _tensor_softmax(t:Tensor, axis:int, causal:bool) -> Tensor:
   ax:int = tensor.storage._tensor_axis(t, axis)
   if ax < 0 || t.data == 0 as *float || t.size <= 0:
     ret tensor.storage.tensor_empty_raw(0, 0, 0, 0, 0)
+  d:int = tensor.storage.tensor_shape(t, ax)
+  if d <= 0: ret tensor.storage.tensor_empty_raw(0, 0, 0, 0, 0)
   out:Tensor = tensor.storage._tensor_alloc_shape(t)
   if out.data == 0 as *float: ret out
-  d:int = tensor.storage.tensor_shape(t, ax)
   inner:int = tensor.numeric._tensor_axis_inner(t, ax)
+  stride:int = tensor.storage.tensor_stride(t, ax)
+  row_count:int = 0
+  if causal:
+    row_count = tensor.storage.tensor_shape(t, ax - 1)
   outer:int = 0
   while outer < t.size / (d * inner):
+    limit:int = d
+    if causal:
+      allowed:int = outer % row_count + 1
+      if allowed < limit: limit = allowed
     lane:int = 0
     while lane < inner:
       base:int = outer * d * inner + lane
-      max_v:float = t.data[tensor.storage._tensor_unravel_offset(t, base)]
+      offset:int = tensor.storage._tensor_unravel_offset(t, base)
+      max_v:float = t.data[offset]
       j:int = 1
-      while j < d:
-        value:float = t.data[tensor.storage._tensor_unravel_offset(t, base + j * inner)]
+      while j < limit:
+        value:float = t.data[offset + j * stride]
         if value > max_v: max_v = value
         j = j + 1
       total:float = 0.0
       j = 0
-      while j < d:
-        value:float = math.exp(t.data[tensor.storage._tensor_unravel_offset(t, base + j * inner)] - max_v)
+      while j < limit:
+        value:float = math.exp(t.data[offset + j * stride] - max_v)
         out.data[base + j * inner] = value
         total = total + value
         j = j + 1
       j = 0
-      while j < d:
+      while j < limit:
         out.data[base + j * inner] = out.data[base + j * inner] / total
+        j = j + 1
+      while j < d:
+        out.data[base + j * inner] = 0.0
         j = j + 1
       lane = lane + 1
     outer = outer + 1
   if (*tensor.state._state__tape_enabled()) != 0 && t.requires_grad != 0:
     out = tensor.tape.tensor_require_grad(out)
-    tensor.tape.tape_record_unary((*tensor.state._state_AUTOGRAD_OP_SOFTMAX()), out, t, out, 0.0, ax, 0)
+    // The softmax tape node stores the causal row count in its keepdim field.
+    tensor.tape.tape_record_unary((*tensor.state._state_AUTOGRAD_OP_SOFTMAX()), out, t, out, 0.0, ax, row_count)
   ret out
 
+fn tensor_softmax(t:Tensor, axis:int) -> Tensor:
+  ret _tensor_softmax(t, axis, false)
+
 fn tensor_softmax_inplace(t:Tensor, axis:int) -> int:
+  if t.device_handle != 0: ret -1
   // In-place graph versioning is unsupported; use an out-of-place operation.
   if (*tensor.state._state__tape_enabled()) != 0 && (t.requires_grad != 0):
     ret 0 - 1
@@ -462,252 +485,167 @@ fn tensor_softmax_inplace(t:Tensor, axis:int) -> int:
 // Rotary Position Embeddings (RoPE)
 // -------------------------------------------------------------
 
-fn tensor_rope_2d(q:Tensor, k:Tensor, pos_offset:int, base:float) -> int:
-  // In-place graph versioning is unsupported; use an out-of-place operation.
+extern fn tn_tensor_rope_f64(q:*float, k:*float, q_layout:*int, k_layout:*int, base:*float) -> int
+extern fn tn_tensor_rope_transform_f64(out:*float, input:*float, layout:*int, base:*float, backward:int) -> int
+
+fn _tensor_rope_layout(t:Tensor, pos_offset:int) -> [int; 10]:
+  if t.ndim == 2:
+    ret [1, 1, t.shape0, t.shape1, 0, 0, t.stride0, t.stride1, t.offset, pos_offset]
+  if t.ndim == 3:
+    ret [t.shape0, 1, t.shape1, t.shape2, t.stride0, 0, t.stride1, t.stride2, t.offset, pos_offset]
+  ret [t.shape0, t.shape1, t.shape2, t.shape3, t.stride0, t.stride1, t.stride2, t.stride3, t.offset, pos_offset]
+
+fn _tensor_rope_inplace(q:Tensor, k:Tensor, pos_offset:int, base:float) -> int:
   if (*tensor.state._state__tape_enabled()) != 0 && (q.requires_grad != 0 || k.requires_grad != 0):
-    ret 0 - 1
-  seq_len:int = q.shape0
-  dim:int = q.shape1
-  if dim % 2 != 0:
-    ret 0 - 1
+    ret -1
+  if q.ndim < 2 || q.ndim > 4 || q.data == 0 as *float:
+    ret -1
+  if k.data != 0 as *float && k.ndim != q.ndim:
+    ret -1
+  q_layout:[int; 10] = _tensor_rope_layout(q, pos_offset)
+  k_layout:[int; 10] = _tensor_rope_layout(k, pos_offset)
+  unsafe:
+    ret tn_tensor_rope_f64(q.data, k.data, &q_layout[0], &k_layout[0], &base)
 
-  s:int = 0
-  while s < seq_len:
-    pos:int = pos_offset + s
-    i:int = 0
-    half_dim:int = dim / 2
-    while i < half_dim:
-      j0:int = 2 * i
-      j1:int = j0 + 1
-      theta:float = 1.0 / math.pow(base, (2.0 * (i as float)) / (dim as float))
-      alpha:float = (pos as float) * theta
-      cos_v:float = math.cos(alpha)
-      sin_v:float = math.sin(alpha)
-
-      q0:float = tensor.storage.tensor_get2(q, s, j0)
-      q1:float = tensor.storage.tensor_get2(q, s, j1)
-      tensor.storage.tensor_set2(q, s, j0, q0 * cos_v - q1 * sin_v)
-      tensor.storage.tensor_set2(q, s, j1, q0 * sin_v + q1 * cos_v)
-
-      if k.data != 0 as *float:
-        k0:float = tensor.storage.tensor_get2(k, s, j0)
-        k1:float = tensor.storage.tensor_get2(k, s, j1)
-        tensor.storage.tensor_set2(k, s, j0, k0 * cos_v - k1 * sin_v)
-        tensor.storage.tensor_set2(k, s, j1, k0 * sin_v + k1 * cos_v)
-
-      i = i + 1
-    s = s + 1
-  ret 0
+fn tensor_rope_2d(q:Tensor, k:Tensor, pos_offset:int, base:float) -> int:
+  if q.ndim != 2: ret -1
+  ret _tensor_rope_inplace(q, k, pos_offset, base)
 
 fn tensor_rope_4d(q:Tensor, k:Tensor, pos_offset:int, base:float) -> int:
-  // In-place graph versioning is unsupported; use an out-of-place operation.
-  if (*tensor.state._state__tape_enabled()) != 0 && (q.requires_grad != 0 || k.requires_grad != 0):
-    ret 0 - 1
-  batch:int = q.shape0
-  heads_q:int = q.shape1
-  seq_len:int = q.shape2
-  dim:int = q.shape3
-  if dim % 2 != 0:
-    ret 0 - 1
-
-  b:int = 0
-  while b < batch:
-    h:int = 0
-    while h < heads_q:
-      s:int = 0
-      while s < seq_len:
-        pos:int = pos_offset + s
-        i:int = 0
-        half_dim:int = dim / 2
-        while i < half_dim:
-          j0:int = 2 * i
-          j1:int = j0 + 1
-          theta:float = 1.0 / math.pow(base, (2.0 * (i as float)) / (dim as float))
-          alpha:float = (pos as float) * theta
-          cos_v:float = math.cos(alpha)
-          sin_v:float = math.sin(alpha)
-
-          q0:float = tensor.storage.tensor_get4(q, b, h, s, j0)
-          q1:float = tensor.storage.tensor_get4(q, b, h, s, j1)
-          tensor.storage.tensor_set4(q, b, h, s, j0, q0 * cos_v - q1 * sin_v)
-          tensor.storage.tensor_set4(q, b, h, s, j1, q0 * sin_v + q1 * cos_v)
-
-          if k.data != 0 as *float:
-            hk:int = h % k.shape1
-            k0:float = tensor.storage.tensor_get4(k, b, hk, s, j0)
-            k1:float = tensor.storage.tensor_get4(k, b, hk, s, j1)
-            tensor.storage.tensor_set4(k, b, hk, s, j0, k0 * cos_v - k1 * sin_v)
-            tensor.storage.tensor_set4(k, b, hk, s, j1, k0 * sin_v + k1 * cos_v)
-
-          i = i + 1
-        s = s + 1
-      h = h + 1
-    b = b + 1
-  ret 0
+  if q.ndim != 4: ret -1
+  ret _tensor_rope_inplace(q, k, pos_offset, base)
 
 fn tensor_rope(q:Tensor, k:Tensor, pos_offset:int, base:float) -> int:
-  // In-place graph versioning is unsupported; use an out-of-place operation.
-  if (*tensor.state._state__tape_enabled()) != 0 && (q.requires_grad != 0 || k.requires_grad != 0):
-    ret 0 - 1
-  if q.ndim == 2:
-    ret tensor_rope_2d(q, k, pos_offset, base)
-  if q.ndim == 4:
-    ret tensor_rope_4d(q, k, pos_offset, base)
-  if q.ndim == 3:
-    batch:int = q.shape0
-    seq_len:int = q.shape1
-    dim:int = q.shape2
-    if dim % 2 != 0:
-      ret 0 - 1
-    b:int = 0
-    while b < batch:
-      s:int = 0
-      while s < seq_len:
-        pos:int = pos_offset + s
-        i:int = 0
-        half_dim:int = dim / 2
-        while i < half_dim:
-          j0:int = 2 * i
-          j1:int = j0 + 1
-          theta:float = 1.0 / math.pow(base, (2.0 * (i as float)) / (dim as float))
-          alpha:float = (pos as float) * theta
-          cos_v:float = math.cos(alpha)
-          sin_v:float = math.sin(alpha)
+  ret _tensor_rope_inplace(q, k, pos_offset, base)
 
-          q0:float = tensor.storage.tensor_get3(q, b, s, j0)
-          q1:float = tensor.storage.tensor_get3(q, b, s, j1)
-          tensor.storage.tensor_set3(q, b, s, j0, q0 * cos_v - q1 * sin_v)
-          tensor.storage.tensor_set3(q, b, s, j1, q0 * sin_v + q1 * cos_v)
+fn _tensor_rope_transform(out:*float, t:Tensor, pos_offset:int, base:float, backward:int) -> int:
+  layout:[int; 20] = [t.ndim, t.size, t.offset, pos_offset,
+    t.shape0, t.shape1, t.shape2, t.shape3, t.shape4, t.shape5, t.shape6, t.shape7,
+    t.stride0, t.stride1, t.stride2, t.stride3, t.stride4, t.stride5, t.stride6, t.stride7]
+  unsafe:
+    ret tn_tensor_rope_transform_f64(out, t.data, &layout[0], &base, backward)
 
-          if k.data != 0 as *float:
-            k0:float = tensor.storage.tensor_get3(k, b, s, j0)
-            k1:float = tensor.storage.tensor_get3(k, b, s, j1)
-            tensor.storage.tensor_set3(k, b, s, j0, k0 * cos_v - k1 * sin_v)
-            tensor.storage.tensor_set3(k, b, s, j1, k0 * sin_v + k1 * cos_v)
-          i = i + 1
-        s = s + 1
-      b = b + 1
-    ret 0
-  ret 0 - 1
+fn tensor_rotary(t:Tensor, pos_offset:int, base:float) -> Tensor:
+  empty:Tensor = tensor.storage.tensor_empty_raw(0, 0, 0, 0, 0)
+  if t.ndim < 2 || t.ndim > 8 || t.size <= 0 || t.data == 0 as *float:
+    ret empty
+  out:Tensor = tensor.storage._tensor_alloc_shape(t)
+  if out.data == 0 as *float: ret empty
+  if out.size != t.size || _tensor_rope_transform(out.data, t, pos_offset, base, 0) != 0:
+    tensor.storage.tensor_free_tensor(out)
+    ret empty
+  if (*tensor.state._state__tape_enabled()) != 0 && t.requires_grad != 0:
+    out = tensor.tape.tensor_require_grad(out)
+    if out.grad == 0 as *Tensor || tensor.tape._tape_record_rope(out, t, pos_offset, base) != 0:
+      tensor.storage.tensor_free_tensor(out)
+      ret empty
+  ret out
 
 // -------------------------------------------------------------
 // Scaled Dot-Product Attention (SDPA)
 // -------------------------------------------------------------
 
-fn tensor_sdpa(q:Tensor, k:Tensor, v:Tensor, is_causal:int) -> Tensor:
-  // 2D Attention: Q: [Sq, D], K: [Sk, D], V: [Sk, Dv] -> Out: [Sq, Dv]
-  if q.ndim == 2:
-    sq:int = q.shape0
-    dk:int = q.shape1
-    sk:int = k.shape0
-    dv:int = v.shape1
+extern fn tn_tensor_sdpa_f64(out:*float, q:*float, k:*float, v:*float, layout:*int) -> int
+extern fn tn_tensor_sdpa_grad_f64(dq:*float, dk:*float, dv:*float, q:*float, k:*float, v:*float, dy:*float, layout:*int) -> int
 
-    kt:Tensor = tensor.storage.tensor_t(k)
-    scores:Tensor = tensor_matmul(q, kt)
-    tensor.storage.tensor_free_tensor(kt)
+fn _tensor_sdpa_strides(t:Tensor) -> [int; 4]:
+  if t.ndim == 2: ret [0, 0, t.stride0, t.stride1]
+  if t.ndim == 3: ret [t.stride0, 0, t.stride1, t.stride2]
+  ret [t.stride0, t.stride1, t.stride2, t.stride3]
 
-    scale:float = 1.0 / math.sqrt(dk as float)
-    scaled_scores:Tensor = tensor_scale(scores, scale)
-    tensor.storage.tensor_free_tensor(scores)
-    scores = scaled_scores
-
-    if is_causal != 0:
-      row:int = 0
-      while row < sq:
-        col:int = 0
-        while col < sk:
-          if col > row:
-            tensor.storage.tensor_set2(scores, row, col, 0.0 - 10000.0)
-          col = col + 1
-        row = row + 1
-
-    attn_probs:Tensor = tensor_softmax(scores, 1)
-    tensor.storage.tensor_free_tensor(scores)
-
-    out:Tensor = tensor_matmul(attn_probs, v)
-    tensor.storage.tensor_free_tensor(attn_probs)
-    ret out
-
-  // 3D Batched Attention: Q: [B, Sq, D], K: [B, Sk, D], V: [B, Sk, Dv] -> Out: [B, Sq, Dv]
-  if q.ndim == 3:
-    batch:int = q.shape0
-    sq:int = q.shape1
-    dk:int = q.shape2
-    sk:int = k.shape1
-    dv:int = v.shape2
-
-    kt:Tensor = tensor.storage.tensor_transpose(k, 1, 2)
-    scores:Tensor = tensor_matmul(q, kt)
-    tensor.storage.tensor_free_tensor(kt)
-
-    scale:float = 1.0 / math.sqrt(dk as float)
-    scaled_scores:Tensor = tensor_scale(scores, scale)
-    tensor.storage.tensor_free_tensor(scores)
-    scores = scaled_scores
-
-    if is_causal != 0:
-      b:int = 0
-      while b < batch:
-        row:int = 0
-        while row < sq:
-          col:int = 0
-          while col < sk:
-            if col > row:
-              tensor.storage.tensor_set3(scores, b, row, col, 0.0 - 10000.0)
-            col = col + 1
-          row = row + 1
-        b = b + 1
-
-    attn_probs:Tensor = tensor_softmax(scores, 2)
-    tensor.storage.tensor_free_tensor(scores)
-
-    out:Tensor = tensor_matmul(attn_probs, v)
-    tensor.storage.tensor_free_tensor(attn_probs)
-    ret out
-
-  // 4D Multi-Head Attention: Q: [B, H, Sq, D], K: [B, H, Sk, D], V: [B, H, Sk, Dv] -> Out: [B, H, Sq, Dv]
+fn _tensor_sdpa_layout(q:Tensor, k:Tensor, v:Tensor, causal:int) -> [int; 23]:
+  qs:[int; 4] = _tensor_sdpa_strides(q)
+  ks:[int; 4] = _tensor_sdpa_strides(k)
+  vs:[int; 4] = _tensor_sdpa_strides(v)
+  batch:int = 1
+  heads:int = 1
+  kv_heads:int = 1
+  if q.ndim >= 3: batch = q.shape0
   if q.ndim == 4:
-    batch:int = q.shape0
-    heads:int = q.shape1
-    sq:int = q.shape2
-    dk:int = q.shape3
-    sk:int = k.shape2
-    dv:int = v.shape3
+    heads = q.shape1
+    kv_heads = k.shape1
+  row:int = q.ndim - 2
+  col:int = q.ndim - 1
+  ret [causal, q.offset, k.offset, v.offset, batch, heads, kv_heads,
+    tensor.storage.tensor_shape(q, row), tensor.storage.tensor_shape(k, row),
+    tensor.storage.tensor_shape(q, col), tensor.storage.tensor_shape(v, col),
+    qs[0], qs[1], qs[2], qs[3], ks[0], ks[1], ks[2], ks[3], vs[0], vs[1], vs[2], vs[3]]
 
-    kt:Tensor = tensor.storage.tensor_transpose(k, 2, 3)
-    scores:Tensor = tensor_matmul(q, kt)
-    tensor.storage.tensor_free_tensor(kt)
+fn _tensor_sdpa_cuda_call(q:Tensor, k:Tensor, v:Tensor, out:*float, dy:*float, dq:*float, dk:*float, dv:*float, layout:*int) -> int:
+  unsafe:
+    dims:[int; 8] = [layout[4], layout[5], layout[6], layout[7], layout[8], layout[9], layout[10], layout[0]]
+    descriptor:int = (&dims[0]) as int
+    if q.data == 0 as *float || k.data == 0 as *float || v.data == 0 as *float: ret -1
+    ret tzgpu.tz_gpu_sdpa_host_f64((q.data + q.offset) as int, (k.data + k.offset) as int, (v.data + v.offset) as int, out as int, dy as int, dq as int, dk as int, dv as int, descriptor)
 
-    scale:float = 1.0 / math.sqrt(dk as float)
-    scaled_scores:Tensor = tensor_scale(scores, scale)
-    tensor.storage.tensor_free_tensor(scores)
-    scores = scaled_scores
+fn _tensor_sdpa_cuda_forward(q:Tensor, k:Tensor, v:Tensor, out:Tensor, layout:*int) -> int:
+  if tzgpu.tz_cuda_device_count() <= 0: ret -1
+  if tensor.storage.tensor_is_contiguous(q) != 0 && tensor.storage.tensor_is_contiguous(k) != 0 && tensor.storage.tensor_is_contiguous(v) != 0:
+    null:*float = 0 as *float
+    ret _tensor_sdpa_cuda_call(q, k, v, out.data, null, null, null, null, layout)
+  qc:Tensor = tensor.storage._tensor_clone_raw(q)
+  defer tensor.storage.tensor_free_tensor(qc)
+  kc:Tensor = tensor.storage._tensor_clone_raw(k)
+  defer tensor.storage.tensor_free_tensor(kc)
+  vc:Tensor = tensor.storage._tensor_clone_raw(v)
+  defer tensor.storage.tensor_free_tensor(vc)
+  null:*float = 0 as *float
+  ret _tensor_sdpa_cuda_call(qc, kc, vc, out.data, null, null, null, null, layout)
 
-    if is_causal != 0:
-      b:int = 0
-      while b < batch:
-        h:int = 0
-        while h < heads:
-          row:int = 0
-          while row < sq:
-            col:int = 0
-            while col < sk:
-              if col > row:
-                tensor.storage.tensor_set4(scores, b, h, row, col, 0.0 - 10000.0)
-              col = col + 1
-            row = row + 1
-          h = h + 1
-        b = b + 1
+fn _tensor_sdpa_backward(q:Tensor, k:Tensor, v:Tensor, upstream:Tensor, dq:*float, dk:*float, dv:*float, causal:int, cuda:int) -> int:
+  layout:[int; 23] = _tensor_sdpa_layout(q, k, v, causal)
+  unsafe:
+    if cuda != 0:
+      ret _tensor_sdpa_cuda_call(q, k, v, 0 as *float, upstream.data, dq, dk, dv, &layout[0])
+    ret tn_tensor_sdpa_grad_f64(dq, dk, dv, q.data, k.data, v.data, upstream.data, &layout[0])
 
-    attn_probs:Tensor = tensor_softmax(scores, 3)
-    tensor.storage.tensor_free_tensor(scores)
+fn tensor_sdpa(q:Tensor, k:Tensor, v:Tensor, is_causal:int) -> Tensor:
+  ret _tensor_sdpa(q, k, v, is_causal, 0)
 
-    out:Tensor = tensor_matmul(attn_probs, v)
-    tensor.storage.tensor_free_tensor(attn_probs)
-    ret out
+fn tensor_sdpa_cuda(q:Tensor, k:Tensor, v:Tensor, is_causal:int) -> Tensor:
+  ret _tensor_sdpa(q, k, v, is_causal, 1)
 
-  say "Error: tensor_sdpa unsupported dimension ", q.ndim
-  ret q
+fn _tensor_sdpa(q:Tensor, k:Tensor, v:Tensor, is_causal:int, cuda:int) -> Tensor:
+  empty:Tensor = tensor.storage.tensor_empty_raw(0, 0, 0, 0, 0)
+  rank:int = q.ndim
+  if rank < 2 || rank > 4 || k.ndim != rank || v.ndim != rank:
+    ret empty
+  if q.data == 0 as *float || k.data == 0 as *float || v.data == 0 as *float:
+    ret empty
+  if q.size <= 0 || k.size <= 0 || v.size <= 0:
+    ret empty
+  rows:int = rank - 2
+  cols:int = rank - 1
+  width:int = tensor.storage.tensor_shape(q, cols)
+  if width <= 0 || width != tensor.storage.tensor_shape(k, cols):
+    ret empty
+  if tensor.storage.tensor_shape(k, rows) != tensor.storage.tensor_shape(v, rows):
+    ret empty
+  if rank >= 3 && (q.shape0 != k.shape0 || q.shape0 != v.shape0):
+    ret empty
+  if rank == 4 && (k.shape1 <= 0 || k.shape1 != v.shape1 || q.shape1 % k.shape1 != 0):
+    ret empty
+  shape:Tensor = tensor.storage.tensor_set_shape(q, cols, tensor.storage.tensor_shape(v, cols))
+  out:Tensor = tensor.storage._tensor_alloc_shape(shape)
+  if out.data == 0 as *float: ret empty
+  layout:[int; 23] = _tensor_sdpa_layout(q, k, v, is_causal)
+  status:int = -1
+  unsafe:
+    if cuda != 0:
+      status = _tensor_sdpa_cuda_forward(q, k, v, out, &layout[0])
+    else:
+      status = tn_tensor_sdpa_f64(out.data, q.data, k.data, v.data, &layout[0])
+  if status != 0:
+    tensor.storage.tensor_free_tensor(out)
+    ret empty
+  if tensor.tape.tape_is_enabled() != 0 && (q.requires_grad != 0 || k.requires_grad != 0 || v.requires_grad != 0):
+    out = tensor.tape.tensor_require_grad(out)
+    causal:float = 0.0
+    if is_causal != 0: causal = 1.0
+    if out.grad == 0 as *Tensor || tensor.tape._tape_record_sdpa(out, q, k, v, causal, cuda) != 0:
+      tensor.storage.tensor_free_tensor(out)
+      ret empty
+  ret out
 
 // ============================================================
 // Phase 4: Reverse-Mode Autograd Engine

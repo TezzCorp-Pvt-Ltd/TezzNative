@@ -1,0 +1,153 @@
+import "llm"
+import "llm.device"
+import "math"
+import "tzcpu"
+import "tzgpu"
+
+fn verify(model:*DeviceDecoder) -> int:
+  unsafe:
+    let expected:[float;20] = [
+      -0.273023979016254, -0.0752159649824021, 0.980865982774461, -0.118459841671728, -0.369384729959715,
+      -0.0412247341390548, -0.211021788759621, 1.195858905529, -0.229042331457789, -0.351560650242905,
+      -0.817908310818709, 0.404063160449099, 0.318400805778139, 0.0955562412729017, -0.371438110617633,
+      -0.557250335960179, 0.0480270921749439, 0.708492475915822, 0.032269993643233, -0.418442957338007
+    ]
+    let tokens:[int;4] = [1, 3, 2, 4]
+    let choices:[int;4] = [2, 2, 1, 2]
+    let logits:[f32;5]
+    if llm.device.predict(model) != -1 || llm.device.push(model, -1, true) != -1: ret 2
+    let i = 0
+    while i < 4:
+      if llm.device.push(model, tokens[i], false) != 0: ret 3
+      if llm.device.read_logits(model, &logits[0], 5) != -1: ret 4
+      if llm.device.predict(model) != choices[i] || model.position != i + 1: ret 5
+      if llm.device.read_logits(model, &logits[0], 4) != -1: ret 6
+      if llm.device.read_logits(model, &logits[0], 5) != 0: ret 7
+      let j = 0
+      while j < 5:
+        let actual = logits[j] as float
+        if actual != actual || math.absf(actual - expected[i * 5 + j]) > 0.000002: ret 8
+        j = j + 1
+      i = i + 1
+    if llm.device.push(model, 1, true) != -1 || model.position != 4: ret 9
+    if llm.device.reset(model) != 0 || llm.device.predict(model) != -1: ret 10
+    if llm.device.push(model, 1, true) != 2: ret 11
+    if llm.device.read_logits(model, &logits[0], 5) != 0: ret 12
+    let j = 0
+    while j < 5:
+      let actual = logits[j] as float
+      if actual != actual || math.absf(actual - expected[j]) > 0.000002: ret 13
+      j = j + 1
+    let generated:[i32;4]
+    let sequential:[i32;4]
+    let first = 3
+    let token = first
+    if llm.device.reset(model) != 0: ret 14
+    let step = 0
+    while step < 4:
+      token = llm.device.push(model, token, true)
+      if token < 0: ret 14
+      sequential[step] = token as i32
+      step = step + 1
+    if model.position != 4 || llm.device.reset(model) != 0: ret 15
+    if llm.device.generate(model, first, &generated[0], 5) != -1 || model.position != 0: ret 16
+    if llm.device.generate(model, -1, &generated[0], 4) != -1 || model.position != 0: ret 17
+    if llm.device.generate(model, first, &generated[0], 4) != 0 || model.position != 4: ret 18
+    j = 0
+    while j < 4:
+      if generated[j] != sequential[j]: ret 19
+      j = j + 1
+    if llm.device.predict(model) != sequential[3] as int: ret 20
+    if llm.device.read_logits(model, &logits[0], 5) != 0: ret 21
+    if llm.device.generate(model, first, &generated[0], 1) != -1 || model.position != 4: ret 22
+    if llm.device.reset(model) != 0 || llm.device.push(model, 1, false) != 0: ret 23
+    let head = model.storage + (model.weight_count - model.dim * model.vocab) * 4
+    let nan_bits:i32 = 2143289344 as i32
+    if model.device >= 0:
+      if tzgpu.tz_cuda_memcpy_on(head, (&nan_bits) as int, 4, 1, model.device) != 0: ret 24
+    else:
+      if tzcpu.tz_cpu_copy_f32((&nan_bits) as int, head, 1) != 0: ret 24
+    if llm.device.generate(model, first, &generated[0], 3) != -1 || model.position != 1: ret 25
+    if llm.device.predict(model) != -1 || llm.device.read_logits(model, &logits[0], 5) != -1: ret 26
+  ret 0
+
+fn seed(source:*float):
+  let offset = llm._llm_i(source, 8)
+  let size = llm._llm_i(source, 6)
+  let seed = 37
+  let i = 0
+  while i < size:
+    seed = (seed * 73 + 19) % 997
+    llm._llm_w(source, offset + i, (seed - 498) as float / 499.0)
+    i = i + 1
+
+fn verify_prefill(device:int) -> int:
+  let source = llm.llm_new(17, 12, 3, 2, 40)
+  if source == 0: ret 30
+  seed(source)
+  let model = llm.device.create(source, device)
+  llm.llm_free(source)
+  if model == 0: ret 30
+  defer llm.device.release(model)
+  let tokens:[i32;37]
+  let expected:[f32;34]
+  let actual:[f32;17]
+  let choices:[int;2]
+  let i = 0
+  while i < 37:
+    tokens[i] = ((i * 7 + 5) % 17) as i32
+    i = i + 1
+
+  let mode = 0
+  unsafe:
+    while mode < 2:
+      if llm.device.reset(model) != 0 || llm.device.push(model, 3, false) != 0: ret 31
+      if mode == 0:
+        i = 0
+        while i < 37:
+          if llm.device.push(model, tokens[i] as int, false) != 0: ret 32
+          i = i + 1
+      else:
+        if llm.device.prefill(model, &tokens[0], 37) != 0: ret 33
+        if llm.device.read_logits(model, &actual[0], 17) != -1: ret 34
+        if model.prefill_rows != 32 || model.prefill_workspace == 0: ret 35
+        if device < 0 && model.prefill_workspace_bytes != 32 * 10 * model.dim * 4: ret 47
+      if model.position != 38: ret 36
+      let step = 0
+      while step < 2:
+        let choice = llm.device.predict(model)
+        if choice < 0: ret 37
+        if mode == 0:
+          choices[step] = choice
+          if llm.device.read_logits(model, &expected[step * 17], 17) != 0: ret 38
+        else:
+          if choice != choices[step] || llm.device.read_logits(model, &actual[0], 17) != 0: ret 39
+          i = 0
+          while i < 17:
+            let value = actual[i] as float
+            if value != value || math.absf(value - expected[step * 17 + i] as float) > 0.00002: ret 40
+            i = i + 1
+        if step == 0 && llm.device.push(model, 1, false) != 0: ret 41
+        step = step + 1
+      mode = mode + 1
+    let invalid:[i32;1] = [17 as i32]
+    if llm.device.prefill(model, &tokens[0], 2) != -1: ret 42
+    if llm.device.prefill(model, &tokens[0], 0) != -1: ret 43
+    if llm.device.prefill(model, &invalid[0], 1) != -1: ret 44
+    if model.position != 39 || llm.device.read_logits(model, &actual[0], 17) != 0: ret 45
+    if llm.device.prefill(model, &tokens[0], 1) != 0 || model.position != 40: ret 46
+  ret 0
+
+fn main() -> int:
+  let source = llm.llm_new(5, 4, 2, 1, 4)
+  if source == 0: ret 1
+  seed(source)
+  let device = -1
+  if args_count() > 0 && strcmp(arg(0), "--cuda") == 0: device = 0
+  let model = llm.device.create(source, device)
+  llm.llm_free(source)
+  if model == 0: ret 1
+  defer llm.device.release(model)
+  let status = verify(model)
+  if status != 0: ret status
+  ret verify_prefill(device)

@@ -1,0 +1,52 @@
+import "str"
+import "tztensor"
+
+extern fn get_env(name:str) -> str
+
+fn main() -> int:
+  data:[[f32; 5]; 2] = [[1.0, 2.0, 3.0, 4.0, 5.0], [6.0, 7.0, 8.0, 9.0, 10.0]]
+  host = tensor_from_array(data)
+  defer tensor_free(host)
+  input = tensor_retain(host)
+  if str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"), "1") != 0:
+    if tensor_cuda_count() <= 0: ret 1
+    tensor_free(input)
+    input = tensor_cuda(host, 0)
+  defer tensor_free(input)
+  tensor_track(input)
+
+  typed = tensor_slice(input, 1, 1, 5, 2)
+  shared:int = tensor_export_f32(typed)
+  defer tensor_free(typed)
+  defer tztensor.tensor_free(shared)
+  if shared == 0 || tztensor.tensor_data(shared) != 0: ret 2
+  if tztensor.tensor_fill(shared, 3.0 as f32) != 0: ret 3
+  detached = tensor_detach(input)
+  observed = tensor_cpu(detached)
+  defer tensor_free(detached)
+  defer tensor_free(observed)
+  if observed[0, 1] != 3.0 || observed[1, 3] != 3.0 || observed[1, 2] != 8.0: ret 4
+
+  nested:int = tztensor.tensor_slice_view(shared, 0, 1, 2, 1)
+  if nested == 0: ret 5
+  alias:int = tztensor.tensor_retain(nested)
+  tztensor.tensor_free(nested)
+  defer tztensor.tensor_free(alias)
+  roundtrip = tensor_import_f32<Tensor<f32, [1, 2]>>(alias)
+  defer tensor_free(roundtrip)
+  product:int = tztensor.tensor_mul_infix(alias, alias)
+  defer tztensor.tensor_free(product)
+  if product == 0 || tztensor.tensor_backward(product) != 0: ret 6
+
+  original_dx = tensor_adjoint(input)
+  original_cpu = tensor_cpu(original_dx)
+  view_dx = tensor_adjoint(roundtrip)
+  view_cpu = tensor_cpu(view_dx)
+  defer tensor_free(original_dx)
+  defer tensor_free(original_cpu)
+  defer tensor_free(view_dx)
+  defer tensor_free(view_cpu)
+  if view_cpu[0, 0] != 6.0 || view_cpu[0, 1] != 6.0: ret 7
+  if original_cpu[1, 1] != 6.0 || original_cpu[1, 3] != 6.0: ret 8
+  if original_cpu[0, 1] != 0.0 || original_cpu[1, 2] != 0.0: ret 9
+  ret 0

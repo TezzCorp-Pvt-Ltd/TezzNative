@@ -14,7 +14,7 @@ HEADER = SDK / "src/bc_native_bindings.h"
 GPU_HEADER = SDK / "runtime/gpu_bindings.h"
 EXPORT = re.compile(
     r"(?:TZ_CPU_EXPORT|TZ_EXPORT|TZ_GPU_EXPORT)\s+"
-    r"(int64_t|int)\s+(tz_(?:cpu|gpu|cuda)_\w+)\s*\(([^)]*)\)"
+    r"(int64_t|int)\s+(tz_(?:cpu|gpu|cuda|gguf)_\w+)\s*\(([^)]*)\)"
 )
 
 
@@ -47,13 +47,17 @@ def generate():
                 parameter = parameter.strip()
                 if not parameter or parameter == "void":
                     continue
-                kind = parameter.split()[0]
+                kind, _, variable = parameter.rpartition(" ")
+                kind = kind.strip()
                 convert = {"int64_t": "tn_vm_integer", "double": "tn_vm_double",
                            "float": "tn_vm_float"}.get(kind)
-                if not convert or len(parameter.split()) != 2:
+                if not variable or not (convert or kind in {"const char*", "const void*", "const float*", "void*", "float*"}):
                     raise ValueError("Unsupported native signature: " + name + " " + parameter)
                 types.append(kind)
-                values.append(f"{convert}(args[{index}])")
+                if convert:
+                    values.append(f"{convert}(args[{index}])")
+                else:
+                    values.append(f"({kind})(intptr_t)tn_vm_integer(args[{index}])")
             lines.append(f"TN_VM_BIND({library}, {name}, {result}, {len(types)}, "
                          f"({', '.join(types) or 'void'}), ({', '.join(values)}))")
     return "\n".join(lines) + "\n"
@@ -75,6 +79,8 @@ def generate_gpu():
             values.append(words[1])
         unavailable = 0 if name in ("tz_cuda_backend_kind", "tz_cuda_device_count", "tz_cuda_malloc",
                                     "tz_cuda_mem_free", "tz_cuda_mem_total") else -1
+        if name in ("tz_gpu_typed_norm_owned_f32", "tz_gpu_typed_norm_owned_f64"):
+            unavailable = -2  # Distinguish a missing symbol from a validation failure.
         lines.append(f"TN_GPU_BIND({name}, {result}, ({', '.join(declarations) or 'void'}), "
                      f"({', '.join(values)}), {unavailable})")
     return "\n".join(lines) + "\n"

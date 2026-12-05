@@ -1,0 +1,255 @@
+import "tensor"
+import "tztensor"
+import "tzautodiff"
+
+fn verify_f64_root() -> int:
+  source = tensor.tensor_zeros_1d(2)
+  tensor.tensor_set1(source, 0, 2.0)
+  tensor.tensor_set1(source, 1, 3.0)
+  leaf = tensor.tensor_require_grad(source)
+  squared = tensor.tensor_mul(leaf, leaf)
+  defer tensor.tensor_free_tensor(leaf)
+  defer tensor.tensor_free_tensor(squared)
+  high = tensor_import_f64<Tensor<f64, 1>>(squared)
+  low = tensor_cast<f32>(high)
+  half = tensor_cast<f16>(low)
+  first = tensor_cast<f64>(half)
+  values:[f32; 2] = [1.0, 2.0]
+  weight = tensor_track(tensor_from_array(values))
+  scaled = tensor_mul(low, weight)
+  second = tensor_cast<f64>(scaled)
+  mixed = tensor_add(first, second)
+  defer tensor_free(high)
+  defer tensor_free(low)
+  defer tensor_free(half)
+  defer tensor_free(first)
+  defer tensor_free(weight)
+  defer tensor_free(scaled)
+  defer tensor_free(second)
+  defer tensor_free(mixed)
+
+  // A legacy SDK root must reach both casts and combine their contributions.
+  exported = tensor_export_f64(mixed)
+  loss = tensor.tensor_sum_all_t(exported)
+  defer tensor.tensor_free_tensor(exported)
+  defer tensor.tensor_free_tensor(loss)
+  if tensor.tensor_backward(loss) != 0: ret 10
+  grad = tensor.tensor_get_grad(leaf)
+  g_weights = tensor_adjoint(weight)
+  defer tensor_free(g_weights)
+  if tensor.tensor_get1(grad, 0) != 8.0 || tensor.tensor_get1(grad, 1) != 18.0: ret 11
+  if g_weights[0] != 4.0 || g_weights[1] != 9.0: ret 12
+  if tensor.tensor_backward(loss) != 0: ret 13
+  if tensor.tensor_get1(grad, 0) != 16.0 || tensor.tensor_get1(grad, 1) != 36.0: ret 14
+  if g_weights[0] != 8.0 || g_weights[1] != 18.0: ret 15
+  ret 0
+
+fn verify_f32_root() -> int:
+  values:[f32; 2] = [2.0, 3.0]
+  low = tensor_track(tensor_from_array(values))
+  high = tensor_cast<f64>(low)
+  squares = tensor_mul(high, high)
+  down = tensor_cast<bf16>(squares)
+  output = tensor_cast<f32>(down)
+  defer tensor_free(low)
+  defer tensor_free(high)
+  defer tensor_free(squares)
+  defer tensor_free(down)
+  defer tensor_free(output)
+  sdk = tensor_export_f32(output)
+  defer tztensor.tensor_free(sdk)
+  if tzautodiff.autodiff_backward(sdk) != 0: ret 20
+  gradient = tensor_adjoint(low)
+  f64_gradient:Tensor<f64, 1> = tensor_adjoint(high)
+  defer tensor_free(gradient)
+  defer tensor_free(f64_gradient)
+  if gradient[0] != 4.0 || gradient[1] != 6.0: ret 21
+  if f64_gradient[0] != 4.0 || f64_gradient[1] != 6.0: ret 22
+  if tensor_backprop(output) != 0: ret 23
+  if gradient[0] != 8.0 || gradient[1] != 12.0: ret 24
+  ret 0
+
+fn verify_reduced_broadcast() -> int:
+  x = tensor_new<f16>(3, 65)
+  w = tensor_new<bf16>(65)
+  defer tensor_free(x)
+  defer tensor_free(w)
+  let col = 0
+  while col < 65:
+    w[col] = (col % 4 + 1) as bf16
+    let row = 0
+    while row < 3:
+      x[row, col] = ((col + row) % 5 - 2) as f16
+      row = row + 1
+    col = col + 1
+  tensor_track(x)
+  tensor_track(w)
+  transposed = tensor_transpose(x)
+  positive = tensor_relu(transposed)
+  restored = tensor_transpose(positive)
+  output = tensor_mul(restored, w)
+  defer tensor_free(transposed)
+  defer tensor_free(positive)
+  defer tensor_free(restored)
+  defer tensor_free(output)
+  if tensor_backprop(output) != 0: ret 30
+  dx = tensor_adjoint(x)
+  dw = tensor_adjoint(w)
+  defer tensor_free(dx)
+  defer tensor_free(dw)
+  col = 0
+  while col < 65:
+    let expected_weight = 0
+    let row = 0
+    while row < 3:
+      let value = (col + row) % 5 - 2
+      let expected_input = 0
+      if value > 0:
+        expected_input = col % 4 + 1
+        expected_weight = expected_weight + value
+      if dx[row, col] != expected_input as f32: ret 31
+      row = row + 1
+    if dw[col] != expected_weight as f32: ret 32
+    col = col + 1
+  ret 0
+
+fn verify_tiled_matrix() -> int:
+  x = tensor_new<f16>(17, 9)
+  w = tensor_new<bf16>(9, 259)
+  b = tensor_new<f32>(259)
+  defer tensor_free(x)
+  defer tensor_free(w)
+  defer tensor_free(b)
+  let inner = 0
+  while inner < 9:
+    let row = 0
+    while row < 17:
+      x[row, inner] = ((row % 4) - 1 + inner) as f16
+      row = row + 1
+    let col = 0
+    while col < 259:
+      w[inner, col] = ((col % 3) + inner) as bf16
+      col = col + 1
+    inner = inner + 1
+  let col = 0
+  while col < 259:
+    b[col] = ((col % 5) + 1) as f32
+    col = col + 1
+  tensor_track(x)
+  tensor_track(w)
+  tensor_track(b)
+  value = tensor_linear(x, w, b)
+  defer tensor_free(value)
+  if value[0, 258] != 172.0 || value[15, 258] != 280.0: ret 33
+  if value[16, 258] != 172.0 || tensor_backprop(value) != 0: ret 33
+  dx = tensor_adjoint(x)
+  dw = tensor_adjoint(w)
+  db = tensor_adjoint(b)
+  defer tensor_free(dx)
+  defer tensor_free(dw)
+  defer tensor_free(db)
+  inner = 0
+  while inner < 9:
+    let row = 0
+    while row < 17:
+      if dx[row, inner] != (258 + inner * 259) as f32: ret 34
+      row = row + 1
+    let col = 0
+    while col < 259:
+      if dw[inner, col] != (7 + inner * 17) as f32 || db[col] != 17.0: ret 35
+      col = col + 1
+    inner = inner + 1
+  ret 0
+
+fn verify_softmax_accumulation() -> int:
+  x = tensor_new<bf16>(9, 17)
+  upstream = tensor_new<f32>(9, 17)
+  defer tensor_free(x)
+  defer tensor_free(upstream)
+  let row = 0
+  while row < 9:
+    let col = 0
+    while col < 17:
+      x[row, col] = -1000.0
+      col = col + 1
+    x[row, 1] = 1000.0
+    x[row, 16] = 1000.0
+    upstream[row, 1] = ((row + 1) * 4) as f32
+    row = row + 1
+  tensor_track(x)
+  probabilities = tensor_softmax(x)
+  weighted = tensor_mul(probabilities, upstream)
+  defer tensor_free(probabilities)
+  defer tensor_free(weighted)
+  if tensor_backprop(weighted) != 0: ret 36
+  dx = tensor_adjoint(x)
+  defer tensor_free(dx)
+  row = 0
+  while row < 9:
+    let expected = (row + 1) as f32
+    if dx[row, 0] != 0.0 || dx[row, 1] != expected || dx[row, 16] != -expected: ret 37
+    row = row + 1
+  next_probabilities = tensor_softmax(x)
+  next_weighted = tensor_mul(next_probabilities, upstream)
+  defer tensor_free(next_probabilities)
+  defer tensor_free(next_weighted)
+  if tensor_backprop(next_weighted) != 0: ret 38
+  row = 0
+  while row < 9:
+    let expected = ((row + 1) * 2) as f32
+    if dx[row, 0] != 0.0 || dx[row, 1] != expected || dx[row, 16] != -expected: ret 39
+    row = row + 1
+  ret 0
+
+fn verify_mixed_mse() -> int:
+  x = tensor_new<f16>(131)
+  target = tensor_new<bf16>(131)
+  defer tensor_free(x)
+  defer tensor_free(target)
+  let i = 0
+  while i < 131:
+    x[i] = (i % 17) as f16
+    target[i] = (i % 11) as bf16
+    i = i + 1
+  direct:Tensor<f32, [131]> = tensor_mse_grad(x, target)
+  defer tensor_free(direct)
+  tensor_track(x)
+  tensor_track(target)
+  first = tensor_loss_mse(x, target)
+  defer tensor_free(first)
+  if tensor_backprop(first) != 0: ret 40
+  dx = tensor_adjoint(x)
+  dt = tensor_adjoint(target)
+  defer tensor_free(dx)
+  defer tensor_free(dt)
+  i = 0
+  while i < 131:
+    expected:f32 = (((i % 17 - i % 11) as float) * (2.0 / 131.0)) as f32
+    if direct[i] != expected || dx[i] != expected || dt[i] != -expected: ret 41
+    i = i + 1
+  second = tensor_loss_mse(x, target)
+  defer tensor_free(second)
+  if tensor_backprop(second) != 0: ret 42
+  i = 0
+  while i < 131:
+    expected:f32 = direct[i] + direct[i]
+    if dx[i] != expected || dt[i] != -expected: ret 43
+    i = i + 1
+  ret 0
+
+fn main() -> int:
+  status:int = verify_f64_root()
+  tensor.tape_reset()
+  tzautodiff.autodiff_reset()
+  if status == 0: status = verify_f32_root()
+  tensor.tape_reset()
+  tzautodiff.autodiff_reset()
+  if status == 0: status = verify_reduced_broadcast()
+  tensor.tape_reset()
+  if status == 0: status = verify_tiled_matrix()
+  tensor.tape_reset()
+  if status == 0: status = verify_softmax_accumulation()
+  tensor.tape_reset()
+  if status == 0: status = verify_mixed_mse()
+  tensor.tape_reset()
+  ret status

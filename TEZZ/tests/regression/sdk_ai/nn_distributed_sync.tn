@@ -1,0 +1,222 @@
+import "nn.model"
+import "nn.training"
+import "nn.budget"
+import "nn.collective"
+import "nn.distributed_sync"
+import "str"
+import "tztensor"
+import "tzgpu"
+import "net"
+import "../../../lib/vector.tn"
+
+extern fn get_env(name:str) -> str
+extern fn tn_dyn_tensor_free(value:*char) -> int
+extern fn tn_dyn_tensor_reduce(op:int,a:*char,b:*char,result:*float) -> int
+
+struct SyncFixture:
+  model:*Module
+  optimizer:*Optimizer
+
+fn fixture(device:int, spatial:int, stochastic:bool) -> SyncFixture:
+  let matrix:[[f32;2];2] = [[0.5,-0.25],[0.125,0.75]]
+  let scale:[f32;2] = [0.9,1.1]
+  let offset:[f32;2] = [0.1,-0.2]
+  let m = tensor_from_array(matrix)
+  let s = tensor_from_array(scale)
+  let b = tensor_from_array(offset)
+  defer tensor_free(m)
+  defer tensor_free(s)
+  defer tensor_free(b)
+  let m_sdk = tensor_export_f32(m)
+  let s_sdk = tensor_export_f32(s)
+  let b_sdk = tensor_export_f32(b)
+  defer tztensor.tensor_free(m_sdk)
+  defer tztensor.tensor_free(s_sdk)
+  defer tztensor.tensor_free(b_sdk)
+  let w = nn.model.parameter(m_sdk,true)
+  let g = nn.model.parameter(s_sdk,true)
+  let bias = nn.model.parameter(b_sdk,true)
+  defer nn.model.parameter_release(w)
+  defer nn.model.parameter_release(g)
+  defer nn.model.parameter_release(bias)
+  let root = nn.model.sequential()
+  if root == 0: ret SyncFixture{}
+  if stochastic && nn.model.add(root,"sampling",nn.model.dropout(0.25,92371)) != 0:
+    nn.model.free_module(root)
+    ret SyncFixture{}
+  if spatial == 0 && nn.model.add(root,"projection",nn.model.linear(w,bias)) != 0:
+    nn.model.free_module(root)
+    ret SyncFixture{}
+  if nn.model.add(root,"normalized",nn.model.batch_norm(g,bias,0.01,0.1)) != 0 || nn.model.place(root,device,nn.model.fp32()) != 0:
+    nn.model.free_module(root)
+    ret SyncFixture{}
+  let optimizer = nn.training.optimizer(root,nn.training.adamw(0.02,0.9,0.99,0.000001,0.01),0.75)
+  ret SyncFixture{model:root,optimizer:optimizer}
+
+fn dispose(value:SyncFixture):
+  nn.training.free_optimizer(value.optimizer)
+  nn.model.free_module(value.model)
+
+fn close(a:*char,b:*char) -> bool:
+  if a == 0 || b == 0: ret a == b
+  let left = nn.model._device(a,-1)
+  let right = nn.model._device(b,-1)
+  defer tn_dyn_tensor_free(left)
+  defer tn_dyn_tensor_free(right)
+  let mse:float
+  unsafe:
+    ret left != 0 && right != 0 && tn_dyn_tensor_reduce(15,left,right,&mse) == 0 && mse < 0.000000000002
+
+fn matches(a:SyncFixture,b:SyncFixture) -> bool:
+  if a.optimizer.step != b.optimizer.step: ret false
+  let left = nn.model.state(a.model)
+  let right = nn.model.state(b.model)
+  defer nn.model.free_state(left)
+  defer nn.model.free_state(right)
+  if left == 0 || right == 0 || left.len != right.len: ret false
+  for i = 0; i < left.len; i++:
+    let x = vector.vector_get<NamedState>(left,i)
+    let y = vector.vector_get<NamedState>(right,i)
+    if !close(nn.model.parameter_value(x.parameter),nn.model.parameter_value(y.parameter)): ret false
+  for i = 0; i < a.optimizer.entries.len; i++:
+    let x = vector.vector_get<OptimizerEntry>(a.optimizer.entries,i)
+    let y = vector.vector_get<OptimizerEntry>(b.optimizer.entries,i)
+    if !close(x.first,y.first) || !close(x.second,y.second): ret false
+  let random_a = nn.model.random_state(a.model)
+  let random_b = nn.model.random_state(b.model)
+  defer vector.vector_free<RandomState>(random_a)
+  defer vector.vector_free<RandomState>(random_b)
+  if random_a == 0 || random_b == 0 || random_a.len != random_b.len: ret false
+  for i = 0; i < random_a.len; i++:
+    if nn.model._random_value(vector.vector_get<RandomState>(random_a,i)) != nn.model._random_value(vector.vector_get<RandomState>(random_b,i)): ret false
+  ret true
+
+fn samples(first:int, last:int, spatial:int) -> [int;2]:
+  let rows = last-first
+  if spatial != 0:
+    let input = tensor_new<f32>(rows,2,2,2)
+    let target = tensor_new<f32>(rows,2,2,2)
+    defer tensor_free(input)
+    defer tensor_free(target)
+    for i = 0; i < rows; i++:
+      for c = 0; c < 2; c++:
+        for r = 0; r < 2; r++:
+          for j = 0; j < 2; j++:
+            input[i,c,r,j] = (((first+i)*11+c*3+r*5+j)%13-6) as f32/5.0
+            target[i,c,r,j] = (((first+i)*7+c+r*5+j)%11-4) as f32/8.0
+    if spatial == 3:
+      let x = tensor_reshape(input,rows,2,4)
+      let y = tensor_reshape(target,rows,2,4)
+      defer tensor_free(x)
+      defer tensor_free(y)
+      ret [tensor_export_f32(x),tensor_export_f32(y)]
+    if spatial == 5:
+      let x = tensor_reshape(input,rows,2,2,2,1)
+      let y = tensor_reshape(target,rows,2,2,2,1)
+      defer tensor_free(x)
+      defer tensor_free(y)
+      ret [tensor_export_f32(x),tensor_export_f32(y)]
+    ret [tensor_export_f32(input),tensor_export_f32(target)]
+  let input = tensor_new<f32>(rows,2)
+  let target = tensor_new<f32>(rows,2)
+  defer tensor_free(input)
+  defer tensor_free(target)
+  for i = 0; i < rows; i++:
+    input[i,0] = (first+i-2) as f32/3.0
+    input[i,1] = (((first+i)*7)%5-2) as f32/2.0
+    target[i,0] = input[i,1]*0.3
+    target[i,1] = input[i,0]*0.8
+  ret [tensor_export_f32(input),tensor_export_f32(target)]
+
+fn single(context:int,phase:int,data:*float,count:int) -> int:
+  if context == 1 && phase == DISTRIBUTED_COMMIT:
+    unsafe: data[0] = 0.0
+  if context == 2 && phase == DISTRIBUTED_PARTITION:
+    unsafe: data[1] = 2.0
+  if context == 3 && phase == DISTRIBUTED_RANDOM:
+    unsafe: data[0] = data[0]+1.0
+  ret 0
+
+fn network(socket:int,phase:int,data:*float,count:int) -> int:
+  let header:[i32;2] = [phase as i32,count as i32]
+  unsafe:
+    if net.tcp_send_all(socket,(&header[0]) as *char,8) != 8: ret -1
+    if net.tcp_send_all(socket,data as *char,count*8) != count*8: ret -1
+    if net._recv_exact(socket,data as *char,count*8) != count*8: ret -1
+  ret 0
+
+fn train(optimizer:*Optimizer, local:[int;2], ranked:bool, side:int, workers:int, reduction:Reduction) -> DistributedReport:
+  if ranked:
+    let rank = 0
+    if side >= 0: rank = side
+    ret nn.distributed_sync.step_ranked(optimizer,local[0],local[1],false,rank,workers,reduction)
+  ret nn.distributed_sync.step(optimizer,local[0],local[1],false,workers,reduction)
+
+fn test(device:int,spatial:int,ranked:bool,side:int,reduction:Reduction) -> int:
+  let live = side >= 0
+  let reference = fixture(-1,spatial,ranked)
+  let worker = fixture(device,spatial,ranked)
+  defer dispose(reference)
+  defer dispose(worker)
+  if reference.optimizer == 0 || worker.optimizer == 0: ret 1
+  let all = samples(0,5,spatial)
+  defer tztensor.tensor_free(all[0])
+  defer tztensor.tensor_free(all[1])
+  let start = 0
+  let stop = 5
+  let workers = 1
+  if live:
+    workers = 2
+    if side == 0: stop = 2
+    else: start = 2
+  let local = samples(start,stop,spatial)
+  defer tztensor.tensor_free(local[0])
+  defer tztensor.tensor_free(local[1])
+  let refusal = reduction
+  if !live: refusal = Reduction{sum:single,context:1}
+  if ranked && !live:
+    for context = 2; context <= 3; context++:
+      let invalid = train(worker.optimizer,local,true,side,workers,Reduction{sum:single,context:context})
+      if invalid.status == 0 || !matches(worker,reference): ret 9
+  let refused = train(worker.optimizer,local,ranked,side,workers,refusal)
+  if refused.status == 0 || !matches(worker,reference): ret 2
+  if live: say "Synchronized model rejected commit and restored state"
+  for i = 0; i < 2; i++:
+    let expected:TrainingReport
+    unsafe:
+      if nn.budget.train_mean_squared_error(reference.optimizer,all[0],all[1],nn.budget.profile(-1,-1,5,false),0 as *LossScaler,&expected) != 0: ret 3
+    let actual = train(worker.optimizer,local,ranked,side,workers,reduction)
+    if actual.status != 0 || actual.samples != 5: ret 4
+    if actual.mean_loss < expected.mean_loss-0.000002 || actual.mean_loss > expected.mean_loss+0.000002 || !matches(worker,reference): ret 5
+    if live: say "Synchronized model step",worker.optimizer.step,"loss",actual.mean_loss,"reference",expected.mean_loss
+  ret 0
+
+fn main() -> int:
+  let device = -1
+  if strcmp(get_env("TEZZ_TEST_REQUIRE_CUDA"),"1") == 0:
+    if tensor_cuda_count() < 1 || tzgpu.tz_cuda_set_device(0) != 0: ret 6
+    device = 0
+  if args_count() >= 2:
+    let socket = net.tcp_connect_timeout("127.0.0.1",str.str_to_int(arg(1)),10000)
+    if socket < 0: ret 7
+    defer net.close(socket)
+    if net.set_timeout(socket,20000) != 0: ret 8
+    let reduction = Reduction{sum:network,context:socket}
+    let side = str.str_to_int(arg(0))
+    if args_count() >= 3:
+      let rank = str.str_to_int(arg(2))
+      if args_count() >= 4: reduction.chunk_elements = str.str_to_int(arg(3))
+      ret test(device,rank,true,side,reduction)
+    let status = test(device,0,false,side,reduction)
+    if status != 0: ret status
+    ret test(device,4,false,side,reduction)
+  let reduction = Reduction{sum:single}
+  let status = test(device,0,false,-1,reduction)
+  if status != 0: ret status
+  status = test(device,4,false,-1,reduction)
+  if status != 0: ret status
+  status = test(device,0,true,-1,reduction)
+  if status != 0: ret status
+  status = test(device,3,true,-1,reduction)
+  if status != 0: ret status
+  ret test(device,5,true,-1,reduction)

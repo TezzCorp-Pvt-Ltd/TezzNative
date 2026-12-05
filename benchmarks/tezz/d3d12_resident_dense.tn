@@ -1,0 +1,70 @@
+import "nn.d3d12"
+import "time"
+
+struct DenseRun:
+  elapsed_ns:int
+  loss:f32
+
+fn trial(batched:bool, steps:int) -> DenseRun:
+  let failed = DenseRun{elapsed_ns:-1,loss:-1.0}
+  if nn.d3d12.begin_resident(0,128 * 1024,1024 * 1024) != 0: ret failed
+  defer nn.d3d12.end()
+  let inputs:[f32;3072]
+  let targets:[f32;2048]
+  let initial:[f32;1536]
+  let bias:[f32;32]
+  for i = 0; i < 3072; i++: inputs[i] = ((i * 17) % 31 - 15) as f32 * 0.0625
+  for i = 0; i < 2048; i++: targets[i] = ((i * 13) % 23 - 11) as f32 * 0.0625
+  for i = 0; i < 1536; i++: initial[i] = ((i * 7) % 17 - 8) as f32 * 0.015625
+  for i = 0; i < 32; i++: bias[i] = 0.0
+  let x = -1
+  let y = -1
+  let model = ResidentDense{weights:-1,bias:-1}
+  unsafe:
+    x = nn.d3d12.upload(64,48,&inputs[0],3072)
+    y = nn.d3d12.upload(64,32,&targets[0],2048)
+    model.weights = nn.d3d12.upload(48,32,&initial[0],1536)
+    model.bias = nn.d3d12.upload(1,32,&bias[0],32)
+  if x < 1 || y < 1 || model.weights < 1 || model.bias < 1: ret failed
+
+  let before = nn.d3d12.resident_stats()
+  let start = time.monotonic_ns()
+  for step = 0; step < steps; step++:
+    let next = ResidentDense{weights:-1,bias:-1}
+    if batched: next = nn.d3d12.dense_mse_step(model,x,y,0.25,false)
+    else: next = nn.d3d12._record_dense_mse_step(model,x,y,0.25,false)
+    if next.weights < 1 || next.bias < 1: ret failed
+    nn.d3d12.free_dense(model)
+    model = next
+  let elapsed = time.monotonic_ns()-start
+  let after = nn.d3d12.resident_stats()
+  if start < 0 || elapsed < 1 || after.bytes != before.bytes: ret failed
+  if after.uploaded_bytes != before.uploaded_bytes || after.downloaded_bytes != before.downloaded_bytes: ret failed
+  let submissions = 6 * steps
+  if batched: submissions = steps
+  if after.dispatches-before.dispatches != 6 * steps || after.submissions-before.submissions != submissions: ret failed
+
+  let prediction = nn.d3d12.linear(x,model.weights,model.bias)
+  let loss = nn.d3d12.mean_squared_error(prediction,y)
+  let value:[f32;1]
+  unsafe:
+    if nn.d3d12.download(loss,&value[0],1) != 0: ret failed
+  if !(value[0] >= 0.0 && value[0] < 0.2): ret failed
+  ret DenseRun{elapsed_ns:elapsed,loss:value[0]}
+
+fn main() -> int:
+  if trial(false,16).elapsed_ns < 1 || trial(true,16).elapsed_ns < 1: ret 1
+  let steps = 96
+  say "trial,steps,separate_ns,batched_ns,mse"
+  for sample = 0; sample < 5; sample++:
+    let separate = DenseRun{elapsed_ns:-1,loss:-1.0}
+    let batched = separate
+    if sample % 2 == 0:
+      separate = trial(false,steps)
+      batched = trial(true,steps)
+    else:
+      batched = trial(true,steps)
+      separate = trial(false,steps)
+    if separate.elapsed_ns < 1 || batched.elapsed_ns < 1 || separate.loss != batched.loss: ret 2
+    say sample,",",steps,",",separate.elapsed_ns,",",batched.elapsed_ns,",",batched.loss
+  ret 0

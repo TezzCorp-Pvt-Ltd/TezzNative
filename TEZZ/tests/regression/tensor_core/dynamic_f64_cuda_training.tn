@@ -1,0 +1,145 @@
+import "str"
+import "tensor"
+
+extern fn get_env(name:str) -> str
+
+fn close(got:float, wanted:float) -> bool:
+  ret got >= wanted - 0.000000000001 && got <= wanted + 0.000000000001
+
+fn verify_losses(cuda:bool) -> int:
+  x_values:[[f64; 2]; 2] = [[1.0, 3.0], [2.0, 4.0]]
+  t_values:[[f64; 2]; 2] = [[3.0, 1.0], [6.0, 2.0]]
+  host_x = tensor_from_array(x_values)
+  host_t = tensor_from_array(t_values)
+  defer tensor_free(host_x)
+  defer tensor_free(host_t)
+  x = tensor_retain(host_x)
+  target = tensor_retain(host_t)
+  if cuda:
+    tensor_free(x)
+    tensor_free(target)
+    x = tensor_cuda(host_x, 0)
+    target = tensor_cuda(host_t, 0)
+  defer tensor_free(x)
+  defer tensor_free(target)
+  if tensor_sum(x) != 10.0 || tensor_mean(x) != 2.5 || tensor_mse(x, target) != 7.0: ret 10
+  tensor_track(x)
+  tensor_track(target)
+  ce:Tensor<f64, [1]> = tensor_loss_cross_entropy(x, target)
+  mse:Tensor<f64, [1]> = tensor_loss_mse(x, target)
+  both = tensor_add(ce, mse)
+  average = tensor_loss_mean(x)
+  total = tensor_add(both, average)
+  defer tensor_free(ce)
+  defer tensor_free(mse)
+  defer tensor_free(both)
+  defer tensor_free(average)
+  defer tensor_free(total)
+  if tensor_backprop(total) != 0: ret 11
+  da = tensor_adjoint(x)
+  db = tensor_adjoint(target)
+  ha = tensor_cpu(da)
+  hb = tensor_cpu(db)
+  defer tensor_free(da)
+  defer tensor_free(db)
+  defer tensor_free(ha)
+  defer tensor_free(hb)
+  if !close(ha[0, 0], -1.065398538988941) || !close(ha[1, 1], 1.565398538988941): ret 12
+  if !close(hb[0, 0], 1.0625) || !close(hb[1, 1], -1.09375): ret 13
+  ret 0
+
+fn verify_casts() -> int:
+  values:[f64; 2] = [16777217.0, 2.0]
+  host = tensor_from_array(values)
+  leaf = tensor_track(tensor_cuda(host, 0))
+  defer tensor_free(host)
+  defer tensor_free(leaf)
+  detached = tensor_detach(leaf)
+  preserve = tensor_cpu(detached)
+  defer tensor_free(detached)
+  defer tensor_free(preserve)
+  if preserve[0] != 16777217.0 || tensor_device_index(leaf) != 0: ret 20
+  low = tensor_cast<f32>(leaf)
+  high = tensor_cast<f64>(low)
+  reshaped = tensor_reshape(high, 1, 2)
+  root = tensor_loss_sum(reshaped)
+  defer tensor_free(low)
+  defer tensor_free(high)
+  defer tensor_free(reshaped)
+  defer tensor_free(root)
+  if tensor_backprop(root) != 0: ret 21
+  a64:Tensor<f64, 1> = tensor_adjoint(leaf)
+  a32:Tensor<f32, 1> = tensor_adjoint(low)
+  defer tensor_free(a64)
+  defer tensor_free(a32)
+  h64 = tensor_cpu(a64)
+  h32 = tensor_cpu(a32)
+  defer tensor_free(h64)
+  defer tensor_free(h32)
+  if h64[0] != 1.0 || h64[1] != 1.0 || h32[0] != 1.0: ret 22
+  if tensor_backprop(leaf) != 0: ret 23
+  accumulated = tensor_cpu(a64)
+  defer tensor_free(accumulated)
+  if accumulated[1] != 2.0: ret 24
+  ret 0
+
+fn verify_layers() -> int:
+  inputs:[[f64; 2]; 2] = [[1.0, 3.0], [2.0, 4.0]]
+  weights:[[f64; 2]; 2] = [[2.0, 0.0], [0.0, 3.0]]
+  bias:[f64; 2] = [0.5, -1.0]
+  hi = tensor_from_array(inputs)
+  hw = tensor_from_array(weights)
+  hb = tensor_from_array(bias)
+  defer tensor_free(hi)
+  defer tensor_free(hw)
+  defer tensor_free(hb)
+  x = tensor_track(tensor_cuda(hi, 0))
+  w = tensor_track(tensor_cuda(hw, 0))
+  b = tensor_track(tensor_cuda(hb, 0))
+  defer tensor_free(x)
+  defer tensor_free(w)
+  defer tensor_free(b)
+  y = tensor_linear(x, w, b)
+  ty = tensor_transpose(y)
+  defer tensor_free(y)
+  defer tensor_free(ty)
+  if tensor_backprop(ty) != 0: ret 30
+  dx = tensor_adjoint(x)
+  dw = tensor_adjoint(w)
+  db = tensor_adjoint(b)
+  hx = tensor_cpu(dx)
+  hweights = tensor_cpu(dw)
+  hbias = tensor_cpu(db)
+  defer tensor_free(dx)
+  defer tensor_free(dw)
+  defer tensor_free(db)
+  defer tensor_free(hx)
+  defer tensor_free(hweights)
+  defer tensor_free(hbias)
+  if hx[1, 0] != 2.0 || hx[0, 1] != 3.0 || hweights[1, 1] != 7.0 || hbias[0] != 2.0: ret 31
+  plain = tensor_detach(w)
+  next = tensor_sgd(plain, dw, 0.25)
+  step = tensor_cpu(next)
+  defer tensor_free(plain)
+  defer tensor_free(next)
+  defer tensor_free(step)
+  if step[0, 0] != 1.25 || step[1, 1] != 1.25: ret 32
+
+  // The three attention operands alias one leaf. The first causal row equals V.
+  attention = tensor_sdpa(x, x, x, true)
+  owned = tensor_detach(attention)
+  actual = tensor_cpu(owned)
+  defer tensor_free(attention)
+  defer tensor_free(owned)
+  defer tensor_free(actual)
+  if actual[0, 0] != 1.0 || actual[0, 1] != 3.0: ret 33
+  if tensor_backprop(attention) != 0: ret 34
+  ret 0
+
+fn main() -> int:
+  cuda:bool = str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"), "1") != 0
+  if cuda && tensor_cuda_count() == 0: ret 1
+  status:int = verify_losses(cuda)
+  if cuda && status == 0: status = verify_casts()
+  if cuda && status == 0: status = verify_layers()
+  ret status

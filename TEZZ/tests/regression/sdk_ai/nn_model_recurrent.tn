@@ -1,0 +1,260 @@
+import "nn.model"
+import "nn.training"
+import "tztensor"
+import "math"
+import "str"
+import "../../../lib/vector.tn"
+
+extern fn get_env(name:str) -> str
+extern fn tn_dyn_tensor_adjoint_buffer(t:*char) -> *char
+extern fn tn_dyn_tensor_free(t:*char) -> int
+
+fn parameter(value:int) -> *Parameter:
+  defer tztensor.tensor_free(value)
+  ret nn.model.parameter(value, true)
+
+fn make_layer(kind:int, sequence:bool, reverse:bool) -> *Module:
+  let gates = 1
+  if kind == 1: gates = 3
+  if kind == 2: gates = 4
+  let candidate = 0
+  if kind != 0: candidate = 2
+  let wx = tensor_new<f32>(1, gates)
+  let wh = tensor_new<f32>(1, gates)
+  let bx = tensor_new<f32>(gates)
+  let bh = tensor_new<f32>(gates)
+  defer tensor_free(wx)
+  defer tensor_free(wh)
+  defer tensor_free(bx)
+  defer tensor_free(bh)
+  wx[0,candidate] = 1.0
+  wh[0,candidate] = 0.5
+  bh[candidate] = 0.125
+  let a = parameter(tensor_export_f32(wx))
+  let b = parameter(tensor_export_f32(wh))
+  let c = parameter(tensor_export_f32(bx))
+  let d = parameter(tensor_export_f32(bh))
+  defer nn.model.parameter_release(a)
+  defer nn.model.parameter_release(b)
+  defer nn.model.parameter_release(c)
+  defer nn.model.parameter_release(d)
+  if kind == 0: ret nn.model.rnn(a, b, c, d, sequence, reverse)
+  if kind == 1: ret nn.model.gru(a, b, c, d, sequence, reverse)
+  ret nn.model.lstm(a, b, c, d, sequence, reverse)
+
+struct Reference:
+  hidden:float
+  cell:float
+
+fn step(kind:int, input:float, previous:Reference) -> Reference:
+  let recurrent = 0.5 * previous.hidden + 0.125
+  if kind == 0: ret Reference{hidden:math.tanh(input + recurrent)}
+  if kind == 1: ret Reference{hidden:0.5 * previous.hidden + 0.5 * math.tanh(input + 0.5 * recurrent)}
+  let cell = 0.5 * previous.cell + 0.5 * math.tanh(input + recurrent)
+  ret Reference{hidden:0.5 * math.tanh(cell), cell:cell}
+
+fn close(actual:float, expected:float, tolerance:float) -> bool:
+  let delta = actual - expected
+  ret delta >= -tolerance && delta <= tolerance
+
+fn loss_reference(kind:int, first:float, initial:float, cell:float) -> float:
+  let one = step(kind, first, Reference{hidden:initial, cell:cell})
+  let two = step(kind, -0.25, one)
+  let three = step(kind, 0.75, two)
+  ret one.hidden + two.hidden + three.hidden
+
+fn test_chunk_backward(layer:*Module, output:int, suffix:Tensor<f32,3>, kind:int) -> int:
+  let out = tensor_import_f32<Tensor<f32,[2,2,1]>>(output)
+  defer tensor_free(out)
+  if tensor_backprop(out) != 0: ret 22
+  let gradient = tensor_adjoint(suffix)
+  defer tensor_free(gradient)
+  let host = tensor_cpu(gradient)
+  defer tensor_free(host)
+  let expected = -0.25 * host[0,0,0] + 0.75 * host[0,1,0] + 0.25 * host[1,0,0] - 0.75 * host[1,1,0]
+  let states = nn.model.state(layer)
+  if states == 0: ret 23
+  defer nn.model.free_state(states)
+  let parameter = vector.vector_get<NamedState>(states, 0).parameter
+  let raw = tn_dyn_tensor_adjoint_buffer(nn.model.parameter_value(parameter))
+  defer tn_dyn_tensor_free(raw)
+  let descriptor = tztensor._compiler_f32_export(raw)
+  defer tztensor.tensor_free(descriptor)
+  if descriptor == 0: ret 24
+  let dw = tensor_import_f32<Tensor<f32,2>>(descriptor)
+  defer tensor_free(dw)
+  let actual = tensor_cpu(dw)
+  defer tensor_free(actual)
+  let gate = 2
+  if kind == 0: gate = 0
+  if !close(actual[0,gate], expected, 0.000002): ret 25
+  ret 0
+
+fn test_cell(kind:int, device:int) -> int:
+  let values:[[[f32;1];3];2] = [[[0.5], [-0.25], [0.75]], [[-0.5], [0.25], [-0.75]]]
+  let hidden_data:[[f32;1];2] = [[0.25], [-0.25]]
+  let cell_data:[[f32;1];2] = [[0.125], [-0.125]]
+  let host = tensor_from_array(values)
+  let host_hidden = tensor_from_array(hidden_data)
+  let host_cell = tensor_from_array(cell_data)
+  defer tensor_free(host)
+  defer tensor_free(host_hidden)
+  defer tensor_free(host_cell)
+  let input = tensor_retain(host)
+  let hidden = tensor_retain(host_hidden)
+  let cell = tensor_retain(host_cell)
+  if device >= 0:
+    tensor_free(input)
+    tensor_free(hidden)
+    tensor_free(cell)
+    input = tensor_cuda(host, device)
+    hidden = tensor_cuda(host_hidden, device)
+    cell = tensor_cuda(host_cell, device)
+  defer tensor_free(input)
+  defer tensor_free(hidden)
+  defer tensor_free(cell)
+  tensor_track(input)
+  tensor_track(hidden)
+  if kind == 2: tensor_track(cell)
+  let x = tensor_export_f32(input)
+  let h = tensor_export_f32(hidden)
+  let c = 0
+  if kind == 2: c = tensor_export_f32(cell)
+  defer tztensor.tensor_free(x)
+  defer tztensor.tensor_free(h)
+  defer tztensor.tensor_free(c)
+  let layer = make_layer(kind, true, false)
+  defer nn.model.free_module(layer)
+  if nn.model.place(layer, device, nn.model.fp32()) != 0 || nn.model.zero_and_track(layer) != 0: ret 10
+  let output = nn.model.forward_recurrent(layer, x, h, c)
+  defer nn.model.free_recurrent_output(output)
+  if output.output == 0 || output.hidden == 0 || (output.cell != 0) != (kind == 2): ret 11
+  let seq = tensor_import_f32<Tensor<f32,[2,3,1]>>(output.output)
+  defer tensor_free(seq)
+  let plain = tensor_detach(seq)
+  defer tensor_free(plain)
+  let actual = tensor_cpu(plain)
+  defer tensor_free(actual)
+  for batch = 0; batch < 2; batch++:
+    let reference = Reference{hidden:hidden_data[batch][0], cell:cell_data[batch][0]}
+    for time = 0; time < 3; time++:
+      reference = step(kind, values[batch][time][0], reference)
+      if !close(actual[batch,time,0], reference.hidden, 0.000002): ret 12
+  if tensor_backprop(seq) != 0: ret 13
+  let input_adjoint = tensor_adjoint(input)
+  let hidden_adjoint = tensor_adjoint(hidden)
+  defer tensor_free(input_adjoint)
+  defer tensor_free(hidden_adjoint)
+  let input_grad = tensor_cpu(input_adjoint)
+  let hidden_grad = tensor_cpu(hidden_adjoint)
+  defer tensor_free(input_grad)
+  defer tensor_free(hidden_grad)
+  let numeric_input = (loss_reference(kind, 0.501, 0.25, 0.125) - loss_reference(kind, 0.499, 0.25, 0.125)) / 0.002
+  let numeric_hidden = (loss_reference(kind, 0.5, 0.251, 0.125) - loss_reference(kind, 0.5, 0.249, 0.125)) / 0.002
+  if !close(input_grad[0,0,0], numeric_input, 0.0003): ret 14
+  if !close(hidden_grad[0,0], numeric_hidden, 0.0003): ret 15
+  if kind == 2:
+    let dc = tensor_adjoint(cell)
+    defer tensor_free(dc)
+    let cell_grad = tensor_cpu(dc)
+    defer tensor_free(cell_grad)
+    let numeric_cell = (loss_reference(kind, 0.5, 0.25, 0.126) - loss_reference(kind, 0.5, 0.25, 0.124)) / 0.002
+    if !close(cell_grad[0,0], numeric_cell, 0.0003): ret 16
+  nn.model.train(layer, false)
+  let source = tensor_detach(input)
+  defer tensor_free(source)
+  let prefix = tensor_slice(source, 1, 0, 1, 1)
+  let suffix = tensor_slice(source, 1, 1, 3, 1)
+  defer tensor_free(prefix)
+  defer tensor_free(suffix)
+  let prefix_desc = tensor_export_f32(prefix)
+  let suffix_desc = tensor_export_f32(suffix)
+  defer tztensor.tensor_free(prefix_desc)
+  defer tztensor.tensor_free(suffix_desc)
+  let first = nn.model.forward_recurrent(layer, prefix_desc, h, c)
+  defer nn.model.free_recurrent_output(first)
+  if first.output == 0: ret 17
+  let second = nn.model.forward_recurrent(layer, suffix_desc, first.hidden, first.cell)
+  defer nn.model.free_recurrent_output(second)
+  if second.output == 0: ret 18
+  let carried = tensor_import_f32<Tensor<f32,[2,2,1]>>(second.output)
+  defer tensor_free(carried)
+  let resumed = tensor_cpu(carried)
+  defer tensor_free(resumed)
+  if !close(resumed[0,0,0], actual[0,1,0], 0.000002) || !close(resumed[1,1,0], actual[1,2,0], 0.000002):
+    say "chunk resume mismatch ", resumed[0,0,0], " ", actual[0,1,0], " ", resumed[1,1,0], " ", actual[1,2,0]
+    ret 19
+  nn.model.train(layer, true)
+  tensor_track(suffix)
+  if nn.model.zero_and_track(layer) != 0: ret 26
+  let tracked = tensor_export_f32(suffix)
+  defer tztensor.tensor_free(tracked)
+  let chunk = nn.model.forward_recurrent(layer, tracked, first.hidden, first.cell)
+  defer nn.model.free_recurrent_output(chunk)
+  if chunk.output == 0: ret 27
+  let chunk_gradient = test_chunk_backward(layer, chunk.output, suffix, kind)
+  if chunk_gradient != 0: ret chunk_gradient
+  nn.model.train(layer, false)
+  let mixed = nn.model.bf16()
+  if kind == 1: mixed = nn.model.fp16()
+  if nn.model.place(layer, device, mixed) != 0: ret 20
+  let optimizer = nn.training.optimizer(layer, nn.training.adamw(0.01, 0.9, 0.99, 0.000001, 0.0), 1.0)
+  defer nn.training.free_optimizer(optimizer)
+  if nn.training.train_mean_squared_error(optimizer, x, x) != 0 || optimizer.step != 1: ret 21
+  ret 0
+
+fn test_bidirectional(device:int) -> int:
+  let values:[[[f32;1];3];1] = [[[0.5], [-0.25], [0.75]]]
+  let host = tensor_from_array(values)
+  defer tensor_free(host)
+  let input = tensor_retain(host)
+  if device >= 0:
+    tensor_free(input)
+    input = tensor_cuda(host, device)
+  defer tensor_free(input)
+  let source = tensor_export_f32(input)
+  defer tztensor.tensor_free(source)
+  let layer = nn.model.bidirectional()
+  defer nn.model.free_module(layer)
+  let left = make_layer(0, true, false)
+  let right = make_layer(0, true, true)
+  if nn.model.add(layer, "forward", left) != 0:
+    nn.model.free_module(left)
+    nn.model.free_module(right)
+    ret 30
+  if nn.model.add(layer, "reverse", right) != 0:
+    nn.model.free_module(right)
+    ret 31
+  if nn.model.place(layer, device, nn.model.fp32()) != 0 || nn.model.zero_and_track(layer) != 0: ret 32
+  let output = nn.model.forward(layer, source)
+  defer tztensor.tensor_free(output)
+  if output == 0: ret 33
+  let out = tensor_import_f32<Tensor<f32,[1,3,2]>>(output)
+  defer tensor_free(out)
+  let plain = tensor_detach(out)
+  defer tensor_free(plain)
+  let actual = tensor_cpu(plain)
+  defer tensor_free(actual)
+  if !close(actual[0,0,0], math.tanh(0.625), 0.000002): ret 34
+  if !close(actual[0,2,1], math.tanh(0.875), 0.000002): ret 35
+  let reverse_middle = step(0, -0.25, Reference{hidden:math.tanh(0.875)})
+  if !close(actual[0,0,1], step(0, 0.5, reverse_middle).hidden, 0.000002): ret 36
+  if tensor_backprop(out) != 0: ret 37
+  let final = make_layer(2, false, false)
+  defer nn.model.free_module(final)
+  if nn.model.place(final, device, nn.model.fp32()) != 0: ret 38
+  nn.model.train(final, false)
+  let compact = nn.model.forward(final, source)
+  defer tztensor.tensor_free(compact)
+  if compact == 0 || tztensor.tensor_ndim(compact) != 2: ret 39
+  ret 0
+
+fn main() -> int:
+  let device = -1
+  if str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"), "1") != 0:
+    if tensor_cuda_count() < 1: ret 1
+    device = 0
+  for kind = 0; kind < 3; kind++:
+    let status = test_cell(kind, device)
+    if status != 0: ret 40 * kind + status
+  ret test_bidirectional(device)

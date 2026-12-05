@@ -1,0 +1,731 @@
+import "io"
+import "str"
+import "time"
+import "math"
+import "tzcpu"
+import "tzgpu"
+import "tztensor"
+import "nn.model"
+import "nn.tensor_ops"
+import "nn.training"
+import "nn.budget"
+import "nn.hybrid"
+import "nn.checkpoint"
+import "nn.inference"
+import "nn.q8"
+import "nn.sentencepiece"
+import "lib/stories260k_model.tn"
+
+extern fn tn_dyn_tensor_create(dtype:int, rank:int, dims:*int, data:*char) -> *char
+extern fn tn_dyn_tensor_free(t:*char) -> int
+
+let ADAPTER_RANK:int = 4
+
+struct DecoderFixture:
+  vocab:int
+  width:int
+  heads:int
+  kv_heads:int
+  head_width:int
+  hidden:int
+  blocks:int
+  indexed:bool
+  target:float
+  rope_base:float
+  qwen2:bool
+  qwen3:bool
+  source_q8:bool
+  norm_epsilon:float
+  import_weights:bool
+  context:int
+
+fn fixture(size:str) -> DecoderFixture:
+  if str.str_eq(size,"260k") != 0:
+    ret DecoderFixture{vocab:512,width:64,heads:8,kv_heads:4,hidden:172,blocks:5,target:1.9,rope_base:10000.0,norm_epsilon:0.00001}
+  if str.str_eq(size,"15m") != 0:
+    ret DecoderFixture{vocab:32000,width:288,heads:6,kv_heads:6,hidden:768,blocks:6,indexed:true,target:2.5,rope_base:10000.0,norm_epsilon:0.00001}
+  ret DecoderFixture{}
+
+struct TokenBatch:
+  input:int
+  target:int
+
+struct TokenHeader:
+  spec:DecoderFixture
+  training:int
+  validation:int
+  sequence:int
+  row_bytes:int
+
+fn release(batch:TokenBatch):
+  tztensor.tensor_free(batch.input)
+  tztensor.tensor_free(batch.target)
+
+fn parameter(value:int, trainable:bool) -> *Parameter:
+  defer tztensor.tensor_free(value)
+  ret nn.model.parameter(value,trainable)
+
+fn add_model(root:*Module, name:str, layer:*Module) -> bool:
+  if nn.model.add(root,name,layer) == 0: ret true
+  nn.model.free_module(layer)
+  ret false
+
+fn weight_index(file:int, name:str) -> int:
+  for index = 0; index < tzcpu.gguf_num_tensors(file); index++:
+    if str.str_eq(tzcpu.gguf_tensor_name(file,index),name) != 0: ret index
+  ret -1
+
+fn rotary_source(row:int, head:int) -> int:
+  let index = row%head
+  ret row/head*head+index/2+(index%2)*(head/2)
+
+fn source_q8_parameter(file:int, index:int, inputs:int, outputs:int, affine:bool, rotary_head:int) -> *Parameter:
+  let none:*Parameter
+  if inputs%32 != 0 || tzcpu.gguf_tensor_shape(file,index,0) != inputs || tzcpu.gguf_tensor_shape(file,index,1) != outputs: ret none
+  let bytes = nn.q8.payload_bytes(outputs,inputs)
+  if bytes == 0 || tzcpu.gguf_tensor_numel(file,index) != inputs*outputs: ret none
+  unsafe:
+    let raw = malloc(bytes)
+    defer free(raw)
+    if raw == 0 || tzcpu.tz_gguf_read_q8_0(file,index,raw as int,bytes) != 0: ret none
+    let payload = raw
+    if rotary_head != 0:
+      if rotary_head < 2 || rotary_head%2 != 0 || outputs%rotary_head != 0: ret none
+      payload = malloc(bytes)
+      if payload == 0: ret none
+    defer _free_reordered(payload,raw)
+    if rotary_head != 0:
+      let stride = bytes/outputs
+      for row = 0; row < outputs; row++:
+        if tzcpu.tz_cpu_memcpy((payload+row*stride) as int,(raw+rotary_source(row,rotary_head)*stride) as int,stride) != 0: ret none
+    let value = nn.q8.create(payload,outputs,inputs)
+    if affine: ret nn.model._inference_parameter_q8_output_rows(value,inputs,outputs,false)
+    ret nn.model._inference_parameter_q8(value,outputs,inputs,false)
+
+fn _free_reordered(payload:*char, original:*char):
+  unsafe:
+    if payload != original: free(payload)
+
+fn read_weight(file:int, key:str, buffer:*char, inputs:int, outputs:int, rank:int, shape:*int, rotary_head:int) -> *char:
+  let none:*char
+  if file == 0: ret tn_dyn_tensor_create(3,rank,shape,none)
+  unsafe:
+    if stories260k_model.load_weight(file,key,buffer as int,inputs,outputs) != 0: ret none
+    if rotary_head == 0: ret tn_dyn_tensor_create(3,rank,shape,buffer)
+    // Qwen stores real and imaginary components in separate half-heads.
+    // Interleave rows before using the shared decoder's rotary kernel.
+    let rows = outputs
+    let row_bytes = inputs*4
+    if rank == 1:
+      rows = inputs
+      row_bytes = 4
+    if rotary_head < 2 || rotary_head%2 != 0 || rows%rotary_head != 0: ret none
+    let reordered = malloc(row_bytes*rows)
+    if reordered == 0: ret none
+    defer free(reordered)
+    for row = 0; row < rows; row++:
+      let source = rotary_source(row,rotary_head)
+      if tzcpu.tz_cpu_memcpy((reordered+row*row_bytes) as int,(buffer+source*row_bytes) as int,row_bytes) != 0: ret none
+    ret tn_dyn_tensor_create(3,rank,shape,reordered)
+
+fn matrix_data(file:int, key:str, buffer:*char, inputs:int, outputs:int, transpose:bool, rotary_head:int) -> *char:
+  let source:*char
+  unsafe:
+    let shape:[int;2] = [outputs,inputs]
+    if file == 0 && transpose: shape = [inputs,outputs]
+    source = read_weight(file,key,buffer,inputs,outputs,2,&shape[0],rotary_head)
+  if file == 0: ret source
+  if !transpose: ret source
+  defer tn_dyn_tensor_free(source)
+  ret nn.tensor_ops.transpose(nn.tensor_ops.on(false,-1),source)
+
+fn load_affine(file:int, key:str, bias_name:str, buffer:*char, inputs:int, outputs:int, mode:int, seed:int, transpose:bool, rotary_head:int, source_q8:bool) -> *Module:
+  let failed:*Module
+  let index = -1
+  if source_q8 && file != 0: index = weight_index(file,key)
+  let matrix:*Parameter
+  if index >= 0 && tzcpu.gguf_tensor_type(file,index) == 8 && transpose:
+    matrix = source_q8_parameter(file,index,inputs,outputs,true,rotary_head)
+  else:
+    let values = matrix_data(file,key,buffer,inputs,outputs,transpose,rotary_head)
+    defer tn_dyn_tensor_free(values)
+    matrix = parameter(tztensor._compiler_f32_export(values),mode == 1)
+  let width = inputs
+  if transpose: width = outputs
+  let bias_data:*char
+  let dimensions:[int;1] = [width]
+  unsafe:
+    let bias_file = file
+    if len(bias_name) == 0: bias_file = 0
+    bias_data = read_weight(bias_file,bias_name,buffer,width,1,1,&dimensions[0],rotary_head)
+  defer tn_dyn_tensor_free(bias_data)
+  let bias = parameter(tztensor._compiler_f32_export(bias_data),false)
+  defer nn.model.parameter_release(matrix)
+  defer nn.model.parameter_release(bias)
+  if matrix == 0 || bias == 0: ret failed
+  if mode != 2: ret nn.model.linear(matrix,bias)
+  let a = tensor_new<f32>(inputs,ADAPTER_RANK)
+  let b = tensor_new<f32>(ADAPTER_RANK,outputs)
+  defer tensor_free(a)
+  defer tensor_free(b)
+  for row = 0; row < inputs; row++:
+    for col = 0; col < ADAPTER_RANK; col++:
+      seed = (seed * 48271) % 2147483647
+      a[row,col] = ((seed % 2001 - 1000) as f32) * 0.00004
+  let down = parameter(tensor_export_f32(a),true)
+  let up = parameter(tensor_export_f32(b),true)
+  defer nn.model.parameter_release(down)
+  defer nn.model.parameter_release(up)
+  ret nn.model.qlora_linear(matrix,bias,down,up,8.0)
+
+fn load_norm_weight(file:int, key:str, buffer:*char, width:int, epsilon:float, trainable:bool, rotary:int) -> *Module:
+  let source:*char
+  unsafe:
+    let shape:[int;1] = [width]
+    if file == 0: source = tn_dyn_tensor_create(3,1,&shape[0],buffer)
+    else: source = read_weight(file,key,buffer,width,1,1,&shape[0],rotary)
+  defer tn_dyn_tensor_free(source)
+  let strength = parameter(tztensor._compiler_f32_export(source),trainable)
+  defer nn.model.parameter_release(strength)
+  ret nn.model.rms_norm(strength,epsilon)
+
+fn load_norm(file:int, key:str, buffer:*char, width:int, epsilon:float, trainable:bool) -> *Module:
+  ret load_norm_weight(file,key,buffer,width,epsilon,trainable,0)
+
+fn load_block(file:int, prefix:str, buffer:*char, spec:DecoderFixture, mode:int, seed:int) -> *Module:
+  let head_width = spec.width / spec.heads
+  if spec.head_width > 0: head_width = spec.head_width
+  let block = nn.model.transformer_decoder(spec.heads,spec.kv_heads,head_width,spec.rope_base)
+  let names:[str;9] = ["attention_norm","query","key","value","projection","feedforward_norm","gate","up","down"]
+  let keys:[str;9] = ["attn_norm.weight","attn_q.weight","attn_k.weight","attn_v.weight","attn_output.weight","ffn_norm.weight","ffn_gate.weight","ffn_up.weight","ffn_down.weight"]
+  let biases:[str;3] = ["attn_q.bias","attn_k.bias","attn_v.bias"]
+  let w = spec.width
+  let query_width = spec.heads*head_width
+  let kv = spec.kv_heads * head_width
+  let in_width:[int;9] = [w,w,w,w,query_width,w,w,w,spec.hidden]
+  let out_width:[int;9] = [w,query_width,kv,kv,w,w,spec.hidden,spec.hidden,w]
+  for i = 0; i < 9; i++:
+    let key = str.str_cat(prefix,keys[i])
+    let child:*Module
+    unsafe:
+      defer free(key as *char)
+      if key != 0:
+        if i == 0 || i == 5: child = load_norm(file,key,buffer,w,spec.norm_epsilon,mode == 1)
+        else if spec.qwen3 && (i == 1 || i == 2): child = load_affine(file,key,"",buffer,in_width[i],out_width[i],mode,seed+31*i,true,head_width,spec.source_q8)
+        else if spec.qwen2 && i >= 1 && i <= 3:
+          let bias = str.str_cat(prefix,biases[i-1])
+          defer free(bias as *char)
+          let rotary = 0
+          if i < 3: rotary = head_width
+          if bias != 0: child = load_affine(file,key,bias,buffer,in_width[i],out_width[i],mode,seed+31*i,true,rotary,spec.source_q8)
+        else: child = load_affine(file,key,"",buffer,in_width[i],out_width[i],mode,seed + 31*i,true,0,spec.source_q8)
+    if !add_model(block,names[i],child):
+      nn.model.free_module(block)
+      let failed:*Module
+      ret failed
+  if spec.qwen3:
+    let roles:[str;2] = ["query_norm","key_norm"]
+    let norm_keys:[str;2] = ["attn_q_norm.weight","attn_k_norm.weight"]
+    unsafe:
+      for i = 0; i < 2; i++:
+        let key = str.str_cat(prefix,norm_keys[i])
+        defer free(key as *char)
+        if key == 0 || !add_model(block,roles[i],load_norm_weight(file,key,buffer,head_width,spec.norm_epsilon,mode == 1,head_width)):
+          nn.model.free_module(block)
+          let failed:*Module
+          ret failed
+  ret block
+
+fn load_embedding(file:int, buffer:*char, spec:DecoderFixture, mode:int) -> *Module:
+  if !spec.indexed: ret load_affine(file,"token_embd.weight","",buffer,spec.width,spec.vocab,mode,1,false,0,false)
+  if spec.source_q8:
+    let index = weight_index(file,"token_embd.weight")
+    if tzcpu.gguf_tensor_type(file,index) == 8:
+      let table = source_q8_parameter(file,index,spec.width,spec.vocab,false,0)
+      defer nn.model.parameter_release(table)
+      ret nn.model.token_embedding(table)
+  let raw = matrix_data(file,"token_embd.weight",buffer,spec.width,spec.vocab,false,0)
+  defer tn_dyn_tensor_free(raw)
+  let table = parameter(tztensor._compiler_f32_export(raw),mode == 1)
+  defer nn.model.parameter_release(table)
+  ret nn.model.token_embedding(table)
+
+fn attach_block(root:*Module, file:int, buffer:*char, spec:DecoderFixture, mode:int, index:int) -> bool:
+  let number = str.int_to_str(index)
+  if number == 0: ret false
+  unsafe:
+    defer free(number as *char)
+    let prefix = str.str_cat3("blk.",number,".")
+    let name = str.str_cat("block_",number)
+    defer free(prefix as *char)
+    defer free(name as *char)
+    if prefix == 0 || name == 0: ret false
+    ret add_model(root,name,load_block(file,prefix,buffer,spec,mode,613 + 701*index))
+
+fn has_weight(file:int, name:str) -> bool:
+  ret weight_index(file,name) >= 0
+
+fn load_model(path:str, spec:DecoderFixture, mode:int, ordinal:int) -> *Module:
+  let failed:*Module
+  if spec.width < 1 || spec.vocab < 1 || spec.hidden < 1: ret failed
+  let largest = spec.vocab
+  if spec.hidden > largest: largest = spec.hidden
+  if spec.width > largest: largest = spec.width
+  if spec.head_width > 0 && spec.heads*spec.head_width > largest: largest = spec.heads*spec.head_width
+  if largest > 268435456/spec.width: ret failed
+  let file = 0
+  let address = 0
+  if len(path) != 0:
+    unsafe:
+      file = tzcpu.gguf_open(path as int)
+    if file == 0: ret failed
+    let scratch = largest*spec.width
+    if spec.source_q8:
+      scratch = 1
+      for i = 0; i < tzcpu.gguf_num_tensors(file); i++:
+        if tzcpu.gguf_tensor_type(file,i) != 8 || tzcpu.gguf_tensor_shape(file,i,1) <= 1:
+          let elements = tzcpu.gguf_tensor_numel(file,i)
+          if elements > 268435456:
+            close_model_file(file)
+            ret failed
+          if elements > scratch: scratch = elements
+    address = tzcpu.tz_cpu_malloc(scratch*4)
+  defer close_model_file(file)
+  defer tzcpu.tz_cpu_free(address)
+  if file != 0 && address == 0: ret failed
+  let output_weight = "output.weight"
+  let output_bias = ""
+  if spec.import_weights:
+    let count = 9*spec.blocks+3
+    if spec.qwen3: count = count+2*spec.blocks
+    if spec.qwen2:
+      count = count+3*spec.blocks
+      if has_weight(file,"output.bias"):
+        output_bias = "output.bias"
+        count = count+1
+    if !has_weight(file,output_weight):
+      output_weight = "token_embd.weight"
+      count = count-1
+    if tzcpu.gguf_num_tensors(file) != count: ret failed
+  let buffer:*char
+  unsafe:
+    buffer = address as *char
+  let endpoints = 0
+  if mode == 1: endpoints = 1
+  let root = nn.model.sequential()
+  if !add_model(root,"embedding",load_embedding(file,buffer,spec,endpoints)):
+    nn.model.free_module(root)
+    ret failed
+  for i = 0; i < spec.blocks; i++:
+    if !attach_block(root,file,buffer,spec,mode,i):
+      nn.model.free_module(root)
+      ret failed
+  if !add_model(root,"norm",load_norm(file,"output_norm.weight",buffer,spec.width,spec.norm_epsilon,mode == 1)):
+    nn.model.free_module(root)
+    ret failed
+  if !add_model(root,"logits",load_affine(file,output_weight,output_bias,buffer,spec.width,spec.vocab,endpoints,1,true,0,spec.source_q8)) || nn.model.place(root,ordinal,nn.model.fp32()) != 0:
+    nn.model.free_module(root)
+    ret failed
+  ret root
+
+fn close_model_file(file:int):
+  if file != 0: tzcpu.gguf_close(file)
+
+fn read_batch(file:*File, samples:int, sequence:int, device:int, spec:DecoderFixture) -> TokenBatch:
+  let input_width = spec.vocab
+  if spec.indexed: input_width = 1
+  if spec.vocab < 1 || samples*sequence > 268435456/spec.vocab: ret TokenBatch{}
+  let size = (sequence+1)*4
+  let address = tzcpu.tz_cpu_malloc(size)
+  if address == 0: ret TokenBatch{}
+  defer tzcpu.tz_cpu_free(address)
+  let x = tensor_new<f32>(samples,sequence,input_width)
+  let y = tensor_new<f32>(samples,sequence,spec.vocab)
+  defer tensor_free(x)
+  defer tensor_free(y)
+  unsafe:
+    let payload = address as *char
+    let row = address as *i32
+    for i = 0; i < samples; i++:
+      if io.file_read(file,payload,size) != size: ret TokenBatch{}
+      for j = 0; j <= sequence; j++:
+        if row[j] < 0 || row[j] >= spec.vocab: ret TokenBatch{}
+      for j = 0; j < sequence; j++:
+        if spec.indexed: x[i,j,0] = row[j] as f32
+        else: x[i,j,row[j]] = 1.0
+        y[i,j,row[j+1]] = 1.0
+  let batch = TokenBatch{input:tensor_export_f32(x),target:tensor_export_f32(y)}
+  if batch.input == 0 || batch.target == 0 || (device >= 0 && (tztensor.tensor_cuda(batch.input) == 0 || tztensor.tensor_cuda(batch.target) == 0)):
+    release(batch)
+    ret TokenBatch{}
+  ret batch
+
+fn read_header(file:*File, llama:DecoderFixture) -> TokenHeader:
+  let header:[i32;4]
+  unsafe:
+    if io.file_read(file,(&header[0]) as *char,16) != 16: ret TokenHeader{}
+  let spec:DecoderFixture
+  if llama.import_weights:
+    if header[0] != 0x314C4E54: ret TokenHeader{}
+    spec = llama
+  else if header[0] == 828003411: spec = fixture("260k")
+  else if header[0] == 844780627: spec = fixture("15m")
+  else: ret TokenHeader{}
+  let training_rows = header[1] as int
+  let validation_rows = header[2] as int
+  let sequence = header[3] as int
+  let max_sequence = 128
+  if spec.import_weights: max_sequence = spec.context
+  if training_rows < 2 || validation_rows < 1 || sequence < 2 || sequence > max_sequence: ret TokenHeader{}
+  let row_bytes = (sequence+1)*4
+  let expected_bytes = 16 + (training_rows+validation_rows)*row_bytes
+  if io.file_seek(file,0,io.seek_end()) != 0 || io.file_tell(file) != expected_bytes: ret TokenHeader{}
+  ret TokenHeader{spec:spec,training:training_rows,validation:validation_rows,sequence:sequence,row_bytes:row_bytes}
+
+fn evaluate(model:*Module, data:TokenBatch, loss:*float) -> int:
+  let logits = nn.model.forward(model,data.input)
+  defer tztensor.tensor_free(logits)
+  if logits == 0: ret -1
+  ret nn.training.cross_entropy(logits,data.target,loss)
+
+fn open_evaluator(path:str, spec:DecoderFixture, device:int, int8_dot:bool) -> *Module:
+  if int8_dot: ret nn.inference.load_int8(path,device)
+  if nn.inference.is_archive(path): ret nn.inference.load(path,device)
+  let architecture = load_model("",spec,1,-1)
+  defer nn.model.free_module(architecture)
+  if architecture == 0: ret architecture
+  ret nn.checkpoint.load_inference(path,architecture,device)
+
+fn verify_export(path:str, file:*File, header:TokenHeader, batch_size:int, expected:float) -> int:
+  let model = open_evaluator(path,header.spec,-1,false)
+  defer nn.model.free_module(model)
+  if model == 0: ret -1
+  let measured:float
+  unsafe:
+    if evaluate_validation(model,file,header,batch_size,&measured) != 0: ret -1
+  say "exported_cpu_cross_entropy",measured
+  let error = measured - expected
+  if !(error >= -0.0001 && error <= 0.0001): ret -1
+  ret 0
+
+fn evaluate_validation(model:*Module, file:*File, header:TokenHeader, batch_size:int, out:*float) -> int:
+  if io.file_seek(file,16+header.training*header.row_bytes,io.seek_set()) != 0: ret -1
+  let device = nn.model.device(model)
+  let weighted = 0.0
+  let remaining = header.validation
+  while remaining > 0:
+    let rows = remaining
+    if rows > batch_size: rows = batch_size
+    let batch = read_batch(file,rows,header.sequence,device,header.spec)
+    if batch.input == 0: ret -1
+    let loss:float
+    let status = 0
+    unsafe:
+      status = evaluate(model,batch,&loss)
+    release(batch)
+    if status != 0: ret -2
+    weighted = weighted + loss * (rows as float)
+    remaining = remaining-rows
+  unsafe:
+    *out = weighted/(header.validation as float)
+  ret 0
+
+fn run_export(path:str, tokens:str, placement:str, int8_dot:bool, architecture:DecoderFixture, batch_size:int) -> int:
+  let device = -1
+  if str.str_eq(placement,"cuda") != 0:
+    if tensor_cuda_count() < 1 || tzgpu.tz_cuda_set_device(0) != 0: ret 2
+    device = 0
+  else if str.str_eq(placement,"cpu") == 0: ret 1
+  let file = io.file_open(tokens,"rb")
+  if file == 0: ret 3
+  defer io.file_close(file)
+  let header = read_header(file,architecture)
+  if header.sequence == 0: ret 3
+  let model = open_evaluator(path,header.spec,device,int8_dot)
+  if model == 0: ret 4
+  defer nn.model.free_module(model)
+  let mean:float
+  unsafe:
+    let status = evaluate_validation(model,file,header,batch_size,&mean)
+    if status == -1: ret 3
+    if status != 0: ret 4
+  say "device",placement,"held_out_cross_entropy",mean,"perplexity",math.exp(mean),"validation_rows",header.validation,"validation_tokens",header.validation*header.sequence
+  ret 0
+
+// Accept a positive decimal in the trainer's CLI configuration.
+fn positive_decimal(text:str) -> float:
+  let digits = 0
+  let decimal = false
+  if len(text) > 32: ret 0.0
+  unsafe:
+    for i = 0; i < len(text); i++:
+      let code = text[i] as int
+      if code >= 48 && code <= 57: digits = digits+1
+      else if code == 46 && !decimal: decimal = true
+      else: ret 0.0
+  if digits == 0: ret 0.0
+  ret str.str_to_float(text)
+
+fn llama_fixture(metadata:LlamaGGUFSpec) -> DecoderFixture:
+  ret DecoderFixture{vocab:metadata.vocabulary,width:metadata.width,heads:metadata.heads,kv_heads:metadata.kv_heads,head_width:metadata.rope_width,hidden:metadata.hidden,blocks:metadata.blocks,indexed:true,rope_base:metadata.rope_base,norm_epsilon:metadata.norm_epsilon,import_weights:metadata.valid,context:metadata.context,qwen2:metadata.qwen2,qwen3:metadata.qwen3}
+
+fn import_decoder(path:str, destination:str, q8:bool, architecture:int, source_q8:bool) -> int:
+  if len(path) == 0 || len(destination) == 0 || str.str_eq(path,destination) != 0: ret 1
+  let metadata:LlamaGGUFSpec
+  if architecture == 3: metadata = nn.sentencepiece.qwen3_gguf_spec(path)
+  else if architecture == 2: metadata = nn.sentencepiece.qwen2_gguf_spec(path)
+  else: metadata = nn.sentencepiece.llama_gguf_spec(path)
+  if !metadata.valid: ret 2
+  let tokenizer = nn.sentencepiece.load_gguf(path)
+  defer nn.sentencepiece.free_tokenizer(tokenizer)
+  if tokenizer == 0 || tokenizer.size != metadata.vocabulary: ret 2
+  let spec = llama_fixture(metadata)
+  spec.source_q8 = source_q8
+  let model = load_model(path,spec,0,-1)
+  defer nn.model.free_module(model)
+  if model == 0: ret 3
+  let status = 0
+  if source_q8: status = nn.inference.export_text_preserve_q8(destination,model,tokenizer)
+  else if q8: status = nn.inference.export_text_q8(destination,model,tokenizer)
+  else: status = nn.inference.export_text(destination,model,tokenizer)
+  if status != 0: ret 4
+  say "vocabulary",metadata.vocabulary,"width",metadata.width,"blocks",metadata.blocks,"context",metadata.context
+  ret 0
+
+fn main() -> int:
+  if args_count() == 3 && str.str_eq(arg(0),"--import-llama") != 0:
+    ret import_decoder(arg(1),arg(2),false,1,false)
+  if args_count() == 3 && str.str_eq(arg(0),"--import-llama-q8") != 0:
+    ret import_decoder(arg(1),arg(2),true,1,false)
+  if args_count() == 3 && str.str_eq(arg(0),"--import-qwen2") != 0:
+    ret import_decoder(arg(1),arg(2),false,2,false)
+  if args_count() == 3 && str.str_eq(arg(0),"--import-qwen2-q8") != 0:
+    ret import_decoder(arg(1),arg(2),true,2,false)
+  if args_count() == 3 && str.str_eq(arg(0),"--import-llama-preserve-q8") != 0:
+    ret import_decoder(arg(1),arg(2),false,1,true)
+  if args_count() == 3 && str.str_eq(arg(0),"--import-qwen2-preserve-q8") != 0:
+    ret import_decoder(arg(1),arg(2),false,2,true)
+  if args_count() == 3 && str.str_eq(arg(0),"--import-qwen3") != 0:
+    ret import_decoder(arg(1),arg(2),false,3,false)
+  if args_count() == 3 && str.str_eq(arg(0),"--import-qwen3-preserve-q8") != 0:
+    ret import_decoder(arg(1),arg(2),false,3,true)
+  let evaluate_int8 = str.str_eq(arg(0),"--evaluate-int8") != 0
+  if evaluate_int8 || str.str_eq(arg(0),"--evaluate-export") != 0:
+    let architecture:DecoderFixture
+    let batch = 0
+    if args_count() < 4 || (args_count()-4)%2 != 0: ret 1
+    for index = 4; index < args_count(); index = index+2:
+      if str.str_eq(arg(index),"--llama-gguf") != 0 && !architecture.import_weights:
+        architecture = llama_fixture(nn.sentencepiece.llama_gguf_spec(arg(index+1)))
+        if !architecture.import_weights: ret 2
+      else if str.str_eq(arg(index),"--eval-batch") != 0 && batch == 0:
+        batch = stories260k_model.parse_count(arg(index+1),128)
+        if batch < 1: ret 1
+      else: ret 1
+    if batch == 0: batch = 8
+    ret run_export(arg(1),arg(2),arg(3),evaluate_int8,architecture,batch)
+  if args_count() < 6 || (args_count() - 6) % 2 != 0:
+    say "usage: train_stories260k MODEL.gguf TOKENS.bin full|qlora cpu|cuda|combined|auto STEPS OUTPUT.ckpt [--llama 1] [--resume PATH] [--batch-rows N] [--microbatch N] [--cpu-samples N] [--learning-rate RATE] [--target-loss LOSS] [--validate-every N] [--eval-batch N] [--host-tensor-limit BYTES] [--cuda-tensor-limit BYTES] [--host-moments 1] [--moment-page N | --moment-file-page N] [--export PATH]"
+    say "       train_stories260k --evaluate-export|--evaluate-int8 INFERENCE.tnmodel TOKENS.bin cpu|cuda [--llama-gguf MODEL.gguf] [--eval-batch ROWS]"
+    say "       train_stories260k --import-llama|--import-llama-q8 MODEL.gguf OUTPUT.tnmodel"
+    say "       train_stories260k --import-qwen2|--import-qwen2-q8 MODEL.gguf OUTPUT.tnmodel"
+    say "       train_stories260k --import-llama-preserve-q8|--import-qwen2-preserve-q8 MODEL.gguf OUTPUT.tnmodel"
+    say "       train_stories260k --import-qwen3|--import-qwen3-preserve-q8 MODEL.gguf OUTPUT.tnmodel"
+    ret 1
+  let quantized = str.str_eq(arg(2),"qlora") != 0
+  if !quantized && str.str_eq(arg(2),"full") == 0: ret 1
+  let combined = str.str_eq(arg(3),"combined") != 0
+  let automatic = str.str_eq(arg(3),"auto") != 0
+  let device = -1
+  if combined || str.str_eq(arg(3),"cuda") != 0 || (automatic && tensor_cuda_count() > 0):
+    if tensor_cuda_count() < 1 || tzgpu.tz_cuda_set_device(0) != 0: ret 2
+    device = 0
+  else if !automatic && str.str_eq(arg(3),"cpu") == 0: ret 1
+  let steps = stories260k_model.parse_count(arg(4),4096)
+  if steps < 1: ret 1
+  let resume = ""
+  let export = ""
+  let cpu_samples = -1
+  let microbatch = 0
+  let cuda_limit = -1
+  let host_limit = -1
+  let host_moments = false
+  let moment_page = 0
+  let file_moments = false
+  let llama = false
+  let batch_rows = 0
+  let validation_rows = 0
+  let validate_every = 0
+  let rate_override = 0.0
+  let loss_target = 0.0
+  for index = 6; index < args_count(); index = index + 2:
+    if str.str_eq(arg(index),"--resume") != 0 && len(resume) == 0 && len(arg(index+1)) != 0:
+      resume = arg(index+1)
+    else if str.str_eq(arg(index),"--export") != 0 && len(export) == 0 && len(arg(index+1)) != 0 && str.str_eq(arg(index+1),arg(5)) == 0:
+      export = arg(index+1)
+    else if str.str_eq(arg(index),"--cpu-samples") != 0 && (combined || automatic) && cpu_samples < 0:
+      cpu_samples = stories260k_model.parse_count(arg(index+1),128)
+      if cpu_samples < 1: ret 1
+    else if str.str_eq(arg(index),"--microbatch") != 0 && microbatch == 0:
+      microbatch = stories260k_model.parse_count(arg(index+1),128)
+      if microbatch < 1: ret 1
+    else if str.str_eq(arg(index),"--batch-rows") != 0 && batch_rows == 0:
+      batch_rows = stories260k_model.parse_count(arg(index+1),128)
+      if batch_rows < 1: ret 1
+    else if str.str_eq(arg(index),"--eval-batch") != 0 && validation_rows == 0:
+      validation_rows = stories260k_model.parse_count(arg(index+1),128)
+      if validation_rows < 1: ret 1
+    else if str.str_eq(arg(index),"--validate-every") != 0 && validate_every == 0:
+      validate_every = stories260k_model.parse_count(arg(index+1),4096)
+      if validate_every < 1: ret 1
+    else if str.str_eq(arg(index),"--learning-rate") != 0 && rate_override == 0.0:
+      rate_override = positive_decimal(arg(index+1))
+      if !(rate_override > 0.0 && rate_override <= 1.7976931348623157e308): ret 1
+    else if str.str_eq(arg(index),"--target-loss") != 0 && loss_target == 0.0:
+      loss_target = positive_decimal(arg(index+1))
+      if !(loss_target > 0.0 && loss_target <= 1.7976931348623157e308): ret 1
+    else if str.str_eq(arg(index),"--cuda-tensor-limit") != 0 && cuda_limit < 0:
+      cuda_limit = stories260k_model.parse_count(arg(index+1),1099511627776)
+      if cuda_limit < 0: ret 1
+    else if str.str_eq(arg(index),"--host-tensor-limit") != 0 && host_limit < 0:
+      host_limit = stories260k_model.parse_count(arg(index+1),1099511627776)
+      if host_limit < 0: ret 1
+    else if str.str_eq(arg(index),"--host-moments") != 0 && !host_moments && str.str_eq(arg(index+1),"1") != 0:
+      host_moments = true
+    else if str.str_eq(arg(index),"--llama") != 0 && !llama && str.str_eq(arg(index+1),"1") != 0:
+      llama = true
+    else if (str.str_eq(arg(index),"--moment-page") != 0 || str.str_eq(arg(index),"--moment-file-page") != 0) && moment_page == 0:
+      file_moments = str.str_eq(arg(index),"--moment-file-page") != 0
+      moment_page = stories260k_model.parse_count(arg(index+1),268435456)
+      if moment_page < 1: ret 1
+    else: ret 1
+  let architecture:DecoderFixture
+  if llama:
+    architecture = llama_fixture(nn.sentencepiece.llama_gguf_spec(arg(0)))
+    if !architecture.import_weights: ret 5
+  let file = io.file_open(arg(1),"rb")
+  if file == 0: ret 3
+  defer io.file_close(file)
+  let header = read_header(file,architecture)
+  if header.sequence == 0: ret 3
+  let spec = header.spec
+  if loss_target == 0.0: loss_target = spec.target
+  if batch_rows == 0:
+    if header.training > 128: ret 1
+    batch_rows = header.training
+  if batch_rows > header.training: batch_rows = header.training
+  if validation_rows == 0: validation_rows = 8
+  if validate_every == 0: validate_every = 1
+  if combined || automatic:
+    if cpu_samples < 0:
+      cpu_samples = (batch_rows + 1) / 3
+      if batch_rows > 1 && cpu_samples < 1: cpu_samples = 1
+    if cpu_samples >= batch_rows || (combined && cpu_samples < 1): ret 1
+  let mode = 1
+  if quantized: mode = 2
+  let model = load_model(arg(0),spec,mode,device)
+  defer nn.model.free_module(model)
+  if model == 0: ret 5
+  nn.model.train(model,false)
+  let rate = 0.0005
+  if quantized: rate = 0.0015
+  if rate_override > 0.0: rate = rate_override
+  let optimizer = nn.training.optimizer(model,nn.training.adamw(rate,0.9,0.99,0.000001,0.0),1.0)
+  defer nn.training.free_optimizer(optimizer)
+  if optimizer == 0: ret 6
+  if file_moments:
+    if nn.training.set_file_moment_page(optimizer,moment_page) != 0: ret 6
+  else if moment_page > 0:
+    if nn.training.set_moment_page(optimizer,moment_page) != 0: ret 6
+  else if nn.training.set_host_moments(optimizer,host_moments) != 0: ret 6
+  let progress:Progress
+  unsafe:
+    if len(resume) != 0 && nn.checkpoint.load(resume,optimizer,&progress) != 0: ret 7
+    if len(resume) != 0 && rate_override > 0.0:
+      if optimizer.groups.len != 1: ret 7
+      optimizer.groups.data[0].rate = rate_override
+  if progress.epoch != progress.sample/header.training: ret 7
+  if microbatch == 0: microbatch = batch_rows
+  let settings = nn.budget.with_cpu_threads(nn.budget.profile(host_limit,cuda_limit,microbatch,host_limit >= 0 || cuda_limit >= 0),4)
+  let configuration:WorkSplit
+  let full:WorkSplit
+  let partial:WorkSplit
+  let placement_ns = 0
+  let input_ns = 0
+  let before:float
+  let after:float
+  let peak_host = 0
+  let peak_cuda = 0
+  let report:TrainingReport
+  let scaler:*LossScaler
+  unsafe:
+    if evaluate_validation(model,file,header,validation_rows,&before) != 0: ret 8
+  let started = time.monotonic_ns()
+  let target_time = -1
+  if loss_target > 0.0 && before <= loss_target: target_time = 0
+  let best = before
+  for i = 0; i < steps; i++:
+    let offset = progress.sample%header.training
+    let rows = batch_rows
+    if rows > header.training-offset: rows = header.training-offset
+    if progress.sample > 9223372036854775807-rows: ret 7
+    let read_at = time.monotonic_ns()
+    if io.file_seek(file,16+offset*header.row_bytes,io.seek_set()) != 0: ret 3
+    let training = read_batch(file,rows,header.sequence,device,spec)
+    if training.input == 0: ret 3
+    input_ns = input_ns + time.monotonic_ns()-read_at
+    let status = 0
+    unsafe:
+      if combined || automatic:
+        let cpu_count = cpu_samples
+        if cpu_count >= rows: cpu_count = rows-1
+        configuration = nn.hybrid.plan(cpu_count,device,settings)
+        if automatic:
+          let cached = full
+          if rows != batch_rows: cached = partial
+          if cached.profile.microbatch == 0:
+            let calibration = time.monotonic_ns()
+            let timings = nn.hybrid.calibrate_cross_entropy(optimizer,training.input,training.target,configuration,scaler)
+            cached = nn.hybrid.select(rows,device,settings,timings)
+            placement_ns = placement_ns+time.monotonic_ns()-calibration
+            say "placement_batch_rows",rows,"cpu_ns",timings.cpu.elapsed_ns,"cuda_ns",timings.cuda.elapsed_ns,"combined_ns",timings.combined.elapsed_ns,"selected_cpu_rows",cached.cpu_samples
+            if rows == batch_rows: full = cached
+            else: partial = cached
+          configuration = cached
+        let split:HybridReport
+        status = nn.hybrid.train_cross_entropy(optimizer,training.input,training.target,configuration,scaler,&split)
+        report = split.training
+      else:
+        status = nn.budget.train_cross_entropy(optimizer,training.input,training.target,settings,scaler,&report)
+    release(training)
+    if status != 0:
+      say "training failed",status,"step",optimizer.step
+      ret 9
+    if report.max_extra_host_bytes > peak_host: peak_host = report.max_extra_host_bytes
+    if report.max_extra_cuda_bytes > peak_cuda: peak_cuda = report.max_extra_cuda_bytes
+    progress.sample = progress.sample + rows
+    progress.epoch = progress.sample/header.training
+    if optimizer.step%validate_every == 0 || i+1 == steps:
+      unsafe:
+        if evaluate_validation(model,file,header,validation_rows,&after) != 0: ret 8
+      if after < best: best = after
+      if target_time < 0 && loss_target > 0.0 && after <= loss_target: target_time = time.monotonic_ns() - started
+  let elapsed = time.monotonic_ns() - started
+  say "mode",arg(2),"device",arg(3),"steps",optimizer.step,"trainable_tensors",optimizer.entries.len
+  if combined || automatic: say "cpu_samples",configuration.cpu_samples,"cuda_samples",report.effective_batch - configuration.cpu_samples
+  say "sample_cursor",progress.sample,"epochs",progress.epoch,"training_rows",header.training,"validation_rows",header.validation
+  say "microbatch",report.microbatch,"microbatches",report.microbatches,"host_tensor_limit",host_limit,"cuda_tensor_limit",cuda_limit
+  say "held_out_cross_entropy",before,after,"best",best
+  if loss_target > 0.0: say "target_cross_entropy",loss_target,"time_to_target_ns",target_time
+  say "training_input_ns",input_ns,"placement_calibration_ns",placement_ns
+  say "time_ns",elapsed,"additional_host_tensor_bytes",peak_host,"additional_cuda_tensor_bytes",peak_cuda
+  say "optimizer_moment_device",nn.training.moment_device(optimizer),"optimizer_moment_bytes",nn.training.moment_bytes(optimizer)
+  if moment_page > 0: say "optimizer_moment_page_elements",moment_page
+  if file_moments: say "optimizer_file_moment_bytes",nn.training.moment_bytes(optimizer)
+  if nn.checkpoint.save(arg(5),optimizer,progress) != 0: ret 10
+  if len(export) != 0:
+    let tokenizer = nn.sentencepiece.load_gguf(arg(0))
+    defer nn.sentencepiece.free_tokenizer(tokenizer)
+    if tokenizer == 0 || nn.inference.export_text(export,model,tokenizer) != 0: ret 11
+    if verify_export(export,file,header,validation_rows,after) != 0: ret 12
+  ret 0

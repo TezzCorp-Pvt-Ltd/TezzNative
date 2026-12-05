@@ -1,0 +1,182 @@
+// Single-request FP32 CUDA baseline for the published stories260K GGUF.
+import "time"
+import "io"
+import "tzcpu"
+import "tzgpu"
+import "lib/stories260k_model.tn"
+
+fn linear(x:int, w:int, y:int, width:int, rows:int, beta:float) -> int:
+  ret tzgpu.tz_gpu_gemm_nt_f32(x, w, y, 1, width, rows, 1.0, beta)
+
+fn step(base:int, cache:int, scratch:int, token:int, position:int, predict:bool) -> int:
+  let x = scratch
+  let norm = x + 64 * 4
+  let query = norm + 64 * 4
+  let mixed = query + 64 * 4
+  let gate = mixed + 64 * 4
+  let up = gate + 172 * 4
+  let sigmoid = up + 172 * 4
+  let scores = sigmoid + 172 * 4
+  let logits = scores + 8 * 128 * 4
+  if tzgpu.tz_gpu_copy_f32(base + token * 256, x, 64) != 0: ret -1
+  let layer = 0
+  while layer < 5:
+    let w = base + 262400 + layer * stories260k_model.layer_bytes()
+    let keys = cache + layer * 32768
+    let values = keys + 16384
+    let k = keys + position * 128
+    let v = values + position * 128
+    if tzgpu.tz_gpu_typed_norm_f32(x, w + 49152, 0, norm, 1, 64, 0.00001) != 0: ret -1
+    if linear(norm, w, query, 64, 64, 0.0) != 0: ret -1
+    if linear(norm, w + 16384, k, 64, 32, 0.0) != 0: ret -1
+    if linear(norm, w + 24576, v, 64, 32, 0.0) != 0: ret -1
+    if tzgpu.tz_gpu_gqa_rope_decode_f32(query, keys, values, mixed, scores, 8, 4, 8, position, 10000.0) != 0: ret -1
+    if linear(mixed, w + 32768, x, 64, 64, 1.0) != 0: ret -1
+    if tzgpu.tz_gpu_typed_norm_f32(x, w + 181504, 0, norm, 1, 64, 0.00001) != 0: ret -1
+    if linear(norm, w + 49408, gate, 64, 172, 0.0) != 0: ret -1
+    if linear(norm, w + 137472, up, 64, 172, 0.0) != 0: ret -1
+    if tzgpu.tz_gpu_sigmoid_f32(gate, sigmoid, 172) != 0: ret -1
+    if tzgpu.tz_gpu_mul_f32(gate, sigmoid, gate, 172) != 0: ret -1
+    if tzgpu.tz_gpu_mul_f32(gate, up, gate, 172) != 0: ret -1
+    if linear(gate, w + 93440, x, 172, 64, 1.0) != 0: ret -1
+    layer = layer + 1
+  if !predict: ret 0
+  if tzgpu.tz_gpu_typed_norm_f32(x, base + 131072, 0, norm, 1, 64, 0.00001) != 0: ret -1
+  ret linear(norm, base + 131328, logits, 64, 512, 0.0)
+
+fn read_token(scratch:int) -> int:
+  let logits = scratch + (4 * 64 + 3 * 172 + 8 * 128) * 4
+  let device_token = logits + 512 * 4
+  if tzgpu.tz_gpu_argmax_f32(logits, device_token, 512) != 0: ret -1
+  let token:i32 = -1
+  unsafe:
+    if tzgpu.tz_cuda_memcpy((&token) as int, device_token, 4, 2) != 0: ret -1
+  ret token as int
+
+fn load_device_model(path:str, storage:int, weight_bytes:int) -> int:
+  let host = tzcpu.tz_cpu_malloc(weight_bytes)
+  if host == 0: ret -1
+  defer tzcpu.tz_cpu_free(host)
+  if stories260k_model.load_model(path, host) != 0: ret -1
+  ret tzgpu.tz_cuda_memcpy(storage, host, weight_bytes, 1)
+
+// Each request is one line containing the output count and the prompt token IDs.
+fn serve_request(storage:int, cache:int, scratch:int, line:str) -> int:
+  let ids:[int; 129]
+  let fields = 0
+  let value = 0
+  let reading = false
+  let i = 0
+  unsafe:
+    for ;;:
+      let digit = (line[i] as int)
+      if digit == 32 || digit == 0:
+        if reading:
+          if fields >= 129: ret -1
+          ids[fields] = value
+          fields = fields + 1
+        reading = false
+        value = 0
+        if digit == 0: break
+      else:
+        if digit < 48 || digit > 57: ret -1
+        value = value * 10 + digit - 48
+        if value >= 512: ret -1
+        reading = true
+      i = i + 1
+  let prompt = fields - 1
+  if prompt < 1 || ids[0] < 1 || ids[0] > 128 - prompt: ret -1
+  i = 0
+  while i < prompt:
+    if step(storage, cache, scratch, ids[i + 1], i, i == prompt - 1) != 0: ret -1
+    i = i + 1
+  let token = read_token(scratch)
+  i = 0
+  while i < ids[0]:
+    if token < 0: ret -1
+    say "token", token
+    if fflush(stdout()) != 0: ret -1
+    i = i + 1
+    if i < ids[0]:
+      if step(storage, cache, scratch, token, prompt + i - 1, true) != 0: ret -1
+      token = read_token(scratch)
+  ret 0
+
+fn serve(storage:int, cache:int, scratch:int) -> int:
+  let input = io.stdin_file()
+  if input == 0: ret 2
+  unsafe:
+    defer free(input)
+    say "ready"
+    if fflush(stdout()) != 0: ret 2
+    for ;;:
+      let line = io.file_read_line(input)
+      if line == 0: ret 0
+      let status = serve_request(storage, cache, scratch, line)
+      free(line as *char)
+      if status != 0: ret 4
+  ret 0
+
+fn main() -> int:
+  let streaming = args_count() == 2 && strcmp(arg(1), "--stdio") == 0
+  let count = 0
+  let prompt = 0
+  let ids:[int; 128]
+  let times:[int; 128]
+  let i = 0
+  if !streaming:
+    prompt = args_count() - 2
+    if prompt < 1 || prompt >= 128:
+      say "usage: llama_stories260k_cuda MODEL {OUTPUT_COUNT TOKEN_ID... | --stdio}"
+      ret 1
+    count = stories260k_model.parse_count(arg(1), 128)
+    if count < 1 || count > 128 - prompt: ret 1
+    while i < prompt:
+      let id = stories260k_model.parse_count(arg(i + 2), 511)
+      if id < 0: ret 1
+      ids[i] = id
+      i = i + 1
+  let load_start = time.monotonic_ns()
+  if tzgpu.tz_cuda_device_count() < 1 || tzgpu.tz_cuda_set_device(0) != 0: ret 2
+  let weight_bytes = stories260k_model.weight_bytes()
+  let cache_bytes = stories260k_model.cache_bytes()
+  let scratch_bytes = (4 * 64 + 3 * 172 + 8 * 128 + 512 + 1) * 4
+  let bytes = weight_bytes + cache_bytes + scratch_bytes
+  let storage = tzgpu.tz_cuda_malloc(bytes)
+  if storage == 0: ret 2
+  defer tzgpu.tz_cuda_free(storage)
+  if load_device_model(arg(0), storage, weight_bytes) != 0: ret 3
+  let loaded = time.monotonic_ns() - load_start
+  let cache = storage + weight_bytes
+  let scratch = cache + cache_bytes
+  if streaming: ret serve(storage, cache, scratch)
+  let start = time.monotonic_ns()
+  i = 0
+  while i < prompt:
+    if step(storage, cache, scratch, ids[i], i, i == prompt - 1) != 0: ret 4
+    i = i + 1
+  if tzgpu.tz_cuda_sync() != 0: ret 4
+  let prefill = time.monotonic_ns() - start
+  let token = read_token(scratch)
+  if token < 0: ret 4
+  let first = time.monotonic_ns() - start
+  ids[0] = token
+  i = 1
+  while i < count:
+    let tick = time.monotonic_ns()
+    if step(storage, cache, scratch, token, prompt + i - 1, true) != 0: ret 4
+    token = read_token(scratch)
+    if token < 0: ret 4
+    times[i] = time.monotonic_ns() - tick
+    ids[i] = token
+    i = i + 1
+  say "model_init_ns", loaded
+  say "prefill_ns", prefill
+  say "first_token_ns", first
+  say "model_bytes", bytes
+  i = 0
+  while i < count:
+    say "token", ids[i]
+    if i > 0: say "decode_ns", times[i]
+    i = i + 1
+  ret 0

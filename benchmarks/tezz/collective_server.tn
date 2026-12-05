@@ -1,0 +1,36 @@
+import "net"
+import "nn.collective"
+import "nn.collective_tcp"
+import "str"
+import "time"
+
+fn main() -> int:
+  if args_count() != 3: ret 1
+  let port = str.str_to_int(arg(0))
+  let chunk = str.str_to_int(arg(1))
+  let rounds = str.str_to_int(arg(2))
+  if port < 1 || port > 65535 || rounds < 1: ret 1
+  let listener = net.tcp_listen("127.0.0.1",port,2)
+  if listener < 0: ret 2
+  defer net.close(listener)
+  say "listening"
+  let first = net.accept_timeout(listener,30000)
+  if first < 0: ret 3
+  defer net.close(first)
+  let second = net.accept_timeout(listener,30000)
+  if second < 0: ret 3
+  defer net.close(second)
+  if net.set_timeout(first,30000) != 0 || net.set_timeout(second,30000) != 0: ret 3
+  if net.set_nodelay(first,1) != 0 || net.set_nodelay(second,1) != 0: ret 3
+  let sockets:[int;2] = [first,second]
+  let group:*TcpSumGroup
+  unsafe: group = nn.collective_tcp.group(&sockets[0],2,chunk)
+  if group == 0: ret 4
+  defer nn.collective_tcp.free_group(group)
+  let start = time.monotonic_ns()
+  for i = 0; i < rounds; i++:
+    if nn.collective_tcp.sum_next(group) != 0:
+      say "failed_round",i
+      ret 5
+  say "rounds",rounds,"ns",time.monotonic_ns()-start
+  ret 0

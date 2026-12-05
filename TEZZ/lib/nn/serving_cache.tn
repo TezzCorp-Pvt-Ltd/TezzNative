@@ -1,0 +1,154 @@
+// Retained pages belong to one frozen decoder and one invocation of serve.
+import "nn.generation"
+import "../vector.tn"
+
+extern fn tn_dyn_tensor_retain(value:*char) -> *char
+extern fn tn_dyn_tensor_free(value:*char) -> int
+
+let _PREFIX_SLOTS:int = 64
+
+struct ServingCacheOptions:
+  prefix_bytes:int
+  idle_pages:int
+  prefill_chunks_per_wave:int
+
+struct PrefixEntry:
+  tokens:*i32
+  rows:int
+  layers:*Vector<CacheLayer>
+  next_token:int
+  bytes:int
+  last_used:int
+
+struct ServingCacheState:
+  pool:CachePool
+  entries:[PrefixEntry;64]
+  byte_limit:int
+  bytes:int
+  peak:int
+  clock:int
+  evictions:int
+
+struct PrefixMatch:
+  rows:int
+  next_token:int
+
+fn _drop(state:*ServingCacheState, entry:*PrefixEntry):
+  if entry.tokens == 0: ret
+  nn.generation._free_cache(entry.layers)
+  unsafe:
+    free(entry.tokens as *char)
+    state.bytes = state.bytes-entry.bytes
+    *entry = PrefixEntry{}
+
+fn _clear(state:*ServingCacheState) -> bool:
+  let released = state.bytes > 0
+  unsafe:
+    for i = 0; i < _PREFIX_SLOTS; i++:
+      if state.entries[i].tokens != 0:
+        _drop(state,&state.entries[i])
+        state.evictions = state.evictions+1
+  if state.pool.layers != 0 && state.pool.layers.len > 0:
+    nn.generation._truncate_cache(state.pool.layers,0)
+    released = true
+  ret released
+
+fn _common(entry:*PrefixEntry, prompt:*i32, length:int) -> int:
+  let limit = entry.rows
+  if length < limit: limit = length
+  unsafe:
+    for i = 0; i < limit; i++:
+      if entry.tokens[i] != prompt[i]: ret i
+  ret limit
+
+fn _share(destination:*Vector<CacheLayer>, source:*Vector<CacheLayer>, layers:int) -> bool:
+  if vector.vector_reserve<CacheLayer>(destination,layers) != 0: ret false
+  unsafe:
+    for i = 0; i < layers; i++:
+      let pair = &source.data[i]
+      let copy = CacheLayer{key:tn_dyn_tensor_retain(pair.key),value:tn_dyn_tensor_retain(pair.value)}
+      if copy.key == 0 || copy.value == 0:
+        tn_dyn_tensor_free(copy.key)
+        tn_dyn_tensor_free(copy.value)
+        nn.generation._truncate_cache(destination,0)
+        ret false
+      destination.data[i] = copy
+      destination.len = i+1
+  ret true
+
+fn _borrow(state:*ServingCacheState, cache:*DecoderCache, prompt:*i32, count:int) -> PrefixMatch:
+  let best = PrefixMatch{next_token:-1}
+  let chosen:*PrefixEntry
+  if state.bytes == 0 || cache.page_rows == 0: ret best
+  unsafe:
+    for i = 0; i < _PREFIX_SLOTS; i++:
+      let entry = &state.entries[i]
+      if entry.tokens == 0: continue
+      let rows = _common(entry,prompt,count)
+      let next = -1
+      if rows == count:
+        if entry.rows == count && entry.next_token >= 0: next = entry.next_token
+        else: rows = rows-1
+      rows = rows/cache.page_rows*cache.page_rows
+      if rows <= best.rows: continue
+      chosen = entry
+      best = PrefixMatch{rows:rows,next_token:next}
+      if next >= 0: break
+  if best.rows == 0 || !_share(cache.layers,chosen.layers,best.rows/cache.page_rows*cache.layer_count):
+    ret PrefixMatch{next_token:-1}
+  state.clock = state.clock+1
+  chosen.last_used = state.clock
+  cache.sealed_rows = best.rows
+  ret best
+
+fn _slot(state:*ServingCacheState) -> *PrefixEntry:
+  unsafe:
+    let oldest = &state.entries[0]
+    for i = 0; i < _PREFIX_SLOTS; i++:
+      let entry = &state.entries[i]
+      if entry.tokens == 0: ret entry
+      if entry.last_used < oldest.last_used: oldest = entry
+    ret oldest
+
+fn _evict_oldest(state:*ServingCacheState):
+  let oldest:*PrefixEntry
+  unsafe:
+    for i = 0; i < _PREFIX_SLOTS; i++:
+      let entry = &state.entries[i]
+      if entry.tokens != 0 && (oldest == 0 || entry.last_used < oldest.last_used): oldest = entry
+  if oldest == 0: ret
+  _drop(state,oldest)
+  state.evictions = state.evictions+1
+
+fn _remember(state:*ServingCacheState, cache:*DecoderCache, prompt:*i32, count:int, next_token:int):
+  if state.byte_limit == 0 || cache.page_rows == 0: ret
+  let rows = count/cache.page_rows*cache.page_rows
+  let bytes = rows*(cache.row_bytes+4)
+  if rows == 0 || bytes > state.byte_limit: ret
+  if rows < count: next_token = -1
+  unsafe:
+    for i = 0; i < _PREFIX_SLOTS; i++:
+      let entry = &state.entries[i]
+      if entry.tokens == 0 || entry.rows != rows || _common(entry,prompt,rows) != rows: continue
+      if next_token >= 0: entry.next_token = next_token
+      state.clock = state.clock+1
+      entry.last_used = state.clock
+      ret
+    let owned = malloc(rows*4) as *i32
+    if owned == 0: ret
+    let snapshot = vector.vector_new<CacheLayer>()
+    if snapshot == 0 || !_share(snapshot,cache.layers,rows/cache.page_rows*cache.layer_count):
+      free(owned as *char)
+      vector.vector_free<CacheLayer>(snapshot)
+      ret
+    for i = 0; i < rows; i++: owned[i] = prompt[i]
+    while bytes > state.byte_limit-state.bytes: _evict_oldest(state)
+    let entry = _slot(state)
+    if entry.tokens != 0:
+      _drop(state,entry)
+      state.evictions = state.evictions+1
+    state.clock = state.clock+1
+    *entry = PrefixEntry{tokens:owned,rows:rows,layers:snapshot,next_token:next_token,bytes:bytes,last_used:state.clock}
+    state.bytes = state.bytes+bytes
+    if state.bytes > state.peak: state.peak = state.bytes
+    if rows > cache.sealed_rows: cache.sealed_rows = rows

@@ -1,8 +1,43 @@
 # Native speech prototypes
 
+## Built-in TezzVoice
+
+`tts_new()` selects TezzVoice, an offline, rule-based American English voice.
+The SDK embeds 126,052 CMUdict spellings and all 135,166 pronunciations,
+including vowel stress and alternate readings. TezzVoice uses context rules
+for common words with multiple pronunciations, such as *read* and *record*.
+Words outside the dictionary use 307 context-sensitive letter-to-sound
+rules based on Naval Research Laboratory Report 7948. Names, unfamiliar
+words, and context-dependent readings can vary in accuracy. The generated
+lexicon includes the CMUdict license. Include that notice when redistributing
+a binary that embeds the lexicon. [CMUdict source](https://github.com/cmusphinx/cmudict/tree/74790861f652b15e4ac49015a90074ad62a27690) · [Letter-to-sound rules](https://ieeexplore.ieee.org/abstract/document/1162873/)
+
+The native C synthesizer produces 22.05 kHz mono PCM on the CPU. Its
+cascade-and-parallel formant filters model vowels, nasal sounds, and
+consonant noise separately. It applies connected-speech rules such as
+syllabic consonants in words like `bottle` and `rhythm`, uses weaker stop
+releases before consonants, and distinguishes open from yes-or-no question
+intonation. A short pause can separate a greeting from a title-cased name.
+It runs offline with its acoustic targets built into the runtime.
+The acoustic targets and letter-rule table are adapted from the MIT-licensed
+Whackintalk project. The SDK ships its notice in
+`licenses/whackintalk/LICENSE`. Include that notice when redistributing a
+runtime built with these data.
+[Whackintalk acoustic targets](https://github.com/joehahndev/whackintalk/tree/f99aa03625cccf16794aaaf2090a57caa24d85a5)
+`tts_speak()` plays synchronously on supported Windows audio devices.
+`tts_speak_to_file()` writes a WAV, and `tts_synthesize()` exposes PCM through
+the engine's borrowed sample buffer. The buffer is valid until another
+synthesis operation or engine cleanup. A playback error is returned separately
+from a synthesis error.
+
+Loading a checkpoint or creating a trainable engine explicitly selects model
+mode. A fresh trainable state requires training before it can synthesize.
+
+## Trainable speech
+
 Run these commands from the `TEZZ/` directory. In this checkout, the compiler is in the sibling `TEZZC/` directory and the speech C runtime is at `../TEZZC/runtime/speech/`; installed SDK layouts keep the compiler and runtime together.
 
-The STT and TTS modules train their own parameters from paired WAV/text data.
+The trainable STT and TTS paths learn their parameters from paired WAV/text data.
 They use TezzNative orchestration and the SDK's C kernels, with no external
 speech model, OS speech service, canned transcript, or recorded-audio retrieval.
 These are small research baselines. A checkpoint loading successfully does not

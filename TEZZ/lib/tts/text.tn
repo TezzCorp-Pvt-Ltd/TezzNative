@@ -129,7 +129,44 @@ fn _tts_itoa_words(n:i64) -> *u8:
     group = group - 1
   ret 0 as *u8
 
-fn _tts_normalize(text:*u8) -> *u8:
+fn _spoken_symbol(c:int) -> *u8:
+  if c == 37: ret " percent "
+  if c == 38: ret " and "
+  if c == 43: ret " plus "
+  if c == 47: ret " slash "
+  if c == 61: ret " equals "
+  if c == 64: ret " at "
+  if c == 95: ret " "
+  ret 0 as *u8
+
+fn _space(c:int) -> bool:
+  ret c == 32 || c == 9 || c == 10 || c == 13
+
+fn _greeting_before_name(text:*u8, start:int, end:int, length:int) -> bool:
+  let name = end
+  while name < length && _space(text[name] as int):
+    name = name + 1
+  if name + 1 >= length: ret false
+  let first = text[name] as int
+  let second = text[name + 1] as int
+  if first < 65 || first > 90 || second < 97 || second > 122: ret false
+
+  let greetings:[*u8;6] = ["hi", "hello", "how are you", "good morning", "good afternoon", "good evening"]
+  let item = 0
+  while item < 6:
+    let phrase = greetings[item]
+    if len(phrase) == end - start:
+      let i = start
+      while i < end:
+        let c = text[i] as int
+        if c >= 65 && c <= 90: c = c + 32
+        if c != phrase[i - start] as int: break
+        i = i + 1
+      if i == end: ret true
+    item = item + 1
+  ret false
+
+fn _expand(text:*u8, keep_pauses:bool) -> *u8:
   if text == 0:
     ret 0 as *u8
   let n = len(text)
@@ -141,12 +178,17 @@ fn _tts_normalize(text:*u8) -> *u8:
     ret 0 as *u8
   let oi = 0
   let i = 0
+  let sentence_start = 0
   while i < n:
     let c = (text as *u8)[i] as i64
-    if c == 32 || c == 9 || c == 10 || c == 13:
+    if _space(c):
       if oi > 0 && out[oi - 1] != 32 as u8:
+        if keep_pauses && _greeting_before_name(text, sentence_start, i, n):
+          out[oi] = 58 as u8
+          oi = oi + 1
         out[oi] = 32 as u8
         oi = oi + 1
+      if i == sentence_start: sentence_start = i + 1
       i = i + 1
       continue
     if c == 45 && i + 1 < n:
@@ -231,13 +273,28 @@ fn _tts_normalize(text:*u8) -> *u8:
         out[oi] = 32 as u8
         oi = oi + 1
       continue
-    if c == 46 || c == 33 || c == 63 || c == 44:
+    if keep_pauses:
+      let spoken:*u8 = _spoken_symbol(c)
+      if spoken != 0:
+        let size = len(spoken)
+        if oi + size >= capacity:
+          free(out)
+          ret 0 as *u8
+        memcpy(out + oi, spoken, size)
+        oi = oi + size
+        i = i + 1
+        continue
+    if c == 46 || c == 33 || c == 63 || c == 44 || (keep_pauses && (c == 58 || c == 59 || c == 124)):
+      if c == 46 || c == 33 || c == 63: sentence_start = i + 1
       if oi > 0 && out[oi - 1] == 32 as u8:
         oi = oi - 1
-      if c == 44:
-        out[oi] = 44 as u8
+      if keep_pauses && (c == 33 || c == 63):
+        out[oi] = c as u8
       else:
-        out[oi] = 46 as u8
+        if c == 44 || c == 58 || c == 59 || c == 124:
+          out[oi] = 44 as u8
+        else:
+          out[oi] = 46 as u8
       oi = oi + 1
       out[oi] = 32 as u8
       oi = oi + 1
@@ -250,6 +307,9 @@ fn _tts_normalize(text:*u8) -> *u8:
     oi = oi - 1
   out[oi] = 0 as u8
   ret out as *u8
+
+fn _tts_normalize(text:*u8) -> *u8:
+  ret _expand(text, false)
 
 fn _abbreviation(text:*u8, index:i64):
   if index > 0:
@@ -349,11 +409,11 @@ fn _ascii(text:*u8) -> *u8:
   out[used] = 0 as u8
   ret out as *u8
 
-fn normalize(text:*u8) -> *u8:
+fn _normalize(text:*u8, keep_pauses:bool) -> *u8:
   let ascii:*u8 = _ascii(text)
   if ascii == 0:
     ret 0 as *u8
-  let expanded:*u8 = _tts_normalize(ascii)
+  let expanded:*u8 = _expand(ascii, keep_pauses)
   free(ascii)
   if expanded == 0:
     ret 0 as *u8
@@ -365,7 +425,7 @@ fn normalize(text:*u8) -> *u8:
     let c = expanded[i] as i64
     if c >= 65 && c <= 90:
       c = c + 32
-    if c >= 97 && c <= 122 || c == 39:
+    if c >= 97 && c <= 122 || c == 39 || (keep_pauses && (c == 44 || c == 46 || c == 33 || c == 63 || c == 58)):
       out[used] = c as u8
       used = used + 1
     else:
@@ -381,6 +441,12 @@ fn normalize(text:*u8) -> *u8:
     used = used - 1
   out[used] = 0 as u8
   ret expanded
+
+fn normalize(text:*u8) -> *u8:
+  ret _normalize(text, false)
+
+fn normalize_for_voice(text:*u8) -> *u8:
+  ret _normalize(text, true)
 
 fn encode(text:*u8, labels:*i64, capacity:i64):
   if labels == 0 || capacity < 1:

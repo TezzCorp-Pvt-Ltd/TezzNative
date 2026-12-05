@@ -1,0 +1,104 @@
+import "tts"
+import "tts.lexicon"
+import "tts.text"
+import "tts.voice"
+
+extern fn speech_word_phones(word:*u8, length:int, phones:*int, capacity:int) -> int
+
+fn matches(actual:*u8, expected:*u8) -> bool:
+  if actual == 0: ret false
+  unsafe:
+    let i = 0
+    while expected[i] != 0:
+      if actual[i] != expected[i]: ret false
+      i = i + 1
+    ret actual[i] == 0 || actual[i] == 59 as u8 || actual[i] == 124 as u8
+
+fn lookup_matches(word:*u8, expected:*u8) -> bool:
+  ret matches(tts.lexicon.lookup(word, len(word), 0), expected)
+
+fn context_matches(word:*u8, previous:*u8, following:*u8, expected:*u8) -> bool:
+  ret matches(tts.voice.pronunciation(word, len(word), previous, following), expected)
+
+fn plan_matches(text:*u8, expected:*u8) -> bool:
+  unsafe:
+    let phones:[int;64]
+    let size = tts.voice.plan(text, &phones[0], 64)
+    if size != len(expected): ret false
+    let i = 0
+    while i < size:
+      if (phones[i] & 255) != expected[i] as int: ret false
+      i = i + 1
+  ret true
+
+fn articulation_checks() -> int:
+  if !plan_matches("bottle", "bKB["): ret 29
+  if !plan_matches("button", "bVtP"): ret 30
+  if !plan_matches("rhythm", "rIDM"): ret 31
+  if !plan_matches("got it", "gKBIt"): ret 32
+  if !plan_matches("how?", "hW."): ret 33
+  if !plan_matches("go?", "gG?"): ret 34
+  let phrase = tts.text.normalize_for_voice("How are you Robin?")
+  if phrase == 0: ret 35
+  let correct = strcmp(phrase, "how are you: robin?") == 0
+  unsafe:
+    free(phrase)
+  if !correct: ret 36
+  unsafe:
+    let phones:[int;4]
+    if speech_word_phones("KNIGHT", 6, &phones[0], 4) != 3: ret 37
+    if phones[0] != 110 || phones[1] != (76 | 512) || phones[2] != 116: ret 38
+    if speech_word_phones("KNIGHT", 6, &phones[0], 1) != -1: ret 39
+  ret 0
+
+fn main() -> int:
+  let articulation = articulation_checks()
+  if articulation != 0: ret articulation
+  if !lookup_matches("'bout", "bW1t"): ret 1
+  if !lookup_matches("colonel", "kR1nH0l"): ret 2
+  if !lookup_matches("choir", "kwL1R0"): ret 3
+  if !lookup_matches("pneumonia", "nU0mG1nyH0"): ret 4
+  if !lookup_matches("through", "TrU1"): ret 5
+  if !lookup_matches("though", "DG1"): ret 6
+  if !lookup_matches("rough", "rV1f"): ret 7
+  if !lookup_matches("queue", "kyU1"): ret 8
+  if !lookup_matches("zero", "zI1rG0"): ret 9
+  if tts.lexicon.lookup("quibblestorf", 12, 0) != 0: ret 10
+  if tts.lexicon.lookup("read", 4, 2) != 0: ret 11
+  if !context_matches("read", "can", "this", "rY1d"): ret 12
+  if !context_matches("read", "have", "this", "rE1d"): ret 13
+  if !context_matches("record", "a", "of", "rE1kR0d"): ret 14
+  if !context_matches("record", "to", "it", "rH0kO1rd"): ret 15
+  if !context_matches("wind", "the", "blew", "wI1nd"): ret 16
+  if !context_matches("wind", "to", "up", "wL1nd"): ret 17
+  if !context_matches("the", "see", "apple", "DY0"): ret 18
+  if !context_matches("'queue'", "the", "is", "kyU1"): ret 19
+  if !context_matches("tezznative", "from", "users", "tE2znF1tI0v"): ret 20
+  if !lookup_matches("suman", "sU1mH0n"): ret 27
+  if !lookup_matches("kumar", "kU0mK1r"): ret 28
+  if !context_matches("mondal", "kumar", "", "mO1ndO0l"): ret 24
+
+  let eng = tts.tts_new()
+  if eng == 0: ret 21
+  let result = tts.tts_synthesize(eng, "Can you read this aloud? Dr. Smith read it yesterday; she rated it 95%.")
+  let samples = tts.tts_last_pcm_len(eng)
+  if result != 0 || samples <= 65536:
+    tts.tts_free(eng)
+    ret 22
+  if tts.tts_synthesize(eng, "Quibblestorf") != 0 || tts.tts_last_pcm_len(eng) < 5000:
+    tts.tts_free(eng)
+    ret 23
+  if tts.tts_set_energy(eng, 0.0) != 0 || tts.tts_synthesize(eng, "Hello.") != 0:
+    tts.tts_free(eng)
+    ret 25
+  let pcm = tts.tts_last_pcm(eng)
+  let length = tts.tts_last_pcm_len(eng)
+  let i = 0
+  while i < length:
+    unsafe:
+      if pcm[i] != 0:
+        tts.tts_free(eng)
+        ret 26
+    i = i + 1
+  tts.tts_free(eng)
+  ret 0

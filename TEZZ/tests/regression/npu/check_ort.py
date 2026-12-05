@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import urllib.request
 
@@ -22,8 +23,8 @@ HEADERS = {
 }
 
 
-def relu_model():
-    """Owned one-node f32 ONNX fixture; no weights or model download."""
+def relu_model(quantized=False):
+    """Owned ReLU ONNX fixture with optional QDQ and f32 model ports."""
     def varint(number):
         result = bytearray()
         while number > 127:
@@ -42,8 +43,24 @@ def relu_model():
     shape = message(1, number(1, 1))+message(1, number(1, 4))
     tensor_type = message(1, number(1, 1)+message(2, shape))
     value = lambda name: message(1, name)+message(2, tensor_type)
-    node = message(1, "input")+message(2, "output")+message(4, "Relu")
-    graph = message(1, node)+message(2, "tezz_npu_relu")+message(11, value("input"))+message(12, value("output"))
+    def node(op, inputs, output):
+        data = b"".join(message(1, name) for name in inputs)
+        return message(1, data+message(2, output)+message(4, op))
+
+    graph = message(2, "tezz_npu_relu")+message(11, value("input"))+message(12, value("output"))
+    if quantized:
+        def quantizer(op, source, output):
+            return node(op, (source, "scale", "zero"), output)
+
+        graph += quantizer("QuantizeLinear", "input", "xq")
+        graph += quantizer("DequantizeLinear", "xq", "x")
+        graph += node("Relu", ("x",), "y")
+        graph += quantizer("QuantizeLinear", "y", "yq")
+        graph += quantizer("DequantizeLinear", "yq", "output")
+        graph += message(5, number(2, 1)+message(8, "scale")+message(9, struct.pack("<f", 0.25)))
+        graph += message(5, number(2, 2)+message(8, "zero")+message(9, bytes([128])))
+    else:
+        graph += node("Relu", ("input",), "output")
     return number(1, 9)+message(7, graph)+message(8, number(2, 13))
 
 
@@ -52,6 +69,8 @@ def main():
     parser.add_argument("--provider", choices=["AMD", "QNN"], required=True)
     parser.add_argument("--headers", type=Path, default=ROOT/"build/deps/onnxruntime-headers")
     parser.add_argument("--runtime", type=Path, default=ROOT/"build/deps/onnxruntime/onnxruntime/capi")
+    parser.add_argument("--plugin", type=Path, help="Register this local ORT plugin for the device check")
+    parser.add_argument("--cc", help="C compiler matching the Python host architecture")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--fetch-headers", action="store_true")
     parser.add_argument("--contract-only", action="store_true")
@@ -72,9 +91,9 @@ def main():
                 if hashlib.sha256(data).hexdigest() != digest:
                     raise RuntimeError("Header checksum mismatch: "+name)
                 path.write_bytes(data)
-            if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            if hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest() != digest:
                 raise RuntimeError("Expected pinned ORT1.23.2 header: "+name)
-        cc = shutil.which("gcc") or shutil.which("cc")
+        cc = args.cc or shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
         if not cc and os.name == "nt":
             cc = "C:/msys64/mingw64/bin/gcc.exe"
         if not cc:
@@ -127,11 +146,18 @@ def main():
             function = getattr(runtime, "tn_npu_"+name)
             function.argtypes, function.restype = arguments, integer
         model = output/"relu.onnx"
-        model.write_bytes(relu_model())
+        model.write_bytes(relu_model(quantized=args.provider == "QNN" and bool(args.plugin)))
         parser_test = output/("fixture-parser.exe" if os.name == "nt" else "fixture-parser")
         command(common+[fixture.with_name("onnx_fixture.c"), libraries[0], "-o", parser_test]+flags)
         command([parser_test, model], {**env, "PATH": str(vendor)+os.pathsep+env["PATH"]})
         report["owned_fixture_parser"] = "pass_not_device_execution"
+        plugin_dir = None
+        if args.plugin:
+            path = args.plugin.resolve(strict=True)
+            if os.name == "nt":
+                plugin_dir = os.add_dll_directory(str(path.parent))
+            os.environ["TN_NPU_EP_LIBRARY"] = str(path)
+            report["plugin_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
         count = runtime.tn_npu_device_count()
         report["dedicated_devices"] = count
         assert runtime.tn_npu_has_backend() == int(count > 0)
@@ -154,12 +180,14 @@ def main():
             assert runtime.tn_npu_model_run_f64_1d(handle, data, 4, result, 4) == 0
             assert list(result) == [0, 0, 1.25, 4]
             assert runtime.tn_npu_model_free(handle) == 0
-            report["device_execution"] = "pass_relu_f32_only"
+            report["device_execution"] = "pass_qdq_relu_f32_ports" if args.provider == "QNN" and args.plugin else "pass_relu_f32_only"
         assert runtime.tn_npu_shutdown() == 0
         report["adapter_sha256"] = hashlib.sha256(library.read_bytes()).hexdigest()
         report["vendor_runtime_sha256"] = hashlib.sha256(libraries[0].read_bytes()).hexdigest()
         if directory:
             directory.close()
+        if plugin_dir:
+            plugin_dir.close()
         return 0
     except (AssertionError, RuntimeError, OSError) as error:
         report["error"] = str(error)

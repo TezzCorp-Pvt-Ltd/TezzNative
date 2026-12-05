@@ -1,0 +1,140 @@
+import "nn.sync_batch_norm"
+import "math"
+import "net"
+import "str"
+import "tztensor"
+
+extern fn get_env(name:str) -> str
+
+struct Data:
+  input:[[f32;2];5]
+  seed:[[f32;2];5]
+  mean:[float;2]
+  variance:[float;2]
+  xhat:[[float;2];5]
+  first:int
+  end:int
+  phase:int
+
+fn _example(first:int, end:int) -> Data:
+  let data = Data{first:first,end:end}
+  data.input = [[1.0,5.0],[3.0,2.0],[2.0,-1.0],[4.0,0.0],[7.0,4.0]]
+  data.seed = [[1.0,-2.0],[0.0,3.0],[3.0,0.75],[-1.0,1.0],[0.5,-0.25]]
+  for column = 0; column < 2; column++:
+    for row = 0; row < 5; row++: data.mean[column] = data.mean[column]+(data.input[row][column] as float)/5.0
+    for row = 0; row < 5; row++:
+      let centered = data.input[row][column] as float-data.mean[column]
+      data.variance[column] = data.variance[column]+centered*centered/5.0
+    for row = 0; row < 5; row++:
+      data.xhat[row][column] = (data.input[row][column] as float-data.mean[column])/math.sqrt(data.variance[column]+0.01)
+  ret data
+
+fn _peer_contribution(context:int, phase:int, values:*float, count:int) -> int:
+  unsafe:
+    let input = context as *Data
+    if input.phase+1 != phase: ret -1
+    input.phase = phase
+    for row = 0; row < 5; row++:
+      if row >= input.first && row < input.end: continue
+      if phase == 1:
+        if count != 3: ret -1
+        values[0] = values[0]+1.0
+        for c = 0; c < 2; c++: values[1+c] = values[1+c]+(input.input[row][c] as float)
+      else if phase == 2:
+        if count != 2: ret -1
+        for c = 0; c < 2; c++:
+          let centered = input.input[row][c] as float-input.mean[c]
+          values[c] = values[c]+centered*centered
+      else:
+        if count != 4: ret -1
+        for c = 0; c < 2; c++:
+          let seed = input.seed[row][c] as float
+          values[c] = values[c]+seed
+          values[2+c] = values[2+c]+seed*input.xhat[row][c]
+  ret 0
+
+fn _socket_collect(socket:int, phase:int, values:*float, count:int) -> int:
+  let header:[i32;2] = [phase as i32,count as i32]
+  unsafe:
+    if net.tcp_send_all(socket,(&header[0]) as *char,8) != 8: ret -1
+    if net.tcp_send_all(socket,values as *char,count*8) != count*8: ret -1
+    if net._recv_exact(socket,values as *char,count*8) != count*8: ret -1
+  ret 0
+
+fn _near(value:float, expected:float) -> bool:
+  ret math.absf(value-expected) < 0.00003
+
+fn _test(data:Data, cuda:bool, collective:BatchCollective) -> int:
+  let rows = data.end-data.first
+  let x = tensor_new<f32>(rows,2)
+  let seed = tensor_new<f32>(rows,2)
+  let weight:[f32;2] = [1.5,-0.25]
+  let offset:[f32;2] = [0.125,0.2]
+  let gamma = tensor_from_array(weight)
+  let beta = tensor_from_array(offset)
+  defer tensor_free(x)
+  defer tensor_free(seed)
+  defer tensor_free(gamma)
+  defer tensor_free(beta)
+  for local = 0; local < rows; local++:
+    for column = 0; column < 2; column++:
+      x[local,column] = data.input[data.first+local][column]
+      seed[local,column] = data.seed[data.first+local][column]
+  let input_sdk = tensor_export_f32(x)
+  let seed_sdk = tensor_export_f32(seed)
+  let scale = tensor_export_f32(gamma)
+  let bias = tensor_export_f32(beta)
+  defer tztensor.tensor_free(input_sdk)
+  defer tztensor.tensor_free(seed_sdk)
+  defer tztensor.tensor_free(scale)
+  defer tztensor.tensor_free(bias)
+  if cuda && (tztensor.tensor_cuda(input_sdk) == 0 || tztensor.tensor_cuda(seed_sdk) == 0 || tztensor.tensor_cuda(scale) == 0 || tztensor.tensor_cuda(bias) == 0): ret 1
+  let state = nn.sync_batch_norm.forward(input_sdk,scale,bias,0.01,collective)
+  defer nn.sync_batch_norm.free_forward(state)
+  if state.samples != 5 || state.output == 0: ret 2
+  let gradients = nn.sync_batch_norm.backward(state,scale,seed_sdk,collective)
+  defer nn.sync_batch_norm.free_backward(gradients)
+  if gradients.input == 0: ret 3
+  if tztensor.tensor_cpu(state.output) == 0 || tztensor.tensor_cpu(state.mean) == 0 || tztensor.tensor_cpu(state.variance) == 0: ret 4
+  if tztensor.tensor_cpu(gradients.input) == 0 || tztensor.tensor_cpu(gradients.scale) == 0 || tztensor.tensor_cpu(gradients.bias) == 0: ret 5
+  unsafe:
+    let output = tztensor.tensor_data(state.output) as *f32
+    let mean = tztensor.tensor_data(state.mean) as *f32
+    let variance = tztensor.tensor_data(state.variance) as *f32
+    let dx = tztensor.tensor_data(gradients.input) as *f32
+    let dw = tztensor.tensor_data(gradients.scale) as *f32
+    let db = tztensor.tensor_data(gradients.bias) as *f32
+    for c = 0; c < 2; c++:
+      let expected_bias = 0.0
+      let expected_scale = 0.0
+      if !_near(mean[c] as float,data.mean[c]) || !_near(variance[c] as float,data.variance[c]): ret 6
+      for row = 0; row < 5; row++:
+        expected_bias = expected_bias+(data.seed[row][c] as float)
+        expected_scale = expected_scale+(data.seed[row][c] as float)*data.xhat[row][c]
+      if !_near(dw[c] as float,expected_scale) || !_near(db[c] as float,expected_bias): ret 7
+      for local = 0; local < rows; local++:
+        let row = data.first+local
+        let expected = (weight[c] as float)*data.xhat[row][c]+(offset[c] as float)
+        let g = ((data.seed[row][c] as float)-(expected_bias+data.xhat[row][c]*expected_scale)/5.0)*(weight[c] as float)/math.sqrt(data.variance[c]+0.01)
+        if !_near(output[local*2+c] as float,expected) || !_near(dx[local*2+c] as float,g): ret 8
+  ret 0
+
+fn main() -> int:
+  let cuda = strcmp(get_env("TEZZ_TEST_REQUIRE_CUDA"),"1") == 0
+  if args_count() == 3 && strcmp(arg(0),"worker") == 0:
+    let side = str.str_to_int(arg(1))
+    if side < 0 || side > 1: ret 9
+    let socket = net.tcp_connect_timeout("127.0.0.1",str.str_to_int(arg(2)),10000)
+    if socket < 0: ret 10
+    defer net.close(socket)
+    if net.set_timeout(socket,20000) != 0: ret 11
+    let data = _example(side*2,2+side*3)
+    let status = _test(data,cuda,BatchCollective{sum:_socket_collect,context:socket})
+    if status == 0: say "Verified synchronized BatchNorm shard",side,"rows",data.end-data.first
+    ret status
+  for side = 0; side < 2; side++:
+    let data = _example(side*2,2+side*3)
+    unsafe:
+      let status = _test(data,cuda,BatchCollective{sum:_peer_contribution,context:(&data) as int})
+      if status != 0 || data.phase != 3: ret 20+status
+  ret 0

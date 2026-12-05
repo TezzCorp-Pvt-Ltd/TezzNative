@@ -1,0 +1,214 @@
+import "nn.model"
+import "nn.training"
+import "nn.checkpoint"
+import "io"
+import "str"
+import "tztensor"
+import "tzautodiff"
+import "../../../lib/vector.tn"
+
+extern fn get_env(name:str) -> str
+extern fn tn_dyn_tensor_device(value:*char) -> int
+extern fn tn_dyn_tensor_is_file_backed(t:*char) -> int
+
+struct Fixture:
+  model:*Module
+  optimizer:*Optimizer
+
+fn release(fixture:Fixture):
+  nn.training.free_optimizer(fixture.optimizer)
+  nn.model.free_module(fixture.model)
+
+fn fixture(cuda:bool, tied:bool) -> Fixture:
+  let identity:[[f32;2];2] = [[0.5, 0.0], [0.0, 0.5]]
+  let w = tensor_from_array(identity)
+  let b = tensor_new<f32>(2)
+  defer tensor_free(w)
+  defer tensor_free(b)
+  let ws = tensor_export_f32(w)
+  let bs = tensor_export_f32(b)
+  defer tztensor.tensor_free(ws)
+  defer tztensor.tensor_free(bs)
+  let weight = nn.model.parameter(ws, true)
+  let other = nn.model.parameter(ws, true)
+  let first_bias = nn.model.parameter(bs, true)
+  let second_bias = nn.model.parameter(bs, true)
+  let buffer = nn.model.parameter(bs, false)
+  defer nn.model.parameter_release(weight)
+  defer nn.model.parameter_release(other)
+  defer nn.model.parameter_release(first_bias)
+  defer nn.model.parameter_release(second_bias)
+  defer nn.model.parameter_release(buffer)
+  let module = nn.model.sequential()
+  let block = nn.model.sequential()
+  let failed:Fixture
+  if nn.model.add(module, "block", block) != 0:
+    nn.model.free_module(block)
+    nn.model.free_module(module)
+    ret failed
+  let second = other
+  if tied: second = weight
+  if nn.model.register(module, "stats", buffer) != 0 || nn.model.add(block, "first", nn.model.linear(weight, first_bias)) != 0 || nn.model.add(block, "dropout", nn.model.dropout(0.25, 913)) != 0 || nn.model.add(block, "second", nn.model.linear(second, second_bias)) != 0:
+    nn.model.free_module(module)
+    ret failed
+  if cuda && nn.model.place(module, 0, nn.model.fp32()) != 0:
+    nn.model.free_module(module)
+    ret failed
+  let optimizer = nn.training.optimizer(module, nn.training.sgd(0.25, 0.3, 0.0), 1.0)
+  if optimizer == 0:
+    nn.model.free_module(module)
+    ret failed
+  let group = nn.training.adamw(0.125, 0.9, 0.999, 0.00000001, 0.01)
+  group.schedule_interval = 1
+  group.schedule_factor = 0.75
+  let alternate = nn.training.add_group(optimizer, group)
+  if alternate != 1 || nn.training.assign_group(optimizer, "block.second.weight", alternate) != 0:
+    nn.training.free_optimizer(optimizer)
+    nn.model.free_module(module)
+    ret failed
+  nn.model.train(module, false)
+  ret Fixture{model:module, optimizer:optimizer}
+
+fn predictions(model:*Module, input:int) -> [f32;4]:
+  let result:[f32;4]
+  let logits = nn.model.forward(model, input)
+  if logits == 0:
+    result[0] = -99.0
+    ret result
+  defer tztensor.tensor_free(logits)
+  let typed = tensor_import_f32<Tensor<f32, [2, 2]>>(logits)
+  defer tensor_free(typed)
+  let host = tensor_cpu(typed)
+  defer tensor_free(host)
+  ret [host[0, 0], host[0, 1], host[1, 0], host[1, 1]]
+
+fn same(a:[f32;4], b:[f32;4]) -> bool:
+  for i = 0; i < 4; i++:
+    if a[i] != b[i]: ret false
+  ret true
+
+fn close(a:[f32;4], b:[f32;4]) -> bool:
+  for i = 0; i < 4; i++:
+    let delta = a[i] - b[i]
+    if !(delta >= -0.00001 && delta <= 0.00001): ret false
+  ret true
+
+fn main() -> int:
+  let cuda = str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"), "1") != 0
+  if cuda && tensor_cuda_count() < 1: ret 1
+  let raw:[[f32;2];2] = [[1.0, 0.0], [0.0, 1.0]]
+  let hw = tensor_from_array(raw)
+  defer tensor_free(hw)
+  let x = tensor_retain(hw)
+  if cuda:
+    tensor_free(x)
+    x = tensor_cuda(hw, 0)
+  defer tensor_free(x)
+  let input = tensor_export_f32(x)
+  defer tztensor.tensor_free(input)
+  let initial = fixture(cuda, true)
+  let resumed = fixture(cuda, true)
+  let mapped = fixture(cuda, true)
+  let untied = fixture(cuda, false)
+  defer release(initial)
+  defer release(resumed)
+  defer release(mapped)
+  defer release(untied)
+  if initial.model == 0 || resumed.model == 0 || mapped.model == 0 || untied.model == 0: ret 2
+  if nn.training.set_moment_page(resumed.optimizer,3) != 0: ret 35
+  if nn.training.set_file_moment_page(mapped.optimizer,3) != 0: ret 40
+  if initial.optimizer.entries.len != 3 || untied.optimizer.entries.len != 4: ret 3
+  let state = nn.model.state(initial.model)
+  defer nn.model.free_state(state)
+  if state.len != 5: ret 4
+  let alias = vector.vector_get<NamedState>(state, 3)
+  if alias.canonical != 1 || str.str_eq(alias.name, "block.second.weight") == 0: ret 5
+  let start = predictions(initial.model, input)
+  if start[0] != 0.25 || tzautodiff._autodiff_node_count() != 0: ret 6
+  if nn.training.train_cross_entropy(initial.optimizer, input, input) != 0: ret 7
+  let before = predictions(initial.model, input)
+  if same(start, before) || nn.model.is_training(initial.model): ret 8
+  let progress:Progress
+  progress.epoch = 2
+  progress.sample = 3
+  progress.random_state = 912391
+  progress.loss_scale = 64.0
+  progress.finite_steps = 7
+  let path = "nn_model_training.ckpt"
+  defer io.file_delete(path)
+  if nn.checkpoint.save(path, initial.optimizer, progress) != 0: ret 9
+  if nn.checkpoint.save(path, initial.optimizer, progress) != 0: ret 10
+  let loaded:Progress
+  unsafe:
+    if nn.checkpoint.load(path, untied.optimizer, &loaded) == 0: ret 11
+    if nn.checkpoint.load(path, resumed.optimizer, &loaded) != 0: ret 12
+    if nn.checkpoint.load(path, mapped.optimizer, &loaded) != 0: ret 41
+  if loaded.epoch != 2 || loaded.sample != 3 || loaded.random_state != 912391 || loaded.loss_scale != 64.0 || loaded.finite_steps != 7: ret 13
+  if resumed.optimizer.step != 1 || !same(before, predictions(resumed.model, input)): ret 14
+  for i = 0; i < resumed.optimizer.entries.len; i++:
+    let entry = vector.vector_get<OptimizerEntry>(resumed.optimizer.entries,i)
+    if entry.first == 0 || tn_dyn_tensor_device(entry.first) != -1: ret 36
+    if entry.second != 0 && tn_dyn_tensor_device(entry.second) != -1: ret 37
+  for i = 0; i < mapped.optimizer.entries.len; i++:
+    let entry = vector.vector_get<OptimizerEntry>(mapped.optimizer.entries,i)
+    if tn_dyn_tensor_is_file_backed(entry.first) != 1: ret 42
+    if entry.second != 0 && tn_dyn_tensor_is_file_backed(entry.second) != 1: ret 43
+  if nn.training.train_cross_entropy(resumed.optimizer, input, 0) == 0: ret 24
+  if resumed.optimizer.step != 1 || nn.model.is_training(resumed.model) || !same(before, predictions(resumed.model, input)): ret 25
+  if nn.training.train_cross_entropy(initial.optimizer, input, input) != 0 || nn.training.train_cross_entropy(resumed.optimizer, input, input) != 0: ret 15
+  let after = predictions(resumed.model, input)
+  if !same(after, predictions(initial.model, input)) || resumed.optimizer.step != 2: ret 16
+  if nn.training.train_cross_entropy(mapped.optimizer,input,input) != 0 || !same(after,predictions(mapped.model,input)): ret 44
+  let file_path = "nn_model_training_mapped.ckpt"
+  defer io.file_delete(file_path)
+  if nn.checkpoint.save(file_path,mapped.optimizer,progress) != 0: ret 45
+  unsafe:
+    if nn.checkpoint.load(file_path,initial.optimizer,&loaded) != 0 || initial.optimizer.step != 2: ret 46
+  if !same(after,predictions(initial.model,input)): ret 47
+  for i = 0; i < resumed.optimizer.entries.len; i++:
+    let entry = vector.vector_get<OptimizerEntry>(resumed.optimizer.entries,i)
+    if entry.first == 0 || tn_dyn_tensor_device(entry.first) != -1: ret 38
+    if entry.second != 0 && tn_dyn_tensor_device(entry.second) != -1: ret 39
+  if cuda:
+    let portable = fixture(false, true)
+    defer release(portable)
+    let cpu_input = tensor_export_f32(hw)
+    defer tztensor.tensor_free(cpu_input)
+    unsafe:
+      if nn.checkpoint.load(path, portable.optimizer, &loaded) != 0: ret 29
+    if !close(before, predictions(portable.model, cpu_input)): ret 30
+    if nn.training.train_cross_entropy(portable.optimizer, cpu_input, cpu_input) != 0: ret 31
+    if portable.optimizer.step != 2 || !close(after, predictions(portable.model, cpu_input)): ret 32
+  let corrupt = io.open_rw(path)
+  if corrupt == 0: ret 17
+  let status = io.file_seek(corrupt, -1, io.seek_end())
+  let altered:[u8;1] = [0]
+  unsafe:
+    if status == 0 && io.file_read(corrupt, (&altered[0]) as *char, 1) == 1:
+      altered[0] = (altered[0] ^ 1) as u8
+      status = io.file_seek(corrupt, -1, io.seek_end())
+      if status == 0 && io.file_write(corrupt, (&altered[0]) as *char, 1) != 1: status = -1
+    else: status = -1
+  let closed = io.file_close(corrupt)
+  if status != 0 || closed != 0: ret 18
+  unsafe:
+    if nn.checkpoint.load(path, resumed.optimizer, &loaded) == 0: ret 19
+    if nn.checkpoint.load(path, mapped.optimizer, &loaded) == 0 || mapped.optimizer.step != 2: ret 48
+  if !same(after, predictions(resumed.model, input)) || resumed.optimizer.step != 2: ret 20
+  if !same(after,predictions(mapped.model,input)): ret 49
+  let ordinal = -1
+  if cuda: ordinal = 0
+  if nn.model.place(resumed.model, ordinal, nn.model.bf16()) != 0: ret 21
+  if nn.training.train_cross_entropy(resumed.optimizer, input, input) != 0: ret 22
+  if resumed.optimizer.step != 3 || predictions(resumed.model, input)[0] == -99.0: ret 23
+  let zero:float
+  let baseline:float
+  let output = nn.model.forward(resumed.model, input)
+  defer tztensor.tensor_free(output)
+  unsafe:
+    if nn.training.mean_squared_error(input, input, &zero) != 0 || zero != 0.0: ret 26
+    if nn.training.mean_squared_error(output, input, &baseline) != 0 || !(baseline > 0.0): ret 27
+  if nn.training.train_mean_squared_error(resumed.optimizer, input, input) != 0 || resumed.optimizer.step != 4: ret 28
+  if nn.model.place(resumed.model, ordinal, nn.model.fp16()) != 0: ret 33
+  if nn.training.train_cross_entropy(resumed.optimizer, input, input) != 0 || resumed.optimizer.step != 5: ret 34
+  ret 0

@@ -1,0 +1,223 @@
+import "nn.sparse"
+import "nn.model"
+import "str"
+import "tensor"
+import "tztensor"
+import "tzautodiff"
+
+extern fn get_env(name:str) -> str
+extern fn tn_dyn_tensor_adjoint_buffer(value:*char) -> *char
+extern fn tn_dyn_tensor_free(value:*char) -> int
+
+fn adjoint(value:int, rank:int) -> int:
+  let source = tztensor._compiler_f32_import(value,rank)
+  defer tn_dyn_tensor_free(source)
+  let gradient = tn_dyn_tensor_adjoint_buffer(source)
+  defer tn_dyn_tensor_free(gradient)
+  ret tztensor._compiler_f32_export(gradient)
+
+fn check_layout(cuda:bool, csc:bool, dtype:int) -> int:
+  let row_ids:[i32;5] = [2,0,0,2,0]
+  let column_ids:[i32;5] = [1,0,0,0,1]
+  let csc_offsets:[i32;3] = [0,3,5]
+  let csc_rows:[i32;5] = [0,0,2,2,0]
+  let layout:*CsrPattern
+  let values:[f32;5] = [3.0,1.001953125,-0.5,0.125,-0.25]
+  unsafe:
+    if csc:
+      layout = nn.sparse.from_csc(3,2,&csc_offsets[0],&csc_rows[0],5)
+      values = [1.001953125,-0.5,0.125,3.0,-0.25]
+      csc_offsets[1] = 6
+      if nn.sparse.from_csc(3,2,&csc_offsets[0],&csc_rows[0],5) != 0: ret 28
+    else:
+      layout = nn.sparse.from_coo(3,2,&row_ids[0],&column_ids[0],5)
+      row_ids[0] = -1
+      if nn.sparse.from_coo(3,2,&row_ids[0],&column_ids[0],5) != 0: ret 29
+  if layout == 0: ret 30
+  let right:[[f32;2];2] = [[1.00390625,2.0],[4.0,8.0]]
+  let a = tensor_from_array(values)
+  let b = tensor_from_array(right)
+  defer tensor_free(a)
+  defer tensor_free(b)
+  let cells = tensor_export_f32(a)
+  let dense = tensor_export_f32(b)
+  defer tztensor.tensor_free(cells)
+  defer tztensor.tensor_free(dense)
+  let ready = cells != 0 && dense != 0
+  if ready && cuda: ready = tztensor.tensor_cuda(cells) != 0 && tztensor.tensor_cuda(dense) != 0
+  if ready: ready = tztensor.tensor_set_requires_grad(cells,1) == 0 && tztensor.tensor_set_requires_grad(dense,1) == 0
+  let output = 0
+  if ready: output = nn.sparse.matmul_precision(layout,cells,dense,dtype)
+  nn.sparse.free_pattern(layout)
+  defer tztensor.tensor_free(output)
+  if output == 0 || tztensor.tensor_backward(output) != 0: ret 31
+  let cell_gradient = adjoint(cells,1)
+  let dense_gradient = adjoint(dense,2)
+  defer tztensor.tensor_free(cell_gradient)
+  defer tztensor.tensor_free(dense_gradient)
+  if tztensor.tensor_cpu(output) == 0 || tztensor.tensor_cpu(cell_gradient) == 0 || tztensor.tensor_cpu(dense_gradient) == 0: ret 32
+  let first:f32 = 1.00390625
+  let weight:f32 = 1.001953125
+  if dtype == nn.model.bf16():
+    first = 1.0
+    weight = 1.0
+  let expected:[f32;6] = [(weight-0.5)*first-1.0,(weight-0.5)*2.0-2.0,0.0,0.0,12.0+first*0.125,24.25]
+  let expected_cells:[f32;5] = [12.0,first+2.0,first+2.0,first+2.0,12.0]
+  if csc: expected_cells = [first+2.0,first+2.0,first+2.0,12.0,12.0]
+  let expected_dense:[f32;4] = [weight-0.375,weight-0.375,2.75,2.75]
+  unsafe:
+    let y = tztensor.tensor_data(output) as *f32
+    let dv = tztensor.tensor_data(cell_gradient) as *f32
+    let db = tztensor.tensor_data(dense_gradient) as *f32
+    for i = 0; i < 6; i++:
+      if y[i] != expected[i]:
+        say "Sparse output mismatch dtype",dtype," CSC",csc," index",i," got",y[i]," expected",expected[i]
+        ret 33
+    for i = 0; i < 5; i++:
+      if dv[i] != expected_cells[i]: ret 34
+    for i = 0; i < 4; i++:
+      if db[i] != expected_dense[i]: ret 35
+  ret 0
+
+fn verify_f64(cuda:bool, coordinate:bool) -> int:
+  let offsets:[i32;3] = [0,3,3]
+  let columns:[i32;3] = [0,0,1]
+  let layout:*CsrPattern
+  let coefficients:[f64;3] = [16777217.0,-16777216.0,0.25]
+  unsafe:
+    if coordinate:
+      let row_ids:[i32;3] = [0,0,0]
+      let col_ids:[i32;3] = [1,0,0]
+      coefficients = [0.25,16777217.0,-16777216.0]
+      layout = nn.sparse.from_coo(2,2,&row_ids[0],&col_ids[0],3)
+    else: layout = nn.sparse.pattern(2,2,&offsets[0],&columns[0],3)
+  defer nn.sparse.free_pattern(layout)
+  let data:[[f64;2];2] = [[1.0,2.0],[2.0,4.0]]
+  let left = tensor_from_array(coefficients)
+  let right = tensor_from_array(data)
+  defer tensor_free(left)
+  defer tensor_free(right)
+  if cuda:
+    let a = tensor_cuda(left,0)
+    let b = tensor_cuda(right,0)
+    defer tensor_free(a)
+    defer tensor_free(b)
+    ret verify_f64_result(layout,tensor_export_f64(tensor_track(a)),tensor_export_f64(tensor_track(b)),coordinate)
+  ret verify_f64_result(layout,tensor_export_f64(tensor_track(left)),tensor_export_f64(tensor_track(right)),coordinate)
+
+fn verify_f64_result(layout:*CsrPattern,a:Tensor,b:Tensor,coordinate:bool) -> int:
+  defer tensor.tensor_free_tensor(a)
+  defer tensor.tensor_free_tensor(b)
+  let result = nn.sparse.matmul_f64(layout,a,b)
+  defer tensor.tensor_free_tensor(result)
+  if result.size != 4 || tensor.tensor_backward(result) != 0: ret 14
+  let dav = tensor.tensor_get_grad(a)
+  let dbv = tensor.tensor_get_grad(b)
+  let output = tensor.tensor_to_cpu_f64(result)
+  let da = tensor.tensor_to_cpu_f64(dav)
+  let db = tensor.tensor_to_cpu_f64(dbv)
+  defer tensor.tensor_free_tensor(dav)
+  defer tensor.tensor_free_tensor(dbv)
+  defer tensor.tensor_free_tensor(output)
+  defer tensor.tensor_free_tensor(da)
+  defer tensor.tensor_free_tensor(db)
+  if output.size != 4 || da.size != 3 || db.size != 4: ret 15
+  if tensor.tensor_get2(output,0,0) != 1.5 || tensor.tensor_get2(output,0,1) != 3.0: ret 16
+  if tensor.tensor_get2(output,1,0) != 0.0 || tensor.tensor_get2(output,1,1) != 0.0: ret 17
+  let desired:[float;3] = [3.0,3.0,6.0]
+  if coordinate: desired = [6.0,3.0,3.0]
+  for i = 0; i < 3; i++:
+    if tensor.tensor_get1(da,i) != desired[i]: ret 18
+  if tensor.tensor_get2(db,0,0) != 1.0 || tensor.tensor_get2(db,0,1) != 1.0 || tensor.tensor_get2(db,1,0) != 0.25 || tensor.tensor_get2(db,1,1) != 0.25: ret 19
+  let offsets:[i32;3] = [0,0,0]
+  let empty_layout:*CsrPattern
+  unsafe: empty_layout = nn.sparse.pattern(2,2,&offsets[0],0 as *i32,0)
+  defer nn.sparse.free_pattern(empty_layout)
+  if empty_layout == 0 || tensor.tensor_zero_grad(b) != 0: ret 23
+  let empty:Tensor
+  let zero = nn.sparse.matmul_f64(empty_layout,empty,b)
+  defer tensor.tensor_free_tensor(zero)
+  if zero.size != 4 || tensor.tensor_backward(zero) != 0: ret 24
+  let zero_adjoint = tensor.tensor_get_grad(b)
+  defer tensor.tensor_free_tensor(zero_adjoint)
+  let zero_gradient = tensor.tensor_to_cpu_f64(zero_adjoint)
+  defer tensor.tensor_free_tensor(zero_gradient)
+  if zero_gradient.size != 4: ret 25
+  for i = 0; i < 2; i++:
+    for j = 0; j < 2; j++:
+      if tensor.tensor_get2(zero_gradient,i,j) != 0.0: ret 26
+  ret 0
+
+fn main() -> int:
+  let offsets:[i32;4] = [0,3,3,5]
+  let indices:[i32;5] = [2,0,2,1,0]
+  let csr:*CsrPattern
+  unsafe:
+    csr = nn.sparse.pattern(3,3,&offsets[0],&indices[0],5)
+    indices[0] = 9
+    if nn.sparse.pattern(3,3,&offsets[0],&indices[0],5) != 0: ret 1
+    offsets[2] = 2
+    if nn.sparse.pattern(3,3,&offsets[0],&indices[0],5) != 0: ret 2
+  if csr == 0: ret 3
+  defer nn.sparse.free_pattern(csr)
+  let values:[f32;5] = [2.0,-1.0,0.5,3.0,0.25]
+  let matrix:[[f32;2];3] = [[1.0,2.0],[3.0,4.0],[5.0,6.0]]
+  let stored = tensor_from_array(values)
+  let dense = tensor_from_array(matrix)
+  defer tensor_free(stored)
+  defer tensor_free(dense)
+  let a = tensor_export_f32(stored)
+  let b = tensor_export_f32(dense)
+  defer tztensor.tensor_free(a)
+  defer tztensor.tensor_free(b)
+  let cuda = strcmp(get_env("TEZZ_TEST_REQUIRE_CUDA"),"1") == 0
+  if cuda:
+    if tztensor.tensor_cuda(a) == 0 || tztensor.tensor_cuda(b) == 0: ret 4
+  if tztensor.tensor_set_requires_grad(a,1) != 0 || tztensor.tensor_set_requires_grad(b,1) != 0: ret 5
+  let c = nn.sparse.matmul(csr,a,b)
+  defer tztensor.tensor_free(c)
+  if c == 0 || tztensor.tensor_dim(c,0) != 3 || tztensor.tensor_dim(c,1) != 2: ret 6
+  if tztensor.tensor_backward(c) != 0: ret 7
+  let da = adjoint(a,1)
+  let db = adjoint(b,2)
+  defer tztensor.tensor_free(da)
+  defer tztensor.tensor_free(db)
+  if da == 0 || db == 0 || tztensor.tensor_cpu(c) == 0 || tztensor.tensor_cpu(da) == 0 || tztensor.tensor_cpu(db) == 0: ret 8
+  let expected:[f32;6] = [11.5,13.0,0.0,0.0,9.25,12.5]
+  let dvalues:[f32;5] = [11.0,3.0,11.0,7.0,3.0]
+  let ddense:[f32;6] = [-0.75,-0.75,3.0,3.0,2.5,2.5]
+  unsafe:
+    let output = tztensor.tensor_data(c) as *f32
+    let grad_values = tztensor.tensor_data(da) as *f32
+    let grad_dense = tztensor.tensor_data(db) as *f32
+    for i = 0; i < 6; i++:
+      if output[i] != expected[i] || grad_dense[i] != ddense[i]: ret 9
+    for i = 0; i < 5; i++:
+      if grad_values[i] != dvalues[i]: ret 10
+    let empty:[i32;3]
+    let layout = nn.sparse.pattern(2,3,&empty[0],0 as *i32,0)
+    defer nn.sparse.free_pattern(layout)
+    if layout == 0: ret 11
+    if tztensor.tensor_zero_grad(b) != 0: ret 20
+    let zero = nn.sparse.matmul(layout,0,b)
+    defer tztensor.tensor_free(zero)
+    if zero == 0 || tztensor.tensor_numel(zero) != 4 || tztensor.tensor_backward(zero) != 0: ret 12
+    let empty_grad = adjoint(b,2)
+    defer tztensor.tensor_free(empty_grad)
+    if empty_grad == 0 || tztensor.tensor_cpu(empty_grad) == 0 || tztensor.tensor_cpu(zero) == 0: ret 21
+    let raw = tztensor.tensor_data(zero) as *f32
+    let empty_rhs_adjoint = tztensor.tensor_data(empty_grad) as *f32
+    for i = 0; i < 4; i++:
+      if raw[i] != 0.0: ret 13
+    for i = 0; i < 6; i++:
+      if empty_rhs_adjoint[i] != 0.0: ret 22
+  let status = verify_f64(cuda,false)
+  if status != 0: ret status
+  status = verify_f64(cuda,true)
+  if status != 0: ret status
+  for dtype = 1; dtype <= 3; dtype++:
+    status = check_layout(cuda,false,dtype)
+    if status != 0: ret status
+    status = check_layout(cuda,true,dtype)
+    if status != 0: ret status
+  ret 0

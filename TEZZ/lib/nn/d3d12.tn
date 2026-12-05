@@ -1,0 +1,377 @@
+// Optional Direct3D 12 operations. Resident handles belong to the calling scope.
+extern fn tn_d3d12_tensor_device_count() -> int
+extern fn tn_d3d12_tensor_begin(ordinal:int, staging_bytes:int) -> int
+extern fn tn_d3d12_tensor_stat(kind:int) -> int
+extern fn tn_d3d12_tensor_end() -> int
+extern fn tn_d3d12_tensor_begin_resident(ordinal:int, staging_bytes:int, resident_bytes:int) -> int
+extern fn tn_d3d12_tensor_upload(rows:int, columns:int, values:*f32, count:int) -> int
+extern fn tn_d3d12_tensor_download(tensor:int, output:*f32, count:int) -> int
+extern fn tn_d3d12_tensor_free(tensor:int) -> int
+extern fn tn_d3d12_tensor_dim(tensor:int, axis:int) -> int
+extern fn tn_d3d12_tensor_apply(operation:int, first:int, second:int, bias:int, rate:float) -> int
+extern fn tn_d3d12_tensor_record() -> int
+extern fn tn_d3d12_tensor_commit() -> int
+extern fn tn_d3d12_tensor_cancel() -> int
+extern fn tn_d3d12_tensor_format(tensor:int) -> int
+extern fn tn_d3d12_tensor_upload_format(rows:int, columns:int, raw:*u16, count:int, format:int) -> int
+extern fn tn_d3d12_tensor_download_format(tensor:int, raw:*u16, count:int, format:int) -> int
+extern fn tn_d3d12_tensor_compute(operation:int, inputs:*int, spec:*int, rates:*float, outputs:*int) -> int
+extern fn tn_d3d12_tensor_begin_auto(staging_bytes:int, tensor_bytes:int, minimum_work:int) -> int
+extern fn tn_d3d12_tensor_begin_profile(staging_bytes:int, tensor_bytes:int, limits:*int, count:int) -> int
+
+struct TrainingDispatch:
+  forward:int
+  backward:int
+  peak_staging_bytes:int
+  activations:int
+  sgd_updates:int
+
+struct ResidentStats:
+  bytes:int
+  peak_bytes:int
+  uploaded_bytes:int
+  downloaded_bytes:int
+  dispatches:int
+  submissions:int
+
+struct ResidentDense:
+  weights:int
+  bias:int
+
+fn device_count() -> int:
+  ret tn_d3d12_tensor_device_count()
+
+fn begin(ordinal:int, staging_bytes:int) -> int:
+  ret tn_d3d12_tensor_begin(ordinal,staging_bytes)
+
+fn stats() -> TrainingDispatch:
+  ret TrainingDispatch{forward:tn_d3d12_tensor_stat(0),backward:tn_d3d12_tensor_stat(1),peak_staging_bytes:tn_d3d12_tensor_stat(2),activations:tn_d3d12_tensor_stat(3),sgd_updates:tn_d3d12_tensor_stat(4)}
+
+fn end() -> int:
+  ret tn_d3d12_tensor_end()
+
+fn begin_resident(ordinal:int, staging_bytes:int, tensor_bytes:int) -> int:
+  ret tn_d3d12_tensor_begin_resident(ordinal,staging_bytes,tensor_bytes)
+
+// Returns 0 for an active GPU scope, 1 for CPU execution, or -1 for invalid settings.
+fn begin_auto(staging_bytes:int, tensor_bytes:int, minimum_work:int) -> int:
+  ret tn_d3d12_tensor_begin_auto(staging_bytes,tensor_bytes,minimum_work)
+
+struct D3D12Placement:
+  matrix:int
+  matrix_gradient:int
+  convolution:int
+  convolution_gradient:int
+  attention:int
+  attention_gradient:int
+  elementwise:int
+  optimizer:int
+
+// Zero selects CPU for that family. Positive values are minimum work estimates.
+fn begin_profile(staging_bytes:int, tensor_bytes:int, profile:D3D12Placement) -> int:
+  let limits:[int;8] = [profile.matrix,profile.matrix_gradient,profile.convolution,profile.convolution_gradient,profile.attention,profile.attention_gradient,profile.elementwise,profile.optimizer]
+  unsafe:
+    ret tn_d3d12_tensor_begin_profile(staging_bytes,tensor_bytes,&limits[0],8)
+
+fn device_ordinal() -> int:
+  ret tn_d3d12_tensor_stat(11)
+
+fn queue_submissions() -> int:
+  ret tn_d3d12_tensor_stat(12)
+
+fn resident_stats() -> ResidentStats:
+  ret ResidentStats{bytes:tn_d3d12_tensor_stat(5),peak_bytes:tn_d3d12_tensor_stat(6),uploaded_bytes:tn_d3d12_tensor_stat(7),downloaded_bytes:tn_d3d12_tensor_stat(8),dispatches:tn_d3d12_tensor_stat(9),submissions:tn_d3d12_tensor_stat(10)}
+
+fn record() -> int:
+  ret tn_d3d12_tensor_record()
+
+fn commit() -> int:
+  ret tn_d3d12_tensor_commit()
+
+fn cancel() -> int:
+  ret tn_d3d12_tensor_cancel()
+
+fn upload(rows:int, columns:int, values:*f32, count:int) -> int:
+  ret tn_d3d12_tensor_upload(rows,columns,values,count)
+
+fn download(tensor:int, output:*f32, count:int) -> int:
+  ret tn_d3d12_tensor_download(tensor,output,count)
+
+fn free_tensor(tensor:int) -> int:
+  ret tn_d3d12_tensor_free(tensor)
+
+fn dim(tensor:int, axis:int) -> int:
+  ret tn_d3d12_tensor_dim(tensor,axis)
+
+fn matmul(first:int, second:int) -> int:
+  ret tn_d3d12_tensor_apply(0,first,second,0,0.0)
+
+fn linear(input:int, weights:int, bias:int) -> int:
+  // Zero is the native ABI's sentinel for matmul without bias.
+  if bias == 0: ret tn_d3d12_tensor_apply(0,input,weights,-1,0.0)
+  ret tn_d3d12_tensor_apply(0,input,weights,bias,0.0)
+
+fn input_gradient(seed:int, weights:int) -> int:
+  ret tn_d3d12_tensor_apply(1,seed,weights,0,0.0)
+
+fn weight_gradient(input:int, seed:int) -> int:
+  ret tn_d3d12_tensor_apply(2,input,seed,0,0.0)
+
+fn relu(input:int) -> int:
+  ret tn_d3d12_tensor_apply(3,input,0,0,0.0)
+
+fn relu_gradient(input:int, seed:int) -> int:
+  ret tn_d3d12_tensor_apply(4,input,seed,0,0.0)
+
+fn sgd(parameter:int, gradient:int, rate:float) -> int:
+  ret tn_d3d12_tensor_apply(5,parameter,gradient,0,rate)
+
+fn mse_gradient(prediction:int, target:int) -> int:
+  ret tn_d3d12_tensor_apply(6,prediction,target,0,0.0)
+
+fn add(first:int, second:int) -> int:
+  ret tn_d3d12_tensor_apply(7,first,second,0,0.0)
+
+fn sum_columns(input:int) -> int:
+  ret tn_d3d12_tensor_apply(8,input,0,0,0.0)
+
+fn mean_squared_error(prediction:int, target:int) -> int:
+  ret tn_d3d12_tensor_apply(9,prediction,target,0,0.0)
+
+fn free_dense(model:ResidentDense):
+  free_tensor(model.weights)
+  free_tensor(model.bias)
+
+// Return a new parameter pair. The caller owns both the original and updated models.
+fn _record_dense_mse_step(model:ResidentDense, input:int, target:int, rate:float, activation:bool) -> ResidentDense:
+  let failed = ResidentDense{weights:-1,bias:-1}
+  if model.weights == model.bias: ret failed
+  let affine = linear(input,model.weights,model.bias)
+  if affine < 1: ret failed
+  defer free_tensor(affine)
+  let prediction = affine
+  let activated = -1
+  if activation:
+    activated = relu(affine)
+    if activated < 1: ret failed
+    prediction = activated
+  defer free_tensor(activated)
+  let loss_gradient = mse_gradient(prediction,target)
+  if loss_gradient < 1: ret failed
+  defer free_tensor(loss_gradient)
+  let seed = loss_gradient
+  let activation_gradient = -1
+  if activation:
+    activation_gradient = relu_gradient(affine,loss_gradient)
+    if activation_gradient < 1: ret failed
+    seed = activation_gradient
+  defer free_tensor(activation_gradient)
+  let dw = weight_gradient(input,seed)
+  if dw < 1: ret failed
+  defer free_tensor(dw)
+  let db = sum_columns(seed)
+  if db < 1: ret failed
+  defer free_tensor(db)
+  let lifted = sgd(model.weights,dw,rate)
+  if lifted < 1: ret failed
+  let offset = sgd(model.bias,db,rate)
+  if offset < 1:
+    free_tensor(lifted)
+    ret failed
+  ret ResidentDense{weights:lifted,bias:offset}
+
+fn dense_mse_step(model:ResidentDense, input:int, target:int, rate:float, activation:bool) -> ResidentDense:
+  let failed = ResidentDense{weights:-1,bias:-1}
+  if record() != 0: ret failed
+  let updated = _record_dense_mse_step(model,input,target,rate,activation)
+  if updated.weights < 1:
+    cancel()
+    ret failed
+  if commit() != 0: ret failed
+  ret updated
+
+let D3D12_F32:int = 0
+let D3D12_F16:int = 1
+let D3D12_BF16:int = 2
+
+fn fp32_format() -> int:
+  ret D3D12_F32
+
+fn fp16_format() -> int:
+  ret D3D12_F16
+
+fn bf16_format() -> int:
+  ret D3D12_BF16
+
+fn format(tensor:int) -> int:
+  ret tn_d3d12_tensor_format(tensor)
+
+fn upload_bits(rows:int, columns:int, values:*u16, count:int, kind:int) -> int:
+  if kind != D3D12_F16 && kind != D3D12_BF16: ret -1
+  ret tn_d3d12_tensor_upload_format(rows,columns,values,count,kind)
+
+fn download_bits(tensor:int, values:*u16, count:int, kind:int) -> int:
+  if kind != D3D12_F16 && kind != D3D12_BF16: ret -1
+  ret tn_d3d12_tensor_download_format(tensor,values,count,kind)
+
+struct D3D12Results:
+  first:int
+  second:int
+  third:int
+
+fn _compute(operation:int, inputs:*int, spec:*int, rates:*float) -> D3D12Results:
+  let handles:[int;3] = [-1,-1,-1]
+  unsafe:
+    if tn_d3d12_tensor_compute(operation,inputs,spec,rates,&handles[0]) != 0: ret D3D12Results{first:-1,second:-1,third:-1}
+  ret D3D12Results{first:handles[0],second:handles[1],third:handles[2]}
+
+fn cast_format(tensor:int, kind:int) -> int:
+  let inputs:[int;1] = [tensor]
+  let spec:[int;1] = [kind]
+  unsafe:
+    ret _compute(0,&inputs[0],&spec[0],0 as *float).first
+
+fn zeros(rows:int, columns:int) -> int:
+  let inputs:[int;1] = [0]
+  let spec:[int;2] = [rows,columns]
+  unsafe:
+    ret _compute(1,&inputs[0],&spec[0],0 as *float).first
+
+struct D3D12Conv2D:
+  batch:int
+  channels:int
+  height:int
+  width:int
+  filters:int
+  kernel_height:int
+  kernel_width:int
+  stride_y:int
+  stride_x:int
+  padding_y:int
+  padding_x:int
+  dilation_y:int
+  dilation_x:int
+  groups:int
+
+struct D3D12ConvGradient:
+  input:int
+  weights:int
+  bias:int
+
+// NCHW inputs are N x CHW. Filters are O x (C/groups * KH * KW).
+fn _conv(operation:int, input:int, weights:int, bias:int, seed:int, shape:D3D12Conv2D) -> D3D12Results:
+  let inputs:[int;4] = [input,weights,bias,seed]
+  let dims:[int;14] = [shape.batch,shape.channels,shape.height,shape.width,shape.filters,shape.kernel_height,shape.kernel_width,
+    shape.stride_y,shape.stride_x,shape.padding_y,shape.padding_x,shape.dilation_y,shape.dilation_x,shape.groups]
+  unsafe:
+    ret _compute(operation,&inputs[0],&dims[0],0 as *float)
+
+fn conv2d(input:int, weights:int, bias:int, shape:D3D12Conv2D) -> int:
+  ret _conv(2,input,weights,bias,0,shape).first
+
+fn conv2d_backward(input:int, weights:int, seed:int, shape:D3D12Conv2D) -> D3D12ConvGradient:
+  let result = _conv(3,input,weights,0,seed,shape)
+  ret D3D12ConvGradient{input:result.first,weights:result.second,bias:result.third}
+
+struct D3D12Convolution:
+  batch:int
+  channels:int
+  filters:int
+  input:[int;3]
+  filter_shape:[int;3]
+  stride:[int;3]
+  padding:[int;3]
+  dilation:[int;3]
+  output_padding:[int;3]
+  groups:int
+  transposed:bool
+
+fn _convolution(operation:int, input:int, weights:int, bias:int, seed:int, shape:D3D12Convolution) -> D3D12Results:
+  let inputs:[int;4] = [input,weights,bias,seed]
+  let dims:[int;23] = [shape.batch,shape.channels,shape.input[1],shape.input[2],shape.filters,shape.filter_shape[1],shape.filter_shape[2],shape.stride[1],shape.stride[2],shape.padding[1],shape.padding[2],shape.dilation[1],shape.dilation[2],shape.groups,shape.input[0],shape.filter_shape[0],shape.stride[0],shape.padding[0],shape.dilation[0],shape.output_padding[2],shape.output_padding[1],shape.output_padding[0],shape.transposed as int]
+  unsafe:
+    ret _compute(operation,&inputs[0],&dims[0],0 as *float)
+
+// Axes are depth, height, width. Use singleton axes for 1D and 2D.
+// Transposed filters are I x (O/groups * KD * KH * KW).
+fn convolution(input:int, weights:int, bias:int, shape:D3D12Convolution) -> int:
+  ret _convolution(8,input,weights,bias,0,shape).first
+
+fn convolution_backward(input:int, weights:int, seed:int, shape:D3D12Convolution) -> D3D12ConvGradient:
+  let result = _convolution(9,input,weights,0,seed,shape)
+  ret D3D12ConvGradient{input:result.first,weights:result.second,bias:result.third}
+
+struct D3D12Attention:
+  batch:int
+  query_heads:int
+  key_heads:int
+  query_length:int
+  key_length:int
+  causal:bool
+  causal_offset:int
+
+struct D3D12AttentionGradient:
+  query:int
+  key:int
+  value:int
+
+// Q, K and V matrices flatten batch, head, and token into the row axis.
+// A mask of 0 disables additive masking.
+fn _attention(operation:int, query:int, key:int, value:int, mask:int, seed:int, shape:D3D12Attention) -> D3D12Results:
+  let inputs:[int;5] = [query,key,value,mask,seed]
+  let dims:[int;7] = [shape.batch,shape.query_heads,shape.key_heads,shape.query_length,shape.key_length,shape.causal as int,shape.causal_offset]
+  unsafe:
+    ret _compute(operation,&inputs[0],&dims[0],0 as *float)
+
+fn attention(query:int, key:int, value:int, mask:int, shape:D3D12Attention) -> int:
+  ret _attention(4,query,key,value,mask,0,shape).first
+
+fn attention_backward(query:int, key:int, value:int, mask:int, seed:int, shape:D3D12Attention) -> D3D12AttentionGradient:
+  let result = _attention(5,query,key,value,mask,seed,shape)
+  ret D3D12AttentionGradient{query:result.first,key:result.second,value:result.third}
+
+struct D3D12Moments:
+  first:int
+  second:int
+  step:int
+
+struct D3D12OptimizerStep:
+  parameter:int
+  moments:D3D12Moments
+
+fn free_moments(moments:D3D12Moments):
+  free_tensor(moments.first)
+  if moments.second > 0: free_tensor(moments.second)
+
+fn optimizer_state(parameter:int, adam:bool) -> D3D12Moments:
+  let rows = dim(parameter,0)
+  let columns = dim(parameter,1)
+  let first = zeros(rows,columns)
+  let second = -1
+  if adam && first > 0:
+    second = zeros(rows,columns)
+    if second < 1:
+      free_tensor(first)
+      first = -1
+  ret D3D12Moments{first:first,second:second,step:0}
+
+fn _optimizer(operation:int, parameter:int, gradient:int, moments:D3D12Moments, rates:*float) -> D3D12OptimizerStep:
+  let next = -1
+  if moments.step >= 0 && moments.step < 9223372036854775807: next = moments.step+1
+  let inputs:[int;4] = [parameter,gradient,moments.first,moments.second]
+  let spec:[int;1] = [next]
+  let result:D3D12Results
+  unsafe:
+    result = _compute(operation,&inputs[0],&spec[0],rates)
+  if result.first < 1: next = -1
+  ret D3D12OptimizerStep{parameter:result.first,moments:D3D12Moments{first:result.second,second:result.third,step:next}}
+
+fn sgd_momentum(parameter:int, gradient:int, moments:D3D12Moments, rate:float, decay:float, momentum:float) -> D3D12OptimizerStep:
+  let rates:[float;3] = [rate,decay,momentum]
+  unsafe:
+    ret _optimizer(6,parameter,gradient,moments,&rates[0])
+
+fn adamw(parameter:int, gradient:int, moments:D3D12Moments, rate:float, decay:float, beta1:float, beta2:float, epsilon:float) -> D3D12OptimizerStep:
+  let rates:[float;5] = [rate,decay,beta1,beta2,epsilon]
+  unsafe:
+    ret _optimizer(7,parameter,gradient,moments,&rates[0])

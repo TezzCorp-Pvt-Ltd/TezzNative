@@ -1,0 +1,142 @@
+// Shared graph operations for composed recurrent and spatial layers.
+import "tztensor"
+
+extern fn tn_dyn_tensor_read_shape(t:*char, dims:*int) -> int
+extern fn tn_dyn_tensor_create(dtype:int, rank:int, dims:*int, values:*char) -> *char
+extern fn tn_dyn_tensor_apply(op:int, dtype:int, a:*char, b:*char, c:*char) -> *char
+extern fn tn_dyn_tensor_select(op:int, input:*char, axis:int, indices:*char, values:*char) -> *char
+extern fn tn_dyn_tensor_reshape(t:*char, rank:int, dims:*int) -> *char
+extern fn tn_dyn_tensor_slice(t:*char, axis:int, first:int, end:int, step:int) -> *char
+extern fn tn_dyn_tensor_retain(t:*char) -> *char
+extern fn tn_dyn_tensor_transfer(t:*char, cuda:int, ordinal:int) -> *char
+extern fn tn_dyn_tensor_device(t:*char) -> int
+extern fn tn_dyn_tensor_device_copy(t:*char, ordinal:int) -> *char
+extern fn tn_dyn_tensor_rsqrt(t:*char, epsilon:float) -> *char
+extern fn tn_dyn_tensor_free(t:*char) -> int
+
+let ADD:int = 2
+let SUB:int = 3
+let MUL:int = 4
+let MATMUL:int = 6
+let TRANSPOSE:int = 8
+let SIGMOID:int = 11
+
+struct TensorOps:
+  training:bool
+  ordinal:int
+
+fn on(training:bool, ordinal:int) -> TensorOps:
+  ret TensorOps{training:training, ordinal:ordinal}
+
+fn record(enabled:bool, op:int, out:*char, a:*char, b:*char, c:*char) -> *char:
+  if out != 0 && enabled && tztensor._compiler_f32_record(out, a, b, c, op) != 0:
+    tn_dyn_tensor_free(out)
+    ret 0 as *char
+  ret out
+
+fn apply(ops:TensorOps, operation:int, a:*char, b:*char) -> *char:
+  if a == 0: ret a
+  let none = 0 as *char
+  ret record(ops.training, operation, tn_dyn_tensor_apply(operation, 3, a, b, none), a, b, none)
+
+fn add(ops:TensorOps, a:*char, b:*char) -> *char:
+  if b == 0: ret b
+  ret apply(ops, ADD, a, b)
+
+fn sub(ops:TensorOps, a:*char, b:*char) -> *char:
+  if b == 0: ret b
+  ret apply(ops, SUB, a, b)
+
+fn mul(ops:TensorOps, a:*char, b:*char) -> *char:
+  if b == 0: ret b
+  ret apply(ops, MUL, a, b)
+
+fn matmul(ops:TensorOps, a:*char, b:*char) -> *char:
+  if b == 0: ret b
+  ret apply(ops, MATMUL, a, b)
+
+fn transpose(ops:TensorOps, a:*char) -> *char:
+  ret apply(ops, TRANSPOSE, a, 0 as *char)
+
+fn sigmoid(ops:TensorOps, a:*char) -> *char:
+  ret apply(ops, SIGMOID, a, 0 as *char)
+
+fn reshape(ops:TensorOps, input:*char, rank:int, dims:*int) -> *char:
+  let none = 0 as *char
+  ret record(ops.training, 19, tn_dyn_tensor_reshape(input, rank, dims), input, none, none)
+
+fn slice(ops:TensorOps, input:*char, axis:int, first:int, end:int, step:int) -> *char:
+  let none = 0 as *char
+  ret record(ops.training, 158, tn_dyn_tensor_slice(input, axis, first, end, step), input, none, none)
+
+fn gather(ops:TensorOps, input:*char, axis:int, indices:*char) -> *char:
+  let none = 0 as *char
+  ret record(ops.training,163,tn_dyn_tensor_select(163,input,axis,indices,none),input,none,none)
+
+fn from_host(ops:TensorOps, dtype:int, rank:int, dims:*int, data:*char) -> *char:
+  let host = tn_dyn_tensor_create(dtype, rank, dims, data)
+  if host == 0 || ops.ordinal < 0: ret host
+  defer tn_dyn_tensor_free(host)
+  ret tn_dyn_tensor_transfer(host, 1, ops.ordinal)
+
+fn zeros(ops:TensorOps, rank:int, dims:*int) -> *char:
+  ret from_host(ops, 3, rank, dims, 0 as *char)
+
+fn scalar(ops:TensorOps, value:f32) -> *char:
+  unsafe:
+    ret from_host(ops, 3, 0, 0 as *int, (&value) as *char)
+
+fn copy_to(input:*char, ordinal:int) -> *char:
+  if input == 0 || tn_dyn_tensor_device(input) == ordinal: ret tn_dyn_tensor_retain(input)
+  let none = 0 as *char
+  ret record(true, 169, tn_dyn_tensor_device_copy(input, ordinal), input, none, none)
+
+fn inverse_std(variance:*char, epsilon:float) -> *char:
+  let none = 0 as *char
+  ret record(true, 170, tn_dyn_tensor_rsqrt(variance, epsilon), variance, none, none)
+
+fn inverse_std_cpu(variance:*char, epsilon:float) -> *char:
+  if tn_dyn_tensor_device(variance) >= 0: ret 0 as *char
+  ret inverse_std(variance,epsilon)
+
+fn scatter(ops:TensorOps, base:*char, values:*char, axis:int, first:int, step:int, count:int) -> *char:
+  if base == 0 || values == 0 || count < 1 || count > 268435456: ret 0 as *char
+  if first < 0 || first + (count - 1) * step > 2147483647: ret 0 as *char
+  let indices = malloc(count * 4) as *i32
+  if indices == 0: ret 0 as *char
+  defer free(indices as *char)
+  let dims:[int;1] = [count]
+  unsafe:
+    for i = 0; i < count; i++: indices[i] = (first + i * step) as i32
+    let index = from_host(ops, 5, 1, &dims[0], indices as *char)
+    defer tn_dyn_tensor_free(index)
+    if index == 0: ret index
+    let out = tn_dyn_tensor_select(164, base, axis, index, values)
+    ret record(ops.training, 164, out, base, values, 0 as *char)
+
+fn extend(ops:TensorOps, input:*char, axis:int, extent:int, first:int, step:int, count:int) -> *char:
+  if input == 0: ret input
+  if first == 0 && step == 1 && extent == count: ret tn_dyn_tensor_retain(input)
+  let dims:[int;8]
+  unsafe:
+    let rank = tn_dyn_tensor_read_shape(input, &dims[0])
+    if rank <= axis: ret 0 as *char
+    dims[axis] = extent
+    let blank = zeros(ops, rank, &dims[0])
+    defer tn_dyn_tensor_free(blank)
+    ret scatter(ops, blank, input, axis, first, step, count)
+
+fn join_rows(ops:TensorOps, a:*char, b:*char) -> *char:
+  let left:[int;8]
+  let right:[int;8]
+  unsafe:
+    let rank = tn_dyn_tensor_read_shape(a,&left[0])
+    if rank < 1 || tn_dyn_tensor_read_shape(b,&right[0]) != rank: ret 0 as *char
+    for axis = 1; axis < rank; axis++:
+      if left[axis] != right[axis]: ret 0 as *char
+    let rows = left[0] + right[0]
+    let prefix = extend(ops,a,0,rows,0,1,left[0])
+    defer tn_dyn_tensor_free(prefix)
+    let suffix = extend(ops,b,0,rows,left[0],1,right[0])
+    defer tn_dyn_tensor_free(suffix)
+    ret add(ops,prefix,suffix)

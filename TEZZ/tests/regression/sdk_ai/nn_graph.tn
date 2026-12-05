@@ -1,0 +1,259 @@
+import "nn.graph"
+import "nn.model"
+import "nn.training"
+import "nn.q8"
+import "tztensor"
+import "str"
+
+extern fn get_env(name:str) -> str
+
+fn place(values:int, ordinal:int) -> bool:
+  ret ordinal < 0 || tztensor.tensor_cuda(values) != 0
+
+fn same(actual:int, expected:int) -> bool:
+  if actual == 0 || expected == 0 || tztensor.tensor_cpu(actual) == 0: ret false
+  let difference:float
+  unsafe:
+    ret nn.training.mean_squared_error(actual,expected,&difference) == 0 && difference < 0.00000000001
+
+fn make_affine() -> *Module:
+  let entries:[[f32;2];2] = [[2.0,0.0],[0.0,-1.0]]
+  let biases:[f32;2] = [1.0,0.0]
+  let matrix = tensor_from_array(entries)
+  let bias = tensor_from_array(biases)
+  defer tensor_free(matrix)
+  defer tensor_free(bias)
+  let m = tensor_export_f32(matrix)
+  let b = tensor_export_f32(bias)
+  defer tztensor.tensor_free(m)
+  defer tztensor.tensor_free(b)
+  let w = nn.model.parameter(m,true)
+  let c = nn.model.parameter(b,true)
+  defer nn.model.parameter_release(w)
+  defer nn.model.parameter_release(c)
+  ret nn.model.linear(w,c)
+
+fn make_plan(input:*int) -> *GraphPlan:
+  let failed:*GraphPlan
+  let definition = nn.graph.graph_new(2)
+  let affine = make_affine()
+  let bad = nn.model.flatten_batch()
+  defer nn.graph.graph_free(definition)
+  defer nn.model.free_module(affine)
+  defer nn.model.free_module(bad)
+  if definition == 0 || affine == 0 || bad == 0: ret failed
+  // This disconnected branch includes a layer outside the CUDA replay subset.
+  let flat = nn.graph.layer(definition,bad,0)
+  nn.graph.matmul(definition,0,flat)
+  let a = nn.graph.layer(definition,affine,0)
+  let b = nn.graph.relu(definition,1)
+  let merged = nn.graph.add(definition,a,b)
+  let square = nn.graph.mul(definition,merged,merged)
+  let output = nn.graph.add(definition,square,0)
+  if nn.graph.add(definition,output+20,0) != -1: ret failed
+  ret nn.graph.compile(definition,input,2,output,4096)
+
+fn broadcast(device:int, a:int) -> int:
+  let row:[f32;2] = [1.0,-1.0]
+  let expected:[[f32;2];2] = [[2.0,-3.0],[1.0,2.0]]
+  let r = tensor_from_array(row)
+  let e = tensor_from_array(expected)
+  defer tensor_free(r)
+  defer tensor_free(e)
+  let b = tensor_export_f32(r)
+  let want = tensor_export_f32(e)
+  defer tztensor.tensor_free(b)
+  defer tztensor.tensor_free(want)
+  if !place(b,device): ret 1
+  let inputs:[int;2] = [a,b]
+  let graph = nn.graph.graph_new(2)
+  defer nn.graph.graph_free(graph)
+  let output = nn.graph.add(graph,0,1)
+  unsafe:
+    let plan = nn.graph.compile(graph,&inputs[0],2,output,0)
+    defer nn.graph.free_plan(plan)
+    if plan == 0 || nn.graph.enable_cuda_replay(plan,4096) != -1: ret 2
+    let result = nn.graph.forward(plan,&inputs[0],2)
+    defer tztensor.tensor_free(result)
+    if !same(result,want) || nn.graph.replay_count(plan) != 0: ret 3
+  ret 0
+
+fn replay_operators(device:int, inputs:*int) -> int:
+  let graph = nn.graph.graph_new(2)
+  defer nn.graph.graph_free(graph)
+  let product = nn.graph.matmul(graph,0,1)
+  let shifted = nn.graph.sub(graph,product,0)
+  let gelu = nn.graph.gelu(graph,shifted)
+  let sigmoid = nn.graph.sigmoid(graph,gelu)
+  let output = nn.graph.softmax(graph,sigmoid)
+  let plan = nn.graph.compile(graph,inputs,2,output,4096)
+  defer nn.graph.free_plan(plan)
+  if plan == 0: ret 13
+  let expected = nn.graph.forward(plan,inputs,2)
+  defer tztensor.tensor_free(expected)
+  if expected == 0 || tztensor.tensor_cpu(expected) == 0: ret 14
+  if device >= 0 && nn.graph.enable_cuda_replay(plan,4096) != 0: ret 15
+  let actual = nn.graph.forward(plan,inputs,2)
+  defer tztensor.tensor_free(actual)
+  if !same(actual,expected): ret 16
+  ret 0
+
+fn replay_packed(device:int) -> int:
+  let data:[u8;34]
+  data[1] = 60
+  data[2] = 2
+  data[5] = 3
+  let packed:*char
+  unsafe:
+    packed = nn.q8.create((&data[0]) as *char,4,8)
+  let weight = nn.model._inference_parameter_q8(packed,4,8,false)
+  defer nn.model.parameter_release(weight)
+  let offsets = tensor_new<f32>(8)
+  defer tensor_free(offsets)
+  let bias_values = tensor_export_f32(offsets)
+  defer tztensor.tensor_free(bias_values)
+  let bias = nn.model.parameter(bias_values,false)
+  defer nn.model.parameter_release(bias)
+  let affine = nn.model.linear(weight,bias)
+  defer nn.model.free_module(affine)
+  let activation = nn.model.relu()
+  defer nn.model.free_module(activation)
+  let definition = nn.graph.graph_new(1)
+  defer nn.graph.graph_free(definition)
+  let linear = nn.graph.layer(definition,affine,0)
+  let clipped = nn.graph.layer(definition,activation,linear)
+  let inputs:[[f32;4];2] = [[1.0,3.0,-2.0,1.0],[-2.0,0.0,7.0,5.0]]
+  let values = tensor_from_array(inputs)
+  defer tensor_free(values)
+  let input = tensor_export_f32(values)
+  defer tztensor.tensor_free(input)
+  if !place(input,device): ret 17
+  unsafe:
+    let plan = nn.graph.compile(definition,&input,1,clipped,4096)
+    defer nn.graph.free_plan(plan)
+    if plan == 0: ret 17
+    let expected = nn.graph.forward(plan,&input,1)
+    defer tztensor.tensor_free(expected)
+    if expected == 0 || tztensor.tensor_cpu(expected) == 0: ret 18
+    if device >= 0 && (nn.graph.enable_cuda_replay(plan,96) != 0 || nn.graph.replay_workspace_bytes(plan) != 96): ret 19
+    let result = nn.graph.forward(plan,&input,1)
+    defer tztensor.tensor_free(result)
+    if !same(result,expected): ret 20
+  ret 0
+
+fn folded_constants(device:int, input:int) -> int:
+  let values:[[f32;2];2] = [[1.0,-3.0],[2.0,4.0]]
+  let cells = tensor_from_array(values)
+  defer tensor_free(cells)
+  let literal = tensor_export_f32(cells)
+  defer tztensor.tensor_free(literal)
+  let graph = nn.graph.graph_new(1)
+  let all = nn.graph.graph_new(0)
+  let affine = make_affine()
+  defer nn.graph.graph_free(graph)
+  defer nn.graph.graph_free(all)
+  defer nn.model.free_module(affine)
+  if graph == 0 || all == 0 || literal == 0 || affine == 0: ret 21
+  let v = nn.graph.constant(graph,literal)
+  let folded = nn.graph.layer(graph,affine,v)
+  let positive = nn.graph.relu(graph,folded)
+  let projected = nn.graph.layer(graph,affine,0)
+  let output = nn.graph.add(graph,positive,projected)
+  let held = nn.graph.constant(all,literal)
+  let square = nn.graph.mul(all,held,held)
+  let empty:*int
+  let only = nn.graph.compile(all,empty,0,square,0)
+  defer nn.graph.free_plan(only)
+  unsafe:
+    let plan = nn.graph.compile(graph,&input,1,output,4096)
+    defer nn.graph.free_plan(plan)
+    if plan == 0 || only == 0 || nn.graph.folded_nodes(plan) != 2 || nn.graph.folded_nodes(only) != 1: ret 22
+    if tztensor.tensor_fill(literal,100.0) != 0: ret 23
+    let snapshot = nn.graph.forward(only,empty,0)
+    defer tztensor.tensor_free(snapshot)
+    let expected_square:[[f32;2];2] = [[1.0,9.0],[4.0,16.0]]
+    let sq = tensor_from_array(expected_square)
+    defer tensor_free(sq)
+    let expected = tensor_export_f32(sq)
+    defer tztensor.tensor_free(expected)
+    if !same(snapshot,expected) || tztensor.tensor_fill(snapshot,0.0) != 0: ret 24
+    let again = nn.graph.forward(only,empty,0)
+    defer tztensor.tensor_free(again)
+    if !same(again,expected): ret 25
+    let expected_sum:[[f32;2];2] = [[6.0,5.0],[6.0,-3.0]]
+    let totals = tensor_from_array(expected_sum)
+    defer tensor_free(totals)
+    let want = tensor_export_f32(totals)
+    defer tztensor.tensor_free(want)
+    let eager = nn.graph.forward(plan,&input,1)
+    defer tztensor.tensor_free(eager)
+    if !same(eager,want): ret 26
+    if device >= 0:
+      if nn.graph.enable_cuda_replay(plan,32) != 0 || nn.graph.replay_workspace_bytes(plan) != 32: ret 27
+      let replay = nn.graph.forward(plan,&input,1)
+      defer tztensor.tensor_free(replay)
+      if !same(replay,want) || nn.graph.replay_count(plan) != 1: ret 28
+  ret 0
+
+fn main() -> int:
+  let ordinal = -1
+  if str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"),"1") != 0:
+    if tensor_cuda_count() < 1: ret 4
+    ordinal = 0
+  let x_data:[[f32;2];2] = [[1.0,-2.0],[0.0,3.0]]
+  let y_data:[[f32;2];2] = [[2.0,-1.0],[-2.0,4.0]]
+  let expect_data:[[f32;2];2] = [[26.0,2.0],[1.0,4.0]]
+  let alternate_data:[[f32;2];2] = [[10.0,2.0],[1.0,12.0]]
+  let x = tensor_from_array(x_data)
+  let y = tensor_from_array(y_data)
+  let expected = tensor_from_array(expect_data)
+  let alternate = tensor_from_array(alternate_data)
+  let zeros = tensor_new<f32>(2,2)
+  let wrong = tensor_new<f32>(1,2)
+  defer tensor_free(x)
+  defer tensor_free(y)
+  defer tensor_free(expected)
+  defer tensor_free(alternate)
+  defer tensor_free(zeros)
+  defer tensor_free(wrong)
+  let a = tensor_export_f32(x)
+  let b = tensor_export_f32(y)
+  let z = tensor_export_f32(zeros)
+  let bad = tensor_export_f32(wrong)
+  let first_expected = tensor_export_f32(expected)
+  let second_expected = tensor_export_f32(alternate)
+  defer tztensor.tensor_free(a)
+  defer tztensor.tensor_free(b)
+  defer tztensor.tensor_free(z)
+  defer tztensor.tensor_free(bad)
+  defer tztensor.tensor_free(first_expected)
+  defer tztensor.tensor_free(second_expected)
+  if !place(a,ordinal) || !place(b,ordinal) || !place(z,ordinal) || !place(bad,ordinal): ret 5
+  let inputs:[int;2] = [a,b]
+  unsafe:
+    let plan = make_plan(&inputs[0])
+    defer nn.graph.free_plan(plan)
+    if plan == 0: ret 6
+    let eager = nn.graph.forward(plan,&inputs[0],2)
+    defer tztensor.tensor_free(eager)
+    if !same(eager,first_expected): ret 7
+    if nn.graph.enable_cuda_replay(plan,63) != -1 || nn.graph.replay_workspace_bytes(plan) != 0: ret 8
+    if ordinal >= 0:
+      if nn.graph.enable_cuda_replay(plan,64) != 0 || nn.graph.replay_workspace_bytes(plan) != 64: ret 9
+    let first = nn.graph.forward(plan,&inputs[0],2)
+    defer tztensor.tensor_free(first)
+    inputs[1] = bad
+    if nn.graph.forward(plan,&inputs[0],2) != 0: ret 10
+    inputs[1] = z
+    let second = nn.graph.forward(plan,&inputs[0],2)
+    defer tztensor.tensor_free(second)
+    if !same(first,first_expected) || !same(second,second_expected): ret 11
+    if ordinal >= 0 && nn.graph.replay_count(plan) != 2: ret 12
+    inputs[1] = b
+    let operators = replay_operators(ordinal,&inputs[0])
+    if operators != 0: ret operators
+    let packed = replay_packed(ordinal)
+    if packed != 0: ret packed
+    let folded = folded_constants(ordinal,a)
+    if folded != 0: ret folded
+  ret broadcast(ordinal,a)

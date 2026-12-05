@@ -1,0 +1,506 @@
+// Transactional little-endian training checkpoints for nn.model.
+import "nn.model"
+import "nn.training"
+import "../vector.tn"
+import "str"
+import "time"
+import "tzautodiff"
+
+// Shared UTF-8 exclusive-open and atomic-replace runtime primitives.
+extern fn speech_file_open(path:str, exclusive:int) -> *char
+extern fn speech_file_replace(source:str, target:str) -> int
+extern fn speech_file_remove(path:str) -> int
+extern fn tn_dyn_tensor_read_shape(t:*char, dims:*int) -> int
+extern fn tn_dyn_tensor_create(dtype:int, rank:int, dims:*int, values:*char) -> *char
+extern fn tn_dyn_tensor_file_f32(source:*char, count:int) -> *char
+extern fn tn_dyn_tensor_detach(t:*char) -> *char
+extern fn tn_dyn_tensor_tape_values(t:*char) -> *char
+extern fn tn_dyn_tensor_free(t:*char) -> int
+extern fn tn_tensor_storage_data(storage:*char) -> *char
+extern fn tn_tensor_storage_release(storage:*char) -> int
+
+let _MAGIC:int = 0x3154504B434E4E54
+let _VERSION:int = 1
+let _FP32:int = 3
+
+struct Progress:
+  epoch:int
+  sample:int
+  random_state:int
+  loss_scale:float
+  finite_steps:int
+
+struct Archive:
+  file:*char
+  checksum:u64
+  remaining:int
+  failed:bool
+  transfer:fn(int,*char,int)->int
+  context:int
+
+struct ValueSlot:
+  value:*char
+
+fn _mix(archive:*Archive, bytes:*char, count:int):
+  let hash = archive.checksum
+  unsafe:
+    for i = 0; i < count; i++:
+      hash = (hash ^ ((bytes[i] as u8) as u64)) * (1099511628211 as u64)
+  archive.checksum = hash
+
+fn _write(archive:*Archive, data:*char, bytes:int):
+  if archive.failed || bytes == 0: ret
+  if data == 0 || bytes < 0:
+    archive.failed = true
+    ret
+  if archive.transfer != 0:
+    let transfer = archive.transfer
+    if bytes > archive.remaining || transfer(archive.context,data,bytes) != bytes:
+      archive.failed = true
+      ret
+    archive.remaining = archive.remaining-bytes
+  else if fwrite(data,1,bytes,archive.file) != bytes:
+    archive.failed = true
+    ret
+  _mix(archive, data, bytes)
+
+fn _read(archive:*Archive, data:*char, bytes:int):
+  if archive.failed || bytes == 0: ret
+  if data == 0 || bytes < 0 || bytes > archive.remaining:
+    archive.failed = true
+    ret
+  let received = 0
+  if archive.transfer != 0:
+    let transfer = archive.transfer
+    received = transfer(archive.context,data,bytes)
+  else: received = fread(data,1,bytes,archive.file)
+  if received != bytes:
+    archive.failed = true
+    ret
+  archive.remaining = archive.remaining - bytes
+  _mix(archive, data, bytes)
+
+fn _put(archive:*Archive, value:int):
+  let encoded:[u8;8]
+  for i = 0; i < 8; i++:
+    encoded[i] = ((value >> (8 * i)) & 255) as u8
+  unsafe:
+    _write(archive, (&encoded[0]) as *char, 8)
+
+fn _get(archive:*Archive) -> int:
+  let encoded:[u8;8]
+  unsafe:
+    _read(archive, (&encoded[0]) as *char, 8)
+  if archive.failed: ret 0
+  let result = 0
+  for i = 0; i < 8; i++:
+    result = result | ((encoded[i] as int) << (8 * i))
+  ret result
+
+fn _put_float(archive:*Archive, value:float):
+  unsafe:
+    _put(archive, *((&value) as *int))
+
+fn _get_float(archive:*Archive) -> float:
+  let bits = _get(archive)
+  unsafe:
+    ret *((&bits) as *float)
+
+fn _put_name(archive:*Archive, name:str):
+  let size = str.str_len(name)
+  _put(archive, size)
+  _write(archive, name as *char, size)
+
+fn _check_name(archive:*Archive, name:str) -> bool:
+  let size = _get(archive)
+  if archive.failed || size != str.str_len(name) || size > archive.remaining: ret false
+  let raw = malloc(size)
+  if raw == 0: ret false
+  defer free(raw)
+  _read(archive, raw, size)
+  if archive.failed: ret false
+  unsafe:
+    for i = 0; i < size; i++:
+      if raw[i] != name[i]: ret false
+  ret true
+
+fn _width(dtype:int) -> int:
+  if dtype == _FP32: ret 4
+  ret 2
+
+fn _put_tensor(archive:*Archive, value:*char, dtype:int):
+  let host = tn_dyn_tensor_detach(value)
+  if host == 0:
+    archive.failed = true
+    ret
+  defer tn_dyn_tensor_free(host)
+  let placed = nn.model._device(host, -1)
+  if placed == 0:
+    archive.failed = true
+    ret
+  defer tn_dyn_tensor_free(placed)
+  let dims:[int;8]
+  unsafe:
+    let rank = tn_dyn_tensor_read_shape(placed, &dims[0])
+    _put(archive, dtype)
+    _put(archive, rank)
+    for axis = 0; axis < rank; axis++:
+      _put(archive, dims[axis])
+  let storage = tn_dyn_tensor_tape_values(placed)
+  if storage == 0:
+    archive.failed = true
+    ret
+  defer tn_tensor_storage_release(storage)
+  _write(archive, tn_tensor_storage_data(storage), nn.model._size(placed) * _width(dtype))
+
+fn _get_tensor(archive:*Archive, rank:int, dims:*int, dtype:int, device:int, mapped:bool) -> *char:
+  if _get(archive) != dtype || _get(archive) != rank || archive.failed: ret 0 as *char
+  let count = 1
+  unsafe:
+    for axis = 0; axis < rank; axis++:
+      let extent = _get(archive)
+      if extent != dims[axis]: ret 0 as *char
+      count = count * extent
+  let bytes = count * _width(dtype)
+  if archive.failed || bytes > archive.remaining: ret 0 as *char
+  if mapped:
+    let tensor = tn_dyn_tensor_file_f32(0 as *char,count)
+    if tensor == 0: ret 0 as *char
+    let storage = tn_dyn_tensor_tape_values(tensor)
+    if storage != 0:
+      _read(archive,tn_tensor_storage_data(storage),bytes)
+      tn_tensor_storage_release(storage)
+      if !archive.failed: ret tensor
+    tn_dyn_tensor_free(tensor)
+    ret 0 as *char
+  let payload = malloc(bytes + 1)
+  if payload == 0: ret 0 as *char
+  defer free(payload)
+  _read(archive, payload, bytes)
+  if archive.failed: ret 0 as *char
+  let host = tn_dyn_tensor_create(dtype, rank, dims, payload)
+  if host == 0 || device < 0: ret host
+  defer tn_dyn_tensor_free(host)
+  ret nn.model._device(host, device)
+
+fn _put_group(archive:*Archive, group:*Group):
+  _put(archive, group.algorithm)
+  _put_float(archive, group.rate)
+  _put_float(archive, group.decay)
+  _put_float(archive, group.beta1)
+  _put_float(archive, group.beta2)
+  _put_float(archive, group.epsilon)
+  _put(archive, group.schedule_interval)
+  _put_float(archive, group.schedule_factor)
+
+fn _get_group(archive:*Archive) -> Group:
+  let group:Group
+  group.algorithm = _get(archive)
+  group.rate = _get_float(archive)
+  group.decay = _get_float(archive)
+  group.beta1 = _get_float(archive)
+  group.beta2 = _get_float(archive)
+  group.epsilon = _get_float(archive)
+  group.schedule_interval = _get(archive)
+  group.schedule_factor = _get_float(archive)
+  ret group
+
+fn _progress_valid(progress:Progress) -> bool:
+  ret progress.epoch >= 0 && progress.sample >= 0 && progress.finite_steps >= 0 && progress.loss_scale >= 0.0 && progress.loss_scale <= 1.7976931348623157e308
+
+fn _put_progress(archive:*Archive, progress:Progress):
+  _put(archive, progress.epoch)
+  _put(archive, progress.sample)
+  _put(archive, progress.random_state)
+  _put_float(archive, progress.loss_scale)
+  _put(archive, progress.finite_steps)
+
+fn _get_progress(archive:*Archive) -> Progress:
+  let progress:Progress
+  progress.epoch = _get(archive)
+  progress.sample = _get(archive)
+  progress.random_state = _get(archive)
+  progress.loss_scale = _get_float(archive)
+  progress.finite_steps = _get(archive)
+  ret progress
+
+fn _new_archive(file:*char, remaining:int) -> Archive:
+  ret Archive{file:file, checksum:14695981039346656037 as u64, remaining:remaining}
+
+fn _new_stream_archive(transfer:fn(int,*char,int)->int, context:int, remaining:int) -> Archive:
+  let archive = _new_archive(0 as *char,remaining)
+  archive.transfer = transfer
+  archive.context = context
+  archive.failed = transfer == 0 || remaining < 0
+  ret archive
+
+fn _write_model(archive:*Archive, optimizer:*Optimizer, states:*Vector<NamedState>, random:*Vector<RandomState>, progress:Progress):
+  _put(archive, _MAGIC)
+  _put(archive, _VERSION)
+  _put(archive, nn.model.layout_signature(optimizer.module) as int)
+  _put(archive, nn.model.precision(optimizer.module))
+  _put(archive, nn.model.is_training(optimizer.module) as int)
+  _put(archive, optimizer.step)
+  _put_float(archive, optimizer.clip)
+  _put_progress(archive, progress)
+  _put(archive, states.len)
+  _put(archive, optimizer.groups.len)
+  _put(archive, optimizer.entries.len)
+  _put(archive, random.len)
+  for i = 0; i < random.len; i++:
+    _put(archive, vector.vector_get<RandomState>(random, i).value)
+  for i = 0; i < optimizer.groups.len; i++:
+    _put_group(archive, vector.vector_get<Group>(optimizer.groups, i))
+  for i = 0; i < states.len && !archive.failed; i++:
+    let item = vector.vector_get<NamedState>(states, i)
+    _put_name(archive, item.name)
+    _put(archive, item.canonical)
+    _put(archive, nn.model.parameter_trainable(item.parameter) as int)
+    if item.canonical == i:
+      let dtype = nn.model.parameter_precision(item.parameter)
+      if nn.model._inference_q8(item.parameter) || dtype != nn.model.parameter_target_precision(item.parameter, nn.model.precision(optimizer.module)):
+        archive.failed = true
+      else:
+        _put_tensor(archive, nn.model.parameter_value(item.parameter), dtype)
+  for i = 0; i < optimizer.entries.len && !archive.failed; i++:
+    let entry = vector.vector_get<OptimizerEntry>(optimizer.entries, i)
+    _put(archive, entry.group)
+    _put(archive, entry.steps)
+    let group = vector.vector_get<Group>(optimizer.groups, entry.group)
+    if entry.steps > 0 && nn.training.has_moments(group):
+      _put_tensor(archive, entry.first, _FP32)
+      if group.algorithm == nn.training._adam_algorithm():
+        _put_tensor(archive, entry.second, _FP32)
+
+fn save(path:str, optimizer:*Optimizer, progress:Progress) -> int:
+  if path == 0 || str.str_len(path) == 0 || optimizer == 0 || !_progress_valid(progress): ret -1
+  if !nn.training._current(optimizer): ret -1
+  let nodes = nn.model.state(optimizer.module)
+  if nodes == 0: ret -1
+  defer nn.model.free_state(nodes)
+  let random = nn.model.random_state(optimizer.module)
+  if random == 0: ret -1
+  defer vector.vector_free<RandomState>(random)
+  let suffix = str.int_to_str(time.monotonic_ns())
+  if suffix == 0: ret -1
+  defer free(suffix as *char)
+  let temporary = str.str_cat3(path, ".part.", suffix)
+  if temporary == 0: ret -1
+  defer free(temporary as *char)
+  let file = speech_file_open(temporary, 1)
+  if file == 0: ret -1
+  let archive = _new_archive(file, 0)
+  unsafe:
+    _write_model(&archive, optimizer, nodes, random, progress)
+    let checksum = archive.checksum
+    _put(&archive, checksum as int)
+  let closed = fclose(file)
+  if archive.failed || closed != 0 || speech_file_replace(temporary, path) != 0:
+    speech_file_remove(temporary)
+    ret -1
+  ret 0
+
+fn _free_values(values:*Vector<ValueSlot>):
+  if values == 0: ret
+  for i = 0; i < values.len; i++:
+    tn_dyn_tensor_free(vector.vector_get<ValueSlot>(values, i).value)
+  vector.vector_free<ValueSlot>(values)
+
+fn _free_entries(entries:*Vector<OptimizerEntry>):
+  if entries == 0: ret
+  for i = 0; i < entries.len; i++:
+    let entry = vector.vector_get<OptimizerEntry>(entries, i)
+    tn_dyn_tensor_free(entry.first)
+    tn_dyn_tensor_free(entry.second)
+  vector.vector_free<OptimizerEntry>(entries)
+
+fn _read_values(archive:*Archive, module:*Module, nodes:*Vector<NamedState>, staged:*Vector<ValueSlot>) -> int:
+  let dtype = nn.model.precision(module)
+  let device = nn.model.device(module)
+  for i = 0; i < nodes.len; i++:
+    let state = vector.vector_get<NamedState>(nodes, i)
+    if !_check_name(archive, state.name) || _get(archive) != state.canonical: ret -1
+    if _get(archive) != (nn.model.parameter_trainable(state.parameter) as int) || archive.failed: ret -1
+    let slot:ValueSlot
+    if state.canonical == i:
+      let dims:[int;8]
+      unsafe:
+        let rank = tn_dyn_tensor_read_shape(nn.model.parameter_value(state.parameter), &dims[0])
+        let destination = nn.model.parameter_target_device(state.parameter, device)
+        slot.value = _get_tensor(archive, rank, &dims[0], nn.model.parameter_target_precision(state.parameter, dtype), destination,false)
+      if slot.value == 0: ret -1
+    unsafe:
+      if vector.vector_push<ValueSlot>(staged, &slot) != 0:
+        tn_dyn_tensor_free(slot.value)
+        ret -1
+  ret 0
+
+fn _read_entries(archive:*Archive, optimizer:*Optimizer, groups:*Vector<Group>, stage:*Vector<OptimizerEntry>, step:int) -> int:
+  let device = nn.training.moment_device(optimizer)
+  for i = 0; i < optimizer.entries.len; i++:
+    let previous = vector.vector_get<OptimizerEntry>(optimizer.entries, i)
+    let group = _get(archive)
+    let steps = _get(archive)
+    let setting = vector.vector_get<Group>(groups, group)
+    if setting == 0 || steps < 0 || steps > step || archive.failed: ret -1
+    let value = OptimizerEntry{parameter:previous.parameter, group:group, steps:steps}
+    if steps > 0 && nn.training.has_moments(setting):
+      let shape:[int;1] = [nn.model._size(nn.model.parameter_value(previous.parameter))]
+      unsafe:
+        value.first = _get_tensor(archive, 1, &shape[0], _FP32, device,optimizer.file_moments)
+        if value.first == 0: ret -1
+        if setting.algorithm == nn.training._adam_algorithm():
+          value.second = _get_tensor(archive, 1, &shape[0], _FP32, device,optimizer.file_moments)
+          if value.second == 0:
+            tn_dyn_tensor_free(value.first)
+            ret -1
+    unsafe:
+      if vector.vector_push<OptimizerEntry>(stage, &value) != 0:
+        tn_dyn_tensor_free(value.first)
+        tn_dyn_tensor_free(value.second)
+        ret -1
+  ret 0
+
+fn _read_model(file:*char, optimizer:*Optimizer, nodes:*Vector<NamedState>, out:*Progress) -> int:
+  if fseek(file, 0, 2) != 0: ret -1
+  let bytes = ftell(file)
+  if bytes < 8 || fseek(file, 0, 0) != 0: ret -1
+  let archive = _new_archive(file, bytes - 8)
+  unsafe:
+    if _get(&archive) != _MAGIC || _get(&archive) != _VERSION: ret -1
+    if (_get(&archive) as u64) != nn.model.layout_signature(optimizer.module): ret -1
+    if _get(&archive) != nn.model.precision(optimizer.module): ret -1
+    let training = _get(&archive)
+    let step = _get(&archive)
+    let clip = _get_float(&archive)
+    let progress = _get_progress(&archive)
+    if (training != 0 && training != 1) || step < 0 || !(clip >= 0.0 && clip <= 3.4028234663852886e38): ret -1
+    if !_progress_valid(progress) || _get(&archive) != nodes.len: ret -1
+    let group_count = _get(&archive)
+    if group_count < 1 || group_count > archive.remaining / 64: ret -1
+    if _get(&archive) != optimizer.entries.len || archive.failed: ret -1
+    let random = nn.model.random_state(optimizer.module)
+    if random == 0: ret -1
+    defer vector.vector_free<RandomState>(random)
+    if _get(&archive) != random.len: ret -1
+    for i = 0; i < random.len; i++:
+      let rng = _get(&archive)
+      if rng < 1 || rng > 4294967295 || archive.failed: ret -1
+      vector.vector_get<RandomState>(random, i).value = rng
+    let groups = vector.vector_new<Group>()
+    if groups == 0: ret -1
+    let adopted = false
+    // Keep the live optimizer untouched until the final checksum succeeds.
+    let values = vector.vector_new<ValueSlot>()
+    let entries = vector.vector_new<OptimizerEntry>()
+    defer _free_values(values)
+    defer _free_entries(entries)
+    let status = 0
+    for i = 0; i < group_count && status == 0; i++:
+      let group = _get_group(&archive)
+      if archive.failed || !nn.training._valid(group) || vector.vector_push<Group>(groups, &group) != 0:
+        status = -1
+    if values == 0 || entries == 0: status = -1
+    if status == 0: status = _read_values(&archive, optimizer.module, nodes, values)
+    if status == 0: status = _read_entries(&archive, optimizer, groups, entries, step)
+    if status == 0 && !archive.failed && archive.remaining == 0:
+      let footer = _new_archive(file, 8)
+      let expected = _get(&footer) as u64
+      if !footer.failed && expected == archive.checksum:
+        for i = 0; i < nodes.len; i++:
+          let slot = vector.vector_get<ValueSlot>(values, i)
+          if slot.value != 0:
+            nn.model.replace_parameter(vector.vector_get<NamedState>(nodes, i).parameter, slot.value)
+            slot.value = 0 as *char
+        for i = 0; i < entries.len; i++:
+          let loaded = vector.vector_get<OptimizerEntry>(entries, i)
+          let previous = vector.vector_get<OptimizerEntry>(optimizer.entries, i)
+          tn_dyn_tensor_free(previous.first)
+          tn_dyn_tensor_free(previous.second)
+          *previous = *loaded
+          loaded.first = 0 as *char
+          loaded.second = 0 as *char
+        vector.vector_free<Group>(optimizer.groups)
+        optimizer.groups = groups
+        optimizer.step = step
+        optimizer.clip = clip
+        nn.model.train(optimizer.module, training != 0)
+        nn.model.restore_random_state(random)
+        *out = progress
+        adopted = true
+    if !adopted:
+      vector.vector_free<Group>(groups)
+      ret -1
+  ret 0
+
+fn load(path:str, optimizer:*Optimizer, out:*Progress) -> int:
+  if path == 0 || optimizer == 0 || out == 0 || !nn.training._current(optimizer): ret -1
+  if tzautodiff._autodiff_node_count() != 0: ret -1
+  let nodes = nn.model.state(optimizer.module)
+  if nodes == 0: ret -1
+  defer nn.model.free_state(nodes)
+  let file = speech_file_open(path, 0)
+  if file == 0: ret -1
+  defer fclose(file)
+  ret _read_model(file, optimizer, nodes, out)
+
+// Store the merged affine weights in the portable checkpoint format without trainable state.
+fn export_merged_lora(path:str, layer:*Module) -> int:
+  let merged = nn.model.merge_lora(layer)
+  if merged == 0: ret -1
+  defer nn.model.free_module(merged)
+  let optimizer = nn.training.optimizer(merged, nn.training.sgd(0.0, 0.0, 0.0), 0.0)
+  if optimizer == 0: ret -1
+  defer nn.training.free_optimizer(optimizer)
+  let empty:Progress
+  ret save(path, optimizer, empty)
+
+// The weights archive is portable across devices. The caller supplies the graph layout at load.
+fn export_inference(path:str, source:*Module) -> int:
+  let frozen = nn.model._dense_inference_replica(source,-1)
+  defer nn.model.free_module(frozen)
+  if frozen == 0: ret -1
+  let optimizer = nn.training.optimizer(frozen,nn.training.sgd(0.0,0.0,0.0),0.0)
+  defer nn.training.free_optimizer(optimizer)
+  if optimizer == 0: ret -1
+  let empty:Progress
+  ret save(path,optimizer,empty)
+
+fn load_inference(path:str, architecture:*Module, device:int) -> *Module:
+  let frozen = nn.model._dense_inference_replica(architecture,device)
+  if frozen == 0: ret frozen
+  let optimizer = nn.training.optimizer(frozen,nn.training.sgd(0.0,0.0,0.0),0.0)
+  defer nn.training.free_optimizer(optimizer)
+  let progress:Progress
+  unsafe:
+    if optimizer != 0 && load(path,optimizer,&progress) == 0 && optimizer.step == 0:
+      nn.model.train(frozen,false)
+      ret frozen
+  nn.model.free_module(frozen)
+  ret 0 as *Module
+
+fn load_frozen_linear(path:str, inputs:int, outputs:int, device:int) -> *Module:
+  let none = 0 as *Module
+  if inputs < 1 || outputs < 1 || device < -1: ret none
+  let weight:*Parameter
+  let bias:*Parameter
+  unsafe:
+    let w:[int;2] = [inputs, outputs]
+    let b:[int;1] = [outputs]
+    weight = nn.model._own_parameter(tn_dyn_tensor_create(_FP32, 2, &w[0], 0 as *char), false, false)
+    bias = nn.model._own_parameter(tn_dyn_tensor_create(_FP32, 1, &b[0], 0 as *char), false, false)
+  defer nn.model.parameter_release(weight)
+  defer nn.model.parameter_release(bias)
+  let model = nn.model.linear(weight, bias)
+  if model == 0: ret none
+  if nn.model.place(model, device, _FP32) != 0:
+    nn.model.free_module(model)
+    ret none
+  let optimizer = nn.training.optimizer(model, nn.training.sgd(0.0, 0.0, 0.0), 0.0)
+  defer nn.training.free_optimizer(optimizer)
+  let progress:Progress
+  unsafe:
+    if load(path, optimizer, &progress) != 0:
+      nn.model.free_module(model)
+      ret none
+  ret model

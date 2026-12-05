@@ -1,0 +1,485 @@
+import "nn.d3d12"
+
+extern fn get_env(name:str) -> str
+
+fn close(value:float, expected:float) -> bool:
+  let delta = value-expected
+  ret delta > -0.00005 && delta < 0.00005
+
+fn matches(handle:int, expected:*f32, count:int) -> bool:
+  let data:[f32;32]
+  unsafe:
+    if count > 32 || nn.d3d12.download(handle,&data[0],count) != 0: ret false
+    for i = 0; i < count; i++:
+      if !close(data[i],expected[i]): ret false
+  ret true
+
+fn precision() -> int:
+  let source:[f32;3] = [1.0,-2.0,0.5]
+  let handle = -1
+  unsafe:
+    handle = nn.d3d12.upload(1,3,&source[0],3)
+  if nn.d3d12.record() != 0: ret 1
+  let half = nn.d3d12.cast_format(handle,nn.d3d12.fp16_format())
+  let brain = nn.d3d12.cast_format(handle,nn.d3d12.bf16_format())
+  let wide = nn.d3d12.cast_format(half,nn.d3d12.fp32_format())
+  let sum = nn.d3d12.add(half,brain)
+  if nn.d3d12.commit() != 0: ret 2
+  if nn.d3d12.format(half) != nn.d3d12.fp16_format() || nn.d3d12.format(brain) != nn.d3d12.bf16_format(): ret 3
+  if nn.d3d12.resident_stats().bytes != 52: ret 4
+  let doubled:[f32;3] = [2.0,-4.0,1.0]
+  let raw:[u16;4] = [0,0,0,81]
+  unsafe:
+    if !matches(wide,&source[0],3) || !matches(sum,&doubled[0],3): ret 5
+    if nn.d3d12.download_bits(half,&raw[0],3,nn.d3d12.fp16_format()) != 0: ret 6
+    if raw[0] != 15360 || raw[1] != 49152 || raw[2] != 14336 || raw[3] != 81: ret 7
+    if nn.d3d12.download_bits(brain,&raw[0],3,nn.d3d12.bf16_format()) != 0: ret 8
+    if raw[0] != 16256 || raw[1] != 49152 || raw[2] != 16128 || raw[3] != 81: ret 9
+    let column = nn.d3d12.upload_bits(3,1,&raw[0],3,nn.d3d12.bf16_format())
+    let product = nn.d3d12.matmul(half,column)
+    let expected:[f32;1] = [5.25]
+    if !matches(product,&expected[0],1): ret 10
+  let boundary:[f32;5] = [65519.0,65520.0,-10000000000.0,0.000000059604644775390625,-1.0e-20]
+  let encoded:[u16;5]
+  unsafe:
+    let original = nn.d3d12.upload(1,5,&boundary[0],5)
+    let narrowed = nn.d3d12.cast_format(original,nn.d3d12.fp16_format())
+    if nn.d3d12.download_bits(narrowed,&encoded[0],5,nn.d3d12.fp16_format()) != 0: ret 11
+  if encoded[0] != 31743 || encoded[1] != 31744 || encoded[2] != 64512 || encoded[3] != 1 || encoded[4] != 32768: ret 12
+  ret 0
+
+fn convolution() -> int:
+  let shape = D3D12Conv2D{batch:1,channels:2,height:3,width:4,filters:2,kernel_height:2,kernel_width:2,stride_y:1,stride_x:2,padding_y:1,padding_x:1,dilation_y:2,dilation_x:1,groups:2}
+  let x:[f32;24] = [1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0,10.0,11.0,12.0,13.0,14.0,15.0,16.0,17.0,18.0,19.0,20.0,21.0,22.0,23.0,24.0]
+  let w:[f32;8] = [1.0,0.0,2.0,-1.0,1.0,-2.0,1.0,1.0]
+  let b:[f32;2] = [1.0,-2.0]
+  let dy:[f32;18] = [1.0,-1.0,2.0,2.0,0.0,-1.0,1.0,2.0,-2.0,1.0,1.0,1.0,0.0,-1.0,2.0,-2.0,0.0,1.0]
+  let a = -1
+  let f = -1
+  let bias = -1
+  let seed = -1
+  unsafe:
+    a = nn.d3d12.upload(1,24,&x[0],24)
+    f = nn.d3d12.upload(2,4,&w[0],8)
+    bias = nn.d3d12.upload(1,2,&b[0],2)
+    seed = nn.d3d12.upload(1,18,&dy[0],18)
+  let before = nn.d3d12.resident_stats()
+  if nn.d3d12.record() != 0: ret 1
+  let reduced_a = nn.d3d12.cast_format(a,nn.d3d12.fp16_format())
+  let reduced_f = nn.d3d12.cast_format(f,nn.d3d12.bf16_format())
+  let output = nn.d3d12.conv2d(reduced_a,reduced_f,bias,shape)
+  let grad = nn.d3d12.conv2d_backward(reduced_a,reduced_f,seed,shape)
+  if output < 1 || grad.input < 1 || nn.d3d12.commit() != 0: ret 2
+  let after = nn.d3d12.resident_stats()
+  if after.dispatches-before.dispatches != 6 || after.submissions-before.submissions != 1: ret 3
+  if after.uploaded_bytes != before.uploaded_bytes || after.downloaded_bytes != before.downloaded_bytes: ret 3
+  let y:[f32;18] = [-4.0,6.0,17.0,-8.0,12.0,29.0,1.0,7.0,9.0,15.0,35.0,18.0,-7.0,27.0,38.0,-36.0,-22.0,18.0]
+  let dx:[f32;24] = [0.0,0.0,0.0,-1.0,-1.0,0.0,1.0,2.0,-2.0,0.0,0.0,-2.0,0.0,-1.0,2.0,2.0,5.0,1.0,1.0,2.0,0.0,-1.0,-1.0,2.0]
+  let dw:[f32;8] = [-8.0,21.0,-2.0,16.0,38.0,-49.0,64.0,13.0]
+  let db:[f32;2] = [4.0,3.0]
+  unsafe:
+    if !matches(output,&y[0],18) || !matches(grad.input,&dx[0],24): ret 4
+    if !matches(grad.weights,&dw[0],8) || !matches(grad.bias,&db[0],2): ret 5
+  ret 0
+
+fn attention() -> int:
+  let shape = D3D12Attention{batch:1,query_heads:2,key_heads:1,query_length:2,key_length:3,causal:true,causal_offset:1}
+  let q:[f32;8] = [1.0,0.0,0.0,1.0,1.0,1.0,1.0,-1.0]
+  let key_bits:[u16;6] = [16256,0,0,16256,32640,16256]
+  let v:[f32;6] = [2.0,-1.0,3.0,4.0,6.0,2.0]
+  let dy:[f32;8] = [1.0,2.0,-1.0,1.0,0.5,1.0,2.0,-1.0]
+  let mask_bits:[u16;6] = [0,48896,65408,65408,65408,65408]
+  let qh = -1
+  let kh = -1
+  let vh = -1
+  let seed = -1
+  let mask = -1
+  unsafe:
+    qh = nn.d3d12.upload(4,2,&q[0],8)
+    kh = nn.d3d12.upload_bits(3,2,&key_bits[0],6,nn.d3d12.bf16_format())
+    vh = nn.d3d12.upload(3,2,&v[0],6)
+    seed = nn.d3d12.upload(4,2,&dy[0],8)
+    mask = nn.d3d12.upload_bits(2,3,&mask_bits[0],6,nn.d3d12.bf16_format())
+  let reduced = nn.d3d12.cast_format(vh,nn.d3d12.fp16_format())
+  let output = nn.d3d12.attention(qh,kh,reduced,mask,shape)
+  let grad = nn.d3d12.attention_backward(qh,kh,reduced,mask,seed,shape)
+  let y:[f32;8] = [2.23021337,0.15106686,0.0,0.0,2.37754067,0.88770334,0.0,0.0]
+  let dq:[f32;8] = [-1.37841058,1.37841058,0.0,0.0,-0.91394995,0.91394995,0.0,0.0]
+  let dk:[f32;6] = [-2.29236053,-0.91394995,2.29236053,0.91394995,0.0,0.0]
+  let dv:[f32;6] = [1.08101629,2.16203259,0.41898371,0.83796741,0.0,0.0]
+  unsafe:
+    if !matches(output,&y[0],8) || !matches(grad.query,&dq[0],8): ret 1
+    if !matches(grad.key,&dk[0],6) || !matches(grad.value,&dv[0],6): ret 2
+  let long_shape = D3D12Attention{batch:1,query_heads:1,key_heads:1,query_length:1,key_length:65,causal:false,causal_offset:0}
+  let query:[f32;1] = [32.0]
+  let tokens:[f32;65]
+  let payload:[f32;65]
+  for i = 0; i < 65; i++:
+    tokens[i] = 32.0
+    payload[i] = 4.0
+  payload[64] = 69.0
+  let upstream:[f32;1] = [2.0]
+  unsafe:
+    qh = nn.d3d12.upload(1,1,&query[0],1)
+    kh = nn.d3d12.upload(65,1,&tokens[0],65)
+    vh = nn.d3d12.upload(65,1,&payload[0],65)
+    seed = nn.d3d12.upload(1,1,&upstream[0],1)
+  let mixed = nn.d3d12.attention(qh,kh,vh,0,long_shape)
+  let adjoint = nn.d3d12.attention_backward(qh,kh,vh,0,seed,long_shape)
+  let expected:[f32;1] = [5.0]
+  let weights:[f32;65]
+  unsafe:
+    if !matches(mixed,&expected[0],1): ret 3
+    if nn.d3d12.download(adjoint.value,&weights[0],65) != 0: ret 4
+    for i = 0; i < 65; i++:
+      if !close(weights[i],2.0/65.0): ret 5
+  ret 0
+
+fn spatial() -> int:
+  let shape = D3D12Convolution{batch:1,channels:1,filters:1,input:[2,1,2],filter_shape:[2,1,1],stride:[1,1,1],padding:[0,0,0],dilation:[1,1,1],output_padding:[0,0,0],groups:1,transposed:false}
+  let x:[f32;4] = [1.0,2.0,3.0,4.0]
+  let w:[f32;4] = [2.0,-1.0,1.0,3.0]
+  let b:[f32;1] = [0.5]
+  let dy:[f32;2] = [1.0,2.0]
+  let a = -1
+  let f = -1
+  let bias = -1
+  let seed = -1
+  unsafe:
+    a = nn.d3d12.upload(1,4,&x[0],4)
+    f = nn.d3d12.upload(1,2,&w[0],2)
+    bias = nn.d3d12.upload(1,1,&b[0],1)
+    seed = nn.d3d12.upload(1,2,&dy[0],2)
+  let output = nn.d3d12.convolution(a,f,bias,shape)
+  let grad = nn.d3d12.convolution_backward(a,f,seed,shape)
+  let y:[f32;2] = [-0.5,0.5]
+  let dx:[f32;4] = [2.0,4.0,-1.0,-2.0]
+  let dw:[f32;2] = [5.0,11.0]
+  let db:[f32;1] = [3.0]
+  unsafe:
+    if !matches(output,&y[0],2) || !matches(grad.input,&dx[0],4): ret 1
+    if !matches(grad.weights,&dw[0],2) || !matches(grad.bias,&db[0],1): ret 2
+  let line = D3D12Convolution{batch:1,channels:1,filters:1,input:[1,1,4],filter_shape:[1,1,2],stride:[1,1,2],padding:[0,0,0],dilation:[1,1,1],output_padding:[0,0,0],groups:1,transposed:false}
+  let line_output = nn.d3d12.convolution(a,f,bias,line)
+  let line_grad = nn.d3d12.convolution_backward(a,f,seed,line)
+  let line_y:[f32;2] = [0.5,2.5]
+  let line_dx:[f32;4] = [2.0,-1.0,4.0,-2.0]
+  let line_dw:[f32;2] = [7.0,10.0]
+  unsafe:
+    if !matches(line_output,&line_y[0],2) || !matches(line_grad.input,&line_dx[0],4): ret 6
+    if !matches(line_grad.weights,&line_dw[0],2) || !matches(line_grad.bias,&db[0],1): ret 7
+  let up = D3D12Convolution{batch:1,channels:1,filters:2,input:[2,1,2],filter_shape:[2,1,1],stride:[2,1,1],padding:[0,0,0],dilation:[1,1,1],output_padding:[1,0,0],groups:1,transposed:true}
+  let seeds:[f32;20]
+  for i = 0; i < 20; i++: seeds[i] = 1.0
+  unsafe:
+    f = nn.d3d12.upload(1,4,&w[0],4)
+    seed = nn.d3d12.upload(1,20,&seeds[0],20)
+  let expanded = nn.d3d12.convolution(a,f,0,up)
+  let up_grad = nn.d3d12.convolution_backward(a,f,seed,up)
+  let values:[f32;20] = [2.0,4.0,-1.0,-2.0,6.0,8.0,-3.0,-4.0,0.0,0.0,1.0,2.0,3.0,6.0,3.0,4.0,9.0,12.0,0.0,0.0]
+  let up_dx:[f32;4] = [5.0,5.0,5.0,5.0]
+  let up_dw:[f32;4] = [10.0,10.0,10.0,10.0]
+  let up_db:[f32;2] = [10.0,10.0]
+  unsafe:
+    if !matches(expanded,&values[0],20) || !matches(up_grad.input,&up_dx[0],4): ret 3
+    if !matches(up_grad.weights,&up_dw[0],4) || !matches(up_grad.bias,&up_db[0],2): ret 4
+  up.output_padding[0] = 2
+  if nn.d3d12.convolution(a,f,0,up) != -1: ret 5
+  ret 0
+
+struct AttentionRun:
+  output:[f32;66]
+  query:[f32;132]
+  key:[f32;130]
+  value:[f32;65]
+  peak:int
+
+fn attention_workspace(budget:int, passes:int, result:*AttentionRun) -> int:
+  if nn.d3d12.begin_resident(0,4096,budget) != 0: ret 1
+  defer nn.d3d12.end()
+  let shape = D3D12Attention{batch:1,query_heads:2,key_heads:1,query_length:33,key_length:65,causal:true,causal_offset:4}
+  let q:[f32;132]
+  let k:[f32;130]
+  let v:[f32;65]
+  let dy:[f32;66]
+  let mask:[u16;65]
+  for i = 0; i < 132; i++: q[i] = (((i*7)%23)-11) as f32 / 8.0
+  for i = 0; i < 130; i++: k[i] = (((i*11)%29)-14) as f32 / 8.0
+  for i = 0; i < 65; i++:
+    v[i] = (((i*5)%19)-9) as f32 / 4.0
+    mask[i] = 0
+    if i%3 == 0: mask[i] = 65408
+  for i = 0; i < 66; i++: dy[i] = (((i*5)%13)-6) as f32 / 4.0
+  let queries = -1
+  let keys = -1
+  let values = -1
+  let upstream = -1
+  let additive = -1
+  unsafe:
+    queries = nn.d3d12.upload(66,2,&q[0],132)
+    keys = nn.d3d12.upload(65,2,&k[0],130)
+    values = nn.d3d12.upload(65,1,&v[0],65)
+    upstream = nn.d3d12.upload(66,1,&dy[0],66)
+    additive = nn.d3d12.upload_bits(1,65,&mask[0],65,nn.d3d12.bf16_format())
+  let packed = nn.d3d12.cast_format(keys,nn.d3d12.fp16_format())
+  nn.d3d12.free_tensor(keys)
+  let before = nn.d3d12.resident_stats()
+  let y = nn.d3d12.attention(queries,packed,values,additive,shape)
+  unsafe:
+    if nn.d3d12.download(y,&result.output[0],66) != 0: ret 2
+  nn.d3d12.free_tensor(y)
+  let middle = nn.d3d12.resident_stats()
+  let gradients = nn.d3d12.attention_backward(queries,packed,values,additive,upstream,shape)
+  let after = nn.d3d12.resident_stats()
+  if after.dispatches-before.dispatches != passes || after.submissions-before.submissions != 2: ret 3
+  if after.uploaded_bytes != before.uploaded_bytes || after.downloaded_bytes != middle.downloaded_bytes: ret 4
+  unsafe:
+    result.peak = after.peak_bytes
+    if nn.d3d12.download(gradients.query,&result.query[0],132) != 0: ret 5
+    if nn.d3d12.download(gradients.key,&result.key[0],130) != 0: ret 6
+    if nn.d3d12.download(gradients.value,&result.value[0],65) != 0: ret 7
+  ret 0
+
+fn budgeted_attention() -> int:
+  let dense:AttentionRun
+  let compact:AttentionRun
+  unsafe:
+    let reference = attention_workspace(65536,9,&dense)
+    if reference != 0: ret reference
+    let limited = attention_workspace(4096,6,&compact)
+    if limited != 0: ret 10+limited
+  if compact.peak > 4096 || compact.peak*8 > dense.peak: ret 20
+  for i = 0; i < 66; i++:
+    if !close(compact.output[i],dense.output[i]): ret 21
+  for i = 0; i < 132; i++:
+    if !close(compact.query[i],dense.query[i]): ret 22
+  for i = 0; i < 130; i++:
+    if !close(compact.key[i],dense.key[i]): ret 23
+  for i = 0; i < 65; i++:
+    if !close(compact.value[i],dense.value[i]): ret 24
+  ret 0
+
+fn long_attention() -> int:
+  let length = 1025
+  let features = 5
+  let elements = length*features
+  if nn.d3d12.begin_resident(0,24576,131072) != 0: ret 1
+  defer nn.d3d12.end()
+  let shape = D3D12Attention{batch:1,query_heads:1,key_heads:1,query_length:length,key_length:length,causal:false,causal_offset:0}
+  let q = nn.d3d12.zeros(length,1)
+  let k = nn.d3d12.zeros(length,1)
+  let data:[f32;5125]
+  let seed_data:[f32;5125]
+  for i = 0; i < elements; i++:
+    data[i] = (2+i%features) as f32
+    seed_data[i] = (1+i%features) as f32
+  let v = -1
+  let seed = -1
+  unsafe:
+    v = nn.d3d12.upload(length,features,&data[0],elements)
+    seed = nn.d3d12.upload(length,features,&seed_data[0],elements)
+  let before = nn.d3d12.resident_stats()
+  let y = nn.d3d12.attention(q,k,v,0,shape)
+  let grad = nn.d3d12.attention_backward(q,k,v,0,seed,shape)
+  let after = nn.d3d12.resident_stats()
+  if after.dispatches-before.dispatches < 6 || after.submissions-before.submissions != 2:
+    say "Long attention dispatch",q,k,v,seed,y,grad.query,after.dispatches-before.dispatches,after.submissions-before.submissions,before.bytes,after.peak_bytes
+    ret 2
+  if after.uploaded_bytes != before.uploaded_bytes || after.downloaded_bytes != before.downloaded_bytes: ret 3
+  if after.peak_bytes > 114688: ret 4
+  let dx:[f32;1025]
+  let dk:[f32;1025]
+  unsafe:
+    if nn.d3d12.download(y,&data[0],elements) != 0 || nn.d3d12.download(grad.value,&seed_data[0],elements) != 0: ret 5
+    if nn.d3d12.download(grad.query,&dx[0],length) != 0 || nn.d3d12.download(grad.key,&dk[0],length) != 0: ret 6
+  for i = 0; i < length; i++:
+    if dx[i] != 0.0 || dk[i] != 0.0: ret 7
+  for i = 0; i < elements; i++:
+    if !close(data[i],(2+i%features) as f32) || !close(seed_data[i],(1+i%features) as f32): ret 8
+  ret 0
+
+fn optimizers() -> int:
+  let weight:[f32;2] = [1.0,-2.0]
+  let seed:[f32;2] = [0.5,-0.25]
+  let p = -1
+  let g = -1
+  unsafe:
+    p = nn.d3d12.upload(1,2,&weight[0],2)
+    g = nn.d3d12.upload(1,2,&seed[0],2)
+  let low = nn.d3d12.cast_format(g,nn.d3d12.bf16_format())
+  let momentum = nn.d3d12.optimizer_state(p,false)
+  let adaptive = nn.d3d12.optimizer_state(p,true)
+  let before = nn.d3d12.resident_stats()
+  if nn.d3d12.record() != 0: ret 1
+  let a = nn.d3d12.sgd_momentum(p,low,momentum,0.125,0.0,0.5)
+  let b = nn.d3d12.sgd_momentum(a.parameter,low,a.moments,0.125,0.0,0.5)
+  let c = nn.d3d12.adamw(p,low,adaptive,0.125,0.25,0.5,0.5,0.000001)
+  let d = nn.d3d12.adamw(c.parameter,low,c.moments,0.125,0.25,0.5,0.5,0.000001)
+  if nn.d3d12.commit() != 0 || b.moments.step != 2 || d.moments.step != 2: ret 2
+  let after = nn.d3d12.resident_stats()
+  if after.submissions-before.submissions != 1 || after.dispatches-before.dispatches != 4: ret 3
+  if after.uploaded_bytes != before.uploaded_bytes || after.downloaded_bytes != before.downloaded_bytes: ret 3
+  let sgd:[f32;2] = [0.84375,-1.921875]
+  let adam:[f32;2] = [0.6923833,-1.6308603]
+  let m:[f32;2] = [0.375,-0.1875]
+  let v:[f32;2] = [0.1875,0.046875]
+  unsafe:
+    if !matches(b.parameter,&sgd[0],2) || !matches(d.parameter,&adam[0],2): ret 4
+    if !matches(d.moments.first,&m[0],2) || !matches(d.moments.second,&v[0],2) || !matches(p,&weight[0],2): ret 5
+  ret 0
+
+fn optimizer_rollback() -> int:
+  if nn.d3d12.begin_resident(0,64,48) != 0: ret 1
+  defer nn.d3d12.end()
+  let weight:[f32;2] = [1.0,-2.0]
+  let seed:[f32;2] = [0.5,-0.25]
+  let p = -1
+  let g = -1
+  unsafe:
+    p = nn.d3d12.upload(1,2,&weight[0],2)
+    g = nn.d3d12.upload(1,2,&seed[0],2)
+  let state = nn.d3d12.optimizer_state(p,true)
+  let before = nn.d3d12.resident_stats()
+  if before.bytes != 32 || state.second < 1: ret 2
+  let rejected = nn.d3d12.adamw(p,g,state,0.1,0.0,0.5,0.5,0.000001)
+  if rejected.parameter != -1 || rejected.moments.step != -1: ret 3
+  let after = nn.d3d12.resident_stats()
+  if after.bytes != 32 || after.peak_bytes != 48 || after.submissions != before.submissions: ret 4
+  let empty:[f32;2] = [0.0,0.0]
+  unsafe:
+    if !matches(p,&weight[0],2) || !matches(state.first,&empty[0],2) || !matches(state.second,&empty[0],2): ret 5
+  ret 0
+
+fn placement(minimum:int, staging:int, dispatched:int) -> int:
+  if nn.d3d12.begin_auto(staging,1048576,minimum) != 0 || nn.d3d12.device_ordinal() < 0: ret 1
+  defer nn.d3d12.end()
+  let a:[[f32;2];2] = [[1.0,2.0],[3.0,4.0]]
+  let x = tensor_from_array(a)
+  let y = tensor_matmul(x,x)
+  defer tensor_free(y)
+  defer tensor_free(x)
+  if y[0,0] != 7.0 || y[1,1] != 22.0 || nn.d3d12.stats().forward != dispatched: ret 2
+  ret 0
+
+fn core_placement(minimum:int, staging:int, resident:int, submissions:int) -> int:
+  if nn.d3d12.begin_auto(staging,resident,minimum) != 0: ret 1
+  defer nn.d3d12.end()
+  let pixels:[[[[f32;2];2];1];1] = [[[[1.0,2.0],[3.0,4.0]]]]
+  let filter:[[[[f32;1];1];1];1] = [[[[2.0]]]]
+  let host_pixels = tensor_from_array(pixels)
+  defer tensor_free(host_pixels)
+  let x = tensor_track(tensor_cast<f16>(host_pixels))
+  let w = tensor_track(tensor_from_array(filter))
+  let y = tensor_conv2d(x,w,0,1)
+  defer tensor_free(x)
+  defer tensor_free(w)
+  defer tensor_free(y)
+  if y[0,0,1,1] != 8.0 || tensor_backprop(y) != 0: ret 2
+  let dx = tensor_adjoint(x)
+  let dw = tensor_adjoint(w)
+  defer tensor_free(dx)
+  defer tensor_free(dw)
+  if dx[0,0,0,0] != 2.0 || dw[0,0,0,0] != 10.0: ret 3
+  let token:[[f32;1];2] = [[0.0],[0.0]]
+  let value:[[f32;1];2] = [[3.0],[5.0]]
+  let queries = tensor_track(tensor_from_array(token))
+  let keys = tensor_track(tensor_from_array(token))
+  let values = tensor_track(tensor_from_array(value))
+  let attention_result = tensor_sdpa(queries,keys,values,true)
+  defer tensor_free(queries)
+  defer tensor_free(keys)
+  defer tensor_free(values)
+  defer tensor_free(attention_result)
+  if attention_result[0,0] != 3.0 || attention_result[1,0] != 4.0 || tensor_backprop(attention_result) != 0: ret 4
+  let adjoint = tensor_adjoint(values)
+  defer tensor_free(adjoint)
+  if adjoint[0,0] != 1.5 || adjoint[1,0] != 0.5: ret 5
+
+  let a:[f32;2] = [1.0,-2.0]
+  let b:[f32;2] = [0.5,-0.25]
+  let p = tensor_from_array(a)
+  let g = tensor_from_array(b)
+  let m = tensor_new<f32>(2)
+  let v = tensor_new<f32>(2)
+  defer tensor_free(p)
+  defer tensor_free(g)
+  defer tensor_free(m)
+  defer tensor_free(v)
+  if tensor_adamw_step(p,g,m,v,1,0.125,0.5,0.5,0.000001,0.25) != 0: ret 6
+  if !close(p[0],0.84375025) || !close(p[1],-1.8125005) || m[0] != 0.25 || v[0] != 0.125:
+    say "AdamW parameter and moment mismatch",p[0],p[1],m[0],v[0]
+    ret 7
+  let stats = nn.d3d12.resident_stats()
+  if stats.bytes != 0 || stats.submissions != submissions:
+    say "Automatic placement stats",stats.bytes,stats.submissions,submissions
+    ret 8
+  if nn.d3d12.queue_submissions() != submissions: ret 9
+  ret 0
+
+fn placement_profile() -> int:
+  let profile = D3D12Placement{matrix:9,matrix_gradient:8,attention:1}
+  if nn.d3d12.begin_profile(4096,65536,profile) != 0: ret 1
+  defer nn.d3d12.end()
+  if nn.d3d12.begin_profile(4096,65536,D3D12Placement{}) != -1: ret 2
+  let data:[[f32;2];2] = [[1.0,2.0],[3.0,4.0]]
+  let a = tensor_track(tensor_from_array(data))
+  let b = tensor_track(tensor_from_array(data))
+  let y = tensor_matmul(a,b)
+  defer tensor_free(a)
+  defer tensor_free(b)
+  defer tensor_free(y)
+  if y[1,1] != 22.0 || tensor_backprop(y) != 0: ret 3
+  let grad = tensor_adjoint(a)
+  defer tensor_free(grad)
+  if grad[0,0] != 3.0 || grad[1,1] != 7.0: ret 4
+  let staged = nn.d3d12.stats()
+  if staged.forward != 0 || staged.backward != 2: ret 5
+
+  // Forward uses GPU placement while the tape takes the CPU adjoint.
+  let z = tensor_sdpa(a,b,b,false)
+  defer tensor_free(z)
+  if tensor_backprop(z) != 0: ret 6
+  let resident = nn.d3d12.resident_stats()
+  if resident.bytes != 0 || resident.submissions != 1 || resident.uploaded_bytes != 48 || resident.downloaded_bytes != 16: ret 7
+  if nn.d3d12.queue_submissions() != 3: ret 8
+  ret 0
+
+fn main() -> int:
+  if nn.d3d12.begin_auto(0,1,1) != -1: ret 1
+  if nn.d3d12.begin_profile(1024,1024,D3D12Placement{}) != 1: ret 4
+  if nn.d3d12.begin_profile(1024,1024,D3D12Placement{attention:-1}) != -1: ret 5
+  if strcmp(get_env("TEZZ_TEST_REQUIRE_D3D12"),"1") != 0:
+    if nn.d3d12.device_count() == 0 && nn.d3d12.begin_auto(1024,1024,1) != 1: ret 2
+    ret 0
+  for suite = 0; suite < 4; suite++:
+    if nn.d3d12.begin_resident(0,65536,1048576) != 0: ret 3
+    let status = 0
+    if suite == 0: status = precision()
+    else if suite == 1: status = convolution()
+    else if suite == 2: status = attention()
+    else: status = optimizers()
+    nn.d3d12.end()
+    if status != 0: ret 10+suite*20+status
+  if nn.d3d12.begin_resident(0,65536,1048576) != 0: ret 90
+  let wider = spatial()
+  nn.d3d12.end()
+  if wider != 0: ret 140+wider
+  let rollback = optimizer_rollback()
+  if rollback != 0: ret 150+rollback
+  if placement(1,1024,1) != 0: ret 91
+  if placement(100,1024,0) != 0: ret 92
+  if placement(1,4,0) != 0: ret 93
+  let auto_gpu = core_placement(1,65536,1048576,5)
+  if auto_gpu != 0: ret 100+auto_gpu
+  let auto_cpu = core_placement(1000,65536,1048576,0)
+  if auto_cpu != 0: ret 120+auto_cpu
+  if core_placement(1,4,1048576,0) != 0: ret 146
+  if core_placement(1,65536,12,0) != 0: ret 147
+  if core_placement(1,20,1048576,0) != 0: ret 148
+  let profile = placement_profile()
+  if profile != 0: ret 155+profile
+  let attention_budget = budgeted_attention()
+  if attention_budget != 0: ret 170+attention_budget
+  let long_result = long_attention()
+  if long_result != 0: ret 200+long_result
+  ret 0

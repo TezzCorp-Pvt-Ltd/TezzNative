@@ -1,0 +1,58 @@
+import "tensor"
+import "math"
+
+fn loss_for(input:Tensor, weight:Tensor) -> Tensor:
+  sliced:Tensor = tensor.tensor_slice(input, 1, 1, 6, 2)
+  defer tensor.tensor_free_tensor(sliced)
+  view:Tensor = tensor.tensor_t(sliced)
+  defer tensor.tensor_free_tensor(view)
+  first:Tensor = tensor.tensor_rotary(view, -1, 10000.0)
+  defer tensor.tensor_free_tensor(first)
+  second:Tensor = tensor.tensor_rotary(view, 2, 10000.0)
+  defer tensor.tensor_free_tensor(second)
+  combined:Tensor = tensor.tensor_add(first, second)
+  defer tensor.tensor_free_tensor(combined)
+  weighted:Tensor = tensor.tensor_mul(combined, weight)
+  defer tensor.tensor_free_tensor(weighted)
+  ret tensor.tensor_sum_all_t(weighted)
+
+fn main() -> int:
+  if tensor.tape_init() != 0: ret 1
+  input:Tensor = tensor.tensor_ones_2d(2, 6)
+  input = tensor.tensor_require_grad(input)
+  defer tensor.tensor_free_tensor(input)
+  weights:Tensor = tensor.tensor_zeros_2d(3, 2)
+  defer tensor.tensor_free_tensor(weights)
+  i:int = 0
+  while i < 6:
+    tensor.tensor_set2(weights, i / 2, i % 2, (i as float) - 2.5)
+    i = i + 1
+  loss:Tensor = loss_for(input, weights)
+  defer tensor.tensor_free_tensor(loss)
+  if tensor.tensor_backward(loss) != 0: ret 2
+  gradient:[float; 12]
+  i = 0
+  while i < 12:
+    gradient[i] = tensor.tensor_grad_item(input, i)
+    if i % 2 == 0 && gradient[i] != 0.0: ret 3
+    i = i + 1
+  if tensor.tensor_backward(loss) != 0: ret 4
+  tensor.tape_reset()
+  tensor.tape_set_enabled(0)
+  step:float = 0.00001
+  i = 0
+  while i < 12:
+    if !(math.absf(tensor.tensor_grad_item(input, i) - 2.0 * gradient[i]) <= 1e-12): ret 5
+    if tensor.tensor_get2(input, i / 6, i % 6) != 1.0: ret 6
+    tensor.tensor_set2(input, i / 6, i % 6, 1.0 + step)
+    plus:Tensor = loss_for(input, weights)
+    tensor.tensor_set2(input, i / 6, i % 6, 1.0 - step)
+    minus:Tensor = loss_for(input, weights)
+    difference:float = (tensor.tensor_get1(plus, 0) - tensor.tensor_get1(minus, 0)) / (2.0 * step)
+    tensor.tensor_free_tensor(plus)
+    tensor.tensor_free_tensor(minus)
+    tensor.tensor_set2(input, i / 6, i % 6, 1.0)
+    if !(math.absf(difference - gradient[i]) <= 1e-9): ret 7
+    i = i + 1
+  tensor.tape_set_enabled(1)
+  ret 0

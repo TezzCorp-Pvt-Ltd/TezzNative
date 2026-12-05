@@ -1,0 +1,220 @@
+// CSR topology shares the dense tensor engines' storage and autograd.
+import "nn.tensor_ops"
+import "tensor"
+import "tensor.tape"
+import "tztensor"
+import "tzautodiff"
+
+extern fn tn_dyn_tensor_free(t:*char) -> int
+extern fn tn_dyn_tensor_retain(t:*char) -> *char
+extern fn tn_dyn_tensor_device(t:*char) -> int
+extern fn tn_dyn_tensor_apply(op:int, dtype:int, a:*char, b:*char, c:*char) -> *char
+extern fn tn_dyn_tensor_select(op:int, input:*char, axis:int, indices:*char, values:*char) -> *char
+extern fn tn_dyn_tensor_csr_matmul(values:*char, right:*char, offsets:*i32, indices:*i32, rows:int, count:int) -> *char
+
+let _CSR_MATMUL:int = 171
+let _NATIVE_BACKWARD:int = 30
+
+struct CsrPattern:
+  priv rows:int
+  priv columns:int
+  priv count:int
+  priv offsets:*i32
+  priv indices:*i32
+  priv input_order:*i32
+
+fn free_pattern(pattern:*CsrPattern):
+  if pattern == 0: ret
+  free(pattern.offsets as *char)
+  free(pattern.indices as *char)
+  free(pattern.input_order as *char)
+  free(pattern as *char)
+
+fn _valid_size(rows:int, columns:int, count:int) -> bool:
+  ret rows >= 1 && rows <= 268435456 && columns >= 1 && columns <= 268435456 && count >= 0 && count <= 268435456
+
+fn _allocate(rows:int, columns:int, count:int, reorder:bool) -> *CsrPattern:
+  let none = 0 as *CsrPattern
+  let owned = malloc(sizeof(CsrPattern)) as *CsrPattern
+  if owned == 0: ret none
+  unsafe:
+    *owned = CsrPattern{rows:rows,columns:columns,count:count}
+    owned.offsets = malloc((rows+1)*4) as *i32
+    if count > 0:
+      owned.indices = malloc(count*4) as *i32
+      if reorder: owned.input_order = malloc(count*4) as *i32
+    if owned.offsets == 0 || (count > 0 && (owned.indices == 0 || (reorder && owned.input_order == 0))):
+      free_pattern(owned)
+      ret none
+  ret owned
+
+fn _valid_offsets(offsets:*i32, length:int, count:int) -> bool:
+  if offsets == 0: ret false
+  unsafe:
+    if offsets[0] != 0 || offsets[length] != count: ret false
+    for i = 0; i < length; i++:
+      if offsets[i+1] < offsets[i] || offsets[i+1] > count: ret false
+  ret true
+
+// Offsets are zero-based and nondecreasing. Repeated columns represent a sum
+// of independent stored values. Both index buffers are copied on success.
+fn pattern(rows:int, columns:int, offsets:*i32, indices:*i32, count:int) -> *CsrPattern:
+  let none = 0 as *CsrPattern
+  if !_valid_size(rows,columns,count) || !_valid_offsets(offsets,rows,count) || (count > 0 && indices == 0): ret none
+  unsafe:
+    for i = 0; i < count; i++:
+      if indices[i] < 0 || indices[i] >= columns: ret none
+    let owned = _allocate(rows,columns,count,false)
+    if owned == 0: ret none
+    for i = 0; i <= rows; i++: owned.offsets[i] = offsets[i]
+    for i = 0; i < count; i++: owned.indices[i] = indices[i]
+    ret owned
+
+fn _group_rows(rows:int, columns:int, row_indices:*i32, count:int) -> *CsrPattern:
+  let none = 0 as *CsrPattern
+  if count > 0 && row_indices == 0: ret none
+  unsafe:
+    for i = 0; i < count; i++:
+      if row_indices[i] < 0 || row_indices[i] >= rows: ret none
+    let owned = _allocate(rows,columns,count,true)
+    if owned == 0: ret none
+    for i = 0; i <= rows; i++: owned.offsets[i] = 0
+    for i = 0; i < count; i++:
+      let row = row_indices[i] as int
+      owned.offsets[row+1] = owned.offsets[row+1]+1
+    for i = 0; i < rows; i++: owned.offsets[i+1] = owned.offsets[i+1]+owned.offsets[i]
+    ret owned
+
+fn _insert(owned:*CsrPattern, row:int, column:i32, source:int):
+  unsafe:
+    let slot = owned.offsets[row] as int
+    owned.offsets[row] = owned.offsets[row]+1
+    owned.indices[slot] = column
+    owned.input_order[slot] = source as i32
+
+fn _finish_rows(owned:*CsrPattern):
+  unsafe:
+    for i = owned.rows; i > 0; i--: owned.offsets[i] = owned.offsets[i-1]
+    owned.offsets[0] = 0
+
+// Coordinates may be unsorted and repeated. Supply values in coordinate order.
+fn from_coo(rows:int, columns:int, row_indices:*i32, column_indices:*i32, count:int) -> *CsrPattern:
+  let none = 0 as *CsrPattern
+  if !_valid_size(rows,columns,count) || (count > 0 && column_indices == 0): ret none
+  unsafe:
+    for i = 0; i < count; i++:
+      if column_indices[i] < 0 || column_indices[i] >= columns: ret none
+    let owned = _group_rows(rows,columns,row_indices,count)
+    if owned == 0: ret none
+    for i = 0; i < count; i++: _insert(owned,row_indices[i] as int,column_indices[i],i)
+    _finish_rows(owned)
+    ret owned
+
+// Offsets describe columns. Supply values in the original CSC order.
+fn from_csc(rows:int, columns:int, offsets:*i32, row_indices:*i32, count:int) -> *CsrPattern:
+  let none = 0 as *CsrPattern
+  if !_valid_size(rows,columns,count) || !_valid_offsets(offsets,columns,count): ret none
+  let owned = _group_rows(rows,columns,row_indices,count)
+  if owned == 0: ret owned
+  unsafe:
+    for column = 0; column < columns; column++:
+      for i = offsets[column] as int; i < offsets[column+1]; i++:
+        _insert(owned,row_indices[i] as int,column as i32,i)
+  _finish_rows(owned)
+  ret owned
+
+fn _ordered_values(csr:*CsrPattern, items:*char, wide:bool) -> *char:
+  if items == 0 || csr.input_order == 0: ret tn_dyn_tensor_retain(items)
+  let ops = nn.tensor_ops.on(true,tn_dyn_tensor_device(items))
+  let shape:[int;1] = [csr.count]
+  let none = 0 as *char
+  let order:*char
+  unsafe: order = nn.tensor_ops.from_host(ops,5,1,&shape[0],csr.input_order as *char)
+  defer tn_dyn_tensor_free(order)
+  if order == 0: ret none
+  let out = tn_dyn_tensor_select(163,items,0,order,none)
+  if !wide: ret nn.tensor_ops.record(true,163,out,items,none,none)
+  if out != 0 && tensor._compiler_record(out,items,none,none,_NATIVE_BACKWARD,163) != 0:
+    tn_dyn_tensor_free(out)
+    ret none
+  ret out
+
+fn _working_precision(value:*char, dtype:int) -> *char:
+  if value == 0 || dtype == 3: ret tn_dyn_tensor_retain(value)
+  let none = 0 as *char
+  ret nn.tensor_ops.record(true,1,tn_dyn_tensor_apply(1,dtype,value,none,none),value,none,none)
+
+// Multiply [rows,columns] CSR by [columns,width] dense. SDK values are a
+// rank-one FP32 tensor in CSR order. A structurally empty matrix accepts 0.
+// Gradients follow the stored values and dense operand on CPU or CUDA.
+fn matmul(csr:*CsrPattern, values:int, right:int) -> int:
+  ret matmul_precision(csr,values,right,3)
+
+// FP16 and BF16 round both operands once. Results and adjoints use FP32.
+// Pass nn.model.fp16(), nn.model.bf16(), or nn.model.fp32() for dtype.
+fn matmul_precision(csr:*CsrPattern, values:int, right:int, dtype:int) -> int:
+  if dtype < 1 || dtype > 3: ret 0
+  if csr == 0 || tztensor.tensor_ndim(right) != 2 || tztensor.tensor_dim(right,0) != csr.columns: ret 0
+  if csr.count > 0 && (tztensor.tensor_ndim(values) != 1 || tztensor.tensor_numel(values) != csr.count): ret 0
+  if csr.count == 0 && values != 0 && (tztensor.tensor_ndim(values) != 1 || tztensor.tensor_numel(values) != 0): ret 0
+  let ordinal = tztensor.tensor_device_index(right)
+  if csr.count > 0 && tztensor.tensor_device_index(values) != ordinal: ret 0
+  let right_fp32 = tztensor._compiler_f32_import(right,2)
+  defer tn_dyn_tensor_free(right_fp32)
+  let stored:*char
+  if csr.count > 0: stored = tztensor._compiler_f32_import(values,1)
+  defer tn_dyn_tensor_free(stored)
+  if right_fp32 == 0 || (csr.count > 0 && stored == 0): ret 0
+  let mark = tzautodiff._mark()
+  let ordered = _ordered_values(csr,stored,false)
+  let items = _working_precision(ordered,dtype)
+  let rhs = _working_precision(right_fp32,dtype)
+  defer tn_dyn_tensor_free(ordered)
+  defer tn_dyn_tensor_free(items)
+  defer tn_dyn_tensor_free(rhs)
+  if rhs == 0 || (csr.count > 0 && items == 0):
+    tzautodiff._rewind(mark)
+    ret 0
+  let product = tn_dyn_tensor_csr_matmul(items,rhs,csr.offsets,csr.indices,csr.rows,csr.count)
+  let raw:*char
+  if csr.count == 0:
+    raw = nn.tensor_ops.record(true,_CSR_MATMUL,product,rhs,0 as *char,0 as *char)
+  else:
+    raw = nn.tensor_ops.record(true,_CSR_MATMUL,product,items,rhs,0 as *char)
+  defer tn_dyn_tensor_free(raw)
+  let result = tztensor._compiler_f32_export(raw)
+  if result == 0: tzautodiff._rewind(mark)
+  ret result
+
+fn matmul_f64(csr:*CsrPattern, values:Tensor, right:Tensor) -> Tensor:
+  let empty:Tensor
+  if csr == 0 || right.ndim != 2 || tensor.tensor_shape(right,0) != csr.columns: ret empty
+  if csr.count > 0 && (values.ndim != 1 || values.size != csr.count): ret empty
+  if csr.count == 0 && values.size != 0: ret empty
+  let rhs = tensor._compiler_import_f64(right,2)
+  defer tn_dyn_tensor_free(rhs)
+  if rhs == 0: ret empty
+  let stored:*char
+  if csr.count > 0: stored = tensor._compiler_import_f64(values,1)
+  defer tn_dyn_tensor_free(stored)
+  let sdk_mark = tzautodiff._mark()
+  let legacy_mark = tensor.tape.tape_mark()
+  let result = _matmul_f64(csr,stored,rhs)
+  if result.ndim != 2:
+    tzautodiff._rewind(sdk_mark)
+    tensor.tape.tape_rewind(legacy_mark)
+  ret result
+
+fn _matmul_f64(csr:*CsrPattern, stored:*char, rhs:*char) -> Tensor:
+  let empty:Tensor
+  let items = _ordered_values(csr,stored,true)
+  defer tn_dyn_tensor_free(items)
+  if csr.count > 0 && items == 0: ret empty
+  let raw = tn_dyn_tensor_csr_matmul(items,rhs,csr.offsets,csr.indices,csr.rows,csr.count)
+  defer tn_dyn_tensor_free(raw)
+  if raw == 0: ret empty
+  if csr.count == 0:
+    if tensor._compiler_record(raw,rhs,0 as *char,0 as *char,_NATIVE_BACKWARD,_CSR_MATMUL) != 0: ret empty
+  else:
+    if tensor._compiler_record(raw,items,rhs,0 as *char,_NATIVE_BACKWARD,_CSR_MATMUL) != 0: ret empty
+  ret tensor._compiler_export_f64(raw)

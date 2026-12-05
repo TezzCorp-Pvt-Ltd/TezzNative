@@ -104,6 +104,8 @@ function Get-BenchCategory {
   param([string]$Bench)
   switch -Regex ($Bench) {
     '^startup$' { return 'startup' }
+    '^llm_(device_)?decoder$' { return 'decoder' }
+    '^(dense|cnn)_classifier$' { return 'training' }
     'file|io' { return 'file-io' }
     'string|scan|text' { return 'string-processing' }
     'sum|loop|numeric|math' { return 'numeric-loop' }
@@ -154,12 +156,22 @@ function Invoke-Measured {
     [void]$proc.Start()
     $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
     $stderrTask = $proc.StandardError.ReadToEndAsync()
-    if (-not $proc.WaitForExit([Math]::Max(1, $TimeoutSec) * 1000)) {
-      $timedOut = $true
+    $deadlineMs = $sw.Elapsed.TotalMilliseconds + [Math]::Max(1, $TimeoutSec) * 1000
+    while ($true) {
       try {
-        $proc.Kill($true)
-      } catch {
-        try { $proc.Kill() } catch { }
+        $proc.Refresh()
+        $peak = [Math]::Max($peak, [int64]$proc.PeakWorkingSet64)
+      } catch { }
+      $remainingMs = [Math]::Max(0, $deadlineMs - $sw.Elapsed.TotalMilliseconds)
+      if ($proc.WaitForExit([int][Math]::Min(10, [Math]::Ceiling($remainingMs)))) { break }
+      if ($remainingMs -eq 0) {
+        $timedOut = $true
+        try {
+          $proc.Kill($true)
+        } catch {
+          try { $proc.Kill() } catch { }
+        }
+        break
       }
     }
     $proc.WaitForExit()
@@ -168,10 +180,8 @@ function Invoke-Measured {
     $stderr = $stderrTask.GetAwaiter().GetResult()
     $exitCode = if ($timedOut) { 124 } else { $proc.ExitCode }
     try {
-      $peak = [int64]$proc.PeakWorkingSet64
-    } catch {
-      $peak = 0
-    }
+      $peak = [Math]::Max($peak, [int64]$proc.PeakWorkingSet64)
+    } catch { }
     $proc.Dispose()
   } catch {
     $sw.Stop()
@@ -357,7 +367,7 @@ try {
     }
 
     for ($i = 1; $i -le $Iterations; $i++) {
-      $runArgs = @('run', $sourceArg, '--bc')
+      $runArgs = @('run', $sourceArg, '--bc', '--')
       $run = Invoke-Measured -File $Tezzc -CommandArgs $runArgs -WorkingDirectory $root
       Add-MeasuredResult -Bench $bench -Language 'tezznative' -Mode 'bytecode' -Phase 'run' -Iteration $i -Bytes 0 -File $Tezzc -CommandArgs $runArgs -Measured $run
       if ($run.ExitCode -ne 0) {

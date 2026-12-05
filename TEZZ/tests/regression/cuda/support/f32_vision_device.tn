@@ -1,0 +1,80 @@
+import "tztensor"
+import "tzgpu"
+
+fn seed(t:int, step:int) -> int:
+  unsafe:
+    i:int = 0
+    while i < tztensor.tensor_numel(t):
+      (tztensor.tensor_data(t) as *f32)[i] = (((step * i + 9) % 13 - 6) as float / 8.0) as f32
+      i = i + 1
+  ret 0
+
+fn compare(source:int, count:int, baseline:*f32, gpu:int) -> int:
+  unsafe:
+    i:int = 0
+    while i < count:
+      value:f32 = (source as *f32)[i]
+      if gpu == 0:
+        baseline[i] = value
+      else:
+        delta:float = (value as float) - (baseline[i] as float)
+        if !(delta > -0.00003 && delta < 0.00003): ret 0 - 1
+      i = i + 1
+  ret 0
+
+fn vision(gpu:int, baseline:*f32) -> int:
+  x:int = tztensor.tensor_new_4d(2, 2, 3, 4, 1)
+  w:int = tztensor.tensor_new_4d(3, 2, 2, 3, 1)
+  b:int = tztensor.tensor_new_1d(3, 1)
+  conv:int = tztensor.tensor_zeros_4d(2, 3, 4, 4)
+  pool:int = tztensor.tensor_zeros_4d(2, 3, 3, 2)
+  mask:int = tztensor.tensor_zeros_4d(2, 3, 3, 2)
+  scale:int = tztensor.tensor_zeros_4d(2, 3, 3, 2)
+  scratch:int = tztensor.tensor_zeros_4d(2, 3, 4, 4)
+  scratch_out:int = tztensor.tensor_zeros_4d(2, 3, 3, 2)
+  seed(x, 5)
+  seed(w, 7)
+  seed(b, 3)
+  seed(scale, 11)
+  if gpu != 0:
+    if tztensor.tensor_cuda(x) == 0 || tztensor.tensor_cuda(w) == 0 || tztensor.tensor_cuda(b) == 0: ret 1
+    if tztensor.tensor_conv2d(x, w, b, conv, 1, 1) >= 0: ret 2
+    if tztensor.tensor_cuda(conv) == 0 || tztensor.tensor_cuda(pool) == 0 || tztensor.tensor_cuda(mask) == 0: ret 3
+    if tztensor.tensor_cuda(scale) == 0 || tztensor.tensor_cuda(scratch) == 0 || tztensor.tensor_cuda(scratch_out) == 0: ret 4
+  if tztensor.tensor_conv2d(x, w, b, conv, 1, 1) != 0: ret 5
+  if tztensor.tensor_maxpool2d(conv, pool, mask, 2, 3, 1) != 0: ret 6
+  if tztensor.tensor_maxpool2d(scratch, scratch_out, mask, 2, 3, 1) != 0: ret 7
+  tztensor.tensor_free(scratch)
+  tztensor.tensor_free(scratch_out)
+  tztensor.tensor_free(mask)
+  loss:int = tztensor.tensor_mul_infix(pool, scale)
+  tztensor.tensor_free(pool)
+  tztensor.tensor_free(scale)
+  if loss == 0 || tztensor.tensor_device(loss) != gpu: ret 8
+  if tztensor.tensor_backward(loss) != 0: ret 9
+  if tztensor.tensor_cpu(x) == 0 || tztensor.tensor_cpu(w) == 0 || tztensor.tensor_cpu(b) == 0: ret 10
+  if tztensor.tensor_cpu(conv) == 0 || tztensor.tensor_cpu(loss) == 0: ret 11
+  unsafe:
+    if compare(tztensor.tensor_grad(x), 48, baseline, gpu) != 0: ret 12
+    if compare(tztensor.tensor_grad(w), 36, baseline + 48, gpu) != 0: ret 13
+    if compare(tztensor.tensor_grad(b), 3, baseline + 84, gpu) != 0: ret 14
+    if compare(tztensor.tensor_data(conv), 96, baseline + 87, gpu) != 0: ret 15
+    if compare(tztensor.tensor_data(loss), 36, baseline + 183, gpu) != 0: ret 16
+  tztensor.tensor_free(x)
+  tztensor.tensor_free(w)
+  tztensor.tensor_free(b)
+  tztensor.tensor_free(conv)
+  tztensor.tensor_free(loss)
+  ret 0
+
+fn main() -> int:
+  if tzgpu.tz_cuda_device_count() < 1 || tzgpu.tz_cuda_set_device(0) != 0: ret 1
+  baseline:[f32; 219]
+  status:int = 0
+  unsafe:
+    status = vision(0, &baseline[0])
+  if status != 0: ret 10 + status
+  unsafe:
+    status = vision(1, &baseline[0])
+  if status != 0: ret 30 + status
+  ret 0

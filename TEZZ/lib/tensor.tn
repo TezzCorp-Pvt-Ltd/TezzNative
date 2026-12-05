@@ -1,11 +1,11 @@
-// package-file tensor/backward.tn 2A1A01D1
-// package-file tensor/legacy.tn 2A5E1142
-// package-file tensor/numeric.tn 56A2F4CD
-// package-file tensor/operators.tn 68FE9DA3
+// package-file tensor/backward.tn 54694C17
+// package-file tensor/legacy.tn 0D5E83A7
+// package-file tensor/numeric.tn 2892DDAC
+// package-file tensor/operators.tn 1DA9C360
 // package-file tensor/optimizers.tn 0EE175A7
-// package-file tensor/state.tn 5B9903BA
-// package-file tensor/storage.tn 21117D4B
-// package-file tensor/tape.tn 7DA9DEE7
+// package-file tensor/state.tn 52EF3EBB
+// package-file tensor/storage.tn 31D33B98
+// package-file tensor/tape.tn 7739AE23
 // Public tensor API. Implementation sections live in tensor/.
 import "tensor.state"
 import "tensor.legacy"
@@ -15,6 +15,207 @@ import "tensor.operators"
 import "tensor.tape"
 import "tensor.backward"
 import "tensor.optimizers"
+import "tztensor"
+import "tzautodiff"
+
+extern fn tn_tensor_storage_data(handle:*char) -> *float
+extern fn tn_dyn_tensor_share_f64_layout(rank:int, dims:*int, strides:*int, offset:int, storage:*char, data:*float, gradient:*Tensor) -> *char
+extern fn tn_dyn_tensor_storage(handle:*char) -> *char
+extern fn tn_dyn_tensor_gradient(handle:*char) -> *Tensor
+extern fn tn_dyn_tensor_attach(handle:*char, gradient:*Tensor) -> int
+extern fn tn_dyn_tensor_device(handle:*char) -> int
+extern fn tn_dyn_tensor_track_buffer(handle:*char) -> int
+extern fn tn_dyn_tensor_adjoint_buffer(handle:*char) -> *char
+extern fn tn_dyn_tensor_tape_width(handle:*char) -> int
+extern fn tn_dyn_tensor_tape_storage(handle:*char, adjoint:int) -> *char
+extern fn tn_dyn_tensor_read_shape(handle:*char, dims:*int) -> int
+extern fn tn_dyn_tensor_read_layout(handle:*char, strides:*int) -> int
+extern fn tn_dyn_tensor_norm_epsilon(handle:*char) -> float
+extern fn tn_dyn_tensor_sdpa_causal(handle:*char) -> int
+extern fn tn_dyn_tensor_rope_offset(handle:*char) -> int
+extern fn tn_dyn_tensor_rope_base(handle:*char) -> float
+extern fn tn_dyn_tensor_vjp_plan(op:int, out:*char, a:*char, b:*char, c:*char) -> *char
+extern fn tn_dyn_tensor_retain(handle:*char) -> *char
+extern fn tn_dyn_tensor_free(handle:*char) -> int
+extern fn tn_dyn_tensor_detach(handle:*char) -> *char
+extern fn tn_dyn_tensor_transfer(handle:*char, cuda:int, ordinal:int) -> *char
+extern fn tn_dyn_tensor_slice(handle:*char, axis:int, start:int, stop:int, step:int) -> *char
+extern fn tn_dyn_tensor_apply(operation:int, dtype:int, a:*char, b:*char, c:*char) -> *char
+extern fn tn_dyn_tensor_sdpa(operation:int, dtype:int, q:*char, k:*char, v:*char, dy:*char, causal:int) -> *char
+
+// These compiler hooks use erased handles at the compiler/runtime boundary.
+fn _compiler_import_f64(t:Tensor, rank:int) -> *char:
+  if t.ndim != rank || t.dtype != TENSOR_DTYPE_F64: ret 0 as *char
+  if t.device_handle != 0:
+    view:Tensor = _compiler_f64_layout(t.device_handle)
+    if view.ndim != rank || view.offset != t.offset || view.size != t.size: ret 0 as *char
+    for axis = 0; axis < rank; axis++:
+      if tensor.storage.tensor_shape(t, axis) != tensor.storage.tensor_shape(view, axis) || tensor.storage.tensor_stride(t, axis) != tensor.storage.tensor_stride(view, axis):
+        ret 0 as *char
+    ret tn_dyn_tensor_retain(t.device_handle)
+  dims:[int; 8]
+  strides:[int; 8]
+  axis:int = 0
+  while axis < rank:
+    dims[axis] = tensor.storage.tensor_shape(t, axis)
+    strides[axis] = tensor.storage.tensor_stride(t, axis)
+    axis = axis + 1
+  gradient:*Tensor = 0 as *Tensor
+  if t.requires_grad != 0: gradient = t.grad
+  unsafe:
+    ret tn_dyn_tensor_share_f64_layout(rank, &dims[0], &strides[0], t.offset, t.storage, t.data, gradient)
+
+fn _compiler_f64_layout(handle:*char) -> Tensor:
+  t:Tensor
+  if handle == 0: ret t
+  dims:[int; 8]
+  strides:[int; 8]
+  unsafe:
+    t.ndim = tn_dyn_tensor_read_shape(handle, &dims[0])
+    t.offset = tn_dyn_tensor_read_layout(handle, &strides[0])
+  t.dtype = TENSOR_DTYPE_F64
+  axis:int = 0
+  t.size = 1
+  while axis < t.ndim:
+    t = tensor.storage.tensor_set_shape(t, axis, dims[axis])
+    t = tensor.storage.tensor_set_stride(t, axis, strides[axis])
+    t.size = t.size * dims[axis]
+    axis = axis + 1
+  t.is_view = t.offset != 0 || tensor.storage.tensor_is_contiguous(t) == 0
+  ret t
+
+fn _compiler_borrow(handle:*char) -> Tensor:
+  t:Tensor
+  storage:*char = tn_dyn_tensor_storage(handle)
+  if storage == 0: ret t
+  t = _compiler_f64_layout(handle)
+  // The legacy CPU tape represents a single scalar as a vector of length one.
+  if t.ndim == 0:
+    t.ndim = 1
+    t = tensor.storage.tensor_set_shape(t, 0, 1)
+    t = tensor.storage.tensor_set_stride(t, 0, 1)
+  t.storage = storage
+  t.data = tn_tensor_storage_data(storage)
+  t.grad = tn_dyn_tensor_gradient(handle)
+  if t.grad != 0 as *Tensor: t.requires_grad = 1
+  ret t
+
+fn _compiler_adopt_cuda_f64(handle:*char) -> Tensor:
+  t:Tensor = _compiler_f64_layout(handle)
+  if handle != 0:
+    t.device_handle = handle
+    t.requires_grad = tn_dyn_tensor_gradient(handle) != 0
+  ret t
+
+fn _compiler_export_f64(handle:*char) -> Tensor:
+  if tn_dyn_tensor_device(handle) >= 0: ret _compiler_adopt_cuda_f64(tn_dyn_tensor_retain(handle))
+  ret tensor.storage.tensor_retain(_compiler_borrow(handle))
+
+fn _legacy_cuda_result(out:*char, a:*char, b:*char, c:*char, operation:int) -> Tensor:
+  if out != 0 && tztensor._compiler_f32_record(out, a, b, c, operation) != 0:
+    tn_dyn_tensor_free(out)
+    out = 0 as *char
+  ret _compiler_adopt_cuda_f64(out)
+
+fn _legacy_cuda_binary(a:Tensor, b:Tensor, operation:int) -> Tensor:
+  if a.device_handle == 0 || b.device_handle == 0: ret _compiler_adopt_cuda_f64(0 as *char)
+  out:*char = tn_dyn_tensor_apply(operation, NATIVE_TENSOR_F64, a.device_handle, b.device_handle, 0 as *char)
+  ret _legacy_cuda_result(out, a.device_handle, b.device_handle, 0 as *char, operation)
+
+fn _legacy_cuda_unary(a:Tensor, operation:int) -> Tensor:
+  out:*char = tn_dyn_tensor_apply(operation, NATIVE_TENSOR_F64, a.device_handle, 0 as *char, 0 as *char)
+  ret _legacy_cuda_result(out, a.device_handle, 0 as *char, 0 as *char, operation)
+
+fn tensor_device_index_f64(t:Tensor) -> int:
+  if t.device_handle != 0: ret tn_dyn_tensor_device(t.device_handle)
+  if t.storage != 0: ret -1
+  ret -2
+
+fn tensor_to_cpu_f64(t:Tensor) -> Tensor:
+  if t.device_handle == 0: ret tensor.storage.tensor_retain(t)
+  plain:*char = tn_dyn_tensor_detach(t.device_handle)
+  defer tn_dyn_tensor_free(plain)
+  host:*char = tn_dyn_tensor_transfer(plain, 0, -1)
+  defer tn_dyn_tensor_free(host)
+  ret _compiler_export_f64(host)
+
+fn tensor_to_cuda_f64(t:Tensor, ordinal:int) -> Tensor:
+  if ordinal < 0: ret tensor.storage.tensor_empty_raw(0, 0, 0, 0, 0)
+  if t.device_handle != 0:
+    if tn_dyn_tensor_device(t.device_handle) == ordinal: ret tensor.storage.tensor_retain(t)
+    ret tensor.storage.tensor_empty_raw(0, 0, 0, 0, 0)
+  source:*char = _compiler_import_f64(t, t.ndim)
+  defer tn_dyn_tensor_free(source)
+  plain:*char = tn_dyn_tensor_detach(source)
+  defer tn_dyn_tensor_free(plain)
+  ret _compiler_adopt_cuda_f64(tn_dyn_tensor_transfer(plain, 1, ordinal))
+
+fn _compiler_track(handle:*char) -> int:
+  if tn_dyn_tensor_device(handle) >= 0: ret tn_dyn_tensor_track_buffer(handle)
+  t:Tensor = _compiler_borrow(handle)
+  if t.requires_grad != 0: ret 0
+  t = tensor.tape.tensor_require_grad(t)
+  if t.grad == 0 as *Tensor: ret -1
+  status:int = tn_dyn_tensor_attach(handle, t.grad)
+  tensor.storage._tensor_gradient_release(t.grad)
+  ret status
+
+fn _compiler_adjoint(handle:*char, rank:int) -> *char:
+  if tn_dyn_tensor_device(handle) >= 0: ret tn_dyn_tensor_adjoint_buffer(handle)
+  t:Tensor = _compiler_borrow(handle)
+  if t.grad == 0 as *Tensor: ret 0 as *char
+  if rank == 0:
+    grad:Tensor = tensor.tape.tensor_load_p(t.grad)
+    ret tn_dyn_tensor_share_f64_layout(0, 0 as *int, 0 as *int, grad.offset, grad.storage, grad.data, 0 as *Tensor)
+  ret _compiler_import_f64(tensor.tape.tensor_load_p(t.grad), rank)
+
+fn _compiler_backprop(handle:*char) -> int:
+  if tn_dyn_tensor_device(handle) >= 0: ret tztensor._compiler_f32_backprop(handle)
+  ret tensor.backward.tensor_backward(_compiler_borrow(handle))
+
+fn _compiler_record_cpu_cast(out:*char, input:*char, operation:int) -> int:
+  if tn_dyn_tensor_tape_storage(input, 1) == 0: ret 0
+  if tensor.tape.tape_is_enabled() == 0: ret 0
+  enabled:int = tzautodiff.autodiff_grad_mode()
+  if enabled <= 0: ret enabled
+  if tn_dyn_tensor_tape_width(out) == 8 && _compiler_track(out) != 0: ret -1
+  ret tztensor._compiler_f32_record(out, input, 0 as *char, 0 as *char, operation)
+
+fn _compiler_record(out:*char, a:*char, b:*char, c:*char, op:int, tensor_op:int) -> int:
+  if tn_dyn_tensor_device(out) >= 0: ret tztensor._compiler_f32_record(out, a, b, c, tensor_op)
+  if tensor_op == 1 && tn_dyn_tensor_tape_width(out) != tn_dyn_tensor_tape_width(a):
+    ret _compiler_record_cpu_cast(out, a, tensor_op)
+  if tensor.tape.tape_is_enabled() == 0: ret 0
+  if tn_dyn_tensor_gradient(a) == 0 as *Tensor && tn_dyn_tensor_gradient(b) == 0 as *Tensor && tn_dyn_tensor_gradient(c) == 0 as *Tensor: ret 0
+  if op == 0 || tn_dyn_tensor_storage(out) == 0 as *char: ret -1
+  lhs:Tensor = _compiler_borrow(a)
+  rhs:Tensor = _compiler_borrow(b)
+  if lhs.storage == 0 as *char || (b != 0 as *char && rhs.storage == 0 as *char): ret -1
+  if _compiler_track(out) != 0: ret -1
+  result:Tensor = _compiler_borrow(out)
+  if op == AUTOGRAD_OP_NATIVE_BACKWARD:
+    plan:*char = tn_dyn_tensor_vjp_plan(tensor_op, out, a, b, c)
+    if plan == 0: ret -1
+    third:Tensor = _compiler_borrow(c)
+    ret tensor.tape._tape_record_native_backward(result, lhs, rhs, third, plan)
+  if op == AUTOGRAD_OP_VIEW: ret tensor.tape._tape_record_view(result, lhs)
+  if op == AUTOGRAD_OP_ROPE:
+    ret tensor.tape._tape_record_rope(result, lhs, tn_dyn_tensor_rope_offset(out), tn_dyn_tensor_rope_base(out))
+  if op == AUTOGRAD_OP_SDPA:
+    values:Tensor = _compiler_borrow(c)
+    if values.storage == 0 as *char: ret -1
+    ret tensor.tape._tape_record_sdpa(result, lhs, rhs, values, tn_dyn_tensor_sdpa_causal(out), 0)
+  if op == AUTOGRAD_OP_TYPED_RMSNORM:
+    ret tensor.tape.tape_record_binary(op, result, lhs, rhs, tn_dyn_tensor_norm_epsilon(out), 0, 0)
+  if op == AUTOGRAD_OP_TYPED_LAYERNORM:
+    bias:Tensor = _compiler_borrow(c)
+    if bias.storage == 0 as *char: ret -1
+    ret tensor.tape._tape_record_ternary(op, result, lhs, rhs, bias, tn_dyn_tensor_norm_epsilon(out))
+  if b != 0 as *char:
+    ret tensor.tape.tape_record_binary(op, result, lhs, rhs, 0.0, 0, 0)
+  saved:Tensor
+  if op == AUTOGRAD_OP_SIGMOID || op == AUTOGRAD_OP_SOFTMAX: saved = result
+  ret tensor.tape.tape_record_unary(op, result, lhs, saved, 0.0, lhs.ndim - 1, 0)
 
 let TENSOR_DTYPE_F64:int = 1
 let TENSOR_DTYPE_F32:int = 2
@@ -51,6 +252,24 @@ let AUTOGRAD_OP_CROSS_ENTROPY:int = 21
 let AUTOGRAD_OP_VIEW:int = 22
 let AUTOGRAD_OP_COPY:int = 23
 let AUTOGRAD_OP_CLAMP:int = 24
+let AUTOGRAD_OP_ROPE:int = 25
+let AUTOGRAD_OP_SDPA:int = 26
+let AUTOGRAD_OP_TYPED_RMSNORM:int = 27
+let AUTOGRAD_OP_TYPED_LAYERNORM:int = 28
+let AUTOGRAD_OP_NATIVE_BACKWARD:int = 30
+let TENSOR_SLICE_OPERATION:int = 158
+// Operation and dtype values shared with TEZZC/include/tensor_core.h.
+let NATIVE_TENSOR_F64:int = 4
+let NATIVE_TENSOR_ADD:int = 2
+let NATIVE_TENSOR_SUB:int = 3
+let NATIVE_TENSOR_MUL:int = 4
+let NATIVE_TENSOR_DIV:int = 5
+let NATIVE_TENSOR_MATMUL:int = 6
+let NATIVE_TENSOR_RELU:int = 9
+let NATIVE_TENSOR_GELU:int = 10
+let NATIVE_TENSOR_SIGMOID:int = 11
+let NATIVE_TENSOR_SOFTMAX:int = 12
+let NATIVE_TENSOR_SDPA:int = 36
 
 fn tensor_dtype_f64() -> int:
   ret tensor.legacy.tensor_dtype_f64()
@@ -235,6 +454,9 @@ fn tensor_randn_2d(d0:int, d1:int, mean:float, std:float) -> Tensor:
 fn tensor_free_tensor(t:Tensor) -> int:
   ret tensor.storage.tensor_free_tensor(t)
 
+fn tensor_retain(t:Tensor) -> Tensor:
+  ret tensor.storage.tensor_retain(t)
+
 fn tensor_get1(t:Tensor, i:int) -> float:
   ret tensor.storage.tensor_get1(t, i)
 
@@ -281,6 +503,17 @@ fn tensor_permute_4d(t:Tensor, p0:int, p1:int, p2:int, p3:int) -> Tensor:
   ret tensor.storage.tensor_permute_4d(t, p0, p1, p2, p3)
 
 fn tensor_slice(t:Tensor, axis:int, start:int, end:int, step:int) -> Tensor:
+  if t.device_handle != 0:
+    ax:int = tensor.storage._tensor_axis(t, axis)
+    if ax < 0 || step <= 0: ret tensor.storage.tensor_empty_raw(0, 0, 0, 0, 0)
+    extent:int = tensor.storage.tensor_shape(t, ax)
+    if start < 0: start = 0
+    if end > extent: end = extent
+    view:*char = tn_dyn_tensor_slice(t.device_handle, ax, start, end, step)
+    if view != 0 && tztensor._compiler_f32_record(view, t.device_handle, 0 as *char, 0 as *char, TENSOR_SLICE_OPERATION) != 0:
+      tn_dyn_tensor_free(view)
+      view = 0 as *char
+    ret _compiler_adopt_cuda_f64(view)
   ret tensor.storage.tensor_slice(t, axis, start, end, step)
 
 fn tensor_squeeze(t:Tensor, axis:int) -> Tensor:
@@ -329,6 +562,7 @@ fn _tensor_matmul_raw(a:Tensor, b:Tensor) -> Tensor:
   ret tensor.numeric._tensor_matmul_raw(a, b)
 
 fn tensor_bmm(a:Tensor, b:Tensor) -> Tensor:
+  if a.device_handle != 0 || b.device_handle != 0: ret tensor_matmul(a, b)
   ret tensor.numeric.tensor_bmm(a, b)
 
 fn _tensor_broadcast_offset(source:Tensor, output:Tensor, index:int) -> int:
@@ -458,6 +692,9 @@ fn tensor_layernorm_inplace(x:Tensor, gamma:Tensor, beta:Tensor, eps:float) -> i
   ret tensor.operators.tensor_layernorm_inplace(x, gamma, beta, eps)
 
 fn tensor_softmax(t:Tensor, axis:int) -> Tensor:
+  if t.device_handle != 0:
+    if tensor.storage._tensor_axis(t, axis) != t.ndim - 1: ret _compiler_adopt_cuda_f64(0 as *char)
+    ret _legacy_cuda_unary(t, NATIVE_TENSOR_SOFTMAX)
   ret tensor.operators.tensor_softmax(t, axis)
 
 fn tensor_softmax_inplace(t:Tensor, axis:int) -> int:
@@ -472,8 +709,21 @@ fn tensor_rope_4d(q:Tensor, k:Tensor, pos_offset:int, base:float) -> int:
 fn tensor_rope(q:Tensor, k:Tensor, pos_offset:int, base:float) -> int:
   ret tensor.operators.tensor_rope(q, k, pos_offset, base)
 
+fn tensor_rotary(t:Tensor, pos_offset:int, base:float) -> Tensor:
+  ret tensor.operators.tensor_rotary(t, pos_offset, base)
+
 fn tensor_sdpa(q:Tensor, k:Tensor, v:Tensor, is_causal:int) -> Tensor:
+  if q.device_handle != 0 || k.device_handle != 0 || v.device_handle != 0:
+    if q.device_handle == 0 || k.device_handle == 0 || v.device_handle == 0: ret _compiler_adopt_cuda_f64(0 as *char)
+    causal:int = 0
+    if is_causal != 0: causal = 1
+    out:*char = tn_dyn_tensor_sdpa(NATIVE_TENSOR_SDPA, NATIVE_TENSOR_F64, q.device_handle, k.device_handle, v.device_handle, 0 as *char, causal)
+    ret _legacy_cuda_result(out, q.device_handle, k.device_handle, v.device_handle, NATIVE_TENSOR_SDPA)
   ret tensor.operators.tensor_sdpa(q, k, v, is_causal)
+
+fn tensor_sdpa_cuda(q:Tensor, k:Tensor, v:Tensor, is_causal:int) -> Tensor:
+  if q.device_handle != 0 || k.device_handle != 0 || v.device_handle != 0: ret tensor_sdpa(q, k, v, is_causal)
+  ret tensor.operators.tensor_sdpa_cuda(q, k, v, is_causal)
 
 fn tape_get() -> *TapeNode:
   ret tensor.tape.tape_get()
@@ -512,18 +762,29 @@ fn tensor_ones_raw(ndim:int, d0:int, d1:int, d2:int, d3:int) -> Tensor:
   ret tensor.tape.tensor_ones_raw(ndim, d0, d1, d2, d3)
 
 fn tensor_require_grad(t:Tensor) -> Tensor:
+  if t.device_handle != 0:
+    if tn_dyn_tensor_track_buffer(t.device_handle) != 0: ret tensor.storage.tensor_empty_raw(0, 0, 0, 0, 0)
+    t.requires_grad = 1
+    ret t
   ret tensor.tape.tensor_require_grad(t)
 
 fn tensor_get_grad(t:Tensor) -> Tensor:
+  if t.device_handle != 0: ret _compiler_adopt_cuda_f64(tn_dyn_tensor_adjoint_buffer(t.device_handle))
   ret tensor.tape.tensor_get_grad(t)
 
 fn tensor_grad_item(t:Tensor, idx:int) -> float:
   ret tensor.tape.tensor_grad_item(t, idx)
 
 fn tensor_zero_grad_p(p:*Tensor) -> int:
+  if p != 0 as *Tensor && (*p).device_handle != 0: ret tensor_zero_grad(tensor.tape.tensor_load_p(p))
   ret tensor.tape.tensor_zero_grad_p(p)
 
 fn tensor_zero_grad(t:Tensor) -> int:
+  if t.device_handle != 0:
+    adjoint:Tensor = tensor_get_grad(t)
+    if adjoint.device_handle == 0: ret 0
+    defer tensor.storage.tensor_free_tensor(adjoint)
+    ret tensor.storage.tensor_fill(adjoint, 0.0)
   ret tensor.tape.tensor_zero_grad(t)
 
 fn tensor_accumulate_grad(target_grad:*Tensor, g:Tensor) -> int:
@@ -587,21 +848,32 @@ fn _tensor_backward_mse(node:*TapeNode, out_grad:Tensor) -> int:
   ret tensor.backward._tensor_backward_mse(node, out_grad)
 
 fn tensor_backward(loss:Tensor) -> int:
+  if loss.device_handle != 0: ret tztensor._compiler_f32_backprop(loss.device_handle)
   ret tensor.backward.tensor_backward(loss)
 
 fn tensor_matmul(a:Tensor, b:Tensor) -> Tensor:
+  if a.device_handle != 0 || b.device_handle != 0:
+    if a.ndim != b.ndim || a.ndim < 2 || a.ndim > 4: ret _compiler_adopt_cuda_f64(0 as *char)
+    for axis = 0; axis < a.ndim - 2; axis++:
+      if tensor.storage.tensor_shape(a, axis) != tensor.storage.tensor_shape(b, axis):
+        ret _compiler_adopt_cuda_f64(0 as *char)
+    ret _legacy_cuda_binary(a, b, NATIVE_TENSOR_MATMUL)
   ret tensor.operators.tensor_matmul(a, b)
 
 fn tensor_add(a:Tensor, b:Tensor) -> Tensor:
+  if a.device_handle != 0 || b.device_handle != 0: ret _legacy_cuda_binary(a, b, NATIVE_TENSOR_ADD)
   ret tensor.operators.tensor_add(a, b)
 
 fn tensor_sub(a:Tensor, b:Tensor) -> Tensor:
+  if a.device_handle != 0 || b.device_handle != 0: ret _legacy_cuda_binary(a, b, NATIVE_TENSOR_SUB)
   ret tensor.operators.tensor_sub(a, b)
 
 fn tensor_mul(a:Tensor, b:Tensor) -> Tensor:
+  if a.device_handle != 0 || b.device_handle != 0: ret _legacy_cuda_binary(a, b, NATIVE_TENSOR_MUL)
   ret tensor.operators.tensor_mul(a, b)
 
 fn tensor_div(a:Tensor, b:Tensor) -> Tensor:
+  if a.device_handle != 0 || b.device_handle != 0: ret _legacy_cuda_binary(a, b, NATIVE_TENSOR_DIV)
   ret tensor.operators.tensor_div(a, b)
 
 fn tensor_scale(a:Tensor, s:float) -> Tensor:
@@ -611,15 +883,18 @@ fn tensor_neg(a:Tensor) -> Tensor:
   ret tensor.operators.tensor_neg(a)
 
 fn tensor_relu(a:Tensor) -> Tensor:
+  if a.device_handle != 0: ret _legacy_cuda_unary(a, NATIVE_TENSOR_RELU)
   ret tensor.operators.tensor_relu(a)
 
 fn tensor_gelu(a:Tensor) -> Tensor:
+  if a.device_handle != 0: ret _legacy_cuda_unary(a, NATIVE_TENSOR_GELU)
   ret tensor.operators.tensor_gelu(a)
 
 fn tensor_silu(a:Tensor) -> Tensor:
   ret tensor.operators.tensor_silu(a)
 
 fn tensor_sigmoid(a:Tensor) -> Tensor:
+  if a.device_handle != 0: ret _legacy_cuda_unary(a, NATIVE_TENSOR_SIGMOID)
   ret tensor.operators.tensor_sigmoid(a)
 
 fn tensor_tanh(a:Tensor) -> Tensor:

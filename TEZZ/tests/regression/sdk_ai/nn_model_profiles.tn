@@ -1,0 +1,132 @@
+import "nn.model"
+import "nn.training"
+import "nn.budget"
+import "nn.checkpoint"
+import "tztensor"
+import "io"
+import "str"
+
+extern fn get_env(name:str) -> str
+
+struct ProfileFixture:
+  model:*Module
+  optimizer:*Optimizer
+  weight:*Parameter
+
+fn make(width:int, device:int, compute:int) -> ProfileFixture:
+  let weights = tensor_new<f32>(width,width)
+  let biases = tensor_new<f32>(width)
+  defer tensor_free(weights)
+  defer tensor_free(biases)
+  for index = 0; index < width; index++:
+    weights[index,index] = 0.1001
+    if index + 1 < width: weights[index,index+1] = 0.2033
+  let w = tensor_export_f32(weights)
+  let b = tensor_export_f32(biases)
+  defer tztensor.tensor_free(w)
+  defer tztensor.tensor_free(b)
+  let weight = nn.model.parameter(w,true)
+  let bias = nn.model.parameter(b,true)
+  defer nn.model.parameter_release(bias)
+  let model = nn.model.linear(weight,bias)
+  if model == 0 || nn.model.place(model,device,nn.model.fp32()) != 0 || nn.model.set_compute_precision(model,compute) != 0:
+    nn.model.free_module(model)
+    nn.model.parameter_release(weight)
+    ret ProfileFixture{}
+  nn.model.train(model,false)
+  let optimizer = nn.training.optimizer(model,nn.training.sgd(0.05,0.0,0.0),0.0)
+  ret ProfileFixture{model:model,optimizer:optimizer,weight:weight}
+
+fn release(fixture:ProfileFixture):
+  nn.training.free_optimizer(fixture.optimizer)
+  nn.model.free_module(fixture.model)
+  nn.model.parameter_release(fixture.weight)
+
+fn test_threads(device:int) -> int:
+  if device >= 0: ret 0
+  let x = tensor_new<f32>(192,128)
+  let y = tensor_new<f32>(192,128)
+  defer tensor_free(x)
+  defer tensor_free(y)
+  for row = 0; row < 192; row++:
+    for col = 0; col < 128; col++:
+      x[row,col] = ((row + col + 1) as f32) * 0.003
+      y[row,col] = 0.1
+  let xd = tensor_export_f32(x)
+  let yd = tensor_export_f32(y)
+  defer tztensor.tensor_free(xd)
+  defer tztensor.tensor_free(yd)
+  let single = make(128,-1,0)
+  let team = make(128,-1,0)
+  defer release(single)
+  defer release(team)
+  if single.optimizer == 0 || team.optimizer == 0: ret 10
+  let one = nn.budget.profile(-1,-1,192,false)
+  let four = nn.budget.with_cpu_threads(one,4)
+  let report:TrainingReport
+  let serial:TrainingReport
+  unsafe:
+    if nn.budget.train_mean_squared_error(single.optimizer,xd,yd,one,0 as *LossScaler,&serial) != 0: ret 11
+    if nn.budget.train_mean_squared_error(team.optimizer,xd,yd,four,0 as *LossScaler,&report) != 0: ret 12
+  if serial.peak_cpu_threads != 1 || report.peak_cpu_threads != 4: ret 13
+  let a = nn.model.export_parameter(single.weight)
+  let b = nn.model.export_parameter(team.weight)
+  defer tztensor.tensor_free(a)
+  defer tztensor.tensor_free(b)
+  let difference:float
+  unsafe:
+    if nn.training.mean_squared_error(a,b,&difference) != 0 || difference != 0.0: ret 14
+    if nn.budget.train_mean_squared_error(team.optimizer,xd,yd,nn.budget.with_cpu_threads(one,33),0 as *LossScaler,&report) != -1: ret 15
+  if team.optimizer.step != 1: ret 16
+  ret 0
+
+fn test_precision(device:int) -> int:
+  let values:[[f32;2];2] = [[0.4123,0.8751],[0.9991,0.3123]]
+  let xh = tensor_from_array(values)
+  defer tensor_free(xh)
+  let x = tensor_retain(xh)
+  if device >= 0:
+    tensor_free(x)
+    x = tensor_cuda(xh,device)
+  defer tensor_free(x)
+  let xd = tensor_export_f32(x)
+  defer tztensor.tensor_free(xd)
+  let baseline = make(2,device,0)
+  let narrow = make(2,device,nn.model.bf16())
+  defer release(baseline)
+  defer release(narrow)
+  if baseline.optimizer == 0 || narrow.optimizer == 0: ret 20
+  if nn.model.precision(narrow.model) != nn.model.fp32() || nn.model.compute_precision(narrow.model) != nn.model.bf16(): ret 21
+  let a = nn.model.forward(baseline.model,xd)
+  let b = nn.model.forward(narrow.model,xd)
+  defer tztensor.tensor_free(a)
+  defer tztensor.tensor_free(b)
+  if a == 0 || b == 0: ret 22
+  let difference:float
+  let report:TrainingReport
+  let settings = nn.budget.profile(-1,-1,1,false)
+  unsafe:
+    if nn.training.mean_squared_error(a,b,&difference) != 0 || !(difference > 0.0 && difference < 0.0001): ret 23
+    if nn.budget.train_mean_squared_error(narrow.optimizer,xd,xd,settings,0 as *LossScaler,&report) != 0: ret 24
+  if narrow.optimizer.step != 1 || nn.model.parameter_precision(narrow.weight) != nn.model.fp32(): ret 25
+  let replica = nn.model.replica(narrow.model,-1)
+  defer nn.model.free_module(replica)
+  if replica == 0 || nn.model.compute_precision(replica) != nn.model.bf16(): ret 26
+  let path = "nn_model_profiles.ckpt"
+  defer io.file_delete(path)
+  let progress:Progress
+  if nn.checkpoint.save(path,narrow.optimizer,progress) != 0: ret 27
+  unsafe:
+    if nn.checkpoint.load(path,baseline.optimizer,&progress) == 0: ret 28
+    if nn.model.set_compute_precision(baseline.model,nn.model.bf16()) != 0: ret 29
+    if nn.checkpoint.load(path,baseline.optimizer,&progress) != 0: ret 30
+  ret 0
+
+fn main() -> int:
+  let device = -1
+  if str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"),"1") != 0:
+    if tensor_cuda_count() < 1: ret 1
+    device = 0
+  let status = test_threads(device)
+  if status != 0: ret status
+  ret test_precision(device)

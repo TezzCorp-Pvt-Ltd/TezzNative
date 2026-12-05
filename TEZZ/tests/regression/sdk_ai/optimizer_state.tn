@@ -1,0 +1,74 @@
+import "math"
+import "tztensor"
+import "tzcpu"
+import "tzgpu"
+import "tzoptim"
+import "./support/lib/values.tn"
+
+extern fn get_env(name:str) -> str
+
+fn dense(cuda:bool) -> int:
+  adam:int = tzoptim.adam_create(1, 0.1)
+  sgd:int = tzoptim.sgd_create(1, 0.1, 0.5, 0.25)
+  mismatch:int = tzoptim.sgd_create(2, 0.1, 0.5, 0.25)
+  x:int = tztensor.tensor_new_1d(1, 1)
+  defer tzoptim.adam_free(adam)
+  defer tzoptim.sgd_free(sgd)
+  defer tzoptim.sgd_free(mismatch)
+  defer tztensor.tensor_free(x)
+  if adam == 0 || sgd == 0 || mismatch == 0 || x == 0: ret 1
+  if tztensor.tensor_fill(x, 1.0 as f32) != 0: ret 2
+  if tzcpu.tz_cpu_fill_f32(tztensor.tensor_grad(x), 1, 4.0) != 0: ret 3
+  if cuda && tztensor.tensor_cuda(x) == 0: ret 4
+  if tzoptim.sgd_step(mismatch, x, 0.1, 0.5, 0.25) >= 0: ret 5
+  if tzoptim.adam_step(adam, x, 2.0) != 0 || tzoptim.adam_step(adam, x, 2.0) != 0: ret 6
+
+  host:int = tztensor.tensor_retain(x)
+  defer tztensor.tensor_free(host)
+  if tztensor.tensor_cpu(host) == 0: ret 7
+  if math.absf(values.read(host, 0) - 0.8) > 0.00001 || values.gradient(host, 0) != 2.0: ret 8
+  if cuda && tzoptim.adam_step(adam, host, 0.0) >= 0: ret 9
+
+  if tztensor.tensor_fill(x, 1.0 as f32) != 0: ret 10
+  if tzoptim.sgd_step(sgd, x, 0.1, 0.5, 0.25) != 0 || tzoptim.sgd_step(sgd, x, 0.1, 0.5, 0.25) != 0: ret 11
+  if tztensor.tensor_cpu(x) == 0: ret 12
+  if math.absf(values.read(x, 0) - 0.443125) > 0.00001: ret 13
+  if cuda && tzoptim.sgd_step(sgd, x, 0.1, 0.5, 0.25) >= 0: ret 14
+  ret 0
+
+fn sliced(cuda:bool) -> int:
+  initial:[f32; 4] = [90.0, 1.0, 91.0, 2.0]
+  host = tensor_from_array(initial)
+  parent = tensor_retain(host)
+  if cuda:
+    if tensor_cuda_count() < 1: ret 15
+    tensor_free(parent)
+    parent = tensor_cuda(host, 0)
+  defer tensor_free(host)
+  defer tensor_free(parent)
+  view = tensor_slice(parent, 0, 1, 4, 2)
+  sdk:int = tensor_export_f32(view)
+  adam:int = tzoptim.adam_create(2, 0.1)
+  sgd:int = tzoptim.sgd_create(2, 0.125, 0.5, 0.0)
+  defer tensor_free(view)
+  defer tztensor.tensor_free(sdk)
+  defer tzoptim.adam_free(adam)
+  defer tzoptim.sgd_free(sgd)
+  if sdk == 0 || adam == 0 || sgd == 0 || tztensor.tensor_set_requires_grad(sdk, 1) != 0: ret 16
+  grad:int = tztensor.tensor_grad(sdk)
+  if cuda:
+    if tzgpu.tz_gpu_fill_f32(grad, 2, 2.0) != 0: ret 17
+  else if tzcpu.tz_cpu_fill_f32(grad, 2, 2.0) != 0: ret 18
+  if tzoptim.adam_step(adam, sdk, 0.0) != 0: ret 19
+  if tzoptim.sgd_step(sgd, sdk, 0.125, 0.5, 0.0) != 0: ret 20
+  updated = tensor_cpu(parent)
+  defer tensor_free(updated)
+  if updated[0] != 90.0 || updated[2] != 91.0: ret 21
+  if math.absf(updated[1] - 0.65) > 0.00001 || math.absf(updated[3] - 1.65) > 0.00001: ret 22
+  ret 0
+
+fn main() -> int:
+  cuda:bool = get_env("TEZZ_TEST_REQUIRE_CUDA") == "1"
+  status:int = dense(cuda)
+  if status != 0: ret status
+  ret sliced(cuda)

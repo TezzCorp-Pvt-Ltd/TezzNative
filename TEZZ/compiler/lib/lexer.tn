@@ -1,0 +1,407 @@
+// Tokens borrow their byte spans from the source for the lifetime of the lexer.
+struct LexToken:
+  kind:str
+  offset:int
+  width:int
+  line:int
+  column:int
+
+struct Lexer:
+  source:str
+  size:int
+  offset:int
+  line:int
+  column:int
+  line_start:bool
+  brackets:int
+  levels:[int;64]
+  depth:int
+  pending_dedents:int
+  failure:str
+
+unsafe fn init(scanner:*Lexer, source:str, size:int):
+  scanner.source = source
+  scanner.size = size
+  scanner.offset = 0
+  scanner.line = 1
+  scanner.column = 1
+  scanner.line_start = true
+  scanner.brackets = 0
+  scanner.levels[0] = 0
+  scanner.depth = 0
+  scanner.pending_dedents = 0
+  scanner.failure = 0 as str
+
+unsafe fn peek(scanner:*Lexer, offset:int) -> int:
+  if offset >= scanner.size:
+    ret 0
+  ret scanner.source[offset] as u8 as int
+
+unsafe fn advance(scanner:*Lexer):
+  if scanner.source[scanner.offset] == '\n':
+    scanner.line += 1
+    scanner.column = 1
+  else:
+    scanner.column += 1
+  scanner.offset += 1
+
+fn digit(byte:int) -> bool:
+  ret byte >= '0' && byte <= '9'
+
+fn digit_value(byte:int) -> int:
+  if digit(byte):
+    ret byte - '0'
+  lower:int = byte | 32
+  if lower >= 'a' && lower <= 'f':
+    ret lower - 'a' + 10
+  ret 16
+
+fn name_start(byte:int) -> bool:
+  lower:int = byte | 32
+  ret byte == '_' || (lower >= 'a' && lower <= 'z')
+
+unsafe fn word(scanner:*Lexer, start:int, stop:int, expected:str) -> bool:
+  size:int = stop - start
+  if size != len(expected):
+    ret false
+  i:int = 0
+  while i < size:
+    if scanner.source[start + i] != expected[i]:
+      ret false
+    i += 1
+  ret true
+
+unsafe fn failure(scanner:*Lexer, message:str) -> str:
+  scanner.failure = message
+  ret "ERROR"
+
+unsafe fn token_start(scanner:*Lexer, token:*LexToken):
+  token.offset = scanner.offset
+  token.width = 0
+  token.line = scanner.line
+  token.column = scanner.column
+
+unsafe fn skip_trivia(scanner:*Lexer) -> bool:
+  while scanner.offset < scanner.size:
+    c:int = peek(scanner, scanner.offset)
+    next:int = peek(scanner, scanner.offset + 1)
+    if c == ' ' || c == '\t' || c == '\r' || (c == '\n' && scanner.brackets > 0):
+      advance(scanner)
+    else if c == '/' && next == '/':
+      while scanner.offset < scanner.size && peek(scanner, scanner.offset) != '\n':
+        advance(scanner)
+    else if c == '/' && next == '*':
+      advance(scanner)
+      advance(scanner)
+      while scanner.offset < scanner.size:
+        if peek(scanner, scanner.offset) == '*' && peek(scanner, scanner.offset + 1) == '/':
+          break
+        advance(scanner)
+      if scanner.offset == scanner.size:
+        scanner.failure = "unterminated block comment"
+        ret false
+      advance(scanner)
+      advance(scanner)
+    else:
+      break
+  ret true
+
+unsafe fn indentation(scanner:*Lexer) -> str:
+  spaces:int = 0
+  while scanner.offset < scanner.size:
+    c:int = peek(scanner, scanner.offset)
+    if c == ' ':
+      spaces += 1
+    else if c == '\t':
+      spaces += 4 - spaces % 4
+    else:
+      break
+    advance(scanner)
+  c:int = peek(scanner, scanner.offset)
+  ahead:int = peek(scanner, scanner.offset + 1)
+  if c == '\n' || c == '\r' || scanner.offset == scanner.size || (c == '/' && (ahead == '/' || ahead == '*')):
+    ret 0 as str
+  scanner.line_start = false
+  if spaces > scanner.levels[scanner.depth]:
+    if scanner.depth == 63:
+      ret failure(scanner, "indentation too deep")
+    scanner.depth += 1
+    scanner.levels[scanner.depth] = spaces
+    ret "INDENT"
+  while scanner.depth > 0 && spaces < scanner.levels[scanner.depth]:
+    scanner.depth -= 1
+    scanner.pending_dedents += 1
+  if spaces != scanner.levels[scanner.depth]:
+    ret failure(scanner, "inconsistent indentation: dedent must match an enclosing block")
+  if scanner.pending_dedents > 0:
+    scanner.pending_dedents -= 1
+    ret "DEDENT"
+  ret 0 as str
+
+unsafe fn scan_digits(scanner:*Lexer, start:int, base:int) -> int:
+  p:int = start
+  while true:
+    byte:int = peek(scanner, p)
+    if byte != '_' && digit_value(byte) >= base:
+      ret p
+    p += 1
+  ret p
+
+unsafe fn integer_error(scanner:*Lexer, first:int, stop:int, base:int) -> str:
+  max:u64 = 18446744073709551615
+  value:u64 = 0
+  have_digit:bool = false
+  divisor:u64 = base as u64
+  while first < stop:
+    c:int = peek(scanner, first)
+    if c != '_':
+      have_digit = true
+      d:u64 = digit_value(c) as u64
+      if value > (max - d) / divisor:
+        ret "integer literal exceeds 64-bit range"
+      value = value * divisor + d
+    first += 1
+  if !have_digit:
+    if base == 16:
+      ret "hexadecimal literal requires digits"
+    ret "binary literal requires digits"
+  ret 0 as str
+
+unsafe fn number(scanner:*Lexer) -> str:
+  start:int = scanner.offset
+  first:int = start
+  base:int = 10
+  prefix:int = peek(scanner, start + 1) | 32
+  if peek(scanner, start) == '0':
+    if prefix == 'x':
+      base = 16
+      first += 2
+    else if prefix == 'b':
+      base = 2
+      first += 2
+  stop:int = scan_digits(scanner, first, base)
+  kind:str = "NUMBER"
+  if base == 10:
+    if peek(scanner, stop) == '.' && digit(peek(scanner, stop + 1)):
+      kind = "FLOAT"
+      stop = scan_digits(scanner, stop + 1, 10)
+    if (peek(scanner, stop) | 32) == 'e':
+      exponent:int = stop + 1
+      if peek(scanner, exponent) == '+' || peek(scanner, exponent) == '-':
+        exponent += 1
+      if digit(peek(scanner, exponent)):
+        kind = "FLOAT"
+        stop = scan_digits(scanner, exponent, 10)
+  if strcmp(kind, "NUMBER") == 0:
+    message:str = integer_error(scanner, first, stop, base)
+    if message != 0:
+      ret failure(scanner, message)
+  while scanner.offset < stop:
+    advance(scanner)
+  ret kind
+
+unsafe fn quoted(scanner:*Lexer, quote:int) -> str:
+  advance(scanner)
+  if quote == '\'':
+    c:int = peek(scanner, scanner.offset)
+    if c == 0 || c == '\n' || c == '\r' || c == '\'':
+      ret failure(scanner, "character literal requires one byte")
+    advance(scanner)
+    if c == '\\' && scanner.offset < scanner.size:
+      advance(scanner)
+    if peek(scanner, scanner.offset) != '\'':
+      ret failure(scanner, "character literal requires one byte and a closing quote")
+    advance(scanner)
+    ret "NUMBER"
+  while scanner.offset < scanner.size:
+    c:int = peek(scanner, scanner.offset)
+    advance(scanner)
+    if c == quote:
+      ret "STRING"
+    if c == '\\' && scanner.offset < scanner.size:
+      advance(scanner)
+  ret failure(scanner, "unterminated string literal")
+
+unsafe fn keyword(scanner:*Lexer, start:int, stop:int) -> str:
+  if peek(scanner, start) == 'a':
+    if word(scanner, start, stop, "alignof"): ret "ALIGNOF"
+    if word(scanner, start, stop, "as"): ret "AS"
+    if word(scanner, start, stop, "async"): ret "ASYNC"
+    if word(scanner, start, stop, "await"): ret "AWAIT"
+  if peek(scanner, start) == 'b':
+    if word(scanner, start, stop, "break"): ret "BREAK"
+  if peek(scanner, start) == 'c':
+    if word(scanner, start, stop, "case"): ret "CASE"
+    if word(scanner, start, stop, "class"): ret "CLASS"
+    if word(scanner, start, stop, "const"): ret "CONST"
+    if word(scanner, start, stop, "continue"): ret "CONTINUE"
+  if peek(scanner, start) == 'd':
+    if word(scanner, start, stop, "default"): ret "DEFAULT"
+    if word(scanner, start, stop, "defer"): ret "DEFER"
+  if peek(scanner, start) == 'e':
+    if word(scanner, start, stop, "else"): ret "ELSE"
+    if word(scanner, start, stop, "enum"): ret "ENUM"
+    if word(scanner, start, stop, "extern"): ret "EXTERN"
+  if peek(scanner, start) == 'f':
+    if word(scanner, start, stop, "fallthrough"): ret "FALLTHROUGH"
+    if word(scanner, start, stop, "false"): ret "FALSE"
+    if word(scanner, start, stop, "fn"): ret "FN"
+    if word(scanner, start, stop, "for"): ret "FOR"
+    if word(scanner, start, stop, "free"): ret "FREE"
+  if peek(scanner, start) == 'i':
+    if word(scanner, start, stop, "if"): ret "IF"
+    if word(scanner, start, stop, "import"): ret "IMPORT"
+    if word(scanner, start, stop, "input_i64"): ret "INPUT_I64"
+    if word(scanner, start, stop, "input_line"): ret "INPUT_LINE"
+  if peek(scanner, start) == 'k':
+    if word(scanner, start, stop, "kernel"): ret "KERNEL"
+  if peek(scanner, start) == 'l':
+    if word(scanner, start, stop, "let"): ret "LET"
+  if peek(scanner, start) == 'm':
+    if word(scanner, start, stop, "malloc"): ret "MALLOC"
+  if peek(scanner, start) == 'p':
+    if word(scanner, start, stop, "priv"): ret "PRIV"
+    if word(scanner, start, stop, "pub"): ret "PUB"
+  if peek(scanner, start) == 'r':
+    if word(scanner, start, stop, "ret"): ret "RET"
+  if peek(scanner, start) == 's':
+    if word(scanner, start, stop, "say"): ret "SAY"
+    if word(scanner, start, stop, "say_str"): ret "SAYSTR"
+    if word(scanner, start, stop, "sizeof"): ret "SIZEOF"
+    if word(scanner, start, stop, "static"): ret "STATIC"
+    if word(scanner, start, stop, "struct"): ret "STRUCT"
+    if word(scanner, start, stop, "switch"): ret "SWITCH"
+  if peek(scanner, start) == 't':
+    if word(scanner, start, stop, "true"): ret "TRUE"
+    if word(scanner, start, stop, "typedef"): ret "TYPEDEF"
+  if peek(scanner, start) == 'u':
+    if word(scanner, start, stop, "unsafe"): ret "UNSAFE"
+  if peek(scanner, start) == 'w':
+    if word(scanner, start, stop, "while"): ret "WHILE"
+  ret "IDENT"
+
+struct LexOperator:
+  kind:str
+  width:int
+
+fn operator_kind(first:int, second:int, third:int) -> LexOperator:
+  if first == '(': ret LexOperator{kind: "LPAREN", width: 1}
+  if first == ')': ret LexOperator{kind: "RPAREN", width: 1}
+  if first == '{': ret LexOperator{kind: "LBRACE", width: 1}
+  if first == '}': ret LexOperator{kind: "RBRACE", width: 1}
+  if first == '[': ret LexOperator{kind: "LBRACKET", width: 1}
+  if first == ']': ret LexOperator{kind: "RBRACKET", width: 1}
+  if first == ';': ret LexOperator{kind: "SEMI", width: 1}
+  if first == ',': ret LexOperator{kind: "COMMA", width: 1}
+  if first == '.': ret LexOperator{kind: "DOT", width: 1}
+  if first == '@': ret LexOperator{kind: "AT", width: 1}
+  if first == '?': ret LexOperator{kind: "QUESTION", width: 1}
+  if first == ':': ret LexOperator{kind: "COLON", width: 1}
+  if first == '=':
+    if second == '=': ret LexOperator{kind: "EQ", width: 2}
+    ret LexOperator{kind: "ASSIGN", width: 1}
+  if first == '+':
+    if second == '+': ret LexOperator{kind: "PLUSPLUS", width: 2}
+    if second == '=': ret LexOperator{kind: "PLUSEQ", width: 2}
+    ret LexOperator{kind: "PLUS", width: 1}
+  if first == '-':
+    if second == '-': ret LexOperator{kind: "MINUSMINUS", width: 2}
+    if second == '=': ret LexOperator{kind: "MINUSEQ", width: 2}
+    if second == '>': ret LexOperator{kind: "ARROW", width: 2}
+    ret LexOperator{kind: "MINUS", width: 1}
+  if first == '*':
+    if second == '=': ret LexOperator{kind: "STAREQ", width: 2}
+    ret LexOperator{kind: "STAR", width: 1}
+  if first == '/':
+    if second == '=': ret LexOperator{kind: "SLASHEQ", width: 2}
+    ret LexOperator{kind: "SLASH", width: 1}
+  if first == '%':
+    if second == '=': ret LexOperator{kind: "PERCENTEQ", width: 2}
+    ret LexOperator{kind: "PERCENT", width: 1}
+  if first == '!':
+    if second == '=': ret LexOperator{kind: "NEQ", width: 2}
+    ret LexOperator{kind: "LNOT", width: 1}
+  if first == '<':
+    if second == '=': ret LexOperator{kind: "LTE", width: 2}
+    if second == '<':
+      if third == '=': ret LexOperator{kind: "SHLEQ", width: 3}
+      ret LexOperator{kind: "SHL", width: 2}
+    ret LexOperator{kind: "LT", width: 1}
+  if first == '>':
+    if second == '=': ret LexOperator{kind: "GTE", width: 2}
+    if second == '>':
+      if third == '=': ret LexOperator{kind: "SHREQ", width: 3}
+      ret LexOperator{kind: "SHR", width: 2}
+    ret LexOperator{kind: "GT", width: 1}
+  if first == '&':
+    if second == '&': ret LexOperator{kind: "LAND", width: 2}
+    if second == '=': ret LexOperator{kind: "ANDEQ", width: 2}
+    ret LexOperator{kind: "BAND", width: 1}
+  if first == '|':
+    if second == '|': ret LexOperator{kind: "LOR", width: 2}
+    if second == '=': ret LexOperator{kind: "OREQ", width: 2}
+    ret LexOperator{kind: "BOR", width: 1}
+  if first == '~': ret LexOperator{kind: "BNOT", width: 1}
+  if first == '^':
+    if second == '=': ret LexOperator{kind: "XOREQ", width: 2}
+    ret LexOperator{kind: "BXOR", width: 1}
+  ret LexOperator{kind: "ERROR", width: 0}
+
+unsafe fn punctuation(scanner:*Lexer, first:int) -> str:
+  second:int = peek(scanner, scanner.offset + 1)
+  third:int = peek(scanner, scanner.offset + 2)
+  op:LexOperator = operator_kind(first, second, third)
+  if op.width == 0:
+    ret failure(scanner, "unexpected character")
+  if first == '[':
+    scanner.brackets += 1
+  else if first == ']' && scanner.brackets > 0:
+    scanner.brackets -= 1
+  end_offset:int = scanner.offset + op.width
+  while scanner.offset < end_offset:
+    advance(scanner)
+  ret op.kind
+
+unsafe fn next_token(scanner:*Lexer, token:*LexToken):
+  token_start(scanner, token)
+  if scanner.pending_dedents > 0:
+    scanner.pending_dedents -= 1
+    token.kind = "DEDENT"
+    ret
+  if scanner.line_start:
+    indent:str = indentation(scanner)
+    if indent != 0:
+      token_start(scanner, token)
+      token.kind = indent
+      ret
+  if !skip_trivia(scanner):
+    token.kind = "ERROR"
+    ret
+  token_start(scanner, token)
+  c:int = peek(scanner, scanner.offset)
+  if scanner.offset == scanner.size:
+    if scanner.depth > 0:
+      scanner.depth -= 1
+      token.kind = "DEDENT"
+    else:
+      token.kind = "EOF"
+    ret
+  if c == '\n':
+    token.kind = "NEWLINE"
+    scanner.line_start = true
+    advance(scanner)
+  else if name_start(c):
+    advance(scanner)
+    while scanner.offset < scanner.size:
+      c = peek(scanner, scanner.offset)
+      if !name_start(c) && !digit(c):
+        break
+      advance(scanner)
+    token.kind = keyword(scanner, token.offset, scanner.offset)
+  else if digit(c):
+    token.kind = number(scanner)
+  else if c == '"' || c == '\'':
+    token.kind = quoted(scanner, c)
+  else:
+    token.kind = punctuation(scanner, c)
+  token.width = scanner.offset - token.offset

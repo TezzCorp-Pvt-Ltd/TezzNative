@@ -127,6 +127,91 @@ static int convolution_oracle(void) {
   return 0;
 }
 
+static int convolution_wide(void) {
+  enum { B = 2, IC = 3, H = 4, W = 37, OC = 2, KH = 2, KW = 3, PAD = 3 };
+  enum { OH = H + 2 * PAD - KH + 1, OW = W + 2 * PAD - KW + 1 };
+  float input[B * IC * H * W + 1], weights[OC * IC * KH * KW + 1];
+  float output[B * OC * OH * OW + 2], bias[] = {0.25f, -0.5f};
+  float *x = input + 1, *w = weights + 1, *out = output + 1;
+  for (int j = 0; j < B * IC * H * W; ++j) x[j] = (j % 17 - 8) * 0.03125f;
+  for (int j = 0; j < OC * IC * KH * KW; ++j) w[j] = (j % 7 - 3) * 0.125f;
+  w[0] = NAN;
+  output[0] = 123.0f;
+  output[B * OC * OH * OW + 1] = 456.0f;
+
+  CHECK(tz_cpu_conv2d_f32(P(x), P(w), P(bias), P(out), B, IC, H, W, OC, KH, KW, PAD, 1) == 0);
+  CHECK(output[0] == 123.0f && output[B * OC * OH * OW + 1] == 456.0f);
+  for (int batch = 0; batch < B; ++batch) for (int oc = 0; oc < OC; ++oc) {
+    for (int y = 0; y < OH; ++y) for (int col = 0; col < OW; ++col) {
+      double expected = bias[oc];
+      for (int ic = 0; ic < IC; ++ic) for (int ky = 0; ky < KH; ++ky) for (int kx = 0; kx < KW; ++kx) {
+        int iy = y + ky - PAD, ix = col + kx - PAD;
+        if (iy >= 0 && iy < H && ix >= 0 && ix < W)
+          expected += (double)x[((batch * IC + ic) * H + iy) * W + ix] * w[((oc * IC + ic) * KH + ky) * KW + kx];
+      }
+      float actual = out[((batch * OC + oc) * OH + y) * OW + col];
+      CHECK(isnan(expected) ? isnan(actual) : close_value(actual, expected));
+    }
+  }
+
+  // The legacy pointer entry point permits overlapping buffers. Preserve
+  // its ordered writes when the destination starts inside the input.
+  float shared[38] = {1}, scale = -2;
+  CHECK(tz_cpu_conv2d_f32(P(shared), P(&scale), 0, P(shared + 1), 1, 1, 1, 37, 1, 1, 1, 0, 1) == 0);
+  for (int j = 1; j <= 37; ++j) CHECK(shared[j] == shared[j - 1] * scale);
+  return 0;
+}
+
+static int convolution_backward_wide(void) {
+  enum { B = 2, IC = 2, H = 4, W = 37, OC = 3, KH = 2, KW = 3, PAD = 3 };
+  enum { OH = H + 2 * PAD - KH + 1, OW = W + 2 * PAD - KW + 1 };
+  enum { NX = B * IC * H * W, NW = OC * IC * KH * KW, NY = B * OC * OH * OW };
+  float x[NX], w[NW], dy[NY], dx[NX + 2], dw[NW], db[OC];
+  double expected_dx[NX] = {0}, expected_dw[NW] = {0}, expected_db[OC] = {0};
+  for (int i = 0; i < NX; ++i) x[i] = (i % 17 - 8) * 0.03125f;
+  for (int i = 0; i < NW; ++i) w[i] = (i % 7 - 3) * 0.125f;
+  for (int i = 0; i < NY; ++i) dy[i] = (i % 13 - 6) * 0.0625f;
+  // The first upstream row is all padding. Only the bias gradient sees it.
+  dy[0] = NAN;
+  for (int batch = 0; batch < B; ++batch) for (int oc = 0; oc < OC; ++oc) {
+    for (int oh = 0; oh < OH; ++oh) for (int ow = 0; ow < OW; ++ow) {
+      double grad = dy[((batch * OC + oc) * OH + oh) * OW + ow];
+      expected_db[oc] += grad;
+      for (int ic = 0; ic < IC; ++ic) for (int kh = 0; kh < KH; ++kh) for (int kw = 0; kw < KW; ++kw) {
+        int ih = oh + kh - PAD, iw = ow + kw - PAD;
+        if (ih < 0 || ih >= H || iw < 0 || iw >= W) continue;
+        int input = ((batch * IC + ic) * H + ih) * W + iw;
+        int tap = ((oc * IC + ic) * KH + kh) * KW + kw;
+        expected_dx[input] += grad * w[tap];
+        expected_dw[tap] += grad * x[input];
+      }
+    }
+  }
+  for (int i = 0; i < NX + 2; ++i) dx[i] = 19;
+  for (int i = 0; i < NW; ++i) dw[i] = 0.25f;
+  for (int i = 0; i < OC; ++i) db[i] = -0.5f;
+  CHECK(tz_cpu_conv2d_bwd_f32(P(dy), P(x), P(w), P(dx + 1), P(dw), P(db), B, IC, H, W, OC, KH, KW, PAD, 1) == 0);
+  CHECK(dx[0] == 19 && dx[NX + 1] == 19);
+  for (int i = 0; i < NX; ++i) CHECK(dx[i + 1] == expected_dx[i]);
+  for (int i = 0; i < NW; ++i) CHECK(dw[i] == 0.25 + expected_dw[i]);
+  for (int i = 0; i < OC; ++i) CHECK(isnan(expected_db[i]) ? isnan(db[i]) : db[i] == -0.5 + expected_db[i]);
+
+  CHECK(tn_cpu_conv2d_bwd_f32(P(dy), P(x), P(w), P(dx + 1), 0, 0, B, IC, H, W, OC, KH, KW, PAD, 1, 1) == 0);
+  for (int i = 0; i < NX; ++i) CHECK(dx[i + 1] == 2 * expected_dx[i]);
+  CHECK(tz_cpu_conv2d_bwd_f32(P(dy), P(x), P(w), 0, P(dw), 0, B, IC, H, W, OC, KH, KW, PAD, 1) == 0);
+  for (int i = 0; i < NW; ++i) CHECK(dw[i] == 0.25 + 2 * expected_dw[i]);
+
+  // A legacy destination can alias a weight. Its updates must remain
+  // visible to each following input-gradient addition.
+  float shared_weight = 2;
+  for (int i = 0; i < W; ++i) x[i] = dy[i] = 1;
+  CHECK(tz_cpu_conv2d_bwd_f32(P(dy), P(x), P(&shared_weight), P(dx), P(&shared_weight), 0,
+                            1, 1, 1, W, 1, 1, 1, 0, 1) == 0);
+  for (int i = 0; i < W; ++i) CHECK(dx[i] == i + 3);
+  CHECK(shared_weight == W + 2);
+  return 0;
+}
+
 static int invalid_dimensions(const char *kind) {
   float value[4] = {17, 17, 17, 17};
   int32_t mask[4] = {0, 0, 0, 0};
@@ -183,6 +268,8 @@ int main(int argc, char **argv) {
   if (!strcmp(name, "kv_negative")) return kv_negative();
   if (strstr(name, "stride_zero")) return stride_zero(name);
   if (!strcmp(name, "convolution_oracle")) return convolution_oracle();
+  if (!strcmp(name, "convolution_wide")) return convolution_wide();
+  if (!strcmp(name, "convolution_backward_wide")) return convolution_backward_wide();
   if (strstr(name, "dimensions")) return invalid_dimensions(name);
   return 2;
 }

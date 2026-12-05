@@ -1,0 +1,291 @@
+import "nn.model"
+import "nn.training"
+import "nn.budget"
+import "nn.checkpoint"
+import "nn.dataset"
+import "tztensor"
+import "str"
+import "io"
+
+extern fn get_env(name:str) -> str
+
+struct Fixture:
+  model:*Module
+  optimizer:*Optimizer
+  weight:*Parameter
+
+fn parameter(desc:int) -> *Parameter:
+  defer tztensor.tensor_free(desc)
+  ret nn.model.parameter(desc, true)
+
+fn close(a:float, b:float) -> bool:
+  let delta = a - b
+  ret delta >= -0.00001 && delta <= 0.00001
+
+fn free_fixture(fixture:Fixture):
+  nn.training.free_optimizer(fixture.optimizer)
+  nn.model.free_module(fixture.model)
+  nn.model.parameter_release(fixture.weight)
+
+fn create(device:int, dtype:int, dropout:bool, rate:float) -> Fixture:
+  let weights:[[f32;2];2] = [[0.5, 0.25], [-0.125, 0.375]]
+  let w = tensor_from_array(weights)
+  let b = tensor_new<f32>(2)
+  defer tensor_free(w)
+  defer tensor_free(b)
+  let weight = parameter(tensor_export_f32(w))
+  let bias = parameter(tensor_export_f32(b))
+  defer nn.model.parameter_release(bias)
+  let model = nn.model.sequential()
+  let result = Fixture{model:model, weight:weight}
+  let layer = nn.model.linear(weight, bias)
+  if nn.model.add(model, "first", layer) != 0:
+    nn.model.free_module(layer)
+    free_fixture(result)
+    ret Fixture{}
+  if dropout:
+    let mask = nn.model.dropout(0.25, 71)
+    if nn.model.add(model, "mask", mask) != 0:
+      nn.model.free_module(mask)
+      free_fixture(result)
+      ret Fixture{}
+  let tied = nn.model.linear(weight, bias)
+  if nn.model.add(model, "second", tied) != 0:
+    nn.model.free_module(tied)
+    free_fixture(result)
+    ret Fixture{}
+  if nn.model.place(model, device, dtype) != 0:
+    free_fixture(result)
+    ret Fixture{}
+  nn.model.train(model, false)
+  result.optimizer = nn.training.optimizer(model, nn.training.sgd(rate, 0.5, 0.0), 0.75)
+  ret result
+
+fn compare(a:Fixture, b:Fixture) -> bool:
+  let a_desc = nn.model.export_parameter_cpu(a.weight)
+  let b_desc = nn.model.export_parameter_cpu(b.weight)
+  defer tztensor.tensor_free(a_desc)
+  defer tztensor.tensor_free(b_desc)
+  if a_desc == 0 || b_desc == 0: ret false
+  let x = tensor_import_f32<Tensor<f32,[2,2]>>(a_desc)
+  let y = tensor_import_f32<Tensor<f32,[2,2]>>(b_desc)
+  defer tensor_free(x)
+  defer tensor_free(y)
+  for i = 0; i < 2; i++:
+    for j = 0; j < 2; j++:
+      if !close(x[i,j], y[i,j]): ret false
+  ret true
+
+fn test_training(device:int) -> int:
+  let host = tensor_new<f32>(41, 2)
+  let targets = tensor_new<f32>(41, 2)
+  defer tensor_free(host)
+  defer tensor_free(targets)
+  for i = 0; i < 41; i++:
+    host[i,0] = (i as f32) * 0.03125
+    host[i,1] = ((i % 5) as f32) * 0.125
+    targets[i, i % 2] = 1.0
+  let x = tensor_export_f32(host)
+  let y = tensor_export_f32(targets)
+  defer tztensor.tensor_free(x)
+  defer tztensor.tensor_free(y)
+  let full = create(device, nn.model.fp32(), true, 0.125)
+  let split = create(device, nn.model.fp32(), true, 0.125)
+  let retry = create(device, nn.model.fp32(), true, 0.125)
+  let replay = create(device, nn.model.fp32(), true, 0.125)
+  defer free_fixture(full)
+  defer free_fixture(split)
+  defer free_fixture(retry)
+  defer free_fixture(replay)
+  if full.optimizer == 0 || split.optimizer == 0 || retry.optimizer == 0 || replay.optimizer == 0: ret 10
+  let features = ExampleShape{rank:1, axes:[2,1,1,1,1,1,1]}
+  let estimate = nn.budget.estimate(split.optimizer, features, features, 11)
+  if !estimate.valid || !estimate.activation_shapes_known || estimate.parameters_and_buffers != 24: ret 29
+  if estimate.adjoints != 24 || estimate.optimizer_moments != 24 || estimate.staged_optimizer != 48: ret 33
+  if estimate.input_chunk_bytes != 176 || estimate.activation_and_adjoint_bytes != 880: ret 34
+  let full_report:TrainingReport
+  let split_report:TrainingReport
+  let retry_report:TrainingReport
+  let scale = nn.budget.loss_scaler(32.0, 128.0, 2)
+  let baseline = nn.budget.profile(-1, -1, 41, false)
+  let small = nn.budget.profile(-1, -1, 11, false)
+  let replay_settings = nn.budget.with_recomputation(small)
+  let replay_report:TrainingReport
+  unsafe:
+    if nn.budget.train_cross_entropy(full.optimizer, x, y, baseline, 0 as *LossScaler, &full_report) != 0: ret 11
+    if nn.budget.train_cross_entropy(split.optimizer, x, y, small, &scale, &split_report) != 0: ret 12
+    if nn.budget.train_cross_entropy(replay.optimizer, x, y, replay_settings, 0 as *LossScaler, &replay_report) != 0: ret 57
+  if split_report.effective_batch != 41 || split_report.microbatches != 4 || split.optimizer.step != 1: ret 13
+  if !compare(full, split) || !close(full_report.mean_loss, split_report.mean_loss): ret 14
+  if !compare(full, replay) || !close(full_report.mean_loss, replay_report.mean_loss) || replay_report.recomputed_segments != 12: ret 58
+  let limited = nn.budget.profile(split_report.max_extra_host_bytes, split_report.max_extra_cuda_bytes, 41, true)
+  unsafe:
+    if nn.budget.train_cross_entropy(retry.optimizer, x, y, limited, 0 as *LossScaler, &retry_report) != 0: ret 15
+  if retry_report.attempts < 2 || retry_report.exceeded == 0 || retry.optimizer.step != 1: ret 16
+  if !compare(full, retry) || nn.model.is_training(retry.model): ret 17
+  let failed = nn.budget.profile(0, 0, 11, false)
+  unsafe:
+    if nn.budget.train_cross_entropy(retry.optimizer, x, y, failed, &scale, &retry_report) != -3: ret 18
+  if retry.optimizer.step != 1 || !compare(full, retry) || scale.scale != 32.0 || scale.finite_steps != 1: ret 19
+  unsafe:
+    if nn.budget.train_cross_entropy(full.optimizer, x, y, baseline, 0 as *LossScaler, &full_report) != 0: ret 20
+    if nn.budget.train_cross_entropy(retry.optimizer, x, y, small, &scale, &retry_report) != 0: ret 21
+    if nn.budget.train_cross_entropy(replay.optimizer, x, y, replay_settings, 0 as *LossScaler, &replay_report) != 0: ret 59
+  if scale.scale != 64.0 || scale.finite_steps != 0 || !compare(full, retry): ret 22
+  if !compare(full, replay): ret 60
+  let path = "nn_model_budget.ckpt"
+  defer io.file_delete(path)
+  let progress:Progress
+  unsafe:
+    if nn.budget.save_scaler(&scale, &progress) != 0: ret 23
+  if nn.checkpoint.save(path, retry.optimizer, progress) != 0: ret 24
+  let restored = nn.budget.loss_scaler(1.0, 128.0, 2)
+  unsafe:
+    if nn.checkpoint.load(path, split.optimizer, &progress) != 0: ret 25
+    if nn.budget.restore_scaler(&restored, progress) != 0: ret 26
+  if restored.scale != 64.0 || restored.finite_steps != 0 || split.optimizer.step != 2: ret 27
+  if !compare(retry, split): ret 28
+  ret 0
+
+fn test_overflow(device:int) -> int:
+  let input:[[f32;2];2] = [[10.0, 20.0], [15.0, 25.0]]
+  let x_tensor = tensor_from_array(input)
+  let y_tensor = tensor_new<f32>(2, 2)
+  defer tensor_free(x_tensor)
+  defer tensor_free(y_tensor)
+  let x = tensor_export_f32(x_tensor)
+  let y = tensor_export_f32(y_tensor)
+  defer tztensor.tensor_free(x)
+  defer tztensor.tensor_free(y)
+  let original = create(device, nn.model.fp16(), false, 10000000000.0)
+  let trained = create(device, nn.model.fp16(), false, 10000000000.0)
+  defer free_fixture(original)
+  defer free_fixture(trained)
+  if original.optimizer == 0 || trained.optimizer == 0: ret 30
+  let scale = nn.budget.loss_scaler(128.0, 256.0, 2)
+  let report:TrainingReport
+  let settings = nn.budget.profile(-1, -1, 1, false)
+  unsafe:
+    if nn.budget.train_mean_squared_error(trained.optimizer, x, y, settings, &scale, &report) != -2: ret 31
+  if trained.optimizer.step != 0 || !compare(original, trained) || scale.scale != 64.0 || scale.finite_steps != 0: ret 32
+  ret 0
+
+fn write_samples(path:str, data:*char, bytes:int) -> int:
+  let file = io.file_open(path, "wb")
+  if file == 0: ret -1
+  let written = io.file_write(file, data, bytes)
+  let status = io.file_close(file)
+  if written != bytes || status != 0: ret -1
+  ret 0
+
+fn test_batch_dependent(device:int) -> int:
+  let data:[[f32;2];2] = [[1.0, -1.0], [1.5, -1.5]]
+  let x = tensor_from_array(data)
+  let values:[f32;2] = [1.0, 1.0]
+  let w = tensor_from_array(values)
+  let b = tensor_new<f32>(2)
+  defer tensor_free(x)
+  defer tensor_free(w)
+  defer tensor_free(b)
+  let weight = parameter(tensor_export_f32(w))
+  let bias = parameter(tensor_export_f32(b))
+  defer nn.model.parameter_release(weight)
+  defer nn.model.parameter_release(bias)
+  let model = nn.model.batch_norm(weight, bias, 0.00001, 0.1)
+  defer nn.model.free_module(model)
+  if nn.model.place(model, device, nn.model.fp32()) != 0: ret 35
+  nn.model.train(model, false)
+  let opt = nn.training.optimizer(model, nn.training.sgd(0.1, 0.0, 0.0), 0.0)
+  defer nn.training.free_optimizer(opt)
+  if opt == 0: ret 36
+  let input = tensor_export_f32(x)
+  defer tztensor.tensor_free(input)
+  let report:TrainingReport
+  let settings = nn.budget.profile(-1, -1, 1, true)
+  unsafe:
+    if nn.budget.train_mean_squared_error(opt, input, input, settings, 0 as *LossScaler, &report) != 0: ret 37
+  if opt.step != 1 || nn.model.is_training(model) || report.microbatches != 2: ret 38
+  ret 0
+
+fn test_stream(device:int) -> int:
+  let x_values:[[f32;2];5] = [[0.5, 0.25], [0.0, 0.5], [1.0, 0.5], [0.25, 0.75], [0.25, 1.0]]
+  let y_values:[[f32;2];5] = [[1.0, 0.0], [0.0, 1.0], [0.0, 1.0], [1.0, 0.0], [0.0, 1.0]]
+  let input_file = "nn_model_budget_input.f32"
+  let target_file = "nn_model_budget_target.f32"
+  let checkpoint = "nn_model_budget_stream.ckpt"
+  defer io.file_delete(input_file)
+  defer io.file_delete(target_file)
+  defer io.file_delete(checkpoint)
+  unsafe:
+    if write_samples(input_file, (&x_values[0][0]) as *char, 40) != 0: ret 40
+    if write_samples(target_file, (&y_values[0][0]) as *char, 40) != 0: ret 41
+  let shape = ExampleShape{rank:1, axes:[2,1,1,1,1,1,1]}
+  let wrong = ExampleShape{rank:1, axes:[3,1,1,1,1,1,1]}
+  let invalid = nn.dataset.open(input_file, target_file, wrong, shape)
+  defer nn.dataset.close(invalid)
+  if invalid != 0: ret 42
+  let dataset = nn.dataset.open(input_file, target_file, shape, shape)
+  defer nn.dataset.close(dataset)
+  if nn.dataset.rows(dataset) != 5: ret 43
+  let streamed = create(device, nn.model.fp32(), true, 0.125)
+  let reference = create(device, nn.model.fp32(), true, 0.125)
+  let resumed = create(device, nn.model.fp32(), true, 0.125)
+  defer free_fixture(streamed)
+  defer free_fixture(reference)
+  defer free_fixture(resumed)
+  if streamed.optimizer == 0 || reference.optimizer == 0 || resumed.optimizer == 0: ret 44
+  let report:TrainingReport
+  let progress:Progress
+  let settings = nn.budget.with_prefetch(nn.budget.profile(-1, -1, 2, false))
+  let scaler = nn.budget.loss_scaler(16.0, 64.0, 2)
+  unsafe:
+    if nn.budget.train_cross_entropy_stream(streamed.optimizer, dataset, &progress, 3, settings, &scaler, &report) != 0: ret 45
+  if progress.sample != 3 || progress.loss_scale != 16.0 || progress.finite_steps != 1 || report.microbatches != 2 || report.prefetched_microbatches != 1: ret 46
+  if nn.checkpoint.save(checkpoint, streamed.optimizer, progress) != 0: ret 47
+  let restored:Progress
+  let loaded_scale = nn.budget.loss_scaler(1.0, 64.0, 2)
+  unsafe:
+    if nn.checkpoint.load(checkpoint, resumed.optimizer, &restored) != 0: ret 48
+    if nn.budget.restore_scaler(&loaded_scale, restored) != 0: ret 49
+  let reopened = nn.dataset.open(input_file, target_file, shape, shape)
+  defer nn.dataset.close(reopened)
+  let bad_budget = nn.budget.profile(0, 0, 1, false)
+  unsafe:
+    if nn.budget.train_cross_entropy_stream(resumed.optimizer, reopened, &restored, 3, bad_budget, &loaded_scale, &report) != -3: ret 50
+  if restored.sample != 3 || resumed.optimizer.step != 1 || !compare(streamed, resumed): ret 51
+  unsafe:
+    if nn.budget.train_cross_entropy_stream(resumed.optimizer, reopened, &restored, 3, settings, &loaded_scale, &report) != 0: ret 52
+  if restored.sample != 5 || restored.loss_scale != 32.0 || report.effective_batch != 2: ret 53
+  unsafe:
+    if nn.budget.train_cross_entropy_stream(resumed.optimizer, reopened, &restored, 3, settings, &loaded_scale, &report) != 1: ret 54
+  let raw_x = tensor_from_array(x_values)
+  let raw_y = tensor_from_array(y_values)
+  defer tensor_free(raw_x)
+  defer tensor_free(raw_y)
+  for batch = 0; batch < 2; batch++:
+    let first = 3 * batch
+    let end = first + 3
+    if end > 5: end = 5
+    let xs = tensor_slice(raw_x, 0, first, end, 1)
+    let ys = tensor_slice(raw_y, 0, first, end, 1)
+    defer tensor_free(xs)
+    defer tensor_free(ys)
+    let x = tensor_export_f32(xs)
+    let y = tensor_export_f32(ys)
+    defer tztensor.tensor_free(x)
+    defer tztensor.tensor_free(y)
+    unsafe:
+      if nn.budget.train_cross_entropy(reference.optimizer, x, y, settings, 0 as *LossScaler, &report) != 0: ret 55
+  if resumed.optimizer.step != 2 || !compare(reference, resumed): ret 56
+  ret 0
+
+fn main() -> int:
+  let device = -1
+  if str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"), "1") != 0:
+    if tensor_cuda_count() < 1: ret 1
+    device = 0
+  let status = test_training(device)
+  if status == 0: status = test_overflow(device)
+  if status == 0: status = test_batch_dependent(device)
+  if status == 0: status = test_stream(device)
+  ret status

@@ -1,0 +1,328 @@
+import "./lib/training_fixture.tn"
+import "time"
+import "tzgpu"
+import "nn.model"
+import "nn.training"
+import "tztensor"
+
+let BATCH:int = 16
+let MAX_STEPS:int = 48
+let VALIDATION_FOLD:int = 1000
+let TARGET_LOSS:float = 0.05
+let RATE:float = 0.25
+let WEIGHT_BYTES:int = 1200
+let HEADER:str = "{\"w1\":{\"dtype\":\"F32\",\"shape\":[4,1,3,3],\"data_offsets\":[0,144]},\"b1\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[144,160]},\"w2\":{\"dtype\":\"F32\",\"shape\":[64,4],\"data_offsets\":[160,1184]},\"b2\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[1184,1200]}}     "
+
+struct CNN:
+  root:*Module
+  optimizer:*Optimizer
+  w1:*Parameter
+  b1:*Parameter
+  w2:*Parameter
+  b2:*Parameter
+
+struct Weights:
+  w1:[[[[f32;3];3];1];4]
+  b1:[f32;4]
+  w2:[[f32;4];64]
+  b2:[f32;4]
+
+struct Batch:
+  images:Tensor<f32, [16, 1, 8, 8]>
+  labels:Tensor<f32, [16, 4]>
+
+struct Validation:
+  correct:int
+  loss:float
+
+fn initial_weights() -> Weights:
+  let weights:Weights
+  let seed = 913
+  let filter = 0
+  while filter < 4:
+    let y = 0
+    while y < 3:
+      let x = 0
+      while x < 3:
+        seed = (seed * 25173 + 13849) & 65535
+        weights.w1[filter][0][y][x] = (((seed >> 8) - 128) as float / 512.0) as f32
+        x = x + 1
+      y = y + 1
+    filter = filter + 1
+  let row = 0
+  while row < 64:
+    let col = 0
+    while col < 4:
+      seed = (seed * 25173 + 13849) & 65535
+      weights.w2[row][col] = (((seed >> 8) - 128) as float / 512.0) as f32
+      col = col + 1
+    row = row + 1
+  ret weights
+
+fn model_from_weights(weights:Weights, cuda:bool) -> CNN:
+  let model:CNN
+  let initial_w1 = tensor_from_array(weights.w1)
+  defer tensor_free(initial_w1)
+  model.w1 = training_fixture.parameter(tensor_export_f32(initial_w1))
+  let initial_b1 = tensor_from_array(weights.b1)
+  defer tensor_free(initial_b1)
+  model.b1 = training_fixture.parameter(tensor_export_f32(initial_b1))
+  let initial_w2 = tensor_from_array(weights.w2)
+  defer tensor_free(initial_w2)
+  model.w2 = training_fixture.parameter(tensor_export_f32(initial_w2))
+  let initial_b2 = tensor_from_array(weights.b2)
+  defer tensor_free(initial_b2)
+  model.b2 = training_fixture.parameter(tensor_export_f32(initial_b2))
+  model.root = nn.model.sequential()
+  if model.root == 0:
+    free_model(model)
+    let failed:CNN
+    ret failed
+  if training_fixture.add_layer(model.root, "conv", nn.model.conv2d(model.w1, model.b1, 1, 1)) != 0:
+    free_model(model)
+    let failed:CNN
+    ret failed
+  if training_fixture.add_layer(model.root, "activation", nn.model.relu()) != 0:
+    free_model(model)
+    let failed:CNN
+    ret failed
+  if training_fixture.add_layer(model.root, "pool", nn.model.maxpool2d(2, 2, 2)) != 0:
+    free_model(model)
+    let failed:CNN
+    ret failed
+  if training_fixture.add_layer(model.root, "flatten", nn.model.flatten_batch()) != 0:
+    free_model(model)
+    let failed:CNN
+    ret failed
+  if training_fixture.add_layer(model.root, "output", nn.model.linear(model.w2, model.b2)) != 0:
+    free_model(model)
+    let failed:CNN
+    ret failed
+  if cuda && nn.model.place(model.root, 0, nn.model.fp32()) != 0:
+    free_model(model)
+    let failed:CNN
+    ret failed
+  model.optimizer = nn.training.optimizer(model.root, nn.training.sgd(RATE, 0.0, 0.0), 0.0)
+  if model.optimizer == 0:
+    free_model(model)
+    let failed:CNN
+    ret failed
+  nn.model.train(model.root, false)
+  ret model
+
+fn free_model(model:CNN):
+  nn.training.free_optimizer(model.optimizer)
+  nn.model.free_module(model.root)
+  nn.model.parameter_release(model.w1)
+  nn.model.parameter_release(model.b1)
+  nn.model.parameter_release(model.w2)
+  nn.model.parameter_release(model.b2)
+
+fn label_for(sample:int, fold:int) -> int:
+  ret (sample + fold * 3) % 4
+
+// Each class places a two-pixel-wide stroke on a different side of a noisy image.
+fn make_batch(fold:int) -> Batch:
+  let images:[[[[f32;8];8];1];16]
+  let labels:[[f32;4];16]
+  let seed = (101 + fold * 239) & 65535
+  let sample = 0
+  while sample < BATCH:
+    let label = label_for(sample, fold)
+    labels[sample][label] = 1.0
+    let stroke = 1 + 4 * (label % 2) + (sample / 4 + fold) % 2
+    let y = 0
+    while y < 8:
+      let x = 0
+      while x < 8:
+        seed = (seed * 25173 + 13849) & 65535
+        let pixel = ((seed >> 8) - 128) as float / 256.0
+        let axis = x
+        if label >= 2: axis = y
+        if axis >= stroke && axis < stroke + 2: pixel = pixel + 1.5
+        images[sample][0][y][x] = pixel as f32
+        x = x + 1
+      y = y + 1
+    sample = sample + 1
+  let batch:Batch
+  batch.images = tensor_from_array(images)
+  batch.labels = tensor_from_array(labels)
+  ret batch
+
+fn free_batch(batch:Batch):
+  tensor_free(batch.images)
+  tensor_free(batch.labels)
+
+fn upload_batch(batch:Batch) -> Batch:
+  let device:Batch
+  device.images = tensor_cuda(batch.images, 0)
+  device.labels = tensor_cuda(batch.labels, 0)
+  ret device
+
+fn forward(model:CNN, x:Tensor<f32, [16, 1, 8, 8]>) -> Tensor<f32, [16, 4]>:
+  let input = tensor_export_f32(x)
+  defer tztensor.tensor_free(input)
+  let logits = nn.model.forward(model.root, input)
+  defer tztensor.tensor_free(logits)
+  ret tensor_import_f32<Tensor<f32, [16, 4]>>(logits)
+
+fn evaluate(model:CNN, batch:Batch) -> Validation:
+  let logits = forward(model, batch.images)
+  defer tensor_free(logits)
+  let result:Validation
+  result.loss = tensor_cross_entropy(logits, batch.labels)
+  let host = tensor_cpu(logits)
+  defer tensor_free(host)
+  let row = 0
+  while row < BATCH:
+    let guess = 0
+    let col = 1
+    while col < 4:
+      if host[row, col] > host[row, guess]: guess = col
+      col = col + 1
+    if guess == label_for(row, VALIDATION_FOLD): result.correct = result.correct + 1
+    row = row + 1
+  ret result
+
+fn train_step(model:*CNN, batch:Batch, options:TrainingOptions, control:*TrainingControl) -> int:
+  let input = tensor_export_f32(batch.images)
+  let labels = tensor_export_f32(batch.labels)
+  defer tztensor.tensor_free(input)
+  defer tztensor.tensor_free(labels)
+  ret training_fixture.train(model.optimizer, input, labels, options, control)
+
+fn validation_success(result:Validation) -> bool:
+  ret result.correct == BATCH && result.loss >= 0.0 && result.loss <= TARGET_LOSS
+
+fn export_weights(path:str, model:CNN) -> int:
+  if sizeof(Weights) != WEIGHT_BYTES: ret -1
+  let w1_sdk = nn.model.export_parameter_cpu(model.w1)
+  if w1_sdk == 0: ret -1
+  defer tztensor.tensor_free(w1_sdk)
+  let w1 = tensor_import_f32<Tensor<f32, [4, 1, 3, 3]>>(w1_sdk)
+  defer tensor_free(w1)
+  let b1_sdk = nn.model.export_parameter_cpu(model.b1)
+  if b1_sdk == 0: ret -1
+  defer tztensor.tensor_free(b1_sdk)
+  let b1 = tensor_import_f32<Tensor<f32, [4]>>(b1_sdk)
+  defer tensor_free(b1)
+  let w2_sdk = nn.model.export_parameter_cpu(model.w2)
+  if w2_sdk == 0: ret -1
+  defer tztensor.tensor_free(w2_sdk)
+  let w2 = tensor_import_f32<Tensor<f32, [64, 4]>>(w2_sdk)
+  defer tensor_free(w2)
+  let b2_sdk = nn.model.export_parameter_cpu(model.b2)
+  if b2_sdk == 0: ret -1
+  defer tztensor.tensor_free(b2_sdk)
+  let b2 = tensor_import_f32<Tensor<f32, [4]>>(b2_sdk)
+  defer tensor_free(b2)
+  let weights:Weights
+  weights.w1 = tensor_to_array<[[[[f32;3];3];1];4]>(w1)
+  weights.b1 = tensor_to_array<[f32;4]>(b1)
+  weights.w2 = tensor_to_array<[[f32;4];64]>(w2)
+  weights.b2 = tensor_to_array<[f32;4]>(b2)
+  unsafe:
+    ret training_fixture.write_weights(path, HEADER, (&weights) as *char, WEIGHT_BYTES)
+
+fn training(model:*CNN, validation:Batch, options:TrainingOptions) -> int:
+  let initial:Validation
+  unsafe:
+    initial = evaluate(*model, validation)
+  if !(initial.loss > TARGET_LOSS): ret 2
+  let steps:[int;48]
+  let transfers:[int;48]
+  let joins:[int;48]
+  let target_start = time.monotonic_ns()
+  if target_start < 0: ret 6
+  let reached = 0
+  let result:Validation
+  let control:TrainingControl
+  let peak_host = 0
+  let peak_cuda = 0
+  let step = 0
+  while step < MAX_STEPS:
+    let start = time.monotonic_ns()
+    let batch = make_batch(step)
+    if options.cuda && !options.budgeted:
+      let host = batch
+      let upload = time.monotonic_ns()
+      batch = upload_batch(host)
+      transfers[step] = time.monotonic_ns() - upload
+      free_batch(host)
+    let status = 0
+    unsafe:
+      status = train_step(model, batch, options, &control)
+    free_batch(batch)
+    if status != 0 || (options.cuda && tzgpu.tz_cuda_sync() != 0): ret 3
+    joins[step] = control.gradient_join_ns
+    if control.report.max_extra_host_bytes > peak_host: peak_host = control.report.max_extra_host_bytes
+    if control.report.max_extra_cuda_bytes > peak_cuda: peak_cuda = control.report.max_extra_cuda_bytes
+    steps[step] = time.monotonic_ns() - start
+    unsafe:
+      result = evaluate(*model, validation)
+    if validation_success(result):
+      reached = step + 1
+      break
+    step = step + 1
+  let target_ns = time.monotonic_ns() - target_start
+  if reached == 0:
+    say "CNN validation target missed:", result.correct, BATCH, result.loss
+    ret 4
+  unsafe:
+    if len(options.path) != 0 && export_weights(options.path, *model) != 0: ret 5
+  say "cnn_classifier", reached, result.correct, BATCH
+  unsafe:
+    if options.budgeted: training_fixture.report_budget(&control, peak_host, peak_cuda)
+  if options.timing:
+    say "placement_cuda", options.cuda as int
+    say "initial_validation_loss", initial.loss
+    say "validation_loss", result.loss
+    say "time_to_target_ns", target_ns
+    let i = 0
+    while i < reached:
+      say "step_ns", steps[i]
+      if options.cuda && !options.budgeted: say "batch_upload_ns", transfers[i]
+      if control.cpu_samples > 0 && control.cuda_samples > 0: say "gradient_join_ns", joins[i]
+      i = i + 1
+    let sample = 0
+    while sample < 8:
+      let start = time.monotonic_ns()
+      let measured:Validation
+      unsafe:
+        measured = evaluate(*model, validation)
+      if !validation_success(measured): ret 6
+      say "validation_ns", time.monotonic_ns() - start
+      sample = sample + 1
+  ret 0
+
+fn main() -> int:
+  let options = training_fixture.parse_options("cnn_classifier")
+  if !options.valid: ret 1
+  let weights:Weights
+  if options.evaluation:
+    unsafe:
+      if sizeof(Weights) != WEIGHT_BYTES || training_fixture.read_weights(options.path, HEADER, (&weights) as *char, WEIGHT_BYTES) != 0:
+        ret 7
+  else:
+    weights = initial_weights()
+  let model = model_from_weights(weights, options.cuda)
+  if model.root == 0: ret 9
+  let batch = make_batch(VALIDATION_FOLD)
+  if options.cuda:
+    let host = batch
+    batch = upload_batch(host)
+    free_batch(host)
+  let status = 0
+  if options.evaluation:
+    let start = time.monotonic_ns()
+    let result = evaluate(model, batch)
+    let elapsed = time.monotonic_ns() - start
+    say "cnn_classifier_export", result.correct, BATCH, result.loss
+    if options.timing: say "validation_ns", elapsed
+    if !validation_success(result): status = 8
+  else:
+    unsafe:
+      status = training(&model, batch, options)
+  free_batch(batch)
+  free_model(model)
+  ret status

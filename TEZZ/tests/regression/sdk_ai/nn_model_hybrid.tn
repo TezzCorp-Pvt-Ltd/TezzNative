@@ -1,0 +1,537 @@
+import "nn.model"
+import "nn.training"
+import "nn.budget"
+import "nn.hybrid"
+import "nn.distributed"
+import "nn.tensor_ops"
+import "nn.checkpoint"
+import "tztensor"
+import "str"
+import "io"
+import "../../../lib/vector.tn"
+
+extern fn get_env(name:str) -> str
+extern fn tn_dyn_tensor_track_f32(value:*char) -> int
+extern fn tn_dyn_tensor_adjoint_buffer(value:*char) -> *char
+extern fn tn_dyn_tensor_free(value:*char) -> int
+extern fn tn_dyn_tensor_device(value:*char) -> int
+
+struct HybridFixture:
+  model:*Module
+  optimizer:*Optimizer
+  tied:*Parameter
+
+fn make_with_dropout(device:int, precision:int, dropout:bool) -> HybridFixture:
+  let values:[[f32;2];2] = [[0.5, 0.125], [-0.25, 0.75]]
+  let wh = tensor_from_array(values)
+  let bh = tensor_new<f32>(2)
+  defer tensor_free(wh)
+  defer tensor_free(bh)
+  let wd = tensor_export_f32(wh)
+  let bd = tensor_export_f32(bh)
+  defer tztensor.tensor_free(wd)
+  defer tztensor.tensor_free(bd)
+  let w = nn.model.parameter(wd, true)
+  let b = nn.model.parameter(bd, true)
+  defer nn.model.parameter_release(b)
+  let model = nn.model.sequential()
+  let a = nn.model.linear(w, b)
+  let second = nn.model.linear(w, b)
+  let failed:HybridFixture
+  let first_added = nn.model.add(model, "first", a)
+  let mask:*Module
+  let mask_added = 0
+  if dropout:
+    mask = nn.model.dropout(0.25, 913)
+    mask_added = nn.model.add(model, "mask", mask)
+  if first_added != 0 || mask_added != 0 || nn.model.add(model, "second", second) != 0 || nn.model.place(model, device, precision) != 0:
+    nn.model.free_module(a)
+    nn.model.free_module(mask)
+    nn.model.free_module(second)
+    nn.model.free_module(model)
+    nn.model.parameter_release(w)
+    ret failed
+  nn.model.train(model, false)
+  let optimizer = nn.training.optimizer(model, nn.training.adamw(0.015625, 0.9, 0.99, 0.000001, 0.0), 1.0)
+  ret HybridFixture{model:model, optimizer:optimizer, tied:w}
+
+fn make(device:int, precision:int) -> HybridFixture:
+  ret make_with_dropout(device, precision, false)
+
+fn release(fixture:HybridFixture):
+  nn.training.free_optimizer(fixture.optimizer)
+  nn.model.free_module(fixture.model)
+  nn.model.parameter_release(fixture.tied)
+
+fn close(a:float, b:float) -> bool:
+  let delta = a - b
+  ret delta >= -0.00002 && delta <= 0.00002
+
+fn compare(a:HybridFixture, b:HybridFixture) -> bool:
+  let x = nn.model.export_parameter_cpu(a.tied)
+  let y = nn.model.export_parameter_cpu(b.tied)
+  defer tztensor.tensor_free(x)
+  defer tztensor.tensor_free(y)
+  let error:float
+  unsafe:
+    if nn.training.mean_squared_error(x, y, &error) != 0: ret false
+  ret error < 0.00000000001
+
+fn test_dropout() -> int:
+  let x = tensor_new<f32>(192,2)
+  let y = tensor_new<f32>(192,2)
+  defer tensor_free(x)
+  defer tensor_free(y)
+  for row = 0; row < 192; row++:
+    x[row,0] = ((row % 11) as f32) * 0.125
+    x[row,1] = ((row % 7) as f32) * 0.0625
+    y[row,row % 2] = 1.0
+  let input = tensor_export_f32(x)
+  let labels = tensor_export_f32(y)
+  defer tztensor.tensor_free(input)
+  defer tztensor.tensor_free(labels)
+  let full = make_with_dropout(-1,nn.model.fp32(),true)
+  let cpu_primary = make_with_dropout(-1,nn.model.fp32(),true)
+  let cuda_primary = make_with_dropout(0,nn.model.fp32(),true)
+  defer release(full)
+  defer release(cpu_primary)
+  defer release(cuda_primary)
+  if full.optimizer == 0 || cpu_primary.optimizer == 0 || cuda_primary.optimizer == 0: ret 41
+  let settings = nn.budget.profile(-1,-1,19,false)
+  let baseline:TrainingReport
+  let cpu:HybridReport
+  let cuda:HybridReport
+  unsafe:
+    for step = 0; step < 2; step++:
+      if nn.budget.train_cross_entropy(full.optimizer,input,labels,settings,0 as *LossScaler,&baseline) != 0: ret 42
+      if nn.hybrid.train_cross_entropy(cpu_primary.optimizer,input,labels,nn.hybrid.plan(137,0,settings),0 as *LossScaler,&cpu) != 0: ret 43
+      if nn.hybrid.train_cross_entropy(cuda_primary.optimizer,input,labels,nn.hybrid.plan(137,0,settings),0 as *LossScaler,&cuda) != 0: ret 44
+      if !close(baseline.mean_loss,cpu.training.mean_loss) || !close(baseline.mean_loss,cuda.training.mean_loss): ret 45
+      if !compare(full,cpu_primary) || !compare(full,cuda_primary): ret 46
+  ret 0
+
+fn make_batch_norm(device:int) -> *Module:
+  let ones:[f32;2] = [1.0,1.0]
+  let weights = tensor_from_array(ones)
+  let zeros = tensor_new<f32>(2)
+  defer tensor_free(weights)
+  defer tensor_free(zeros)
+  let w = tensor_export_f32(weights)
+  let b = tensor_export_f32(zeros)
+  defer tztensor.tensor_free(w)
+  defer tztensor.tensor_free(b)
+  let scale = nn.model.parameter(w,true)
+  let offset = nn.model.parameter(b,true)
+  defer nn.model.parameter_release(scale)
+  defer nn.model.parameter_release(offset)
+  let model = nn.model.batch_norm(scale,offset,0.00001,0.25)
+  if model == 0 || nn.model.place(model,device,nn.model.fp32()) != 0:
+    nn.model.free_module(model)
+    let failed:*Module
+    ret failed
+  ret model
+
+fn test_batch_norm(input:int, target:int) -> int:
+  let cpu = make_batch_norm(-1)
+  let cuda = make_batch_norm(0)
+  defer nn.model.free_module(cpu)
+  defer nn.model.free_module(cuda)
+  if cpu == 0 || cuda == 0: ret 47
+  let group = nn.training.sgd(0.01,0.0,0.0)
+  let local = nn.training.optimizer(cpu,group,0.0)
+  let remote = nn.training.optimizer(cuda,group,0.0)
+  defer nn.training.free_optimizer(local)
+  defer nn.training.free_optimizer(remote)
+  if local == 0 || remote == 0: ret 48
+  let settings = nn.budget.profile(-1,-1,7,false)
+  let no_scaler:*LossScaler
+  let report:HybridReport
+  unsafe:
+    if nn.hybrid.train_cross_entropy(local,input,target,nn.hybrid.plan(7,0,settings),no_scaler,&report) != 0: ret 49
+    let small = nn.budget.profile(-1,-1,2,false)
+    if nn.hybrid.train_cross_entropy(remote,input,target,nn.hybrid.plan(3,0,small),no_scaler,&report) != 0: ret 50
+    if !report.shared_batch || report.training.microbatches != 4: ret 51
+  if local.step != 1 || remote.step != 1: ret 52
+  if !same_state(cpu,cuda,0.000000000001): ret 53
+  ret 0
+
+fn same_state(cpu:*Module, cuda:*Module, tolerance:float) -> bool:
+  let source = nn.model.state(cpu)
+  let result = nn.model.state(cuda)
+  defer nn.model.free_state(source)
+  defer nn.model.free_state(result)
+  if source == 0 || result == 0 || source.len != result.len: ret false
+  for slot = 0; slot < source.len; slot++:
+    let a = nn.model.export_parameter_cpu(vector.vector_get<NamedState>(source,slot).parameter)
+    let b = nn.model.export_parameter_cpu(vector.vector_get<NamedState>(result,slot).parameter)
+    defer tztensor.tensor_free(a)
+    defer tztensor.tensor_free(b)
+    let error:float
+    unsafe:
+      if nn.training.mean_squared_error(a,b,&error) != 0 || error > tolerance: ret false
+  ret true
+
+fn test_linear() -> *Module:
+  let matrix:[[f32;2];2] = [[0.8,0.2],[-0.1,0.65]]
+  let tensor = tensor_from_array(matrix)
+  let zeros = tensor_new<f32>(2)
+  defer tensor_free(tensor)
+  defer tensor_free(zeros)
+  let w = tensor_export_f32(tensor)
+  let b = tensor_export_f32(zeros)
+  defer tztensor.tensor_free(w)
+  defer tztensor.tensor_free(b)
+  let weight = nn.model.parameter(w,true)
+  let bias = nn.model.parameter(b,true)
+  defer nn.model.parameter_release(weight)
+  defer nn.model.parameter_release(bias)
+  ret nn.model.linear(weight,bias)
+
+fn add_checked(root:*Module, name:str, child:*Module) -> bool:
+  if nn.model.add(root,name,child) == 0: ret true
+  nn.model.free_module(child)
+  ret false
+
+fn shared_model(device:int, causal:bool) -> *Module:
+  let model = nn.model.sequential()
+  let failed:*Module
+  let attention = nn.model.attention(causal)
+  if !add_checked(attention,"query",test_linear()) || !add_checked(attention,"key",test_linear()) || !add_checked(attention,"value",test_linear()):
+    nn.model.free_module(attention)
+    nn.model.free_module(model)
+    ret failed
+  if !add_checked(model,"attention",attention) || !add_checked(model,"norm",make_batch_norm(-1)) || !add_checked(model,"head",test_linear()):
+    nn.model.free_module(model)
+    ret failed
+  if !add_checked(model,"dropout",nn.model.dropout(0.125,2187)):
+    nn.model.free_module(model)
+    ret failed
+  if nn.model.place(model,device,nn.model.fp32()) != 0:
+    nn.model.free_module(model)
+    ret failed
+  ret model
+
+fn test_shared_layers(input:int, target:int, causal:bool, masked:bool) -> int:
+  let reference = shared_model(-1,causal)
+  let cpu = shared_model(-1,causal)
+  let cuda = shared_model(0,causal)
+  defer nn.model.free_module(reference)
+  defer nn.model.free_module(cpu)
+  defer nn.model.free_module(cuda)
+  if reference == 0 || cpu == 0 || cuda == 0: ret 60
+  let config = nn.training.sgd(0.05,0.0,0.0)
+  let a = nn.training.optimizer(reference,config,0.0)
+  let b = nn.training.optimizer(cpu,config,0.0)
+  let c = nn.training.optimizer(cuda,config,0.0)
+  defer nn.training.free_optimizer(a)
+  defer nn.training.free_optimizer(b)
+  defer nn.training.free_optimizer(c)
+  let samples = tztensor.tensor_dim(input,0)
+  let cpu_samples = samples / 2
+  let profile = nn.budget.profile(-1,-1,samples,false)
+  let microbatch = 2
+  let divided = nn.budget.profile(-1,-1,microbatch,false)
+  let mask:[u8;49]
+  let sequences = 1
+  let length = samples
+  let rank = tztensor.tensor_ndim(input)
+  if rank == 3:
+    sequences = samples
+    length = tztensor.tensor_dim(input,1)
+  if rank == 4:
+    sequences = samples*tztensor.tensor_dim(input,1)
+    length = tztensor.tensor_dim(input,2)
+  let mask_count = sequences * length * length
+  if masked:
+    for sample = 0; sample < sequences; sample++:
+      for row = 0; row < length; row++:
+        for col = 0; col < length; col++:
+          let index = (sample*length+row)*length+col
+          mask[index] = 0 as u8
+          if row+sample != 2 && ((sample+row+col)%3 != 0 || col == 0): mask[index] = 1 as u8
+    unsafe:
+      profile = nn.budget.with_attention_mask(profile,&mask[0],mask_count)
+      divided = nn.budget.with_attention_mask(divided,&mask[0],mask_count)
+  let split = nn.hybrid.plan(cpu_samples,0,divided)
+  let replay = nn.hybrid.plan(cpu_samples,0,nn.budget.with_recomputation(divided))
+  let microbatches = (cpu_samples+1)/2 + (samples-cpu_samples+1)/2
+  let scaler:*LossScaler
+  let expected:TrainingReport
+  let report:HybridReport
+  unsafe:
+    for step = 0; step < 2; step++:
+      if nn.budget.train_cross_entropy(a,input,target,profile,scaler,&expected) != 0: ret 61
+      let status = nn.hybrid.train_cross_entropy(b,input,target,split,scaler,&report)
+      if status != 0:
+        say "shared batch CPU primary failed",status
+        ret 62
+      if !report.shared_batch || report.training.microbatches != microbatches || !close(expected.mean_loss,report.training.mean_loss): ret 63
+      status = nn.hybrid.train_cross_entropy(c,input,target,replay,scaler,&report)
+      if status != 0:
+        say "shared batch CUDA primary failed",status
+        ret 64
+      if report.training.recomputed_segments != 4 || !close(expected.mean_loss,report.training.mean_loss): ret 65
+      if !same_state(reference,cpu,0.0000000001) || !same_state(reference,cuda,0.0000000001): ret 66
+    let capped = nn.hybrid.plan(cpu_samples,0,nn.budget.profile(16,16,samples,true))
+    if nn.hybrid.train_cross_entropy(c,input,target,capped,scaler,&report) != -3: ret 67
+    if masked:
+      let invalid = nn.budget.with_attention_mask(divided,&mask[0],mask_count-1)
+      if nn.hybrid.train_cross_entropy(c,input,target,nn.hybrid.plan(cpu_samples,0,invalid),scaler,&report) != -4: ret 69
+  if c.step != 2 || !same_state(reference,cuda,0.0000000001): ret 68
+  ret 0
+
+fn test_batched_sequences() -> int:
+  let values:[[[f32;2];2];3] = [[[1.0,0.25],[-0.5,0.5]],[[0.0,1.0],[0.5,0.75]],[[0.5,-0.75],[1.0,0.0]]]
+  let labels:[[[f32;2];2];3] = [[[1.0,0.0],[0.0,1.0]],[[0.0,1.0],[1.0,0.0]],[[0.0,1.0],[1.0,0.0]]]
+  let x = tensor_from_array(values)
+  let y = tensor_from_array(labels)
+  defer tensor_free(x)
+  defer tensor_free(y)
+  let input = tensor_export_f32(x)
+  let target = tensor_export_f32(y)
+  defer tztensor.tensor_free(input)
+  defer tztensor.tensor_free(target)
+  let unmasked = test_shared_layers(input,target,true,false)
+  if unmasked != 0: ret unmasked
+  ret test_shared_layers(input,target,true,true)
+
+fn test_head_masks() -> int:
+  let x = tensor_new<f32>(3,2,2,2)
+  let y = tensor_new<f32>(3,2,2,2)
+  defer tensor_free(x)
+  defer tensor_free(y)
+  for sample = 0; sample < 3; sample++:
+    for head = 0; head < 2; head++:
+      for row = 0; row < 2; row++:
+        x[sample,head,row,0] = ((sample + row + 1) as f32)*0.25
+        x[sample,head,row,1] = ((sample - head - row) as f32)*0.5
+        y[sample,head,row,(sample + row + head)%2] = 1.0
+  let input = tensor_export_f32(x)
+  let target = tensor_export_f32(y)
+  defer tztensor.tensor_free(input)
+  defer tztensor.tensor_free(target)
+  ret test_shared_layers(input,target,false,true)
+
+fn test_distributed(input:int, target:int, devices:[int;3], lanes:int) -> int:
+  let count = tensor_cuda_count()
+  let primary = devices[0]
+  let reference = make_with_dropout(-1,nn.model.fp32(),true)
+  let distributed = make_with_dropout(primary,nn.model.fp32(),true)
+  defer release(reference)
+  defer release(distributed)
+  if reference.optimizer == 0 || distributed.optimizer == 0: ret 1
+  let settings = nn.budget.profile(-1,-1,2,false)
+  let none:*LossScaler
+  let expected:TrainingReport
+  let actual:TrainingReport
+  let progress:Progress
+  unsafe:
+    let duplicate:[int;2] = [primary,primary]
+    if nn.distributed.train_cross_entropy(distributed.optimizer,input,target,&duplicate[0],2,settings,none,&actual) != -1: ret 2
+    let absent:[int;2] = [primary,count]
+    if nn.distributed.train_cross_entropy(distributed.optimizer,input,target,&absent[0],2,settings,none,&actual) != -1: ret 3
+    if distributed.optimizer.step != 0: ret 4
+    let tiny = nn.budget.profile(1,1,2,false)
+    if nn.distributed.train_cross_entropy(distributed.optimizer,input,target,&devices[0],lanes,tiny,none,&actual) != -3: ret 5
+    if distributed.optimizer.step != 0 || !compare(reference,distributed): ret 6
+    if nn.budget.train_cross_entropy(reference.optimizer,input,target,settings,none,&expected) != 0: ret 7
+    if nn.distributed.train_cross_entropy(distributed.optimizer,input,target,&devices[0],lanes,settings,none,&actual) != 0: ret 8
+  if distributed.optimizer.step != 1 || !close(expected.mean_loss,actual.mean_loss) || actual.effective_batch != 7 || !compare(reference,distributed): ret 9
+  let archived = "nn-distributed-test.ckpt"
+  defer io.file_delete(archived)
+  if nn.checkpoint.save(archived,distributed.optimizer,progress) != 0: ret 10
+  let resumed = make_with_dropout(primary,nn.model.fp32(),true)
+  defer release(resumed)
+  unsafe:
+    if nn.checkpoint.load(archived,resumed.optimizer,&progress) != 0: ret 11
+    if nn.distributed.train_mean_squared_error(distributed.optimizer,input,target,&devices[0],lanes,settings,none,&expected) != 0: ret 12
+    if nn.distributed.train_mean_squared_error(resumed.optimizer,input,target,&devices[0],lanes,settings,none,&actual) != 0: ret 13
+  if resumed.optimizer.step != 2 || !close(expected.mean_loss,actual.mean_loss) || !compare(distributed,resumed): ret 14
+  ret 0
+
+fn transfer_and_adjoint(from:int, to:int, gpu_root:bool) -> int:
+  let data:[f32;8] = [1.0,9.0,2.0,9.0,3.0,9.0,4.0,9.0]
+  let dims:[int;2] = [2,4]
+  let root:*char
+  unsafe:
+    root = nn.tensor_ops.from_host(nn.tensor_ops.on(false,from),3,2,&dims[0],(&data[0]) as *char)
+  defer tn_dyn_tensor_free(root)
+  if root == 0 || tn_dyn_tensor_track_f32(root) != 0: ret 1
+  let view = nn.tensor_ops.slice(nn.tensor_ops.on(true,from),root,1,0,4,2)
+  let moved = nn.tensor_ops.copy_to(view,to)
+  let host = nn.tensor_ops.copy_to(moved,-1)
+  defer tn_dyn_tensor_free(view)
+  defer tn_dyn_tensor_free(moved)
+  defer tn_dyn_tensor_free(host)
+  if moved == 0 || host == 0 || tn_dyn_tensor_device(moved) != to: ret 2
+  let result = tztensor._compiler_f32_export(host)
+  defer tztensor.tensor_free(result)
+  unsafe:
+    let values = tztensor.tensor_data(result) as *f32
+    if values == 0 || values[0] != 1.0 || values[1] != 2.0 || values[2] != 3.0 || values[3] != 4.0: ret 3
+  let previous = tzgpu.tz_cuda_current_device()
+  let output = host
+  if gpu_root: output = moved
+  if tztensor._compiler_f32_backprop(output) != 0 || tzgpu.tz_cuda_current_device() != previous: ret 4
+  let adjoint = tn_dyn_tensor_adjoint_buffer(root)
+  let cpu = nn.model._device(adjoint,-1)
+  defer tn_dyn_tensor_free(adjoint)
+  defer tn_dyn_tensor_free(cpu)
+  let grad = tztensor._compiler_f32_export(cpu)
+  defer tztensor.tensor_free(grad)
+  unsafe:
+    let values = tztensor.tensor_data(grad) as *f32
+    if values == 0: ret 5
+    for i = 0; i < 8; i++:
+      if values[i] != (1-(i%2)) as f32: ret 6
+  ret 0
+
+fn cpu_cast_with_unrelated_copy() -> int:
+  defer tzautodiff.autodiff_reset()
+  defer tensor.tape.tape_reset()
+  let dims:[int;1] = [2]
+  let values:[f32;2] = [2.0,3.0]
+  let unrelated:*char
+  unsafe:
+    unrelated = nn.tensor_ops.from_host(nn.tensor_ops.on(false,-1),3,1,&dims[0],(&values[0]) as *char)
+  defer tn_dyn_tensor_free(unrelated)
+  if unrelated == 0 || tn_dyn_tensor_track_f32(unrelated) != 0: ret 1
+  let copied = nn.tensor_ops.copy_to(unrelated,0)
+  defer tn_dyn_tensor_free(copied)
+  if copied == 0: ret 2
+
+  let leaf = tensor_track(tensor_from_array(values))
+  let wide = tensor_cast<f64>(leaf)
+  let squared = tensor_mul(wide,wide)
+  let output = tensor_cast<f32>(squared)
+  defer tensor_free(leaf)
+  defer tensor_free(wide)
+  defer tensor_free(squared)
+  defer tensor_free(output)
+  if tensor_backprop(output) != 0: ret 3
+  let gradient = tensor_adjoint(leaf)
+  defer tensor_free(gradient)
+  if gradient[0] != 4.0 || gradient[1] != 6.0: ret 4
+  ret 0
+
+fn main() -> int:
+  let multi = str.str_eq(get_env("TEZZ_TEST_REQUIRE_MULTI_CUDA"),"1") != 0
+  let cuda = multi || str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"), "1") != 0
+  if cuda && tensor_cuda_count() < 1: ret 1
+  if multi && tensor_cuda_count() < 2: ret 2
+  if cuda:
+    let status = transfer_and_adjoint(-1,0,false)
+    if status != 0:
+      say "CPU–CUDA strided transfer test failed",status
+      ret 3
+    if transfer_and_adjoint(-1,0,true) != 0 || transfer_and_adjoint(0,-1,false) != 0: ret 4
+    if cpu_cast_with_unrelated_copy() != 0: ret 6
+  if cuda && tensor_cuda_count() >= 2:
+    if transfer_and_adjoint(0,1,true) != 0 || transfer_and_adjoint(1,0,false) != 0: ret 5
+  let values:[[f32;2];7] = [[1.0,0.0], [0.0,1.0], [0.5,1.0], [1.0,0.5], [-0.5,1.0], [0.5,0.25], [0.25,-1.0]]
+  let labels:[[f32;2];7] = [[1.0,0.0], [0.0,1.0], [1.0,0.0], [0.0,1.0], [0.0,1.0], [1.0,0.0], [1.0,0.0]]
+  let xh = tensor_from_array(values)
+  let yh = tensor_from_array(labels)
+  defer tensor_free(xh)
+  defer tensor_free(yh)
+  let x = tensor_export_f32(xh)
+  let y = tensor_export_f32(yh)
+  defer tztensor.tensor_free(x)
+  defer tztensor.tensor_free(y)
+  let distributed_status = test_distributed(x,y,[-1,-1,-1],1)
+  if cuda && distributed_status == 0: distributed_status = test_distributed(x,y,[-1,0,-1],2)
+  if cuda && distributed_status == 0: distributed_status = test_distributed(x,y,[0,-1,-1],2)
+  if cuda && tensor_cuda_count() >= 2 && distributed_status == 0:
+    distributed_status = test_distributed(x,y,[0,1,-1],2)
+    if distributed_status == 0: distributed_status = test_distributed(x,y,[1,0,-1],3)
+  if distributed_status != 0:
+    say "distributed training test failed",distributed_status
+    ret 50+distributed_status
+  let reference = make(-1, nn.model.fp32())
+  defer release(reference)
+  if reference.optimizer == 0 || reference.optimizer.entries.len != 2: ret 10
+  let settings = nn.budget.profile(-1, -1, 2, false)
+  let timings:PlacementTimings
+  unsafe:
+    if nn.hybrid.train_cross_entropy(reference.optimizer, x, y, nn.hybrid.plan(7, -1, settings), 0 as *LossScaler, &timings.cpu) != 0: ret 11
+  if !timings.cpu.completed || timings.cpu.training.microbatches != 4: ret 12
+  let expected_cpu = nn.hybrid.select(7, -1, settings, timings)
+  if expected_cpu.cpu_samples != 7: ret 13
+  let no_scaler:*LossScaler
+  let cpu_calibration = nn.hybrid.calibrate_cross_entropy(reference.optimizer, x, y, nn.hybrid.plan(3, -1, settings), no_scaler)
+  if !cpu_calibration.cpu.completed || reference.optimizer.step != 1: ret 29
+  if !cuda: ret 0
+  let split = make(0, nn.model.fp32())
+  let cpu_primary = make(-1, nn.model.fp32())
+  let gpu_only = make(0, nn.model.fp32())
+  defer release(split)
+  defer release(cpu_primary)
+  defer release(gpu_only)
+  if split.optimizer == 0 || gpu_only.optimizer == 0 || cpu_primary.optimizer == 0: ret 14
+  let report:HybridReport
+  unsafe:
+    let status = nn.hybrid.train_cross_entropy(split.optimizer, x, y, nn.hybrid.plan(3, 0, settings), 0 as *LossScaler, &timings.combined)
+    if status != 0:
+      say "combined step failed ", status, " cpu_ns ", timings.combined.cpu_ns, " cuda_ns ", timings.combined.cuda_ns, " microbatches ", timings.combined.training.microbatches
+      ret 15
+    if nn.hybrid.train_cross_entropy(gpu_only.optimizer, x, y, nn.hybrid.plan(0, 0, settings), 0 as *LossScaler, &timings.cuda) != 0: ret 17
+  let xd = tensor_cuda(xh,0)
+  let yd = tensor_cuda(yh,0)
+  defer tensor_free(xd)
+  defer tensor_free(yd)
+  let dx = tensor_export_f32(xd)
+  let dy = tensor_export_f32(yd)
+  defer tztensor.tensor_free(dx)
+  defer tztensor.tensor_free(dy)
+  if dx == 0 || dy == 0: ret 16
+  unsafe:
+    if nn.hybrid.train_cross_entropy(cpu_primary.optimizer, dx, dy, nn.hybrid.plan(3, 0, settings), 0 as *LossScaler, &report) != 0: ret 16
+  if !compare(reference, split) || !compare(reference, cpu_primary) || !compare(reference, gpu_only): ret 18
+  if !close(timings.combined.training.mean_loss, timings.cpu.training.mean_loss): ret 19
+  if timings.combined.cpu_ns < 1 || timings.combined.cuda_ns < 1 || timings.combined.training.microbatches != 4: ret 20
+  let chosen = nn.hybrid.select(7, 0, settings, timings)
+  if chosen.cpu_samples != 0 && chosen.cpu_samples != 3 && chosen.cpu_samples != 7: ret 21
+  let cap = nn.budget.profile(0, 0, 2, false)
+  unsafe:
+    if nn.hybrid.train_cross_entropy(split.optimizer, x, y, nn.hybrid.plan(3, 0, cap), 0 as *LossScaler, &report) != -3: ret 22
+  if split.optimizer.step != 1 || !compare(reference, split) || report.completed: ret 23
+  let path = "nn_model_hybrid.ckpt"
+  defer io.file_delete(path)
+  let progress:Progress
+  if nn.checkpoint.save(path, split.optimizer, progress) != 0: ret 24
+  unsafe:
+    if nn.checkpoint.load(path, cpu_primary.optimizer, &progress) != 0: ret 25
+    if nn.hybrid.train_cross_entropy(cpu_primary.optimizer, x, y, nn.hybrid.plan(7, 0, settings), 0 as *LossScaler, &report) != 0: ret 26
+    if nn.hybrid.train_cross_entropy_auto(split.optimizer, x, y, 0, settings, timings, 0 as *LossScaler, &report) != 0: ret 27
+  if split.optimizer.step != 2 || !compare(split, cpu_primary): ret 28
+  let calibrated = nn.hybrid.calibrate_cross_entropy(split.optimizer, x, y, nn.hybrid.plan(3, 0, settings), no_scaler)
+  if !calibrated.cpu.completed || !calibrated.cuda.completed || !calibrated.combined.completed: ret 30
+  if split.optimizer.step != 2 || !compare(split, cpu_primary): ret 31
+  let low = make(0, nn.model.fp16())
+  let untouched = make(-1, nn.model.fp16())
+  defer release(low)
+  defer release(untouched)
+  let large = tensor_new<f32>(7, 2)
+  defer tensor_free(large)
+  for index = 0; index < 7; index++:
+    large[index,0] = 1.0e30
+    large[index,1] = 1.0e30
+  let target = tensor_export_f32(large)
+  defer tztensor.tensor_free(target)
+  let scaler = nn.budget.loss_scaler(256.0, 512.0, 2)
+  unsafe:
+    if nn.hybrid.train_mean_squared_error(low.optimizer, x, target, nn.hybrid.plan(3, 0, settings), &scaler, &report) != -2: ret 32
+  if low.optimizer.step != 0 || scaler.scale != 128.0 || !compare(low, untouched): ret 33
+  let dropout_status = test_dropout()
+  if dropout_status != 0: ret dropout_status
+  let norm = test_batch_norm(x,y)
+  if norm != 0: ret norm
+  let causal = test_shared_layers(x,y,true,false)
+  if causal != 0: ret causal
+  let unmasked = test_shared_layers(x,y,false,false)
+  if unmasked != 0: ret unmasked
+  let masked = test_shared_layers(x,y,true,true)
+  if masked != 0: ret masked
+  let batched = test_batched_sequences()
+  if batched != 0: ret batched
+  ret test_head_masks()

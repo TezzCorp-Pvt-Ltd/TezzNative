@@ -1,0 +1,100 @@
+fn with_offset() -> [[f64; 2]; 2]:
+  ret [[1.0, 2.0], [3.0, 4.0]]
+
+fn verify_wide_reduction() -> int:
+  let values:[f32; 131]
+  let i = 0
+  while i < 131:
+    values[i] = 0.0
+    i = i + 1
+  values[0] = 1.0e30
+  values[1] = 1.0
+  values[65] = -1.0e30
+  if tensor_sum(values) != 1.0: ret 12
+  if tensor_mean(values) != 1.0 / 131.0: ret 13
+  values[1] = 0.0
+  values[65] = 0.0
+  values[8] = 1.0e20
+  values[9] = -1.0e20
+  values[16] = 1.0
+  values[17] = -1.0e30
+  if tensor_sum(values) != 1.0 || tensor_mean(values) != 1.0 / 131.0: ret 14
+  dynamic_values = tensor_from_array(values)
+  defer tensor_free(dynamic_values)
+  if tensor_sum(dynamic_values) != 1.0 || tensor_mean(dynamic_values) != 1.0 / 131.0: ret 15
+  let half:[f16; 131]
+  let j = 0
+  while j < 131:
+    half[j] = 0.0
+    j = j + 1
+  half[130] = 131.0
+  if tensor_sum(half) != 131.0 || tensor_mean(half) != 1.0: ret 16
+  brain = tensor_from_array(tensor_cast<bf16>(values))
+  defer tensor_free(brain)
+  if tensor_sum(brain) != 1.0 || tensor_mean(brain) != 1.0 / 131.0: ret 17
+  ret 0
+
+fn verify_dense_elementwise() -> int:
+  let a:[f16; 131]
+  let b:[bf16; 131]
+  let i = 0
+  while i < 131:
+    a[i] = ((i % 7) - 3) as f16
+    b[i] = 2.0
+    i = i + 1
+  sum = tensor_add(a, b)
+  difference = tensor_sub(a, b)
+  product = tensor_mul(a, b)
+  quotient = tensor_div(a, b)
+  wide = tensor_cast<f64>(a)
+  active = tensor_relu(a)
+  i = 0
+  while i < 131:
+    let x = (i % 7) - 3
+    if sum[i] != (x + 2) as f32 || difference[i] != (x - 2) as f32: ret 18
+    if product[i] != (x * 2) as f32 || quotient[i] != (x as f32) / 2.0: ret 19
+    if wide[i] != x as f64: ret 20
+    if x < 0:
+      if active[i] != 0.0: ret 21
+    else:
+      if active[i] != x as f16: ret 22
+    i = i + 1
+  ret 0
+
+fn main() -> int:
+  a = tensor_cast<f16>(with_offset())
+  weights:[[f32; 3]; 2] = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+  bias:[bf16; 3] = [0.5, -0.5, 1.0]
+  y:[[f32; 3]; 2] = tensor_linear(a, weights, bias)
+  if y[0][0] != 9.5 || y[1][2] != 34.0: ret 1
+  z:[[f32; 3]; 2] = tensor_matmul(a, weights)
+  if z[1][1] != 26.0 || z[0][2] != 15.0: ret 2
+  t = tensor_transpose(y)
+  if t.len != 3 || t[2].len != 2 || t[2][1] != 34.0: ret 3
+  flat:[f32; 6] = tensor_flatten(t)
+  if flat[4] != 16.0 || flat[5] != 34.0: ret 4
+  reshaped:[[f32; 3]; 2] = tensor_reshape<[[f32; 3]; 2]>(flat)
+  if reshaped[1][1] != flat[4]: ret 5
+  inputs:[[[f64; 2]; 1]; 2] = [[[1.0, 2.0]], [[3.0, 4.0]]]
+  batched = tensor_matmul(inputs, weights)
+  if batched[1][0][1] != 26.0: ret 6
+  batch_weights:[[[f64; 1]; 2]; 2] = [[[1.0], [2.0]], [[3.0], [4.0]]]
+  separate = tensor_matmul(inputs, batch_weights)
+  if separate[0][0][0] != 5.0 || separate[1][0][0] != 25.0: ret 7
+  small:[f64; 2] = [1.00048828125, 1.00390625]
+  fp16 = tensor_cast<f16>(small)
+  brain = tensor_cast<bf16>(small)
+  if fp16[0] != 1.0 || brain[1] != 1.0: ret 8
+  a_small:[f16; 2] = [1.0, -2.0]
+  b_small:[bf16; 2] = [3.0, 4.0]
+  added:[f32; 2] = tensor_add(a_small, b_small)
+  subtracted = tensor_sub(added, b_small)
+  multiplied = tensor_mul(a_small, b_small)
+  divided = tensor_div(multiplied, b_small)
+  if subtracted[1] != -2.0 || divided[0] != 1.0 || divided[1] != -2.0: ret 9
+  cancel:[f64; 3] = [1.0e16, 1.0, -1.0e16]
+  if tensor_sum(cancel) != 1.0: ret 10
+  if tensor_mean(a_small) != -0.5: ret 11
+  let status = verify_wide_reduction()
+  if status != 0: ret status
+  ret verify_dense_elementwise()

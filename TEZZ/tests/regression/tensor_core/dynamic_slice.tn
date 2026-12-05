@@ -1,0 +1,75 @@
+import "str"
+import "tensor"
+
+extern fn get_env(name:str) -> str
+
+fn verify_f32(cuda:bool) -> int:
+  data:[[f32; 5]; 2] = [[1.0, 2.0, 3.0, 4.0, 5.0], [6.0, 7.0, 8.0, 9.0, 10.0]]
+  host = tensor_from_array(data)
+  defer tensor_free(host)
+  x = tensor_retain(host)
+  if cuda:
+    tensor_free(x)
+    x = tensor_cuda(host, 0)
+  defer tensor_free(x)
+  tensor_track(x)
+  view:Tensor<f32, [2, 2]> = tensor_slice(x, 1, 1, 5, 2)
+  defer tensor_free(view)
+  detached = tensor_detach(view)
+  packed = tensor_cpu(detached)
+  defer tensor_free(detached)
+  defer tensor_free(packed)
+  if packed[0, 0] != 2.0 || packed[1, 1] != 9.0: ret 10
+  if tensor_sum(detached) != 22.0: ret 11
+  product = tensor_mul(view, view)
+  flat = tensor_flatten(view)
+  shaped = tensor_reshape(flat, 2, 2)
+  result = tensor_add(product, shaped)
+  defer tensor_free(product)
+  defer tensor_free(flat)
+  defer tensor_free(shaped)
+  defer tensor_free(result)
+  if tensor_backprop(result) != 0: ret 12
+  derivative = tensor_adjoint(x)
+  dx = tensor_cpu(derivative)
+  defer tensor_free(derivative)
+  defer tensor_free(dx)
+  if dx[0, 1] != 5.0 || dx[0, 3] != 9.0 || dx[1, 1] != 15.0 || dx[1, 3] != 19.0: ret 13
+  if dx[0, 0] != 0.0 || dx[0, 2] != 0.0 || dx[1, 4] != 0.0: ret 14
+  if !cuda:
+    view[0, 0] = 17.0
+    if x[0, 1] != 17.0: ret 15
+  ret 0
+
+fn verify_f64(cuda:bool) -> int:
+  data:[[f64; 4]; 2] = [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]
+  host = tensor_from_array(data)
+  defer tensor_free(host)
+  x = tensor_retain(host)
+  if cuda:
+    tensor_free(x)
+    x = tensor_cuda(host, 0)
+  defer tensor_free(x)
+  tensor_track(x)
+  strided = tensor_slice(x, 1, 0, 4, 2)
+  tail = tensor_slice(strided, 0, 1, 2, 1)
+  square = tensor_mul(tail, tail)
+  loss = tensor_loss_sum(square)
+  defer tensor_free(strided)
+  defer tensor_free(tail)
+  defer tensor_free(square)
+  defer tensor_free(loss)
+  if tensor_backprop(loss) != 0: ret 20
+  derivative = tensor_adjoint(x)
+  dx = tensor_cpu(derivative)
+  defer tensor_free(derivative)
+  defer tensor_free(dx)
+  if dx[1, 0] != 10.0 || dx[1, 2] != 14.0 || dx[0, 0] != 0.0 || dx[1, 1] != 0.0: ret 21
+  ret 0
+
+fn main() -> int:
+  cuda:bool = str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"), "1") != 0
+  if cuda && tensor_cuda_count() == 0: ret 1
+  status:int = verify_f32(cuda)
+  if status == 0: status = verify_f64(cuda)
+  ret status

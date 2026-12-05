@@ -1,0 +1,806 @@
+// Llama SentencePiece and Qwen byte BPE metadata for GGUF and portable exports.
+import "nn.model"
+import "nn.training"
+import "nn.checkpoint"
+import "str"
+import "str.utf8"
+
+extern fn speech_file_open(path:str, exclusive:int) -> *char
+extern fn tn_bpe_new(rules:*i32, count:int, vocabulary:int) -> *char
+extern fn tn_bpe_free(table:*char) -> int
+extern fn tn_bpe_base_byte(text:*char, length:int) -> int
+extern fn tn_bpe_decode(text:*char, length:int, output:*char, capacity:int) -> int
+extern fn tn_bpe_encode_qwen2(table:*char, bytes:*i32, text:*char, length:int, output:*i32, capacity:int) -> int
+
+let _VOCAB_LIMIT:int = 262144
+let _PIECE_LIMIT:int = 1024
+let _PROMPT_BYTES:int = 16384
+let _SCORE_LIMIT:float = 3.4028234663852886e38
+let _MERGE_LIMIT:int = 1048576
+
+struct SentencePieceEntry:
+  text:str
+  size:int
+  score:float
+  kind:int
+
+struct PieceTextBlock:
+  next:*PieceTextBlock
+  used:int
+  bytes:[char;65536]
+
+struct SentencePiece:
+  pieces:*SentencePieceEntry
+  lookup:*i32
+  size:int
+  buckets:int
+  bytes:[int;256]
+  context:int
+  bos:int
+  eos:int
+  unknown:int
+  add_bos:bool
+  space_prefix:bool
+  qwen2:bool
+  alphabet:[i32;256]
+  merges:*i32
+  merge_count:int
+  bpe:*char
+  text_blocks:*PieceTextBlock
+
+struct PieceSpan:
+  start:int
+  end:int
+  next:int
+  previous:int
+
+struct PiecePair:
+  left:int
+  right:int
+  end:int
+  score:float
+
+struct PieceHeap:
+  pairs:*PiecePair
+  count:int
+
+struct ChatMessage:
+  role:str
+  content:str
+
+fn free_tokenizer(tokenizer:*SentencePiece):
+  if tokenizer == 0: ret
+  unsafe:
+    if tokenizer.text_blocks == 0 && tokenizer.pieces != 0:
+      for i = 0; i < tokenizer.size; i++: free(tokenizer.pieces[i].text as *char)
+    let block = tokenizer.text_blocks
+    while block != 0:
+      let next = block.next
+      free(block as *char)
+      block = next
+    free(tokenizer.pieces as *char)
+    free(tokenizer.lookup as *char)
+    free(tokenizer.merges as *char)
+    tn_bpe_free(tokenizer.bpe)
+    free(tokenizer as *char)
+
+fn _create(size:int) -> *SentencePiece:
+  let none = 0 as *SentencePiece
+  if size < 1 || size > _VOCAB_LIMIT: ret none
+  unsafe:
+    let tokenizer = malloc(sizeof(SentencePiece)) as *SentencePiece
+    if tokenizer == 0: ret none
+    *tokenizer = SentencePiece{}
+    tokenizer.size = size
+    tokenizer.buckets = 2
+    while tokenizer.buckets < size*2: tokenizer.buckets = tokenizer.buckets*2
+    tokenizer.pieces = malloc(size*sizeof(SentencePieceEntry)) as *SentencePieceEntry
+    if tokenizer.pieces != 0:
+      for i = 0; i < size; i++: tokenizer.pieces[i] = SentencePieceEntry{}
+    tokenizer.lookup = malloc(tokenizer.buckets*4) as *i32
+    if tokenizer.pieces == 0 || tokenizer.lookup == 0:
+      free_tokenizer(tokenizer)
+      ret none
+    for i = 0; i < tokenizer.buckets; i++: tokenizer.lookup[i] = 0 as i32
+    ret tokenizer
+
+fn _bucket(data:*char, size:int, buckets:int) -> int:
+  let hash = 2166136261 as u32
+  unsafe:
+    for i = 0; i < size; i++: hash = (hash ^ (data[i] as u8 as u32)) * (16777619 as u32)
+  ret (hash as int) & (buckets-1)
+
+fn _same(a:*char, b:*char, size:int) -> bool:
+  for i = 0; i < size; i++:
+    if a[i] != b[i]: ret false
+  ret true
+
+fn same_token_ids(a:*SentencePiece, b:*SentencePiece) -> bool:
+  if a == 0 || b == 0 || a.qwen2 != b.qwen2 || a.size != b.size || a.bos != b.bos || a.eos != b.eos || a.unknown != b.unknown: ret false
+  unsafe:
+    for i = 0; i < a.size; i++:
+      let left = a.pieces[i]
+      let right = b.pieces[i]
+      if left.size != right.size || left.kind != right.kind || !_same(left.text as *char,right.text as *char,left.size): ret false
+  ret true
+
+fn _lookup(tokenizer:*SentencePiece, data:*char, size:int) -> int:
+  let index = _bucket(data,size,tokenizer.buckets)
+  unsafe:
+    while tokenizer.lookup[index] != 0:
+      let id = tokenizer.lookup[index] as int - 1
+      let entry = tokenizer.pieces[id]
+      if entry.size == size && _same(entry.text as *char,data,size): ret id
+      index = (index+1) & (tokenizer.buckets-1)
+  ret -1
+
+fn _hex(byte:int) -> int:
+  if byte >= 48 && byte <= 57: ret byte-48
+  if byte >= 65 && byte <= 70: ret byte-55
+  if byte >= 97 && byte <= 102: ret byte-87
+  ret -1
+
+fn _byte(entry:SentencePieceEntry) -> int:
+  let text = entry.text
+  if entry.size != 6 || text[0] != '<' || text[1] != '0' || text[2] != 'x' || text[5] != '>': ret -1
+  let high = _hex(text[3] as int)
+  let low = _hex(text[4] as int)
+  if high < 0 || low < 0: ret -1
+  ret high*16+low
+
+fn _index(tokenizer:*SentencePiece) -> bool:
+  if tokenizer.context < 1 || tokenizer.context > 1048576 || tokenizer.bos < -1 || tokenizer.bos >= tokenizer.size || tokenizer.eos < 0 || tokenizer.eos >= tokenizer.size || tokenizer.unknown < -1 || tokenizer.unknown >= tokenizer.size: ret false
+  if (tokenizer.add_bos && tokenizer.bos < 0) || (!tokenizer.qwen2 && (tokenizer.bos < 0 || tokenizer.unknown < 0)): ret false
+  if tokenizer.qwen2 && tokenizer.space_prefix: ret false
+  for i = 0; i < 256; i++: tokenizer.bytes[i] = tokenizer.unknown
+  for i = 0; i < 256; i++: tokenizer.alphabet[i] = -1 as i32
+  unsafe:
+    let decoded:[char;1024]
+    for id = 0; id < tokenizer.size; id++:
+      let piece = tokenizer.pieces[id]
+      if piece.text == 0 || piece.kind < 1 || piece.kind > 6 || !(piece.score >= -_SCORE_LIMIT && piece.score <= _SCORE_LIMIT): ret false
+      if piece.kind == 6:
+        if tokenizer.qwen2: ret false
+        let byte = _byte(piece)
+        if byte < 0 || tokenizer.bytes[byte] != tokenizer.unknown: ret false
+        tokenizer.bytes[byte] = id
+      else if piece.kind == 1 || (piece.kind == 4 && !tokenizer.qwen2):
+        if piece.size == 0 || _lookup(tokenizer,piece.text as *char,piece.size) >= 0: ret false
+        if tokenizer.qwen2:
+          if tn_bpe_decode(piece.text as *char,piece.size,&decoded[0],1024) < 1: ret false
+        else if str.utf8.count(piece.text,piece.size) < 0: ret false
+        let index = _bucket(piece.text as *char,piece.size,tokenizer.buckets)
+        while tokenizer.lookup[index] != 0: index = (index+1) & (tokenizer.buckets-1)
+        tokenizer.lookup[index] = (id+1) as i32
+        if tokenizer.qwen2:
+          let byte = tn_bpe_base_byte(piece.text as *char,piece.size)
+          if byte >= 0: tokenizer.alphabet[byte] = id as i32
+    if tokenizer.qwen2:
+      for i = 0; i < 256; i++:
+        if tokenizer.alphabet[i] < 0: ret false
+  ret true
+
+fn _read_gguf_bytes(archive:*Archive, data:*char, size:int):
+  if archive.failed || size < 0 || size > archive.remaining || fread(data,1,size,archive.file) != size:
+    archive.failed = true
+    ret
+  archive.remaining = archive.remaining-size
+
+// Imported vocabularies own their text in a small number of blocks.
+fn _piece_text(tokenizer:*SentencePiece, bytes:int) -> *char:
+  if tokenizer == 0: ret malloc(bytes)
+  unsafe:
+    let block = tokenizer.text_blocks
+    if block == 0 || bytes > 65536-block.used:
+      block = malloc(sizeof(PieceTextBlock)) as *PieceTextBlock
+      if block == 0: ret 0 as *char
+      block.next = tokenizer.text_blocks
+      block.used = 0
+      tokenizer.text_blocks = block
+    let text = &block.bytes[block.used]
+    block.used = block.used+bytes
+    ret text
+
+fn _read_text(archive:*Archive, size:int, gguf:bool, owner:*SentencePiece) -> str:
+  let none = 0 as str
+  if size < 0 || size > _PIECE_LIMIT || size > archive.remaining: ret none
+  unsafe:
+    let text = _piece_text(owner,size+1)
+    if text == 0: ret none
+    if gguf: _read_gguf_bytes(archive,text,size)
+    else: nn.checkpoint._read(archive,text,size)
+    text[size] = 0 as char
+    if archive.failed || len(text as str) != size:
+      if owner == 0: free(text)
+      ret none
+    ret text as str
+
+fn _gguf_int(archive:*Archive, width:int) -> int:
+  let bytes:[u8;8]
+  unsafe:
+    _read_gguf_bytes(archive,(&bytes[0]) as *char,width)
+  let value = 0
+  for i = 0; i < width; i++: value = value | ((bytes[i] as int) << (8*i))
+  ret value
+
+fn _skip(archive:*Archive, bytes:int) -> bool:
+  if bytes < 0 || bytes > archive.remaining || fseek(archive.file,bytes,1) != 0: ret false
+  archive.remaining = archive.remaining-bytes
+  ret true
+
+fn _skip_value(archive:*Archive, kind:int, count:int, length_width:int) -> bool:
+  let widths:[int;13] = [1,1,2,2,4,4,4,1,0,0,8,8,8]
+  if kind < 0 || kind > 12 || kind == 9 || count < 0 || count > archive.remaining: ret false
+  if kind == 8:
+    if count > archive.remaining/length_width: ret false
+    for i = 0; i < count; i++:
+      let size = _gguf_int(archive,length_width)
+      if archive.failed || !_skip(archive,size): ret false
+    ret true
+  if count > archive.remaining/widths[kind]: ret false
+  ret _skip(archive,count*widths[kind])
+
+struct LlamaGGUFSpec:
+  vocabulary:int
+  width:int
+  hidden:int
+  blocks:int
+  heads:int
+  kv_heads:int
+  context:int
+  rope_width:int
+  key_width:int
+  value_width:int
+  rope_base:float
+  norm_epsilon:float
+  valid:bool
+  qwen2:bool
+  qwen3:bool
+
+struct GGUFTokenizer:
+  fields:[int;4]
+  size:int
+  context:int
+  bos:int
+  eos:int
+  unknown:int
+  llama:bool
+  add_bos:bool
+  space_prefix:bool
+  length_width:int
+  llama_architecture:bool
+  scaled_rope:bool
+  byte_bpe:bool
+  qwen_pre:bool
+  qwen_architecture:bool
+  qwen3_architecture:bool
+  llama_fields:bool
+  qwen_fields:bool
+  qwen3_fields:bool
+  bos_flag:bool
+  prefix_flag:bool
+  sliding_window:int
+  merges:int
+  decoder:LlamaGGUFSpec
+
+fn _metadata(archive:*Archive, entries:int, info:*GGUFTokenizer) -> bool:
+  for _ = 0; _ < entries; _++:
+    let key = _read_text(archive,_gguf_int(archive,info.length_width),true,0 as *SentencePiece)
+    if key == 0: ret false
+    defer free(key as *char)
+    let kind = _gguf_int(archive,4)
+    let field = ""
+    if str.str_starts_with(key,"llama.") != 0:
+      info.llama_fields = true
+      unsafe: field = ((key as *char)+6) as str
+    else if str.str_starts_with(key,"qwen2.") != 0:
+      info.qwen_fields = true
+      unsafe: field = ((key as *char)+6) as str
+    else if str.str_starts_with(key,"qwen3.") != 0:
+      info.qwen3_fields = true
+      unsafe: field = ((key as *char)+6) as str
+    if str.str_eq(key,"tokenizer.ggml.model") != 0 && kind == 8:
+      let model = _read_text(archive,_gguf_int(archive,info.length_width),true,0 as *SentencePiece)
+      if model == 0: ret false
+      info.llama = str.str_eq(model,"llama") != 0
+      info.byte_bpe = str.str_eq(model,"gpt2") != 0
+      free(model as *char)
+      continue
+    if kind == 8 && (str.str_eq(key,"general.architecture") != 0 || str.str_eq(field,"rope.scaling.type") != 0 || str.str_eq(key,"tokenizer.ggml.pre") != 0):
+      let value = _read_text(archive,_gguf_int(archive,info.length_width),true,0 as *SentencePiece)
+      if value == 0: ret false
+      if str.str_eq(key,"general.architecture") != 0:
+        info.llama_architecture = str.str_eq(value,"llama") != 0
+        info.qwen_architecture = str.str_eq(value,"qwen2") != 0
+        info.qwen3_architecture = str.str_eq(value,"qwen3") != 0
+      else if str.str_eq(key,"tokenizer.ggml.pre") != 0: info.qwen_pre = str.str_eq(value,"qwen2") != 0
+      else if str.str_eq(value,"none") == 0: info.scaled_rope = true
+      free(value as *char)
+      continue
+    if kind == 4:
+      let value = _gguf_int(archive,4)
+      if str.str_eq(field,"context_length") != 0: info.context = value
+      else if str.str_eq(key,"tokenizer.ggml.bos_token_id") != 0: info.bos = value
+      else if str.str_eq(key,"tokenizer.ggml.eos_token_id") != 0: info.eos = value
+      else if str.str_eq(key,"tokenizer.ggml.unknown_token_id") != 0: info.unknown = value
+      else if str.str_eq(field,"embedding_length") != 0: info.decoder.width = value
+      else if str.str_eq(field,"feed_forward_length") != 0: info.decoder.hidden = value
+      else if str.str_eq(field,"block_count") != 0: info.decoder.blocks = value
+      else if str.str_eq(field,"attention.head_count") != 0: info.decoder.heads = value
+      else if str.str_eq(field,"attention.head_count_kv") != 0: info.decoder.kv_heads = value
+      else if str.str_eq(field,"rope.dimension_count") != 0: info.decoder.rope_width = value
+      else if str.str_eq(field,"attention.key_length") != 0: info.decoder.key_width = value
+      else if str.str_eq(field,"attention.value_length") != 0: info.decoder.value_width = value
+      else if str.str_eq(field,"attention.sliding_window") != 0: info.sliding_window = value
+      continue
+    if kind == 6:
+      let bits = _gguf_int(archive,4) as u32
+      unsafe:
+        let value = (*((&bits) as *f32)) as float
+        if str.str_eq(field,"attention.layer_norm_rms_epsilon") != 0: info.decoder.norm_epsilon = value
+        else if str.str_eq(field,"rope.freq_base") != 0: info.decoder.rope_base = value
+        else if (str.str_eq(field,"rope.scale_linear") != 0 || str.str_eq(field,"rope.scaling.factor") != 0) && value != 1.0: info.scaled_rope = true
+      continue
+    if kind == 7:
+      let value = _gguf_int(archive,1)
+      if str.str_eq(key,"tokenizer.ggml.add_bos_token") != 0:
+        info.add_bos = value != 0
+        info.bos_flag = true
+      else if str.str_eq(key,"tokenizer.ggml.add_space_prefix") != 0:
+        info.space_prefix = value != 0
+        info.prefix_flag = true
+      continue
+    if kind == 9:
+      let item = _gguf_int(archive,4)
+      let count = _gguf_int(archive,info.length_width)
+      let slot = -1
+      if str.str_eq(key,"tokenizer.ggml.tokens") != 0 && item == 8: slot = 0
+      if str.str_eq(key,"tokenizer.ggml.scores") != 0 && item == 6: slot = 1
+      if str.str_eq(key,"tokenizer.ggml.token_type") != 0 && item == 5: slot = 2
+      if str.str_eq(key,"tokenizer.ggml.merges") != 0 && item == 8:
+        if count < 1 || count > _MERGE_LIMIT || info.fields[3] != 0: ret false
+        info.merges = count
+        info.fields[3] = ftell(archive.file)
+      if slot >= 0:
+        if count < 1 || count > _VOCAB_LIMIT || (info.size != 0 && info.size != count) || info.fields[slot] != 0: ret false
+        info.size = count
+        info.fields[slot] = ftell(archive.file)
+      if !_skip_value(archive,item,count,info.length_width): ret false
+    else if !_skip_value(archive,kind,1,info.length_width): ret false
+  if archive.failed || info.fields[0] <= 0 || info.fields[2] <= 0 || (info.llama_fields && info.qwen_fields): ret false
+  if info.llama: ret info.fields[1] > 0
+  if !info.byte_bpe || !info.qwen_pre || info.fields[3] <= 0: ret false
+  if !info.bos_flag: info.add_bos = false
+  if !info.prefix_flag: info.space_prefix = false
+  ret true
+
+fn _start_bpe(tokenizer:*SentencePiece) -> bool:
+  if tokenizer.merges == 0 || tokenizer.merge_count < 1 || tokenizer.merge_count > _MERGE_LIMIT: ret false
+  unsafe:
+    for i = 0; i < tokenizer.merge_count; i++:
+      let rule = tokenizer.merges+3*i
+      let left = rule[0] as int
+      let right = rule[1] as int
+      let id = rule[2] as int
+      if left < 0 || right < 0 || id < 0 || left >= tokenizer.size || right >= tokenizer.size || id >= tokenizer.size: ret false
+      let a = tokenizer.pieces[left]
+      let b = tokenizer.pieces[right]
+      let merged = tokenizer.pieces[id]
+      if a.kind != 1 || b.kind != 1 || merged.kind != 1 || a.size+b.size != merged.size: ret false
+      if !_same(a.text as *char,merged.text as *char,a.size) || !_same(b.text as *char,(merged.text as *char)+a.size,b.size): ret false
+  tokenizer.bpe = tn_bpe_new(tokenizer.merges,tokenizer.merge_count,tokenizer.size)
+  ret tokenizer.bpe != 0
+
+fn _read_gguf_merges(tokenizer:*SentencePiece, archive:*Archive, info:GGUFTokenizer) -> bool:
+  unsafe:
+    tokenizer.merge_count = info.merges
+    tokenizer.merges = malloc(info.merges*12) as *i32
+    if tokenizer.merges == 0: ret false
+    let pair:[char;1024]
+    let joined:[char;1024]
+    for i = 0; i < info.merges; i++:
+      let size = _gguf_int(archive,info.length_width)
+      if size < 3 || size > _PIECE_LIMIT: ret false
+      _read_gguf_bytes(archive,&pair[0],size)
+      if archive.failed: ret false
+      let split = 0
+      while split < size && pair[split] != ' ': split = split+1
+      if split < 1 || split >= size-1: ret false
+      let left = _lookup(tokenizer,&pair[0],split)
+      let right = _lookup(tokenizer,(&pair[0])+split+1,size-split-1)
+      for j = 0; j < split; j++: joined[j] = pair[j]
+      for j = split+1; j < size; j++: joined[j-1] = pair[j]
+      let id = _lookup(tokenizer,&joined[0],size-1)
+      if left < 0 || right < 0 || id < 0: ret false
+      tokenizer.merges[3*i] = left as i32
+      tokenizer.merges[3*i+1] = right as i32
+      tokenizer.merges[3*i+2] = id as i32
+  ret !archive.failed && _start_bpe(tokenizer)
+
+fn _fill_gguf(tokenizer:*SentencePiece, file:*char, size:int, info:GGUFTokenizer) -> bool:
+  for slot = 0; slot < 3; slot++:
+    let offset = info.fields[slot]
+    if offset == 0 && slot == 1 && tokenizer.qwen2: continue
+    if fseek(file,offset,0) != 0: ret false
+    let archive = nn.checkpoint._new_archive(file,size-offset)
+    for i = 0; i < tokenizer.size; i++:
+      unsafe:
+        let entry = &tokenizer.pieces[i]
+        if slot == 0:
+          entry.size = _gguf_int(&archive,info.length_width)
+          entry.text = _read_text(&archive,entry.size,true,tokenizer)
+          if entry.text == 0: ret false
+        else if slot == 1:
+          let bits = _gguf_int(&archive,4) as u32
+          entry.score = (*((&bits) as *f32)) as float
+        else: entry.kind = _gguf_int(&archive,4)
+        if archive.failed: ret false
+  if !_index(tokenizer): ret false
+  if !tokenizer.qwen2: ret true
+  if fseek(file,info.fields[3],0) != 0: ret false
+  let rules = nn.checkpoint._new_archive(file,size-info.fields[3])
+  unsafe: ret _read_gguf_merges(tokenizer,&rules,info)
+
+fn _read_gguf_info(file:*char, size:int, info:*GGUFTokenizer) -> bool:
+  if size < 16 || fseek(file,0,0) != 0: ret false
+  let archive = nn.checkpoint._new_archive(file,size)
+  unsafe:
+    if _gguf_int(&archive,4) != 1179993927: ret false
+    let version = _gguf_int(&archive,4)
+    *info = GGUFTokenizer{bos:-1,eos:-1,unknown:-1,add_bos:true,space_prefix:true}
+    if version < 1 || version > 3: ret false
+    info.length_width = 8
+    if version == 1: info.length_width = 4
+    _gguf_int(&archive,info.length_width)
+    let entries = _gguf_int(&archive,info.length_width)
+    info.decoder.rope_base = 10000.0
+    info.decoder.norm_epsilon = 0.00001
+    ret entries > 0 && entries <= 65536 && _metadata(&archive,entries,info)
+
+fn load_gguf(path:str) -> *SentencePiece:
+  let none = 0 as *SentencePiece
+  let file = speech_file_open(path,0)
+  if file == 0: ret none
+  defer fclose(file)
+  if fseek(file,0,2) != 0: ret none
+  let size = ftell(file)
+  let info:GGUFTokenizer
+  unsafe:
+    if !_read_gguf_info(file,size,&info): ret none
+  let tokenizer = _create(info.size)
+  if tokenizer == 0: ret none
+  tokenizer.context = info.context
+  tokenizer.bos = info.bos
+  tokenizer.eos = info.eos
+  tokenizer.unknown = info.unknown
+  tokenizer.add_bos = info.add_bos
+  tokenizer.space_prefix = info.space_prefix
+  tokenizer.qwen2 = info.byte_bpe
+  if _fill_gguf(tokenizer,file,size,info): ret tokenizer
+  free_tokenizer(tokenizer)
+  ret none
+
+fn _decoder_gguf_spec(path:str, architecture:int) -> LlamaGGUFSpec:
+  let invalid:LlamaGGUFSpec
+  let file = speech_file_open(path,0)
+  if file == 0: ret invalid
+  defer fclose(file)
+  if fseek(file,0,2) != 0: ret invalid
+  let info:GGUFTokenizer
+  unsafe:
+    if !_read_gguf_info(file,ftell(file),&info) || info.scaled_rope || (info.sliding_window != 0 && info.sliding_window < info.context): ret invalid
+  if architecture == 3:
+    if !info.qwen3_architecture || !info.byte_bpe || !info.qwen3_fields: ret invalid
+  else if architecture == 2:
+    if !info.qwen_architecture || !info.byte_bpe || !info.qwen_fields: ret invalid
+  else if !info.llama_architecture || !info.llama || !info.llama_fields: ret invalid
+  let result = info.decoder
+  result.vocabulary = info.size
+  result.context = info.context
+  if result.kv_heads == 0: result.kv_heads = result.heads
+  if result.heads < 1 || result.kv_heads < 1 || result.heads%result.kv_heads != 0 || result.width < 1: ret invalid
+  let head_width = result.width/result.heads
+  if architecture == 3:
+    if result.key_width > 0: head_width = result.key_width
+    else if result.rope_width > 0: head_width = result.rope_width
+  else if result.width%result.heads != 0: ret invalid
+  if result.rope_width == 0: result.rope_width = head_width
+  if head_width < 2 || head_width%2 != 0 || head_width != result.rope_width || result.heads > 65536/head_width: ret invalid
+  if (result.key_width != 0 && result.key_width != head_width) || (result.value_width != 0 && result.value_width != head_width): ret invalid
+  if result.blocks < 1 || result.blocks > 256 || result.hidden < 1 || result.context < 1 || result.context > 1048576: ret invalid
+  if !(result.rope_base > 0.0 && result.rope_base <= 3.4028234663852886e38 && result.norm_epsilon > 0.0 && result.norm_epsilon <= 3.4028234663852886e38): ret invalid
+  result.valid = true
+  result.qwen2 = architecture == 2
+  result.qwen3 = architecture == 3
+  ret result
+
+fn llama_gguf_spec(path:str) -> LlamaGGUFSpec:
+  ret _decoder_gguf_spec(path,1)
+
+fn qwen2_gguf_spec(path:str) -> LlamaGGUFSpec:
+  ret _decoder_gguf_spec(path,2)
+
+fn qwen3_gguf_spec(path:str) -> LlamaGGUFSpec:
+  ret _decoder_gguf_spec(path,3)
+
+fn write_metadata(archive:*Archive, tokenizer:*SentencePiece):
+  let size = tokenizer.size
+  if tokenizer.qwen2: size = -size
+  nn.checkpoint._put(archive,size)
+  nn.checkpoint._put(archive,tokenizer.context)
+  nn.checkpoint._put(archive,tokenizer.bos)
+  nn.checkpoint._put(archive,tokenizer.eos)
+  nn.checkpoint._put(archive,tokenizer.unknown)
+  nn.checkpoint._put(archive,tokenizer.add_bos as int)
+  nn.checkpoint._put(archive,tokenizer.space_prefix as int)
+  unsafe:
+    for i = 0; i < tokenizer.size && !archive.failed; i++:
+      let entry = tokenizer.pieces[i]
+      nn.checkpoint._put(archive,entry.kind)
+      nn.checkpoint._put_float(archive,entry.score)
+      nn.checkpoint._put(archive,entry.size)
+      nn.checkpoint._write(archive,entry.text as *char,entry.size)
+    if tokenizer.qwen2:
+      nn.checkpoint._put(archive,tokenizer.merge_count)
+      for i = 0; i < tokenizer.merge_count*3 && !archive.failed; i++:
+        nn.checkpoint._put(archive,tokenizer.merges[i] as int)
+
+fn _read_metadata_body(archive:*Archive, tokenizer:*SentencePiece) -> bool:
+  tokenizer.context = nn.checkpoint._get(archive)
+  tokenizer.bos = nn.checkpoint._get(archive)
+  tokenizer.eos = nn.checkpoint._get(archive)
+  tokenizer.unknown = nn.checkpoint._get(archive)
+  let bos = nn.checkpoint._get(archive)
+  let prefix = nn.checkpoint._get(archive)
+  if bos < 0 || bos > 1 || prefix < 0 || prefix > 1: ret false
+  tokenizer.add_bos = bos != 0
+  tokenizer.space_prefix = prefix != 0
+  for i = 0; i < tokenizer.size; i++:
+    unsafe:
+      let entry = &tokenizer.pieces[i]
+      entry.kind = nn.checkpoint._get(archive)
+      entry.score = nn.checkpoint._get_float(archive)
+      entry.size = nn.checkpoint._get(archive)
+      entry.text = _read_text(archive,entry.size,false,tokenizer)
+      if entry.text == 0: ret false
+  if archive.failed || !_index(tokenizer): ret false
+  if !tokenizer.qwen2: ret true
+  let merges = nn.checkpoint._get(archive)
+  if merges < 1 || merges > _MERGE_LIMIT || merges > archive.remaining/24: ret false
+  tokenizer.merge_count = merges
+  unsafe:
+    tokenizer.merges = malloc(merges*12) as *i32
+    if tokenizer.merges == 0: ret false
+    for i = 0; i < merges*3; i++:
+      let id = nn.checkpoint._get(archive)
+      if archive.failed || id < 0 || id >= tokenizer.size: ret false
+      tokenizer.merges[i] = id as i32
+  ret _start_bpe(tokenizer)
+
+fn read_metadata(archive:*Archive) -> *SentencePiece:
+  let none = 0 as *SentencePiece
+  let size = nn.checkpoint._get(archive)
+  let qwen2 = size < 0
+  if size < -_VOCAB_LIMIT: ret none
+  if qwen2: size = -size
+  if archive.failed || size < 1 || size > archive.remaining/24: ret none
+  let tokenizer = _create(size)
+  if tokenizer == 0: ret none
+  tokenizer.qwen2 = qwen2
+  if _read_metadata_body(archive,tokenizer): ret tokenizer
+  free_tokenizer(tokenizer)
+  ret none
+
+fn _space(out:*char, offset:int):
+  out[offset] = 226 as char
+  out[offset+1] = 150 as char
+  out[offset+2] = 129 as char
+
+fn _higher_pair(a:PiecePair, b:PiecePair) -> bool:
+  ret a.score > b.score || (a.score == b.score && a.left < b.left)
+
+fn _queue_pair(tokenizer:*SentencePiece, data:*char, spans:*PieceSpan, left:int, heap:*PieceHeap):
+  if left < 0: ret
+  unsafe:
+    let right = spans[left].next
+    if right < 0: ret
+    let end = spans[right].end
+    let id = _lookup(tokenizer,data+spans[left].start,end-spans[left].start)
+    if id < 0: ret
+    let pair = PiecePair{left:left,right:right,end:end,score:tokenizer.pieces[id].score}
+    let index = heap.count
+    heap.count = heap.count+1
+    while index > 0:
+      let parent = (index-1)/2
+      if !_higher_pair(pair,heap.pairs[parent]): break
+      heap.pairs[index] = heap.pairs[parent]
+      index = parent
+    heap.pairs[index] = pair
+
+fn _take_pair(heap:*PieceHeap) -> PiecePair:
+  unsafe:
+    let first = heap.pairs[0]
+    heap.count = heap.count-1
+    let last = heap.pairs[heap.count]
+    let index = 0
+    let child = 1
+    while child < heap.count:
+      if child+1 < heap.count && _higher_pair(heap.pairs[child+1],heap.pairs[child]): child = child+1
+      if !_higher_pair(heap.pairs[child],last): break
+      heap.pairs[index] = heap.pairs[child]
+      index = child
+      child = index*2+1
+    heap.pairs[index] = last
+    ret first
+
+fn _merge(tokenizer:*SentencePiece, data:*char, spans:*PieceSpan, count:int) -> bool:
+  if count < 2: ret true
+  unsafe:
+    // There are at most count-1 initial pairs and two replacements per merge.
+    let pairs = malloc((count-1)*3*sizeof(PiecePair)) as *PiecePair
+    defer free(pairs as *char)
+    if pairs == 0: ret false
+    let heap = PieceHeap{pairs:pairs}
+    for i = 0; i < count-1; i++: _queue_pair(tokenizer,data,spans,i,&heap)
+    while heap.count > 0:
+      let first = _take_pair(&heap)
+      let left = first.left
+      let right = first.right
+      if spans[left].next != right || spans[right].end != first.end: continue
+      let next = spans[right].next
+      spans[left].end = first.end
+      spans[left].next = next
+      spans[right].next = -1
+      if next >= 0: spans[next].previous = left
+      _queue_pair(tokenizer,data,spans,spans[left].previous,&heap)
+      _queue_pair(tokenizer,data,spans,left,&heap)
+  ret true
+
+// Worst-case byte fallback after expanding spaces and inserting BOS.
+fn text_token_capacity() -> int:
+  ret _PROMPT_BYTES*3+1
+
+// Returns the count, or a negative result when the prompt cannot fit.
+fn encode(tokenizer:*SentencePiece, prompt:str, output:*i32, capacity:int) -> int:
+  if tokenizer == 0 || prompt == 0 || output == 0 || capacity < 1: ret -1
+  let size = len(prompt)
+  if size > _PROMPT_BYTES: ret -1
+  if tokenizer.qwen2:
+    unsafe:
+      let count = 0
+      if tokenizer.add_bos:
+        output[0] = tokenizer.bos as i32
+        count = 1
+      let written = tn_bpe_encode_qwen2(tokenizer.bpe,&tokenizer.alphabet[0],prompt as *char,size,output+count,capacity-count)
+      if written < 0: ret written
+      ret count+written
+  unsafe:
+    let text = malloc(3*size+4)
+    defer free(text)
+    let spans = malloc((size+1)*sizeof(PieceSpan)) as *PieceSpan
+    defer free(spans as *char)
+    if text == 0 || spans == 0: ret -1
+    let bytes = 0
+    let count = 0
+    if tokenizer.add_bos:
+      output[0] = tokenizer.bos as i32
+      count = 1
+    if size == 0: ret count
+    if tokenizer.space_prefix:
+      _space(text,bytes)
+      bytes = bytes+3
+    for i = 0; i < size; i++:
+      if prompt[i] == ' ':
+        _space(text,bytes)
+        bytes = bytes+3
+      else:
+        text[bytes] = prompt[i]
+        bytes = bytes+1
+    let at = 0
+    let n = 0
+    while at < bytes:
+      let width = str.utf8.width((text+at) as str,bytes-at)
+      if width == 0: width = 1
+      spans[n] = PieceSpan{start:at,end:at+width,next:n+1,previous:n-1}
+      at = at+width
+      n = n+1
+    spans[n-1].next = -1
+    if !_merge(tokenizer,text,spans,n): ret -1
+    let i = 0
+    while i >= 0:
+      let span = spans[i]
+      let id = _lookup(tokenizer,text+span.start,span.end-span.start)
+      if id >= 0:
+        if count >= capacity: ret -1
+        output[count] = id as i32
+        count = count+1
+      else:
+        for j = span.start; j < span.end; j++:
+          if count >= capacity: ret -1
+          output[count] = tokenizer.bytes[text[j] as u8 as int] as i32
+          count = count+1
+      i = span.next
+    ret count
+
+// Write raw pieces so consecutive byte tokens can form one UTF-8 scalar.
+fn _qwen2_control(tokenizer:*SentencePiece, name:str) -> int:
+  unsafe:
+    for i = 0; i < tokenizer.size; i++:
+      let entry = tokenizer.pieces[i]
+      if entry.kind == 3 && str.str_eq(entry.text,name) != 0: ret i
+  ret -1
+
+fn _qwen2_text(tokenizer:*SentencePiece, text:str, output:*i32, capacity:int) -> int:
+  if text == 0 || capacity < 0 || len(text) > _PROMPT_BYTES: ret -1
+  unsafe:
+    ret tn_bpe_encode_qwen2(tokenizer.bpe,&tokenizer.alphabet[0],text as *char,len(text),output,capacity)
+
+fn _qwen2_message(tokenizer:*SentencePiece, entry:ChatMessage, start:int, end:int, output:*i32, capacity:int) -> int:
+  if entry.content == 0 || len(entry.content) > _PROMPT_BYTES-len(entry.role)-1 || capacity < 2: ret -1
+  let line = str.str_cat3(entry.role,"\n",entry.content)
+  if line == 0: ret -1
+  unsafe:
+    defer free(line as *char)
+    output[0] = start as i32
+    let encoded = _qwen2_text(tokenizer,line,output+1,capacity-2)
+    if encoded < 0: ret -1
+    output[encoded+1] = end as i32
+    let newline = _qwen2_text(tokenizer,"\n",output+encoded+2,capacity-encoded-2)
+    if newline < 0: ret -1
+    ret encoded+newline+2
+
+// Encode an optional system message, alternating user and assistant messages,
+// and the final assistant header. Message content uses literal byte BPE.
+fn encode_qwen2_chat(tokenizer:*SentencePiece, messages:*ChatMessage, count:int, output:*i32, capacity:int) -> int:
+  if tokenizer == 0 || !tokenizer.qwen2 || tokenizer.add_bos || messages == 0 || count < 1 || count > 4096 || output == 0 || capacity < 1: ret -1
+  let start = _qwen2_control(tokenizer,"<|im_start|>")
+  let end = _qwen2_control(tokenizer,"<|im_end|>")
+  if start < 0 || end < 0 || end != tokenizer.eos: ret -1
+  let used = 0
+  let system = ChatMessage{role:"system",content:"You are Qwen, created by Alibaba Cloud. You are a helpful assistant."}
+  let first = 0
+  unsafe:
+    if str.str_eq(messages[0].role,"system") != 0:
+      system = messages[0]
+      first = 1
+    if (count-first)%2 != 1: ret -1
+    used = _qwen2_message(tokenizer,system,start,end,output,capacity)
+    if used < 0: ret -1
+    for i = first; i < count; i++:
+      let expected = "user"
+      if (i-first)%2 != 0: expected = "assistant"
+      if str.str_eq(messages[i].role,expected) == 0: ret -1
+      let size = _qwen2_message(tokenizer,messages[i],start,end,output+used,capacity-used)
+      if size < 0: ret -1
+      used = used+size
+    if used >= capacity: ret -1
+    output[used] = start as i32
+    let header = _qwen2_text(tokenizer,"assistant\n",output+used+1,capacity-used-1)
+    if header < 0: ret -1
+    ret used+header+1
+
+fn piece(tokenizer:*SentencePiece, token:int, output:*char, capacity:int) -> int:
+  if tokenizer == 0 || token < 0 || token >= tokenizer.size || output == 0: ret -1
+  let entry = tokenizer.pieces[token]
+  if entry.kind == 3 || entry.kind == 5: ret 0
+  if tokenizer.qwen2 && entry.kind == 1:
+    ret tn_bpe_decode(entry.text as *char,entry.size,output,capacity)
+  if capacity < entry.size: ret -1
+  unsafe:
+    if tokenizer.qwen2:
+      for i = 0; i < entry.size; i++: output[i] = entry.text[i]
+      ret entry.size
+    if entry.kind == 6:
+      output[0] = _byte(entry) as char
+      ret 1
+    let at = 0
+    let size = 0
+    while at < entry.size:
+      if entry.size-at >= 3 && (entry.text[at] as u8) == 226 && (entry.text[at+1] as u8) == 150 && (entry.text[at+2] as u8) == 129:
+        output[size] = ' '
+        at = at+3
+      else:
+        output[size] = entry.text[at]
+        at = at+1
+      size = size+1
+    ret size

@@ -1,0 +1,84 @@
+fn close(actual:f64, expected:f64, tolerance:f64) -> bool:
+  let error = actual - expected
+  ret error >= -tolerance && error <= tolerance
+
+fn layer_loss(x:[[f64; 3]; 2], w:[f64; 3], b:[f64; 3], dy:[[f64; 3]; 2]) -> f64:
+  ret tensor_sum(tensor_mul(tensor_layernorm(x, w, b, 0.125), dy))
+
+fn rms_loss(x:[[f64; 3]; 2], w:[f64; 3], dy:[[f64; 3]; 2]) -> f64:
+  ret tensor_sum(tensor_mul(tensor_rmsnorm(x, w, 0.125), dy))
+
+fn main() -> int:
+  small:[[f16; 2]; 2] = [[1.0, 3.0], [2.0, 2.0]]
+  weight:[bf16; 2] = [2.0, 3.0]
+  bias:[f32; 2] = [10.0, 20.0]
+  upstream:[[f32; 2]; 2] = [[1.0, 2.0], [3.0, 4.0]]
+  eps:f16 = 3.0
+  y:[[f32; 2]; 2] = tensor_layernorm(small, weight, bias, eps)
+  if y[0][0] != 9.0 || y[0][1] != 21.5 || y[1][0] != 10.0 || y[1][1] != 20.0: ret 1
+  dx:[[f32; 2]; 2] = tensor_layernorm_grad(small, weight, upstream, eps)
+  dw:[f32; 2] = tensor_layernorm_weight_grad(small, upstream, eps)
+  db:[f32; 2] = tensor_layernorm_bias_grad(upstream)
+  if dx[0][0] != -0.75 || dx[0][1] != 0.75 || dw[0] != -0.5 || dw[1] != 1.0: ret 2
+  if db[0] != 4.0 || db[1] != 6.0: ret 3
+
+  rms_input:[f32; 2] = [0.0, 2.0]
+  rms_upstream:[f32; 2] = [1.0, 2.0]
+  rms = tensor_rmsnorm(rms_input, weight, 2)
+  rms_dx = tensor_rmsnorm_grad(rms_input, weight, rms_upstream, 2)
+  rms_dw = tensor_rmsnorm_weight_grad(rms_input, rms_upstream, 2)
+  if rms[0] != 0.0 || rms[1] != 3.0 || rms_dx[0] != 1.0 || rms_dx[1] != 1.5: ret 4
+  if rms_dw[0] != 0.0 || rms_dw[1] != 2.0: ret 5
+
+  // Compare the analytic input, weight, and bias gradients with finite differences.
+  x:[[f64; 3]; 2] = [[1.5, -0.75, 0.5], [3.0, 2.0, -2.0]]
+  w:[f64; 3] = [0.4, -1.5, 0.8]
+  b:[f64; 3] = [2.0, 0.2, -0.1]
+  g:[[f64; 3]; 2] = [[-0.4, 0.7, 1.1], [0.5, -0.2, 0.8]]
+  lx = tensor_layernorm_grad(x, w, g, 0.125)
+  lw = tensor_layernorm_weight_grad(x, g, 0.125)
+  lb = tensor_layernorm_bias_grad(g)
+  rx = tensor_rmsnorm_grad(x, w, g, 0.125)
+  rw = tensor_rmsnorm_weight_grad(x, g, 0.125)
+  h:f64 = 0.000001
+  j:int = 0
+  while j < 3:
+    i:int = 0
+    while i < 2:
+      plus = x
+      minus = x
+      plus[i][j] = plus[i][j] + h
+      minus[i][j] = minus[i][j] - h
+      layer_dx = (layer_loss(plus, w, b, g) - layer_loss(minus, w, b, g)) / (2.0 * h)
+      rms_input_grad = (rms_loss(plus, w, g) - rms_loss(minus, w, g)) / (2.0 * h)
+      if !close(lx[i][j], layer_dx, 0.00000001): ret 6
+      if !close(rx[i][j], rms_input_grad, 0.00000001): ret 7
+      i += 1
+    wp = w
+    wm = w
+    bp = b
+    bm = b
+    wp[j] = wp[j] + h
+    wm[j] = wm[j] - h
+    bp[j] = bp[j] + h
+    bm[j] = bm[j] - h
+    if !close(lw[j], (layer_loss(x, wp, b, g) - layer_loss(x, wm, b, g)) / (2.0 * h), 0.00000001): ret 8
+    if !close(lb[j], (layer_loss(x, w, bp, g) - layer_loss(x, w, bm, g)) / (2.0 * h), 0.00000001): ret 9
+    if !close(rw[j], (rms_loss(x, wp, g) - rms_loss(x, wm, g)) / (2.0 * h), 0.00000001): ret 10
+    j += 1
+
+  // Squaring or directly centering these values would overflow in f64.
+  large:[f64; 2] = [1.7e308, -1.7e308]
+  ones:[f64; 2] = [1.0, 1.0]
+  zeros:[f64; 2] = [0.0, 0.0]
+  centered = tensor_layernorm(large, ones, zeros, 1.0)
+  magnitude = tensor_rmsnorm(large, ones, 1.0)
+  if !close(centered[0], 1.0, 0.000000000001) || !close(centered[1], -1.0, 0.000000000001): ret 11
+  if !close(magnitude[0], 1.0, 0.000000000001) || !close(magnitude[1], -1.0, 0.000000000001): ret 12
+  constant:[f64; 2] = [1.7e308, 1.7e308]
+  flat = tensor_layernorm(constant, ones, zeros, 1.0e-300)
+  if flat[0] != 0.0 || flat[1] != 0.0: ret 13
+  almost_constant:[f64; 2] = [10000000000000000.0, 10000000000000002.0]
+  shifted = tensor_layernorm(almost_constant, ones, zeros, 1.0)
+  if !close(shifted[0], -0.7071067811865475, 0.000000000001) || !close(shifted[1], 0.7071067811865475, 0.000000000001): ret 14
+  ret 0

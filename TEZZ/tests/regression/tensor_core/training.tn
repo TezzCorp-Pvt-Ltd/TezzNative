@@ -1,0 +1,131 @@
+import "tensor"
+import "tensor.operators"
+
+fn absolute(value:f64) -> f64:
+  if value < 0.0: ret -value
+  ret value
+
+fn verify_wide_softmax() -> int:
+  let logits:[[f16; 17]; 9]
+  let upstream:[[bf16; 17]; 9]
+  let row = 0
+  while row < 9:
+    let col = 0
+    while col < 17:
+      logits[row][col] = -1000.0
+      upstream[row][col] = (1.0 / 0.0) as bf16
+      col = col + 1
+    logits[row][1] = 1000.0
+    logits[row][16] = 1000.0
+    upstream[row][1] = 4.0
+    upstream[row][16] = 0.0
+    row = row + 1
+  p = tensor_softmax(logits)
+  g = tensor_softmax_grad(p, upstream)
+  x = tensor_from_array(logits)
+  defer tensor_free(x)
+  y = tensor_softmax(x)
+  defer tensor_free(y)
+  row = 0
+  while row < 9:
+    if p[row][1] != 0.5 || p[row][16] != 0.5 || y[row, 16] != p[row][16]: ret 11
+    if g[row][1] != 1.0 || g[row][16] != -1.0: ret 12
+    if p[row][0] != 0.0 || g[row][0] != 0.0: ret 13
+    row = row + 1
+  ret 0
+
+fn verify_f64_softmax_tape() -> int:
+  x = tensor_track(tensor_new<f64>(9, 17))
+  weights = tensor_new<f64>(9, 17)
+  defer tensor_free(x)
+  defer tensor_free(weights)
+  let row = 0
+  while row < 9:
+    let col = 0
+    while col < 17:
+      x[row, col] = -1000.0
+      col = col + 1
+    x[row, 1] = 1000.0
+    x[row, 16] = 1000.0
+    weights[row, 1] = ((row + 1) * 4) as f64
+    row = row + 1
+  p = tensor_softmax(x)
+  weighted = tensor_mul(p, weights)
+  defer tensor_free(p)
+  defer tensor_free(weighted)
+  if tensor_backprop(weighted) != 0: ret 14
+  dx = tensor_adjoint(x)
+  defer tensor_free(dx)
+  if dx[8, 1] != 9.0 || dx[8, 16] != -9.0 || dx[8, 0] != 0.0: ret 15
+  ret 0
+
+fn verify_causal_axis() -> int:
+  x:Tensor = tensor.tensor_require_grad(tensor.tensor_zeros_3d(3, 3, 17))
+  upstream:Tensor = tensor.tensor_zeros_3d(3, 3, 17)
+  defer tensor.tensor_free_tensor(x)
+  defer tensor.tensor_free_tensor(upstream)
+  let row = 0
+  while row < 3:
+    let col = 0
+    while col < 17:
+      tensor.tensor_set3(upstream, row, 1, col, 1.0)
+      tensor.tensor_set3(upstream, row, 2, col, 2.0)
+      col = col + 1
+    row = row + 1
+  p:Tensor = tensor.operators._tensor_softmax(x, 1, true)
+  weighted:Tensor = tensor.tensor_mul(p, upstream)
+  defer tensor.tensor_free_tensor(p)
+  defer tensor.tensor_free_tensor(weighted)
+  if tensor.tensor_backward(weighted) != 0: ret 16
+  dx:Tensor = tensor.tensor_get_grad(x)
+  if tensor.tensor_get3(dx, 0, 1, 16) != 0.0 || tensor.tensor_get3(dx, 1, 2, 16) != 0.0: ret 17
+  if tensor.tensor_get3(dx, 1, 0, 16) != -0.25 || tensor.tensor_get3(dx, 1, 1, 16) != 0.25: ret 18
+  if absolute(tensor.tensor_get3(dx, 2, 0, 16) + 1.0 / 3.0) > 1e-15: ret 19
+  if absolute(tensor.tensor_get3(dx, 2, 2, 16) - 1.0 / 3.0) > 1e-15: ret 20
+  ret 0
+
+fn main() -> int:
+  x:[[f32; 1]; 2] = [[1.0], [2.0]]
+  weight:[[f32; 1]; 1] = [[0.0]]
+  bias:[f32; 1] = [0.0]
+  expected:[[f32; 1]; 2] = [[3.0], [6.0]]
+  step:int = 0
+  while step < 48:
+    prediction = tensor_linear(x, weight, bias)
+    loss_gradient = tensor_mse_grad(prediction, expected)
+    weight_gradient = tensor_matmul(tensor_transpose(x), loss_gradient)
+    weight = tensor_sgd(weight, weight_gradient, 0.125)
+    step = step + 1
+  prediction = tensor_matmul(x, weight)
+  if absolute((weight[0][0] as f64) - 3.0) > 0.000001: ret 1
+  if tensor_mse(prediction, expected) > 0.0000000001: ret 2
+
+  logits:[[f64; 2]; 2] = [[1000.0, 1000.0], [0.0, 0.0]]
+  targets:[[f64; 2]; 2] = [[2.0, 0.0], [0.0, 3.0]]
+  loss:f64 = tensor_cross_entropy(logits, targets)
+  grad = tensor_cross_entropy_grad(logits, targets)
+  if absolute(loss - 0.6931471805599453) > 0.000000000001: ret 3
+  if grad[0][0] != -0.25 || grad[0][1] != 0.25 || grad[1][0] != 0.25: ret 4
+  shifted = tensor_sgd(logits, grad, 0.5)
+  if tensor_cross_entropy(shifted, targets) >= loss: ret 5
+
+  probs = tensor_softmax(logits)
+  upstream:[[f64; 2]; 2] = [[1.0, 0.0], [3.0, 1.0]]
+  jacobian = tensor_softmax_grad(probs, upstream)
+  if probs[0][0] != 0.5 || probs[1][1] != 0.5: ret 6
+  if jacobian[0][0] != 0.25 || jacobian[0][1] != -0.25 || jacobian[1][1] != -0.5: ret 7
+  data:[f64; 3] = [-1.0, 0.0, 1.0]
+  upstream_1d:[f64; 3] = [1.0, 2.0, 3.0]
+  r = tensor_relu(data)
+  g = tensor_relu_grad(data, upstream_1d)
+  s = tensor_sigmoid(data)
+  activation = tensor_gelu(data)
+  if r[0] != 0.0 || r[2] != 1.0 || g[0] != 0.0 || g[1] != 0.0 || g[2] != 3.0: ret 8
+  if s[1] != 0.5 || activation[1] != 0.0: ret 9
+  if absolute(activation[2] - 0.8413447460685429) > 0.000000000001: ret 10
+  let status = verify_wide_softmax()
+  if status != 0: ret status
+  status = verify_f64_softmax_tape()
+  if status != 0: ret status
+  tensor.tape_reset()
+  ret verify_causal_axis()

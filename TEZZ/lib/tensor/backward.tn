@@ -8,6 +8,12 @@ import "tensor.operators"
 import "tensor.state"
 import "tensor.storage"
 import "tensor.tape"
+import "tzautodiff"
+import "tztensor"
+
+extern fn tn_dyn_tensor_norm_backward_f64(dx:*float, dw:*float, db:*float, x:*float, weight:*float, dy:*float, rows:int, cols:int, epsilon:float, centered:int) -> int
+extern fn tn_tensor_softmax_backward_f64(dx:*float, p:*float, dy:*float, count:int, cols:int, inner:int, causal_rows:int) -> int
+extern fn tn_dyn_tensor_vjp(plan:*char, a:int, b:int, y:int, dy:int, da:int, db:int, dc:int) -> int
 
 fn _tape_mark_gradient(gradient:*Tensor, before:int) -> int:
   if gradient == 0 as *Tensor: ret 0
@@ -97,33 +103,26 @@ fn _tensor_backward_reduce(node:*TapeNode, out_grad:Tensor) -> int:
   ret 0
 
 fn _tensor_backward_softmax(node:*TapeNode, out_grad:Tensor) -> int:
-  if (*node).arg0_grad == 0 as *Tensor: ret 0
+  target:*Tensor = (*node).arg0_grad
+  if target == 0 as *Tensor: ret 0
   probs:Tensor = tensor.tape.tensor_load_p((*node).saved_out)
-  grad:Tensor = tensor.storage._tensor_zeros_like(probs)
-  if grad.data == 0 as *float: ret 0 - 1
+  if (*target).size != probs.size || out_grad.size != probs.size: ret -1
   d:int = tensor.storage.tensor_shape(probs, (*node).axis)
   inner:int = tensor.numeric._tensor_axis_inner(probs, (*node).axis)
-  outer:int = 0
-  while outer < probs.size / (d * inner):
-    lane:int = 0
-    while lane < inner:
-      base:int = outer * d * inner + lane
-      dot:float = 0.0
-      j:int = 0
-      while j < d:
-        index:int = base + j * inner
-        dot = dot + out_grad.data[index] * probs.data[index]
-        j = j + 1
-      j = 0
-      while j < d:
-        index:int = base + j * inner
-        grad.data[index] = probs.data[index] * (out_grad.data[index] - dot)
-        j = j + 1
-      lane = lane + 1
-    outer = outer + 1
-  tensor.tape.tensor_accumulate_grad((*node).arg0_grad, grad)
-  tensor.storage.tensor_free_tensor(grad)
-  ret 0
+  ret tn_tensor_softmax_backward_f64((*target).data, probs.data, out_grad.data, probs.size, d, inner, (*node).keepdim)
+
+fn _tensor_backward_typed_norm(node:*TapeNode, out_grad:Tensor, centered:int) -> int:
+  dx:*float = 0 as *float
+  dw:*float = 0 as *float
+  db:*float = 0 as *float
+  if (*node).arg0_grad != 0 as *Tensor: dx = (*(*node).arg0_grad).data
+  if (*node).arg1_grad != 0 as *Tensor: dw = (*(*node).arg1_grad).data
+  if (*node).arg2_grad != 0 as *Tensor: db = (*(*node).arg2_grad).data
+  x:Tensor = tensor.tape.tensor_load_p((*node).arg0)
+  weight:Tensor = tensor.tape.tensor_load_p((*node).arg1)
+  cols:int = tensor.storage.tensor_shape(x, x.ndim - 1)
+  if cols <= 0: ret -1
+  ret tn_dyn_tensor_norm_backward_f64(dx, dw, db, x.data, weight.data, out_grad.data, x.size / cols, cols, (*node).scalar_val, centered)
 
 fn _tensor_backward_norm(node:*TapeNode, out_grad:Tensor, centered:int) -> int:
   x:Tensor = tensor.tape.tensor_load_p((*node).arg0)
@@ -181,6 +180,18 @@ fn _tensor_backward_norm(node:*TapeNode, out_grad:Tensor, centered:int) -> int:
   tensor.storage.tensor_free_tensor(gw)
   tensor.storage.tensor_free_tensor(gb)
   ret 0
+
+extern fn tn_dyn_tensor_classification_backward_f64(dx:*float, dt:*float, x:*float, target:*float, dy:*float, count:int, cols:int) -> int
+
+fn _tensor_backward_typed_cross_entropy(node:*TapeNode, out_grad:Tensor) -> int:
+  logits:Tensor = tensor.tape.tensor_load_p((*node).arg0)
+  targets:Tensor = tensor.tape.tensor_load_p((*node).arg1)
+  dx:*float = 0 as *float
+  dt:*float = 0 as *float
+  if (*node).arg0_grad != 0 as *Tensor: dx = (*(*node).arg0_grad).data
+  if (*node).arg1_grad != 0 as *Tensor: dt = (*(*node).arg1_grad).data
+  cols:int = tensor.storage.tensor_shape(logits, logits.ndim - 1)
+  ret tn_dyn_tensor_classification_backward_f64(dx, dt, logits.data, targets.data, out_grad.data, logits.size, cols)
 
 fn _tensor_backward_cross_entropy(node:*TapeNode, out_grad:Tensor) -> int:
   logits:Tensor = tensor.tape.tensor_load_p((*node).arg0)
@@ -243,9 +254,394 @@ fn _tensor_backward_mse(node:*TapeNode, out_grad:Tensor) -> int:
   tensor.storage.tensor_free_tensor(diff)
   ret 0
 
+fn _tensor_backward_sdpa(node:*TapeNode, out_grad:Tensor) -> int:
+  dq:*float = 0 as *float
+  dk:*float = 0 as *float
+  dv:*float = 0 as *float
+  if (*node).arg0_grad != 0 as *Tensor: dq = (*(*node).arg0_grad).data
+  if (*node).arg1_grad != 0 as *Tensor: dk = (*(*node).arg1_grad).data
+  if (*node).arg2_grad != 0 as *Tensor: dv = (*(*node).arg2_grad).data
+  if dq == 0 as *float && dk == 0 as *float && dv == 0 as *float: ret 0
+  q:Tensor = tensor.tape.tensor_load_p((*node).arg0)
+  k:Tensor = tensor.tape.tensor_load_p((*node).arg1)
+  v:Tensor = tensor.tape.tensor_load_p((*node).arg2)
+  causal:int = 0
+  if (*node).scalar_val != 0.0: causal = 1
+  ret tensor.operators._tensor_sdpa_backward(q, k, v, out_grad, dq, dk, dv, causal, (*node).keepdim)
+
+fn _tensor_cpu_backward_step(node:*TapeNode) -> int:
+  unsafe:
+    out_g:Tensor = tensor.tape.tensor_load_p((*node).out_grad)
+    if out_g.size == 0: ret 0
+    if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_ADD()):
+      a0:Tensor = tensor.tape.tensor_load_p((*node).arg0)
+      a1:Tensor = tensor.tape.tensor_load_p((*node).arg1)
+      if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
+        g0:Tensor = tensor.tape.tensor_collapse_to_shape(out_g, a0)
+        tensor.tape.tensor_accumulate_grad((*node).arg0_grad, g0)
+        tensor.storage.tensor_free_tensor(g0)
+      if (*node).has_arg1 != 0 && (*node).arg1_grad != 0 as *Tensor:
+        g1:Tensor = tensor.tape.tensor_collapse_to_shape(out_g, a1)
+        tensor.tape.tensor_accumulate_grad((*node).arg1_grad, g1)
+        tensor.storage.tensor_free_tensor(g1)
+
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_SUB()):
+      a0:Tensor = tensor.tape.tensor_load_p((*node).arg0)
+      a1:Tensor = tensor.tape.tensor_load_p((*node).arg1)
+      if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
+        g0:Tensor = tensor.tape.tensor_collapse_to_shape(out_g, a0)
+        tensor.tape.tensor_accumulate_grad((*node).arg0_grad, g0)
+        tensor.storage.tensor_free_tensor(g0)
+      if (*node).has_arg1 != 0 && (*node).arg1_grad != 0 as *Tensor:
+        neg_g:Tensor = tensor.operators.tensor_neg(out_g)
+        g1:Tensor = tensor.tape.tensor_collapse_to_shape(neg_g, a1)
+        tensor.tape.tensor_accumulate_grad((*node).arg1_grad, g1)
+        tensor.storage.tensor_free_tensor(neg_g)
+        tensor.storage.tensor_free_tensor(g1)
+
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_MUL()):
+      a0:Tensor = tensor.tape.tensor_load_p((*node).arg0)
+      a1:Tensor = tensor.tape.tensor_load_p((*node).arg1)
+      if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
+        prod0:Tensor = tensor.operators.tensor_mul(out_g, a1)
+        g0:Tensor = tensor.tape.tensor_collapse_to_shape(prod0, a0)
+        tensor.tape.tensor_accumulate_grad((*node).arg0_grad, g0)
+        tensor.storage.tensor_free_tensor(prod0)
+        tensor.storage.tensor_free_tensor(g0)
+      if (*node).has_arg1 != 0 && (*node).arg1_grad != 0 as *Tensor:
+        prod1:Tensor = tensor.operators.tensor_mul(out_g, a0)
+        g1:Tensor = tensor.tape.tensor_collapse_to_shape(prod1, a1)
+        tensor.tape.tensor_accumulate_grad((*node).arg1_grad, g1)
+        tensor.storage.tensor_free_tensor(prod1)
+        tensor.storage.tensor_free_tensor(g1)
+
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_DIV()):
+      a0:Tensor = tensor.tape.tensor_load_p((*node).arg0)
+      a1:Tensor = tensor.tape.tensor_load_p((*node).arg1)
+      if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
+        d0:Tensor = tensor.operators.tensor_div(out_g, a1)
+        g0:Tensor = tensor.tape.tensor_collapse_to_shape(d0, a0)
+        tensor.tape.tensor_accumulate_grad((*node).arg0_grad, g0)
+        tensor.storage.tensor_free_tensor(d0)
+        tensor.storage.tensor_free_tensor(g0)
+      if (*node).has_arg1 != 0 && (*node).arg1_grad != 0 as *Tensor:
+        b_sq:Tensor = tensor.operators.tensor_mul(a1, a1)
+        num:Tensor = tensor.operators.tensor_mul(out_g, a0)
+        d1:Tensor = tensor.operators.tensor_div(num, b_sq)
+        neg_d1:Tensor = tensor.operators.tensor_neg(d1)
+        g1:Tensor = tensor.tape.tensor_collapse_to_shape(neg_d1, a1)
+        tensor.tape.tensor_accumulate_grad((*node).arg1_grad, g1)
+        tensor.storage.tensor_free_tensor(b_sq)
+        tensor.storage.tensor_free_tensor(num)
+        tensor.storage.tensor_free_tensor(d1)
+        tensor.storage.tensor_free_tensor(neg_d1)
+        tensor.storage.tensor_free_tensor(g1)
+
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_MATMUL()):
+      a0:Tensor = tensor.tape.tensor_load_p((*node).arg0)
+      a1:Tensor = tensor.tape.tensor_load_p((*node).arg1)
+      if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
+        ax0:int = a1.ndim - 2
+        ax1:int = a1.ndim - 1
+        if ax0 < 0: ax0 = 0
+        if ax1 < 0: ax1 = 1
+        bt:Tensor = tensor.storage.tensor_transpose(a1, ax0, ax1)
+        ga:Tensor = tensor.operators.tensor_matmul(out_g, bt)
+        ga_c:Tensor = tensor.tape.tensor_collapse_to_shape(ga, a0)
+        tensor.tape.tensor_accumulate_grad((*node).arg0_grad, ga_c)
+        tensor.storage.tensor_free_tensor(bt)
+        tensor.storage.tensor_free_tensor(ga)
+        tensor.storage.tensor_free_tensor(ga_c)
+      if (*node).has_arg1 != 0 && (*node).arg1_grad != 0 as *Tensor:
+        ax0:int = a0.ndim - 2
+        ax1:int = a0.ndim - 1
+        if ax0 < 0: ax0 = 0
+        if ax1 < 0: ax1 = 1
+        at:Tensor = tensor.storage.tensor_transpose(a0, ax0, ax1)
+        gb:Tensor = tensor.operators.tensor_matmul(at, out_g)
+        gb_c:Tensor = tensor.tape.tensor_collapse_to_shape(gb, a1)
+        tensor.tape.tensor_accumulate_grad((*node).arg1_grad, gb_c)
+        tensor.storage.tensor_free_tensor(at)
+        tensor.storage.tensor_free_tensor(gb)
+        tensor.storage.tensor_free_tensor(gb_c)
+
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_SCALE()):
+      if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
+        ga:Tensor = tensor.operators.tensor_scale(out_g, (*node).scalar_val)
+        tensor.tape.tensor_accumulate_grad((*node).arg0_grad, ga)
+        tensor.storage.tensor_free_tensor(ga)
+
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_NEG()):
+      if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
+        ga:Tensor = tensor.operators.tensor_neg(out_g)
+        tensor.tape.tensor_accumulate_grad((*node).arg0_grad, ga)
+        tensor.storage.tensor_free_tensor(ga)
+
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_RELU()):
+      a0:Tensor = tensor.tape.tensor_load_p((*node).arg0)
+      if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
+        ga:Tensor = tensor.storage._tensor_clone_raw(out_g)
+        i:int = 0
+        while i < ga.size:
+          if a0.data[i] <= 0.0:
+            ga.data[i] = 0.0
+          i = i + 1
+        tensor.tape.tensor_accumulate_grad((*node).arg0_grad, ga)
+        tensor.storage.tensor_free_tensor(ga)
+
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_SIGMOID()):
+      y_out:Tensor = tensor.tape.tensor_load_p((*node).saved_out)
+      if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
+        ga:Tensor = tensor.storage._tensor_clone_raw(out_g)
+        i:int = 0
+        while i < ga.size:
+          y_v:float = y_out.data[i]
+          ga.data[i] = ga.data[i] * y_v * (1.0 - y_v)
+          i = i + 1
+        tensor.tape.tensor_accumulate_grad((*node).arg0_grad, ga)
+        tensor.storage.tensor_free_tensor(ga)
+
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_TANH()):
+      y_out:Tensor = tensor.tape.tensor_load_p((*node).saved_out)
+      if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
+        ga:Tensor = tensor.storage._tensor_clone_raw(out_g)
+        i:int = 0
+        while i < ga.size:
+          y_v:float = y_out.data[i]
+          ga.data[i] = ga.data[i] * (1.0 - y_v * y_v)
+          i = i + 1
+        tensor.tape.tensor_accumulate_grad((*node).arg0_grad, ga)
+        tensor.storage.tensor_free_tensor(ga)
+
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_SILU()):
+      a0:Tensor = tensor.tape.tensor_load_p((*node).arg0)
+      y_out:Tensor = tensor.tape.tensor_load_p((*node).saved_out)
+      if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
+        ga:Tensor = tensor.storage._tensor_clone_raw(out_g)
+        i:int = 0
+        while i < ga.size:
+          x_val:float = a0.data[i]
+          sig:float = 1.0 / (1.0 + math.exp(0.0 - x_val))
+          c_val:float = y_out.data[i]
+          deriv:float = sig + c_val * (1.0 - sig)
+          ga.data[i] = ga.data[i] * deriv
+          i = i + 1
+        tensor.tape.tensor_accumulate_grad((*node).arg0_grad, ga)
+        tensor.storage.tensor_free_tensor(ga)
+
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_GELU()):
+      a0:Tensor = tensor.tape.tensor_load_p((*node).arg0)
+      if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
+        ga:Tensor = tensor.storage._tensor_clone_raw(out_g)
+        c_const:float = 0.7978845608028654
+        i:int = 0
+        while i < ga.size:
+          x_val:float = a0.data[i]
+          u:float = c_const * (x_val + 0.044715 * x_val * x_val * x_val)
+          th:float = math.tanh(u)
+          u_p:float = c_const * (1.0 + 0.134145 * x_val * x_val)
+          deriv:float = 0.5 * (1.0 + th) + 0.5 * x_val * (1.0 - th * th) * u_p
+          ga.data[i] = ga.data[i] * deriv
+          i = i + 1
+        tensor.tape.tensor_accumulate_grad((*node).arg0_grad, ga)
+        tensor.storage.tensor_free_tensor(ga)
+
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_SUM_ALL()):
+      a0:Tensor = tensor.tape.tensor_load_p((*node).arg0)
+      grad_val:float = out_g.data[0]
+      if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
+        ga:Tensor = tensor.storage._tensor_clone_raw(a0)
+        tensor.storage.tensor_fill(ga, grad_val)
+        tensor.tape.tensor_accumulate_grad((*node).arg0_grad, ga)
+        tensor.storage.tensor_free_tensor(ga)
+
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_MEAN_ALL()):
+      a0:Tensor = tensor.tape.tensor_load_p((*node).arg0)
+      grad_val:float = out_g.data[0]
+      if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
+        ga:Tensor = tensor.storage._tensor_clone_raw(a0)
+        scale_val:float = grad_val / (a0.size as float)
+        tensor.storage.tensor_fill(ga, scale_val)
+        tensor.tape.tensor_accumulate_grad((*node).arg0_grad, ga)
+        tensor.storage.tensor_free_tensor(ga)
+
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_MSE_LOSS()):
+      _tensor_backward_mse(node, out_g)
+
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_CROSS_ENTROPY()):
+      _tensor_backward_cross_entropy(node, out_g)
+
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_TYPED_CROSS_ENTROPY()):
+      if _tensor_backward_typed_cross_entropy(node, out_g) != 0:
+        (*tensor.state._state__tape_error()) = 1
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_NATIVE_BACKWARD()):
+      da:int = _tensor_gradient_address((*node).arg0_grad)
+      db:int = _tensor_gradient_address((*node).arg1_grad)
+      dc:int = _tensor_gradient_address((*node).arg2_grad)
+      if tn_dyn_tensor_vjp((*node).native_plan, 0, 0, 0, out_g.data as int, da, db, dc) != 0:
+        (*tensor.state._state__tape_error()) = 1
+
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_VIEW()):
+      _tensor_backward_view(node, out_g)
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_COPY()):
+      if (*node).arg0_grad != 0 as *Tensor:
+        source:Tensor = tensor.tape.tensor_load_p((*node).arg0)
+        grad:Tensor = tensor.storage._tensor_zeros_like(source)
+        if grad.size == out_g.size && grad.data != 0 as *float:
+          j:int = 0
+          while j < grad.size:
+            grad.data[j] = out_g.data[j]
+            j = j + 1
+          tensor.tape.tensor_accumulate_grad((*node).arg0_grad, grad)
+        tensor.storage.tensor_free_tensor(grad)
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_CLAMP()):
+      if (*node).arg0_grad != 0 as *Tensor:
+        mask:Tensor = tensor.tape.tensor_load_p((*node).saved_out)
+        grad:Tensor = tensor.numeric._tensor_mul_raw(out_g, mask)
+        tensor.tape.tensor_accumulate_grad((*node).arg0_grad, grad)
+        tensor.storage.tensor_free_tensor(grad)
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_ROPE()):
+      target:*Tensor = (*node).arg0_grad
+      if target != 0 as *Tensor:
+        if (*target).size != out_g.size || tensor.operators._tensor_rope_transform((*target).data, out_g, (*node).axis, (*node).scalar_val, 1) != 0:
+          (*tensor.state._state__tape_error()) = 1
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_SDPA()):
+      if _tensor_backward_sdpa(node, out_g) != 0:
+        (*tensor.state._state__tape_error()) = 1
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_SUM()) || (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_MEAN()):
+      _tensor_backward_reduce(node, out_g)
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_SOFTMAX()):
+      if _tensor_backward_softmax(node, out_g) != 0:
+        (*tensor.state._state__tape_error()) = 1
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_RMSNORM()):
+      _tensor_backward_norm(node, out_g, 0)
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_LAYERNORM()):
+      _tensor_backward_norm(node, out_g, 1)
+    else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_TYPED_RMSNORM()) || (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_TYPED_LAYERNORM()):
+      centered:int = (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_TYPED_LAYERNORM())
+      if _tensor_backward_typed_norm(node, out_g, centered) != 0:
+        (*tensor.state._state__tape_error()) = 1
+  ret 0
+
+fn _tensor_gradient_address(gradient:*Tensor) -> int:
+  if gradient == 0 as *Tensor: ret 0
+  unsafe:
+    ret (*gradient).data as int
+
+// Zero marks an unused bucket and -1 marks a removed gradient. At most
+// four adjoints are inserted per node, so the table stays below half full.
+fn _tensor_pending(table:*int, mask:int, gradient:int, insert:bool) -> bool:
+  if gradient == 0: ret false
+  bits:u64 = gradient as u64
+  index:int = (((bits >> 6) ^ (bits >> 21)) as int) & mask
+  unsafe:
+    while true:
+      entry:int = table[index]
+      if entry == 0:
+        if insert: table[index] = gradient
+        ret false
+      if entry == gradient:
+        if !insert: table[index] = -1
+        ret true
+      index = (index + 1) & mask
+
+fn _tensor_backward_mixed(root:int, count:int, width:int) -> int:
+  f64_count:int = tensor.tape.tape_len()
+  flat_count:int = tzautodiff._autodiff_node_count()
+  f64_tape:*TapeNode = tensor.tape.tape_get()
+  if f64_tape == 0 as *TapeNode: ret -1
+  steps:*int = malloc((f64_count + flat_count) * sizeof(int)) as *int
+  if steps == 0 as *int: ret -1
+  defer free(steps as *char)
+  capacity:int = 8
+  while capacity < (f64_count + flat_count) * 8 + 2:
+    capacity = capacity * 2
+  pending:*int = malloc(capacity * sizeof(int)) as *int
+  if pending == 0 as *int: ret -1
+  defer free(pending as *char)
+  unsafe:
+    for k = 0; k < capacity; k++:
+      pending[k] = 0
+  mask:int = capacity - 1
+  _tensor_pending(pending, mask, root, true)
+  current:int = 0
+  mixed:bool = false
+  cuda_edge:bool = false
+  i:int = f64_count - 1
+  j:int = flat_count - 1
+  // Mark only reachable producers, in reverse recording order across both tapes.
+  unsafe:
+    while i >= 0 || j >= 0:
+      f64_node:*TapeNode = 0 as *TapeNode
+      if i >= 0: f64_node = f64_tape + i
+      flat_node:*int = 0 as *int
+      if j >= 0: flat_node = tzautodiff._autodiff_node(j)
+      if i >= 0 && (j < 0 || (*f64_node).sequence > flat_node[18]):
+        output:int = _tensor_gradient_address((*f64_node).out_grad)
+        if _tensor_pending(pending, mask, output, false):
+          steps[current] = i + 1
+          current = current + 1
+          a:int = _tensor_gradient_address((*f64_node).arg0_grad)
+          b:int = _tensor_gradient_address((*f64_node).arg1_grad)
+          c:int = _tensor_gradient_address((*f64_node).arg2_grad)
+          _tensor_pending(pending, mask, a, true)
+          _tensor_pending(pending, mask, b, true)
+          _tensor_pending(pending, mask, c, true)
+        i = i - 1
+      else:
+        output:int = tzautodiff._autodiff_grad(flat_node[1])
+        if tztensor._tensor_is_cuda(flat_node[1]) == 0 && _tensor_pending(pending, mask, output, false):
+          steps[current] = -(j + 1)
+          current = current + 1
+          mixed = mixed || flat_node[19] != 0
+          arg:int = 2
+          while arg <= 5:
+            input:int = flat_node[arg]
+            if input != 0 && tztensor._tensor_is_cuda(input) != 0: cuda_edge = true
+            grad:int = tzautodiff._autodiff_grad(input)
+            _tensor_pending(pending, mask, grad, true)
+            arg = arg + 1
+        j = j - 1
+    if !mixed: ret 1
+    if cuda_edge: ret -1
+    if (*tensor.state._state__tape_error()) != 0 || tzautodiff._autodiff_has_error(): ret -1
+
+    // Clear intermediate gradients before any additions. Leaf adjoints accumulate.
+    index:int = 0
+    while index < current:
+      step:int = steps[index]
+      if step > 0:
+        value:Tensor = tensor.tape.tensor_load_p((*(f64_tape + step - 1)).out_grad)
+        tensor.storage.tensor_fill(value, 0.0)
+      else:
+        node:*int = tzautodiff._autodiff_node(-step - 1)
+        if tztensor.tensor_zero_grad(node[1]) != 0: ret -1
+      index = index + 1
+    index = 0
+    while index < count:
+      if width == 8: (root as *float)[index] = 1.0
+      else: (root as *f32)[index] = 1.0 as f32
+      index = index + 1
+
+    prior:int = tensor.tape.tape_is_enabled()
+    tensor.tape.tape_set_enabled(0)
+    defer tensor.tape.tape_set_enabled(prior)
+    index = 0
+    while index < current:
+      step:int = steps[index]
+      if step > 0: _tensor_cpu_backward_step(f64_tape + step - 1)
+      else if tzautodiff._autodiff_cpu_step(tzautodiff._autodiff_node(-step - 1)) != 0: ret -1
+      if (*tensor.state._state__tape_error()) != 0: ret -1
+      index = index + 1
+  ret 0
+
 fn tensor_backward(loss:Tensor) -> int:
   if (*tensor.state._state__tape_error()) != 0 || loss.grad == 0 as *Tensor || loss.requires_grad == 0:
     ret 0 - 1
+  if loss.size == 0: ret 0
+  if tzautodiff._autodiff_has_cpu_bridge():
+    status:int = _tensor_backward_mixed(_tensor_gradient_address(loss.grad), loss.size, 8)
+    if status != 1: ret status
   tape:*TapeNode = tensor.tape.tape_get()
   if tape == 0 as *TapeNode: ret 0 - 1
   i:int = 0
@@ -287,234 +683,7 @@ fn tensor_backward(loss:Tensor) -> int:
     unsafe:
       node:*TapeNode = tape + step
       if (*node).active != 0 && (*node).out_grad != 0 as *Tensor && (*(*node).out_grad).data != 0 as *float:
-        out_g:Tensor = tensor.tape.tensor_load_p((*node).out_grad)
-
-        if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_ADD()):
-          a0:Tensor = tensor.tape.tensor_load_p((*node).arg0)
-          a1:Tensor = tensor.tape.tensor_load_p((*node).arg1)
-          if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
-            g0:Tensor = tensor.tape.tensor_collapse_to_shape(out_g, a0)
-            tensor.tape.tensor_accumulate_grad((*node).arg0_grad, g0)
-            tensor.storage.tensor_free_tensor(g0)
-          if (*node).has_arg1 != 0 && (*node).arg1_grad != 0 as *Tensor:
-            g1:Tensor = tensor.tape.tensor_collapse_to_shape(out_g, a1)
-            tensor.tape.tensor_accumulate_grad((*node).arg1_grad, g1)
-            tensor.storage.tensor_free_tensor(g1)
-
-        else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_SUB()):
-          a0:Tensor = tensor.tape.tensor_load_p((*node).arg0)
-          a1:Tensor = tensor.tape.tensor_load_p((*node).arg1)
-          if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
-            g0:Tensor = tensor.tape.tensor_collapse_to_shape(out_g, a0)
-            tensor.tape.tensor_accumulate_grad((*node).arg0_grad, g0)
-            tensor.storage.tensor_free_tensor(g0)
-          if (*node).has_arg1 != 0 && (*node).arg1_grad != 0 as *Tensor:
-            neg_g:Tensor = tensor.operators.tensor_neg(out_g)
-            g1:Tensor = tensor.tape.tensor_collapse_to_shape(neg_g, a1)
-            tensor.tape.tensor_accumulate_grad((*node).arg1_grad, g1)
-            tensor.storage.tensor_free_tensor(neg_g)
-            tensor.storage.tensor_free_tensor(g1)
-
-        else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_MUL()):
-          a0:Tensor = tensor.tape.tensor_load_p((*node).arg0)
-          a1:Tensor = tensor.tape.tensor_load_p((*node).arg1)
-          if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
-            prod0:Tensor = tensor.operators.tensor_mul(out_g, a1)
-            g0:Tensor = tensor.tape.tensor_collapse_to_shape(prod0, a0)
-            tensor.tape.tensor_accumulate_grad((*node).arg0_grad, g0)
-            tensor.storage.tensor_free_tensor(prod0)
-            tensor.storage.tensor_free_tensor(g0)
-          if (*node).has_arg1 != 0 && (*node).arg1_grad != 0 as *Tensor:
-            prod1:Tensor = tensor.operators.tensor_mul(out_g, a0)
-            g1:Tensor = tensor.tape.tensor_collapse_to_shape(prod1, a1)
-            tensor.tape.tensor_accumulate_grad((*node).arg1_grad, g1)
-            tensor.storage.tensor_free_tensor(prod1)
-            tensor.storage.tensor_free_tensor(g1)
-
-        else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_DIV()):
-          a0:Tensor = tensor.tape.tensor_load_p((*node).arg0)
-          a1:Tensor = tensor.tape.tensor_load_p((*node).arg1)
-          if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
-            d0:Tensor = tensor.operators.tensor_div(out_g, a1)
-            g0:Tensor = tensor.tape.tensor_collapse_to_shape(d0, a0)
-            tensor.tape.tensor_accumulate_grad((*node).arg0_grad, g0)
-            tensor.storage.tensor_free_tensor(d0)
-            tensor.storage.tensor_free_tensor(g0)
-          if (*node).has_arg1 != 0 && (*node).arg1_grad != 0 as *Tensor:
-            b_sq:Tensor = tensor.operators.tensor_mul(a1, a1)
-            num:Tensor = tensor.operators.tensor_mul(out_g, a0)
-            d1:Tensor = tensor.operators.tensor_div(num, b_sq)
-            neg_d1:Tensor = tensor.operators.tensor_neg(d1)
-            g1:Tensor = tensor.tape.tensor_collapse_to_shape(neg_d1, a1)
-            tensor.tape.tensor_accumulate_grad((*node).arg1_grad, g1)
-            tensor.storage.tensor_free_tensor(b_sq)
-            tensor.storage.tensor_free_tensor(num)
-            tensor.storage.tensor_free_tensor(d1)
-            tensor.storage.tensor_free_tensor(neg_d1)
-            tensor.storage.tensor_free_tensor(g1)
-
-        else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_MATMUL()):
-          a0:Tensor = tensor.tape.tensor_load_p((*node).arg0)
-          a1:Tensor = tensor.tape.tensor_load_p((*node).arg1)
-          if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
-            ax0:int = a1.ndim - 2
-            ax1:int = a1.ndim - 1
-            if ax0 < 0: ax0 = 0
-            if ax1 < 0: ax1 = 1
-            bt:Tensor = tensor.storage.tensor_transpose(a1, ax0, ax1)
-            ga:Tensor = tensor.operators.tensor_matmul(out_g, bt)
-            ga_c:Tensor = tensor.tape.tensor_collapse_to_shape(ga, a0)
-            tensor.tape.tensor_accumulate_grad((*node).arg0_grad, ga_c)
-            tensor.storage.tensor_free_tensor(bt)
-            tensor.storage.tensor_free_tensor(ga)
-            tensor.storage.tensor_free_tensor(ga_c)
-          if (*node).has_arg1 != 0 && (*node).arg1_grad != 0 as *Tensor:
-            ax0:int = a0.ndim - 2
-            ax1:int = a0.ndim - 1
-            if ax0 < 0: ax0 = 0
-            if ax1 < 0: ax1 = 1
-            at:Tensor = tensor.storage.tensor_transpose(a0, ax0, ax1)
-            gb:Tensor = tensor.operators.tensor_matmul(at, out_g)
-            gb_c:Tensor = tensor.tape.tensor_collapse_to_shape(gb, a1)
-            tensor.tape.tensor_accumulate_grad((*node).arg1_grad, gb_c)
-            tensor.storage.tensor_free_tensor(at)
-            tensor.storage.tensor_free_tensor(gb)
-            tensor.storage.tensor_free_tensor(gb_c)
-
-        else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_SCALE()):
-          if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
-            ga:Tensor = tensor.operators.tensor_scale(out_g, (*node).scalar_val)
-            tensor.tape.tensor_accumulate_grad((*node).arg0_grad, ga)
-            tensor.storage.tensor_free_tensor(ga)
-
-        else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_NEG()):
-          if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
-            ga:Tensor = tensor.operators.tensor_neg(out_g)
-            tensor.tape.tensor_accumulate_grad((*node).arg0_grad, ga)
-            tensor.storage.tensor_free_tensor(ga)
-
-        else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_RELU()):
-          a0:Tensor = tensor.tape.tensor_load_p((*node).arg0)
-          if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
-            ga:Tensor = tensor.storage._tensor_clone_raw(out_g)
-            i:int = 0
-            while i < ga.size:
-              if a0.data[i] <= 0.0:
-                ga.data[i] = 0.0
-              i = i + 1
-            tensor.tape.tensor_accumulate_grad((*node).arg0_grad, ga)
-            tensor.storage.tensor_free_tensor(ga)
-
-        else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_SIGMOID()):
-          y_out:Tensor = tensor.tape.tensor_load_p((*node).saved_out)
-          if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
-            ga:Tensor = tensor.storage._tensor_clone_raw(out_g)
-            i:int = 0
-            while i < ga.size:
-              y_v:float = y_out.data[i]
-              ga.data[i] = ga.data[i] * y_v * (1.0 - y_v)
-              i = i + 1
-            tensor.tape.tensor_accumulate_grad((*node).arg0_grad, ga)
-            tensor.storage.tensor_free_tensor(ga)
-
-        else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_TANH()):
-          y_out:Tensor = tensor.tape.tensor_load_p((*node).saved_out)
-          if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
-            ga:Tensor = tensor.storage._tensor_clone_raw(out_g)
-            i:int = 0
-            while i < ga.size:
-              y_v:float = y_out.data[i]
-              ga.data[i] = ga.data[i] * (1.0 - y_v * y_v)
-              i = i + 1
-            tensor.tape.tensor_accumulate_grad((*node).arg0_grad, ga)
-            tensor.storage.tensor_free_tensor(ga)
-
-        else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_SILU()):
-          a0:Tensor = tensor.tape.tensor_load_p((*node).arg0)
-          y_out:Tensor = tensor.tape.tensor_load_p((*node).saved_out)
-          if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
-            ga:Tensor = tensor.storage._tensor_clone_raw(out_g)
-            i:int = 0
-            while i < ga.size:
-              x_val:float = a0.data[i]
-              sig:float = 1.0 / (1.0 + math.exp(0.0 - x_val))
-              c_val:float = y_out.data[i]
-              deriv:float = sig + c_val * (1.0 - sig)
-              ga.data[i] = ga.data[i] * deriv
-              i = i + 1
-            tensor.tape.tensor_accumulate_grad((*node).arg0_grad, ga)
-            tensor.storage.tensor_free_tensor(ga)
-
-        else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_GELU()):
-          a0:Tensor = tensor.tape.tensor_load_p((*node).arg0)
-          if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
-            ga:Tensor = tensor.storage._tensor_clone_raw(out_g)
-            c_const:float = 0.7978845608028654
-            i:int = 0
-            while i < ga.size:
-              x_val:float = a0.data[i]
-              u:float = c_const * (x_val + 0.044715 * x_val * x_val * x_val)
-              th:float = math.tanh(u)
-              u_p:float = c_const * (1.0 + 0.134145 * x_val * x_val)
-              deriv:float = 0.5 * (1.0 + th) + 0.5 * x_val * (1.0 - th * th) * u_p
-              ga.data[i] = ga.data[i] * deriv
-              i = i + 1
-            tensor.tape.tensor_accumulate_grad((*node).arg0_grad, ga)
-            tensor.storage.tensor_free_tensor(ga)
-
-        else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_SUM_ALL()):
-          a0:Tensor = tensor.tape.tensor_load_p((*node).arg0)
-          grad_val:float = out_g.data[0]
-          if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
-            ga:Tensor = tensor.storage._tensor_clone_raw(a0)
-            tensor.storage.tensor_fill(ga, grad_val)
-            tensor.tape.tensor_accumulate_grad((*node).arg0_grad, ga)
-            tensor.storage.tensor_free_tensor(ga)
-
-        else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_MEAN_ALL()):
-          a0:Tensor = tensor.tape.tensor_load_p((*node).arg0)
-          grad_val:float = out_g.data[0]
-          if (*node).has_arg0 != 0 && (*node).arg0_grad != 0 as *Tensor:
-            ga:Tensor = tensor.storage._tensor_clone_raw(a0)
-            scale_val:float = grad_val / (a0.size as float)
-            tensor.storage.tensor_fill(ga, scale_val)
-            tensor.tape.tensor_accumulate_grad((*node).arg0_grad, ga)
-            tensor.storage.tensor_free_tensor(ga)
-
-        else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_MSE_LOSS()):
-          _tensor_backward_mse(node, out_g)
-
-        else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_CROSS_ENTROPY()):
-          _tensor_backward_cross_entropy(node, out_g)
-
-        else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_VIEW()):
-          _tensor_backward_view(node, out_g)
-        else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_COPY()):
-          if (*node).arg0_grad != 0 as *Tensor:
-            source:Tensor = tensor.tape.tensor_load_p((*node).arg0)
-            grad:Tensor = tensor.storage._tensor_zeros_like(source)
-            if grad.size == out_g.size && grad.data != 0 as *float:
-              j:int = 0
-              while j < grad.size:
-                grad.data[j] = out_g.data[j]
-                j = j + 1
-              tensor.tape.tensor_accumulate_grad((*node).arg0_grad, grad)
-            tensor.storage.tensor_free_tensor(grad)
-        else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_CLAMP()):
-          if (*node).arg0_grad != 0 as *Tensor:
-            mask:Tensor = tensor.tape.tensor_load_p((*node).saved_out)
-            grad:Tensor = tensor.numeric._tensor_mul_raw(out_g, mask)
-            tensor.tape.tensor_accumulate_grad((*node).arg0_grad, grad)
-            tensor.storage.tensor_free_tensor(grad)
-        else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_SUM()) || (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_MEAN()):
-          _tensor_backward_reduce(node, out_g)
-        else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_SOFTMAX()):
-          _tensor_backward_softmax(node, out_g)
-        else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_RMSNORM()):
-          _tensor_backward_norm(node, out_g, 0)
-        else if (*node).op_type == (*tensor.state._state_AUTOGRAD_OP_LAYERNORM()):
-          _tensor_backward_norm(node, out_g, 1)
-
+        _tensor_cpu_backward_step(node)
     step = step - 1
   (*tensor.state._state__tape_enabled()) = previous_recording
   if (*tensor.state._state__tape_error()) != 0: ret 0 - 1

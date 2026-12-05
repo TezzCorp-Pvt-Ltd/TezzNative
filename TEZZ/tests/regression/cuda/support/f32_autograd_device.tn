@@ -1,0 +1,141 @@
+import "tztensor"
+import "tzgpu"
+import "tzautodiff"
+
+fn seed(t:int, phase:int) -> int:
+  unsafe:
+    i:int = 0
+    while i < tztensor.tensor_numel(t):
+      (tztensor.tensor_data(t) as *f32)[i] = (((i * phase + 3) % 11 - 5) as float * 0.25) as f32
+      i = i + 1
+  ret 0
+
+fn check_values(source:int, n:int, expected:*f32, offset:int, gpu:int) -> int:
+  unsafe:
+    i:int = 0
+    while i < n:
+      actual:f32 = (source as *f32)[i]
+      if gpu == 0:
+        expected[offset + i] = actual
+      else:
+        delta:float = (actual as float) - (expected[offset + i] as float)
+        if !(delta < 0.00003 && delta > 0.0 - 0.00003): ret 0 - 1
+      i = i + 1
+  ret 0
+
+fn network(expected:*f32, gpu:int) -> int:
+  x:int = tztensor.tensor_new_2d(2, 3, 1)
+  w:int = tztensor.tensor_new_2d(2, 3, 1)
+  b:int = tztensor.tensor_new_1d(2, 1)
+  projection:int = tztensor.tensor_new_2d(2, 3, 1)
+  weights:int = tztensor.tensor_zeros_2d(2, 3)
+  linear:int = tztensor.tensor_zeros_2d(2, 2)
+  relu:int = tztensor.tensor_zeros_2d(2, 2)
+  gelu:int = tztensor.tensor_zeros_2d(2, 2)
+  probabilities:int = tztensor.tensor_zeros_2d(2, 3)
+  seed(x, 3)
+  seed(w, 5)
+  seed(b, 7)
+  seed(projection, 7)
+  seed(weights, 4)
+  if gpu != 0:
+    if tztensor.tensor_cuda(x) == 0 || tztensor.tensor_cuda(w) == 0 || tztensor.tensor_cuda(b) == 0: ret 1
+    if tztensor.tensor_cuda(projection) == 0 || tztensor.tensor_cuda(weights) == 0: ret 2
+    if tztensor.tensor_cuda(linear) == 0 || tztensor.tensor_cuda(relu) == 0 || tztensor.tensor_cuda(gelu) == 0: ret 3
+    if tztensor.tensor_cuda(probabilities) == 0: ret 4
+  if tztensor.tensor_linear(x, w, b, linear) != 0: ret 5
+  if tztensor.tensor_relu(linear, relu) != 0 || tztensor.tensor_gelu(linear, gelu) != 0: ret 6
+  sum:int = tztensor.tensor_add_infix(relu, gelu)
+  features:int = tztensor.tensor_sub_infix(sum, linear)
+  logits:int = tztensor.tensor_matmul_infix(features, projection)
+  if logits == 0 || tztensor.tensor_softmax(logits, probabilities) != 0: ret 7
+  weighted:int = tztensor.tensor_mul_infix(probabilities, weights)
+  reshaped:int = tztensor.tensor_reshape(weighted, 2, 1, 1, 3)
+  loss:int = tztensor.tensor_slice4d(reshaped, 0, 2, 0, 1, 0, 1, 1, 3)
+  if loss == 0 || tztensor.tensor_device(loss) != gpu: ret 8
+  tztensor.tensor_free(linear)
+  tztensor.tensor_free(relu)
+  tztensor.tensor_free(gelu)
+  tztensor.tensor_free(sum)
+  tztensor.tensor_free(features)
+  tztensor.tensor_free(logits)
+  tztensor.tensor_free(probabilities)
+  tztensor.tensor_free(weighted)
+  tztensor.tensor_free(reshaped)
+  tztensor.tensor_free(weights)
+  if tztensor.tensor_backward(loss) != 0: ret 9
+  if tztensor.tensor_cpu(x) == 0 || tztensor.tensor_cpu(w) == 0 || tztensor.tensor_cpu(b) == 0: ret 10
+  if tztensor.tensor_cpu(projection) == 0 || tztensor.tensor_cpu(loss) == 0: ret 11
+  if check_values(tztensor.tensor_grad(x), 6, expected, 0, gpu) != 0: ret 12
+  if check_values(tztensor.tensor_grad(w), 6, expected, 6, gpu) != 0: ret 13
+  if check_values(tztensor.tensor_grad(b), 2, expected, 12, gpu) != 0: ret 14
+  if check_values(tztensor.tensor_grad(projection), 6, expected, 14, gpu) != 0: ret 15
+  if check_values(tztensor.tensor_data(loss), 4, expected, 20, gpu) != 0: ret 16
+  tztensor.tensor_free(x)
+  tztensor.tensor_free(w)
+  tztensor.tensor_free(b)
+  tztensor.tensor_free(projection)
+  tztensor.tensor_free(loss)
+  ret 0
+
+fn weighted_loss() -> int:
+  logits:int = tztensor.tensor_new_2d(2, 2, 1)
+  labels:int = tztensor.tensor_zeros_1d(2)
+  losses:int = tztensor.tensor_zeros_1d(2)
+  weights:int = tztensor.tensor_zeros_1d(2)
+  unsafe:
+    (tztensor.tensor_data(labels) as *i32)[1] = 1 as i32
+    (tztensor.tensor_data(weights) as *f32)[0] = 2.0
+    (tztensor.tensor_data(weights) as *f32)[1] = 3.0
+  if tztensor.tensor_cuda(logits) == 0 || tztensor.tensor_cuda(labels) == 0 || tztensor.tensor_cuda(losses) == 0 || tztensor.tensor_cuda(weights) == 0: ret 1
+  if tztensor.tensor_cross_entropy(logits, labels, losses) != 0: ret 2
+  // A later write to the logits leaves the saved forward probabilities intact.
+  if tzgpu.tz_gpu_add_scalar_f32(tztensor.tensor_data(logits), 1, 9.0) != 0: ret 3
+  root:int = tztensor.tensor_mul_infix(losses, weights)
+  tztensor.tensor_free(labels)
+  tztensor.tensor_free(losses)
+  tztensor.tensor_free(weights)
+  if root == 0 || tztensor.tensor_backward(root) != 0: ret 4
+  if tztensor.tensor_backward(logits) != 0: ret 5
+  if tztensor.tensor_cpu(logits) == 0: ret 6
+  unsafe:
+    grad:*f32 = tztensor.tensor_grad(logits) as *f32
+    if grad[0] != 0.0 || grad[1] != 2.0 || grad[2] != 2.5 || grad[3] != -0.5: ret 7
+  tztensor.tensor_free(logits)
+  tztensor.tensor_free(root)
+  ret 0
+
+fn invalid_graphs() -> int:
+  a:int = tztensor.tensor_new_1d(1, 1)
+  b:int = tztensor.tensor_new_1d(1, 1)
+  root:int = tztensor.tensor_new_1d(1, 1)
+  if tztensor.tensor_cuda(a) == 0 || tztensor.tensor_cuda(root) == 0: ret 1
+  if tzgpu.tz_gpu_fill_f32(tztensor.tensor_grad(root), 1, 9.0) != 0: ret 2
+  // Low-level tape records can represent invalid device combinations.
+  if tzautodiff.autodiff_record(5, root, a, b, 0, 0, 0, 0) != 0: ret 3
+  if tztensor.tensor_backward(root) == 0 || tzautodiff.autodiff_reset() != 0: ret 4
+  if tzautodiff.autodiff_record(8, root, a, 0, 0, 0, 0, 0) != 0: ret 5
+  if tztensor.tensor_backward(root) == 0 || tzautodiff.autodiff_reset() != 0: ret 6
+  if tztensor.tensor_cpu(root) == 0: ret 7
+  unsafe:
+    if (tztensor.tensor_grad(root) as *f32)[0] != 9.0: ret 8
+  tztensor.tensor_free(a)
+  tztensor.tensor_free(b)
+  tztensor.tensor_free(root)
+  ret 0
+
+fn main() -> int:
+  if tzgpu.tz_cuda_device_count() < 1 || tzgpu.tz_cuda_set_device(0) != 0: ret 1
+  expected:[f32; 24]
+  status:int = 0
+  unsafe:
+    status = network(&expected[0], 0)
+  if status != 0: ret 10 + status
+  unsafe:
+    status = network(&expected[0], 1)
+  if status != 0: ret 30 + status
+  status = weighted_loss()
+  if status != 0: ret 50 + status
+  status = invalid_graphs()
+  if status != 0: ret 70 + status
+  ret 0

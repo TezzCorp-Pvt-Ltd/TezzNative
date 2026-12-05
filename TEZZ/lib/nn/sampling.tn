@@ -1,0 +1,135 @@
+// Seeded categorical selection over finite FP32 logits.
+import "math"
+
+extern fn tn_tensor_storage_alloc_f32(count:int) -> *char
+extern fn tn_tensor_storage_data(storage:*char) -> *char
+extern fn tn_tensor_storage_release(storage:*char) -> int
+
+struct SamplingOptions:
+  temperature:float
+  top_k:int
+  top_p:float
+  seed:int
+
+struct SamplingPosition:
+  seed:int
+  position:int
+
+struct _Candidate:
+  token:i32
+  logit:f32
+
+fn valid(options:SamplingOptions) -> bool:
+  if !(options.temperature >= 0.0 && options.temperature < math.INF()): ret false
+  if options.top_k < 0 || !(options.top_p >= 0.0 && options.top_p <= 1.0): ret false
+  ret options.temperature > 0.0 || (options.top_k == 0 && options.top_p == 0.0)
+
+// SplitMix64 uses the token position as a counter, so retrying a batch or
+// changing prompt chunk sizes does not consume extra random draws.
+fn _unit(seed:int, position:int) -> float:
+  let word:u64 = (seed as u64)+((position as u64)+1)*(0x9e3779b97f4a7c15 as u64)
+  word = (word ^ (word >> 30))*(0xbf58476d1ce4e5b9 as u64)
+  word = (word ^ (word >> 27))*(0x94d049bb133111eb as u64)
+  let mixed:u64 = word ^ (word >> 31)
+  let mantissa = (mixed >> 11) as int
+  ret (mantissa as float)/9007199254740992.0
+
+fn _weaker(left:_Candidate, right:_Candidate) -> bool:
+  ret left.logit < right.logit || (left.logit == right.logit && left.token > right.token)
+
+fn _sift(heap:*_Candidate, size:int, root:int):
+  unsafe:
+    let value = heap[root]
+    while root*2+1 < size:
+      let child = root*2+1
+      if child+1 < size && _weaker(heap[child+1],heap[child]): child = child+1
+      if !_weaker(heap[child],value): break
+      heap[root] = heap[child]
+      root = child
+    heap[root] = value
+
+fn _rank(logits:*f32, count:int, heap:*_Candidate, size:int):
+  unsafe:
+    for i = 0; i < size; i++: heap[i] = _Candidate{token:i as i32,logit:logits[i]}
+    let parent = size/2
+    while parent > 0:
+      parent = parent-1
+      _sift(heap,size,parent)
+    for i = size; i < count; i++:
+      let value = _Candidate{token:i as i32,logit:logits[i]}
+      if _weaker(heap[0],value):
+        heap[0] = value
+        _sift(heap,size,0)
+    let end = size-1
+    while end > 0:
+      let least = heap[0]
+      heap[0] = heap[end]
+      heap[end] = least
+      _sift(heap,end,0)
+      end = end-1
+
+fn _full(logits:*f32, count:int, max_logit:float, temperature:float, unit:float) -> int:
+  let total = 0.0
+  let last = -1
+  unsafe:
+    for i = 0; i < count; i++:
+      total = total+math.exp(((logits[i] as float)-max_logit)/temperature)
+    let target = total*unit
+    let cumulative = 0.0
+    for i = 0; i < count; i++:
+      let weight = math.exp(((logits[i] as float)-max_logit)/temperature)
+      if weight > 0.0:
+        last = i
+        cumulative = cumulative+weight
+        if cumulative > target: ret i
+  ret last
+
+fn _ranked(heap:*_Candidate, size:int, options:SamplingOptions, unit:float) -> int:
+  unsafe:
+    let max_logit = heap[0].logit as float
+    let total = 0.0
+    for i = 0; i < size; i++:
+      total = total+math.exp(((heap[i].logit as float)-max_logit)/options.temperature)
+    if options.top_p > 0.0 && options.top_p < 1.0:
+      let threshold = total*options.top_p
+      total = 0.0
+      for i = 0; i < size; i++:
+        total = total+math.exp(((heap[i].logit as float)-max_logit)/options.temperature)
+        if total >= threshold:
+          size = i+1
+          break
+    let target = total*unit
+    let cumulative = 0.0
+    let last = heap[0].token as int
+    for i = 0; i < size; i++:
+      let weight = math.exp(((heap[i].logit as float)-max_logit)/options.temperature)
+      if weight > 0.0:
+        last = heap[i].token as int
+        cumulative = cumulative+weight
+        if cumulative > target: ret last
+    ret last
+
+// Select by inverse CDF. A zero temperature selects the lowest ID tied for
+// the largest logit. Top-p uses the smallest prefix after top-k filtering.
+fn sample(logits:*f32, count:int, options:SamplingOptions, unit:float) -> int:
+  if logits == 0 || count < 1 || count > 16777216 || !valid(options) || !(unit >= 0.0 && unit < 1.0): ret -1
+  let max_logit = 0.0-math.INF()
+  let best = -1
+  unsafe:
+    for i = 0; i < count; i++:
+      let value = logits[i] as float
+      if !(value > 0.0-math.INF() && value < math.INF()): ret -1
+      if value > max_logit:
+        max_logit = value
+        best = i
+  if options.temperature == 0.0 || options.top_k == 1: ret best
+  let size = count
+  if options.top_k > 0 && options.top_k < count: size = options.top_k
+  if size == count && (options.top_p == 0.0 || options.top_p == 1.0):
+    ret _full(logits,count,max_logit,options.temperature,unit)
+  let storage = tn_tensor_storage_alloc_f32(size*2)
+  defer tn_tensor_storage_release(storage)
+  if storage == 0: ret -1
+  let heap = tn_tensor_storage_data(storage) as *_Candidate
+  _rank(logits,count,heap,size)
+  ret _ranked(heap,size,options,unit)

@@ -1,0 +1,205 @@
+// NCL, NCHW and NCDHW convolution using typed batched GEMM and spatial views.
+import "nn.tensor_ops"
+
+extern fn tn_dyn_tensor_read_shape(t:*char, dims:*int) -> int
+extern fn tn_dyn_tensor_retain(t:*char) -> *char
+extern fn tn_dyn_tensor_free(t:*char) -> int
+
+struct SpatialOptions:
+  padding:[int;3]
+  stride:[int;3]
+  dilation:[int;3]
+  output_padding:[int;3]
+  groups:int
+
+fn options(padding:int, stride:int, dilation:int, groups:int, output_padding:int) -> SpatialOptions:
+  ret SpatialOptions{padding:[padding, padding, padding], stride:[stride, stride, stride], dilation:[dilation, dilation, dilation], output_padding:[output_padding, output_padding, output_padding], groups:groups}
+
+fn valid(config:SpatialOptions, axes:int, transposed:bool) -> bool:
+  if axes < 1 || axes > 3 || config.groups < 1 || config.groups > 2147483647: ret false
+  for axis = 0; axis < axes; axis++:
+    let pad = config.padding[axis]
+    let stride = config.stride[axis]
+    let dilation = config.dilation[axis]
+    let extra = config.output_padding[axis]
+    if pad < 0 || pad > 2147483647 || stride < 1 || stride > 2147483647: ret false
+    if dilation < 1 || dilation > 2147483647 || extra < 0: ret false
+    if extra >= stride && extra >= dilation: ret false
+    if !transposed && extra != 0: ret false
+  ret true
+
+struct TapRange:
+  input_first:int
+  input_step:int
+  output_first:int
+  output_step:int
+  count:int
+
+fn _range(input:int, output:int, offset:int, stride:int, transposed:bool) -> TapRange:
+  let sampled = input
+  let loop_extent = output
+  if transposed:
+    sampled = output
+    loop_extent = input
+  let first = 0
+  if offset > 0: first = (offset + stride - 1) / stride
+  let last = sampled - 1 + offset
+  if last < 0: ret TapRange{}
+  let end = last / stride + 1
+  if end > loop_extent: end = loop_extent
+  if end <= first: ret TapRange{}
+  let sample_first = first * stride - offset
+  if transposed: ret TapRange{input_first:first, input_step:1, output_first:sample_first, output_step:stride, count:end - first}
+  ret TapRange{input_first:sample_first, input_step:stride, output_first:first, output_step:1, count:end - first}
+
+fn _project(ops:TensorOps, input:*char, weight:*char, rank:int, dims:*int, channels:int, transposed:bool) -> *char:
+  let none = 0 as *char
+  let x = none
+  let w = none
+  unsafe:
+    let filter:[int;8]
+    if tn_dyn_tensor_read_shape(weight, &filter[0]) != rank: ret none
+    let volume = 1
+    for axis = 2; axis < rank; axis++: volume = volume * dims[axis]
+    let flat_input:[int;3] = [dims[0], dims[1], volume]
+    let flat_weight:[int;2] = [filter[0], filter[1]]
+    x = nn.tensor_ops.reshape(ops, input, 3, &flat_input[0])
+    w = nn.tensor_ops.reshape(ops, weight, 2, &flat_weight[0])
+  defer tn_dyn_tensor_free(x)
+  defer tn_dyn_tensor_free(w)
+  if x == 0 || w == 0: ret none
+  let rows = nn.tensor_ops.transpose(ops, x)
+  defer tn_dyn_tensor_free(rows)
+  let matrix = tn_dyn_tensor_retain(w)
+  if !transposed:
+    tn_dyn_tensor_free(matrix)
+    matrix = nn.tensor_ops.transpose(ops, w)
+  defer tn_dyn_tensor_free(matrix)
+  if rows == 0 || matrix == 0: ret none
+  let product = nn.tensor_ops.matmul(ops, rows, matrix)
+  defer tn_dyn_tensor_free(product)
+  let channels_first = nn.tensor_ops.transpose(ops, product)
+  defer tn_dyn_tensor_free(channels_first)
+  if channels_first == 0: ret none
+  unsafe:
+    dims[1] = channels
+  ret nn.tensor_ops.reshape(ops, channels_first, rank, dims)
+
+// Each tap projects only in-bounds input positions and scatters to unique output positions.
+fn _tap(ops:TensorOps, input:*char, weight:*char, rank:int, point:*int, ranges:*TapRange, shape:*int, transposed:bool) -> *char:
+  let x = tn_dyn_tensor_retain(input)
+  let w = tn_dyn_tensor_retain(weight)
+  unsafe:
+    for axis = 2; axis < rank; axis++:
+      let range = ranges[axis - 2]
+      let last = range.input_first + (range.count - 1) * range.input_step
+      let next_input = nn.tensor_ops.slice(ops, x, axis, range.input_first, last + 1, range.input_step)
+      let next_weight = nn.tensor_ops.slice(ops, w, axis, point[axis - 2], point[axis - 2] + 1, 1)
+      tn_dyn_tensor_free(x)
+      tn_dyn_tensor_free(w)
+      x = next_input
+      w = next_weight
+      if x == 0 || w == 0: break
+    let dims:[int;8]
+    let patch = 0 as *char
+    if x != 0 && w != 0 && tn_dyn_tensor_read_shape(x, &dims[0]) == rank:
+      patch = _project(ops, x, w, rank, &dims[0], shape[1], transposed)
+    tn_dyn_tensor_free(x)
+    tn_dyn_tensor_free(w)
+    for axis = 2; axis < rank && patch != 0; axis++:
+      let range = ranges[axis - 2]
+      let next = nn.tensor_ops.extend(ops, patch, axis, shape[axis], range.output_first, range.output_step, range.count)
+      tn_dyn_tensor_free(patch)
+      patch = next
+    ret patch
+
+fn _group(ops:TensorOps, config:SpatialOptions, input:*char, weight:*char, shape:*int, rank:int, transposed:bool) -> *char:
+  let none = 0 as *char
+  let in_dims:[int;8]
+  let filter:[int;8]
+  unsafe:
+    if tn_dyn_tensor_read_shape(input, &in_dims[0]) != rank: ret none
+    if tn_dyn_tensor_read_shape(weight, &filter[0]) != rank: ret none
+    let volume = 1
+    for axis = 2; axis < rank; axis++: volume = volume * filter[axis]
+    let total = nn.tensor_ops.zeros(ops, rank, shape)
+    if total == 0: ret total
+    for tap = 0; tap < volume; tap++:
+      let remaining = tap
+      let point:[int;3]
+      let ranges:[TapRange;3]
+      let active = true
+      for axis = rank - 1; axis >= 2; axis--:
+        let spatial = axis - 2
+        point[spatial] = remaining % filter[axis]
+        remaining = remaining / filter[axis]
+        let offset = config.padding[spatial] - point[spatial] * config.dilation[spatial]
+        ranges[spatial] = _range(in_dims[axis], shape[axis], offset, config.stride[spatial], transposed)
+        if ranges[spatial].count == 0: active = false
+      if !active: continue
+      let patch = _tap(ops, input, weight, rank, &point[0], &ranges[0], shape, transposed)
+      let next = 0 as *char
+      if patch != 0: next = nn.tensor_ops.add(ops, total, patch)
+      tn_dyn_tensor_free(patch)
+      tn_dyn_tensor_free(total)
+      if next == 0: ret next
+      total = next
+    ret total
+
+fn forward(ops:TensorOps, config:SpatialOptions, input:*char, weight:*char, bias:*char, axes:int, transposed:bool) -> *char:
+  let none = 0 as *char
+  let rank = axes + 2
+  let dims:[int;8]
+  let filter:[int;8]
+  let bias_dims:[int;8]
+  unsafe:
+    if tn_dyn_tensor_read_shape(input, &dims[0]) != rank: ret none
+    if tn_dyn_tensor_read_shape(weight, &filter[0]) != rank: ret none
+    if tn_dyn_tensor_read_shape(bias, &bias_dims[0]) != 1: ret none
+    let groups = config.groups
+    if dims[0] < 1 || dims[1] < 1 || dims[1] % groups != 0: ret none
+    let in_channels = dims[1] / groups
+    let out_channels = filter[0] / groups
+    if transposed:
+      if filter[0] != dims[1]: ret none
+      out_channels = filter[1]
+    else if filter[0] % groups != 0 || filter[1] != in_channels: ret none
+    if out_channels < 1 || out_channels != bias_dims[0] / groups || bias_dims[0] % groups != 0: ret none
+    let shape:[int;5] = [dims[0], bias_dims[0], 1, 1, 1]
+    for axis = 0; axis < axes; axis++:
+      if dims[axis + 2] < 1 || filter[axis + 2] < 1: ret none
+      let effective = (filter[axis + 2] - 1) * config.dilation[axis] + 1
+      let stride = config.stride[axis]
+      let trim = 2 * config.padding[axis]
+      if transposed:
+        shape[axis + 2] = (dims[axis + 2] - 1) * stride - trim + effective + config.output_padding[axis]
+      else:
+        let available = dims[axis + 2] + trim - effective
+        if available < 0: ret none
+        shape[axis + 2] = available / stride + 1
+      if shape[axis + 2] < 1: ret none
+    let merged = none
+    if groups == 1: merged = _group(ops, config, input, weight, &shape[0], rank, transposed)
+    else:
+      merged = nn.tensor_ops.zeros(ops, rank, &shape[0])
+      shape[1] = out_channels
+      let filter_step = out_channels
+      if transposed: filter_step = in_channels
+      for group = 0; group < groups && merged != 0; group++:
+        let x = nn.tensor_ops.slice(ops, input, 1, group * in_channels, (group + 1) * in_channels, 1)
+        let w = nn.tensor_ops.slice(ops, weight, 0, group * filter_step, (group + 1) * filter_step, 1)
+        let piece = none
+        if x != 0 && w != 0: piece = _group(ops, config, x, w, &shape[0], rank, transposed)
+        let next = nn.tensor_ops.scatter(ops, merged, piece, 1, group * out_channels, 1, out_channels)
+        tn_dyn_tensor_free(x)
+        tn_dyn_tensor_free(w)
+        tn_dyn_tensor_free(piece)
+        tn_dyn_tensor_free(merged)
+        merged = next
+    if merged == 0: ret merged
+    defer tn_dyn_tensor_free(merged)
+    let bias_shape:[int;5] = [1, bias_dims[0], 1, 1, 1]
+    let bias_view = nn.tensor_ops.reshape(ops, bias, rank, &bias_shape[0])
+    defer tn_dyn_tensor_free(bias_view)
+    if bias_view == 0: ret none
+    ret nn.tensor_ops.add(ops, merged, bias_view)

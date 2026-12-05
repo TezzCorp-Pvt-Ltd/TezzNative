@@ -1,0 +1,90 @@
+import "str"
+import "tensor"
+
+extern fn get_env(name:str) -> str
+
+fn main() -> int:
+  delta:f64 = 1.0 / 1073741824.0
+  values:[[[[f64; 4]; 2]; 1]; 1] = [[[[1.0, 91.0, 1.0 + delta, 92.0], [1.0 + 2.0 * delta, 93.0, 1.0 + 3.0 * delta, 94.0]]]]
+  weights:[[[[f64; 1]; 1]; 1]; 1] = [[[[2.0 + delta]]]]
+  offsets:[f64; 1] = [delta]
+  host = tensor_from_array(values)
+  host_weight = tensor_from_array(weights)
+  host_bias = tensor_from_array(offsets)
+  defer tensor_free(host)
+  defer tensor_free(host_weight)
+  defer tensor_free(host_bias)
+  x_base = tensor_retain(host)
+  w = tensor_retain(host_weight)
+  b = tensor_retain(host_bias)
+  if str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"), "1") != 0:
+    if tensor_cuda_count() < 1: ret 1
+    tensor_free(x_base)
+    tensor_free(w)
+    tensor_free(b)
+    x_base = tensor_cuda(host, 0)
+    w = tensor_cuda(host_weight, 0)
+    b = tensor_cuda(host_bias, 0)
+  defer tensor_free(x_base)
+  defer tensor_free(w)
+  defer tensor_free(b)
+  x = tensor_slice(x_base, 3, 0, 4, 2)
+  defer tensor_free(x)
+  y:Tensor<f64, [1, 1, 2, 2]> = tensor_conv2d(x, w, b, 0, 1)
+  defer tensor_free(y)
+  h = tensor_cpu(y)
+  defer tensor_free(h)
+  if h[0, 0, 0, 0] != 2.0 + 2.0 * delta || h[0, 0, 1, 1] != 2.0 + 8.0 * delta: ret 2
+
+  dx = tensor_conv2d_input_grad(x, w, y, 0, 1)
+  dw = tensor_conv2d_weight_grad(x, w, y, 0, 1)
+  db = tensor_conv2d_bias_grad(y)
+  defer tensor_free(dx)
+  defer tensor_free(dw)
+  defer tensor_free(db)
+  gx = tensor_cpu(dx)
+  gw = tensor_cpu(dw)
+  gb = tensor_cpu(db)
+  defer tensor_free(gx)
+  defer tensor_free(gw)
+  defer tensor_free(gb)
+  if gx[0, 0, 0, 0] != 4.0 + 6.0 * delta: ret 3
+  if gw[0, 0, 0, 0] != 8.0 + 32.0 * delta || gb[0] != 8.0 + 20.0 * delta: ret 4
+
+  p = tensor_maxpool2d(y, 2, 2, 1)
+  explicit = tensor_maxpool2d_grad(y, p, 2, 2, 1)
+  pool_grad = tensor_cpu(explicit)
+  defer tensor_free(p)
+  defer tensor_free(explicit)
+  defer tensor_free(pool_grad)
+  if pool_grad[0, 0, 0, 0] != 0.0 || pool_grad[0, 0, 1, 1] != 2.0 + 8.0 * delta: ret 5
+
+  defer tensor.tape_reset()
+  tensor_track(x_base)
+  tensor_track(w)
+  tensor_track(b)
+  view = tensor_slice(x_base, 3, 0, 4, 2)
+  conv = tensor_conv2d(view, w, b, 0, 1)
+  pooled = tensor_maxpool2d(conv, 2, 2, 1)
+  if tensor_device_index(x_base) < 0:
+    x[0, 0, 1, 1] = 10.0
+    w[0, 0, 0, 0] = 100.0
+  tensor_free(view)
+  tensor_free(conv)
+  defer tensor_free(pooled)
+  if tensor_backprop(pooled) != 0: ret 6
+  ax = tensor_adjoint(x_base)
+  aw = tensor_adjoint(w)
+  ab = tensor_adjoint(b)
+  defer tensor_free(ax)
+  defer tensor_free(aw)
+  defer tensor_free(ab)
+  hx = tensor_cpu(ax)
+  hw = tensor_cpu(aw)
+  hb = tensor_cpu(ab)
+  defer tensor_free(hx)
+  defer tensor_free(hw)
+  defer tensor_free(hb)
+  if hx[0, 0, 1, 2] != 2.0 + delta || hx[0, 0, 1, 3] != 0.0 || hx[0, 0, 0, 0] != 0.0: ret 7
+  if hw[0, 0, 0, 0] != 1.0 + 3.0 * delta || hb[0] != 1.0: ret 8
+  ret 0

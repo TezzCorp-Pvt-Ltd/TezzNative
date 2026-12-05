@@ -72,7 +72,7 @@ def build_compiler(target, cc, env, timeout, sanitize=False):
     speech_sources = sorted((SDK / "runtime/speech").glob("*.c"))
     command = [compiler, "-std=gnu11", "-O1", "-DTN_ENABLE_HOST_GUI=1",
                "-I" + str(SDK / "include"), *sorted((SDK / "src").glob("*.c")),
-               *speech_sources, "-o", target]
+               SDK / "runtime/gpu_bridge.c", *speech_sources, "-o", target]
     sanitizer_flags = ["-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if sanitize else []
     command += sanitizer_flags
     if os.name == "nt":

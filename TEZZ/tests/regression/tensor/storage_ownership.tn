@@ -1,0 +1,73 @@
+import "tensor"
+import "../../../lib/tensor_ptr.tn"
+
+fn verify_views() -> int:
+  owner:Tensor = tensor.tensor_zeros_2d(3, 2)
+  tensor.tensor_set2(owner, 1, 0, 3.0)
+  tensor.tensor_set2(owner, 2, 1, 7.0)
+  slice:Tensor = tensor.tensor_slice(owner, 0, 1, 3, 1)
+  reshaped:Tensor = tensor.tensor_reshape_1d(slice, 4)
+  view:Tensor = tensor.tensor_t(slice)
+  backup:Tensor = tensor.tensor_retain(view)
+  tensor.tensor_free_tensor(owner)
+  tensor.tensor_free_tensor(slice)
+  tensor.tensor_free_tensor(view)
+  defer tensor.tensor_free_tensor(reshaped)
+  defer tensor.tensor_free_tensor(backup)
+  if tensor.tensor_get1(reshaped, 0) != 3.0 || tensor.tensor_get2(backup, 1, 1) != 7.0: ret 1
+  tensor.tensor_set1(reshaped, 1, 11.0)
+  if tensor.tensor_get2(backup, 1, 0) != 11.0: ret 2
+  packed:Tensor = tensor.tensor_reshape_1d(backup, 4)
+  defer tensor.tensor_free_tensor(packed)
+  tensor.tensor_set1(reshaped, 1, 13.0)
+  if tensor.tensor_get1(packed, 2) != 11.0: ret 3
+  legacy:TensorData = tensor.tensor_to_data_2d(backup)
+  defer tensor.tensor_free(legacy)
+  if legacy.size != 4: ret 4
+  unsafe:
+    if legacy.data[2] != 13.0: ret 5
+    legacy.data[2] = 17.0
+  if tensor.tensor_get2(backup, 1, 0) != 13.0: ret 6
+  ret 0
+
+fn verify_pointer_view() -> int:
+  shape:[int; 2] = [2, 2]
+  flat:[int; 1] = [2]
+  stride:[int; 1] = [1]
+  unsafe:
+    base:*Tensor = tensor_ptr.create(&shape[0], 2, 0)
+    if base == 0 as *Tensor: ret 1
+    tensor_ptr.set_f(base, 2, 19.0)
+    tensor_ptr.set_f(base, 3, 23.0)
+    view:*Tensor = tensor_ptr.view(base, &flat[0], &stride[0], 1, 2)
+    tensor_ptr.release(base)
+    if view == 0 as *Tensor: ret 2
+    defer tensor_ptr.release(view)
+    if tensor_ptr.get_f(view, 0) != 19.0 || tensor_ptr.get_f(view, 1) != 23.0: ret 3
+  ret 0
+
+fn verify_gradient() -> int:
+  if tensor.tape_init() != 0: ret 1
+  owner:Tensor = tensor.tensor_require_grad(tensor.tensor_ones_2d(2, 3))
+  view:Tensor = tensor.tensor_t(owner)
+  retained:Tensor = tensor.tensor_retain(owner)
+  tensor.tensor_free_tensor(owner)
+  loss:Tensor = tensor.tensor_sum_all_t(view)
+  tensor.tensor_free_tensor(view)
+  if tensor.tensor_backward(loss) != 0: ret 2
+  gradient:Tensor = tensor.tensor_get_grad(retained)
+  tensor.tensor_free_tensor(retained)
+  tensor.tensor_free_tensor(loss)
+  tensor.tape_reset()
+  defer tensor.tensor_free_tensor(gradient)
+  if gradient.size != 6 || tensor.tensor_get2(gradient, 1, 2) != 1.0: ret 3
+  ret 0
+
+fn main() -> int:
+  result:int = verify_views()
+  if result != 0: ret result
+  result = verify_pointer_view()
+  if result != 0: ret result + 10
+  result = verify_gradient()
+  if result != 0: ret result + 20
+  ret 0

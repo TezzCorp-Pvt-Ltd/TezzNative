@@ -174,13 +174,17 @@ fn tensor_new(rows:int, cols:int) -> TensorData:
   t:TensorData
   t.rows = rows
   t.cols = cols
-  t.size = rows * cols
-  if t.size <= 0:
-    t.data = 0 as *float
+  t.size = 0
+  t.data = 0 as *float
+  if rows <= 0 || cols <= 0 || rows > 1152921504606846975 / cols:
     ret t
+  t.size = rows * cols
   unsafe:
     raw:*char = malloc(t.size * 8)
     t.data = raw as *float
+  if t.data == 0 as *float:
+    t.size = 0
+    ret t
   // Bulk zero fill
   i:int = 0
   while i < t.size:
@@ -278,8 +282,9 @@ fn tensor_data_softmax(a:TensorData) -> TensorData:
   while i < a.rows:
     row_offset:int = i * a.cols
     // 1. Find max for numerical stability
+    max_val:float = 0.0
     unsafe:
-      max_val:float = simd.v8f_reduce_max(a.data + row_offset, a.cols)
+      max_val = simd.v8f_reduce_max(a.data + row_offset, a.cols)
     
     // 2. Exp and Sum
     sum_exp:float = 0.0
@@ -321,6 +326,7 @@ fn tensor_print(t:TensorData) -> int:
 // Allocate canonical storage without attaching it to the computation tape.
 
 fn tensor_print_t(t:Tensor) -> int:
+  if t.device_handle != 0: ret -1
   say "Tensor(ndim=", t.ndim, ", size=", t.size, ", offset=", t.offset, ", is_view=", t.is_view, "):"
   say "  shape=[", t.shape0, ", ", t.shape1, ", ", t.shape2, ", ", t.shape3, "]"
   say "  strides=[", t.stride0, ", ", t.stride1, ", ", t.stride2, ", ", t.stride3, "]"
@@ -368,6 +374,7 @@ fn tensor_print_t(t:Tensor) -> int:
 // Python/PyTorch-Style Tensor Console Output
 
 fn tensor_print_py(t:Tensor) -> int:
+  if t.device_handle != 0: ret -1
   if t.ndim <= 0 || t.size <= 0:
     say "tensor([])"
     ret 0
@@ -492,19 +499,27 @@ fn tensor_from_data_2d(td:TensorData) -> Tensor:
   t.node_id = 0
   unsafe:
     t.grad = 0 as *Tensor
+    t.storage = 0 as *char
     t.data = td.data
   t = tensor.storage.tensor_calc_strides(t)
   ret t
 
 fn tensor_to_data_2d(t:Tensor) -> TensorData:
-  c:Tensor = t
-  if tensor.storage.tensor_is_contiguous(t) == 0:
-    c = tensor.storage.tensor_contiguous(t)
-  td:TensorData
-  td.rows = c.shape0
-  td.cols = c.shape1
-  td.size = c.size
-  td.data = c.data
+  if t.ndim != 2 || t.data == 0 as *float || t.size <= 0:
+    ret tensor_new(0, 0)
+  if t.shape1 <= 0 || t.size % t.shape1 != 0 || t.shape0 != t.size / t.shape1:
+    ret tensor_new(0, 0)
+  td:TensorData = tensor_new(t.shape0, t.shape1)
+  if td.data == 0 as *float: ret td
+  if tensor.storage.tensor_is_contiguous(t) != 0:
+    unsafe:
+      memcpy(td.data as *char, (t.data + t.offset) as *char, td.size * 8)
+    ret td
+  i:int = 0
+  while i < td.size:
+    unsafe:
+      td.data[i] = t.data[tensor.storage._tensor_unravel_offset(t, i)]
+    i = i + 1
   ret td
 
 // ============================================================

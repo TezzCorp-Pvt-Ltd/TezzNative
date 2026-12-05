@@ -1,0 +1,235 @@
+// Synchronous data-parallel rounds with gradient shards exchanged by the caller.
+import "nn.model"
+import "nn.training"
+import "nn.budget"
+import "nn.checkpoint"
+import "../vector.tn"
+import "str"
+import "time"
+import "tztensor"
+import "tzautodiff"
+
+extern fn speech_file_open(path:str, exclusive:int) -> *char
+extern fn speech_file_replace(source:str, target:str) -> int
+extern fn speech_file_remove(path:str) -> int
+extern fn tn_dyn_tensor_adjoint_buffer(t:*char) -> *char
+extern fn tn_dyn_tensor_f32_accumulate(target:*char, source:*char) -> int
+extern fn tn_dyn_tensor_read_shape(t:*char, dims:*int) -> int
+extern fn tn_dyn_tensor_device(t:*char) -> int
+extern fn tn_dyn_tensor_free(t:*char) -> int
+
+let _SHARD_MAGIC:int = 0x3153484452474E54
+let _SHARD_VERSION:int = 1
+let _FP32:int = 3
+
+struct GradientRound:
+  token:int
+  samples:int
+  cross_entropy:bool
+
+struct GradientShard:
+  first:int
+  microbatch:int
+
+struct GradientSource:
+  read:fn(int,*char,int)->int
+  context:int
+  bytes:int
+
+fn _operation(round:GradientRound) -> int:
+  if round.cross_entropy: ret 151
+  ret 150
+
+fn _ready(optimizer:*Optimizer, round:GradientRound) -> bool:
+  if round.token <= 0 || round.samples < 1 || !nn.training._update_ready(optimizer): ret false
+  if tzautodiff._autodiff_node_count() != 0 || !nn.model.supports_parallel_batch(optimizer.module): ret false
+  let random = nn.model.random_state(optimizer.module)
+  if random == 0: ret false
+  defer vector.vector_free<RandomState>(random)
+  ret random.len == 0
+
+fn _gradient(optimizer:*Optimizer, index:int) -> *char:
+  let entry:*OptimizerEntry = vector.vector_get<OptimizerEntry>(optimizer.entries, index)
+  ret tn_dyn_tensor_adjoint_buffer(nn.model.parameter_value(entry.parameter))
+
+fn _header(archive:*Archive, optimizer:*Optimizer, round:GradientRound, first:int):
+  nn.checkpoint._put(archive,_SHARD_MAGIC)
+  nn.checkpoint._put(archive,_SHARD_VERSION)
+  nn.checkpoint._put(archive,nn.model.layout_signature(optimizer.module) as int)
+  nn.checkpoint._put(archive,nn.model.precision(optimizer.module))
+  nn.checkpoint._put(archive,optimizer.step)
+  nn.checkpoint._put(archive,round.token)
+  nn.checkpoint._put(archive,round.samples)
+  nn.checkpoint._put(archive,_operation(round))
+  nn.checkpoint._put(archive,first)
+
+fn _write(archive:*Archive, optimizer:*Optimizer, round:GradientRound, first:int, samples:int, weighted_loss:float) -> int:
+  _header(archive,optimizer,round,first)
+  nn.checkpoint._put(archive,samples)
+  nn.checkpoint._put_float(archive,weighted_loss)
+  nn.checkpoint._put(archive,optimizer.entries.len)
+  for i = 0; i < optimizer.entries.len && !archive.failed; i++:
+    let gradient = _gradient(optimizer,i)
+    if gradient == 0 || nn.training._finite_tensor(gradient) != 0: archive.failed = true
+    else: nn.checkpoint._put_tensor(archive,gradient,_FP32)
+    tn_dyn_tensor_free(gradient)
+  nn.checkpoint._put(archive,archive.checksum as int)
+  if archive.failed: ret -1
+  ret 0
+
+fn _save_shard(archive:*Archive, optimizer:*Optimizer, input:int, target:int, round:GradientRound, shard:GradientShard) -> int:
+  if shard.first < 0 || shard.microbatch < 1 || !_ready(optimizer,round): ret -1
+  let batch = nn.budget._to_batch(input,target,nn.model.device(optimizer.module),_operation(round))
+  if batch.input == 0: ret -1
+  defer tn_dyn_tensor_free(batch.input)
+  defer tn_dyn_tensor_free(batch.target)
+  if shard.first > round.samples || batch.samples > round.samples-shard.first: ret -1
+  let slots:*Vector<GradientSlot> = vector.vector_new<GradientSlot>()
+  if slots == 0: ret -1
+  defer nn.budget._free_gradient_slots(slots)
+  if nn.budget._prepare_gradients(optimizer,slots) != 0: ret -1
+  let committed = false
+  let report:TrainingReport
+  report.microbatch = shard.microbatch
+  let fraction = (batch.samples as float)/(round.samples as float)
+  unsafe:
+    defer nn.budget._finish_gradients(slots,&committed)
+    let status = nn.budget._accumulate_range(optimizer.module,batch,0,batch.samples,_operation(round),fraction,&report)
+    if status != 0: ret status
+    ret _write(archive,optimizer,round,shard.first,batch.samples,report.mean_loss*fraction)
+
+// The inputs contain this worker's shard. The round describes the full batch.
+// The caller loads the same model checkpoint on every worker before starting a round.
+fn save_shard(path:str, optimizer:*Optimizer, input:int, target:int, round:GradientRound, shard:GradientShard) -> int:
+  if path == 0 || str.str_len(path) == 0: ret -1
+  let suffix = str.int_to_str(time.monotonic_ns())
+  if suffix == 0: ret -1
+  defer free(suffix as *char)
+  let part = str.str_cat3(path,".part.",suffix)
+  if part == 0: ret -1
+  defer free(part as *char)
+  let file = speech_file_open(part,1)
+  if file == 0: ret -1
+  let archive = nn.checkpoint._new_archive(file,0)
+  let status = -1
+  unsafe: status = _save_shard(&archive,optimizer,input,target,round,shard)
+  let closed = fclose(file)
+  if status != 0 || closed != 0 || speech_file_replace(part,path) != 0:
+    speech_file_remove(part)
+    if status != 0: ret status
+    ret -1
+  ret 0
+
+// The frame length depends only on the optimizer's entry shapes. All wire
+// gradients are FP32, including for models with reduced-precision parameters.
+fn shard_bytes(optimizer:*Optimizer) -> int:
+  if optimizer == 0 || optimizer.entries == 0: ret -1
+  let total = 104
+  let dims:[int;8]
+  unsafe:
+    for i = 0; i < optimizer.entries.len; i++:
+      let entry:*OptimizerEntry = vector.vector_get<OptimizerEntry>(optimizer.entries,i)
+      let value = nn.model.parameter_value(entry.parameter)
+      let rank = tn_dyn_tensor_read_shape(value,&dims[0])
+      let count = nn.model._size(value)
+      if rank < 0 || rank > 8 || count < 0 || count > (9223372036854775807-total-80)/4: ret -1
+      total = total+(2+rank)*8+count*4
+  ret total
+
+// The callback writes exactly the requested byte count or returns a short
+// count on failure. A failed stream can contain a partial frame.
+fn stream_shard(write:fn(int,*char,int)->int, context:int, optimizer:*Optimizer, input:int, target:int, round:GradientRound, shard:GradientShard) -> int:
+  let bytes = shard_bytes(optimizer)
+  if write == 0 || bytes < 104: ret -1
+  let archive = nn.checkpoint._new_stream_archive(write,context,bytes)
+  unsafe:
+    let status = _save_shard(&archive,optimizer,input,target,round,shard)
+    if status != 0: ret status
+  if archive.remaining != 0: ret -1
+  ret 0
+
+fn _merge_tensor(archive:*Archive, optimizer:*Optimizer, index:int) -> int:
+  let destination = _gradient(optimizer,index)
+  if destination == 0: ret -1
+  defer tn_dyn_tensor_free(destination)
+  let dims:[int;8]
+  unsafe:
+    let rank = tn_dyn_tensor_read_shape(destination,&dims[0])
+    let contribution = nn.checkpoint._get_tensor(archive,rank,&dims[0],_FP32,tn_dyn_tensor_device(destination),false)
+    if contribution == 0: ret -1
+    defer tn_dyn_tensor_free(contribution)
+    if nn.training._finite_tensor(contribution) != 0: ret -1
+    ret tn_dyn_tensor_f32_accumulate(destination,contribution)
+
+fn _read(archive:*Archive, optimizer:*Optimizer, round:GradientRound, first:int, loss:*float) -> int:
+  unsafe:
+    if nn.checkpoint._get(archive) != _SHARD_MAGIC || nn.checkpoint._get(archive) != _SHARD_VERSION: ret -1
+    if (nn.checkpoint._get(archive) as u64) != nn.model.layout_signature(optimizer.module): ret -1
+    if nn.checkpoint._get(archive) != nn.model.precision(optimizer.module) || nn.checkpoint._get(archive) != optimizer.step: ret -1
+    if nn.checkpoint._get(archive) != round.token || nn.checkpoint._get(archive) != round.samples: ret -1
+    if nn.checkpoint._get(archive) != _operation(round) || nn.checkpoint._get(archive) != first: ret -1
+    let samples = nn.checkpoint._get(archive)
+    let weighted = nn.checkpoint._get_float(archive)
+    if samples < 1 || samples > round.samples-first || !(weighted >= 0.0 && weighted <= 1.7976931348623157e308): ret -1
+    if nn.checkpoint._get(archive) != optimizer.entries.len || archive.failed: ret -1
+    for i = 0; i < optimizer.entries.len; i++:
+      if _merge_tensor(archive,optimizer,i) != 0: ret -1
+    if archive.failed || archive.remaining != 0: ret -1
+    let checksum = archive.checksum
+    archive.remaining = 8
+    if (nn.checkpoint._get(archive) as u64) != checksum || archive.failed: ret -1
+    *loss = *loss+weighted
+    ret samples
+
+fn _read_file(path:str, optimizer:*Optimizer, round:GradientRound, first:int, max_bytes:int, loss:*float) -> int:
+  if path == 0 || str.str_len(path) == 0: ret -1
+  let file = speech_file_open(path,0)
+  if file == 0: ret -1
+  defer fclose(file)
+  if fseek(file,0,2) != 0: ret -1
+  let bytes = ftell(file)
+  if bytes < 104 || bytes > max_bytes || fseek(file,0,0) != 0: ret -1
+  let archive = nn.checkpoint._new_archive(file,bytes-8)
+  unsafe: ret _read(&archive,optimizer,round,first,loss)
+
+fn _read_source(source:GradientSource, optimizer:*Optimizer, round:GradientRound, first:int, max_bytes:int, loss:*float) -> int:
+  if source.read == 0 || source.bytes < 104 || source.bytes > max_bytes: ret -1
+  let archive = nn.checkpoint._new_stream_archive(source.read,source.context,source.bytes-8)
+  unsafe: ret _read(&archive,optimizer,round,first,loss)
+
+fn _commit(optimizer:*Optimizer, paths:*str, sources:*GradientSource, count:int, round:GradientRound, max_shard_bytes:int, mean_loss:*float) -> int:
+  if count < 1 || count > round.samples || max_shard_bytes < 104 || mean_loss == 0 || !_ready(optimizer,round): ret -1
+  let slots:*Vector<GradientSlot> = vector.vector_new<GradientSlot>()
+  if slots == 0: ret -1
+  defer nn.budget._free_gradient_slots(slots)
+  if nn.budget._prepare_gradients(optimizer,slots) != 0: ret -1
+  let committed = false
+  let received = 0
+  let loss:float = 0.0
+  unsafe:
+    defer nn.budget._finish_gradients(slots,&committed)
+    if nn.model.zero_and_track(optimizer.module) != 0: ret -1
+    for i = 0; i < count; i++:
+      let samples = -1
+      if sources == 0: samples = _read_file(paths[i],optimizer,round,received,max_shard_bytes,&loss)
+      else: samples = _read_source(sources[i],optimizer,round,received,max_shard_bytes,&loss)
+      if samples < 1: ret -1
+      received = received+samples
+    if received != round.samples || !(loss <= 1.7976931348623157e308): ret -1
+    let status = nn.training.update_scaled(optimizer,1.0)
+    if status != 0: ret status
+    committed = true
+    *mean_loss = loss
+  ret 0
+
+// Shards must cover consecutive, nonoverlapping ranges, starting at zero.
+// The optimizer is updated once after all shards pass validation.
+fn commit_round(optimizer:*Optimizer, paths:*str, count:int, round:GradientRound, max_shard_bytes:int, mean_loss:*float) -> int:
+  if paths == 0: ret -1
+  ret _commit(optimizer,paths,0 as *GradientSource,count,round,max_shard_bytes,mean_loss)
+
+// Each source owns one exact-length shard frame. The callback reads the
+// requested byte count, or reports a short read on transport failure.
+fn commit_streams(optimizer:*Optimizer, sources:*GradientSource, count:int, round:GradientRound, max_shard_bytes:int, mean_loss:*float) -> int:
+  if sources == 0: ret -1
+  ret _commit(optimizer,0 as *str,sources,count,round,max_shard_bytes,mean_loss)

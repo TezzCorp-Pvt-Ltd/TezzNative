@@ -1,0 +1,488 @@
+import "tzgpu"
+import "tztensor"
+import "tzautodiff"
+
+fn near(a:float, b:float) -> bool:
+  delta:float = a - b
+  ret delta > -0.00002 && delta < 0.00002
+
+fn broadcast(device:int) -> int:
+  av:[f32; 4] = [2.0, 4.0, 6.0, 8.0]
+  bv:[f32; 2] = [2.0, 4.0]
+  host_a = tensor_from_array(av)
+  defer tensor_free(host_a)
+  shaped = tensor_reshape(host_a, 1, 1, 1, 2, 2)
+  defer tensor_free(shaped)
+  host_b = tensor_from_array(bv)
+  defer tensor_free(host_b)
+  a = tensor_track(tensor_cuda(shaped, device))
+  defer tensor_free(a)
+  b = tensor_track(tensor_cuda(host_b, device))
+  defer tensor_free(b)
+  quotient = tensor_div(a, b)
+  transposed = tensor_transpose(quotient)
+  tensor_free(quotient)
+  flat = tensor_flatten(transposed)
+  tensor_free(transposed)
+  scaled = tensor_cast<f32>(flat)
+  tensor_free(flat)
+  square = tensor_mul(scaled, scaled)
+  tensor_free(scaled)
+  loss = tensor_loss_mean(square)
+  tensor_free(square)
+  defer tensor_free(loss)
+  view = tensor_detach(loss)
+  defer tensor_free(view)
+  if tensor_device_index(loss) != device || !near(tensor_sum(view), 3.75) || !near(tensor_mean(view), 3.75): ret 10
+  if tensor_backprop(loss) != 0: ret 11
+  ad = tensor_adjoint(a)
+  bd = tensor_adjoint(b)
+  defer tensor_free(ad)
+  defer tensor_free(bd)
+  retained = tensor_retain(b)
+  defer tensor_free(retained)
+  another = tensor_adjoint(retained)
+  defer tensor_free(another)
+  ag = tensor_cpu(ad)
+  bg = tensor_cpu(another)
+  defer tensor_free(ag)
+  defer tensor_free(bg)
+  if !near(ag[0, 0, 0, 0, 0], 0.25) || !near(ag[0, 0, 0, 0, 1], 0.125): ret 12
+  if !near(ag[0, 0, 0, 1, 0], 0.75) || !near(ag[0, 0, 0, 1, 1], 0.25): ret 13
+  if !near(bg[0], -2.5) || !near(bg[1], -0.625): ret 14
+  ret 0
+
+fn shared_tape(device:int) -> int:
+  if device != 0 && tzgpu.tz_cuda_set_device(device) != 0: ret 23
+  values:[f32; 3] = [-2.0, 0.0, 3.0]
+  host = tensor_from_array(values)
+  defer tensor_free(host)
+  leaf = tensor_track(tensor_cuda(host, device))
+  defer tensor_free(leaf)
+  input:int = tensor_export_f32(leaf)
+  if input == 0: ret 20
+  squared:int = tztensor.tensor_mul_infix(input, input)
+  tztensor.tensor_free(input)
+  if squared == 0: ret 21
+  a = tensor_import_f32<Tensor<f32, [3]>>(squared)
+  tztensor.tensor_free(squared)
+  b = tensor_relu(a)
+  c = tensor_add(a, b)
+  tensor_free(b)
+  d = tensor_sub(c, a)
+  tensor_free(c)
+  tensor_free(a)
+  loss = tensor_loss_sum(d)
+  tensor_free(d)
+  root:int = tensor_export_f32(loss)
+  tensor_free(loss)
+  if root == 0: ret 22
+  status:int = tzautodiff.autodiff_backward(root)
+  tztensor.tensor_free(root)
+  if device != 0 && tzgpu.tz_cuda_set_device(0) != 0: ret 24
+  if status != 0: ret 25
+  adj = tensor_adjoint(leaf)
+  grad = tensor_cpu(adj)
+  defer tensor_free(adj)
+  defer tensor_free(grad)
+  if !near(grad[0], -4.0) || !near(grad[1], 0.0) || !near(grad[2], 6.0): ret 26
+  ret 0
+
+fn matrix(device:int) -> int:
+  x:[f32; 4] = [2.0, 3.0, 4.0, 5.0]
+  w:[f32; 6] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+  hx = tensor_from_array(x)
+  hw = tensor_from_array(w)
+  defer tensor_free(hx)
+  defer tensor_free(hw)
+  sx = tensor_reshape(hx, 2, 1, 1, 2)
+  sw = tensor_reshape(hw, 1, 3, 2, 1)
+  defer tensor_free(sx)
+  defer tensor_free(sw)
+  a = tensor_track(tensor_cuda(sx, device))
+  b = tensor_track(tensor_cuda(sw, device))
+  defer tensor_free(a)
+  defer tensor_free(b)
+  product = tensor_matmul(a, b)
+  defer tensor_free(product)
+  loss = tensor_loss_sum(product)
+  defer tensor_free(loss)
+  if tensor_backprop(loss) != 0: ret 30
+  da = tensor_adjoint(a)
+  db = tensor_adjoint(b)
+  defer tensor_free(da)
+  defer tensor_free(db)
+  ga = tensor_cpu(da)
+  gb = tensor_cpu(db)
+  defer tensor_free(ga)
+  defer tensor_free(gb)
+  i:int = 0
+  while i < 2:
+    if !near(ga[i, 0, 0, 0], 9.0) || !near(ga[i, 0, 0, 1], 12.0): ret 31
+    i = i + 1
+  i = 0
+  while i < 3:
+    if !near(gb[0, i, 0, 0], 6.0) || !near(gb[0, i, 1, 0], 8.0): ret 32
+    i = i + 1
+  ret 0
+
+fn dense_loss(device:int) -> int:
+  inputs:[[f32; 2]; 2] = [[2.0, 3.0], [4.0, 5.0]]
+  weights:[[f32; 2]; 2] = [[1.0, 2.0], [3.0, 4.0]]
+  bias:[f32; 2] = [1.0, -1.0]
+  targets:[[f32; 2]; 2] = [[10.0, 13.0], [18.0, 25.0]]
+  inputs_cpu = tensor_from_array(inputs)
+  weights_cpu = tensor_from_array(weights)
+  bias_cpu = tensor_from_array(bias)
+  targets_cpu = tensor_from_array(targets)
+  defer tensor_free(inputs_cpu)
+  defer tensor_free(weights_cpu)
+  defer tensor_free(bias_cpu)
+  defer tensor_free(targets_cpu)
+  x = tensor_track(tensor_cuda(inputs_cpu, device))
+  w = tensor_track(tensor_cuda(weights_cpu, device))
+  b = tensor_track(tensor_cuda(bias_cpu, device))
+  target = tensor_track(tensor_cuda(targets_cpu, device))
+  defer tensor_free(x)
+  defer tensor_free(w)
+  defer tensor_free(b)
+  defer tensor_free(target)
+  prediction = tensor_linear(x, w, b)
+  defer tensor_free(prediction)
+  loss = tensor_loss_mse(prediction, target)
+  defer tensor_free(loss)
+  detached = tensor_detach(loss)
+  defer tensor_free(detached)
+  if !near(tensor_sum(detached), 4.0): ret 40
+  if tensor_backprop(loss) != 0: ret 41
+  dx_gpu = tensor_adjoint(x)
+  dw_gpu = tensor_adjoint(w)
+  db_gpu = tensor_adjoint(b)
+  dt_gpu = tensor_adjoint(target)
+  defer tensor_free(dx_gpu)
+  defer tensor_free(dw_gpu)
+  defer tensor_free(db_gpu)
+  defer tensor_free(dt_gpu)
+  dx = tensor_cpu(dx_gpu)
+  dw = tensor_cpu(dw_gpu)
+  db = tensor_cpu(db_gpu)
+  dt = tensor_cpu(dt_gpu)
+  defer tensor_free(dx)
+  defer tensor_free(dw)
+  defer tensor_free(db)
+  defer tensor_free(dt)
+  i:int = 0
+  while i < 2:
+    if !near(dx[i, 0], 3.0) || !near(dx[i, 1], 7.0): ret 42
+    if !near(dw[0, i], 6.0) || !near(dw[1, i], 8.0): ret 43
+    if !near(db[i], 2.0) || !near(dt[i, 0], -1.0) || !near(dt[i, 1], -1.0): ret 44
+    i = i + 1
+  ret 0
+
+fn train(device:int) -> int:
+  host_weight = tensor_new<f32>(1)
+  host_target = tensor_new<f32>(1)
+  defer tensor_free(host_weight)
+  defer tensor_free(host_target)
+  host_target[0] = 4.0
+  target = tensor_cuda(host_target, device)
+  defer tensor_free(target)
+  weight = tensor_cuda(host_weight, device)
+  step:int = 0
+  while step < 5:
+    tensor_track(weight)
+    loss = tensor_loss_mse(weight, target)
+    if tensor_backprop(loss) != 0: ret 50
+    grad = tensor_adjoint(weight)
+    values = tensor_detach(weight)
+    updated = tensor_sgd(values, grad, 0.25)
+    tensor_free(loss)
+    tensor_free(grad)
+    tensor_free(values)
+    tensor_free(weight)
+    weight = updated
+    if tensor_device_index(weight) != device: ret 51
+    step = step + 1
+  result = tensor_cpu(weight)
+  tensor_free(weight)
+  defer tensor_free(result)
+  if !near(result[0], 3.875): ret 52
+  ret 0
+
+fn classify(device:int) -> int:
+  xs:[[f32; 3]; 2] = [[1000.0, 1000.0, 999.0], [3.0, 2.0, 1.0]]
+  ts:[[f32; 3]; 2] = [[1.0, 3.0, 0.0], [2.0, 1.0, 1.0]]
+  input = tensor_from_array(xs)
+  labels = tensor_from_array(ts)
+  defer tensor_free(input)
+  defer tensor_free(labels)
+  x = tensor_cuda(input, device)
+  target = tensor_cuda(labels, device)
+  defer tensor_free(x)
+  defer tensor_free(target)
+  if !near(tensor_cross_entropy(x, target), 1.0098003842513157): ret 60
+  reference = tensor_cross_entropy_grad(x, target)
+  defer tensor_free(reference)
+  tensor_track(x)
+  tensor_track(target)
+  loss = tensor_loss_cross_entropy(x, target)
+  defer tensor_free(loss)
+  if tensor_device_index(loss) != device || tensor_shape(loss, 0) != 1: ret 61
+  if tensor_backprop(loss) != 0: ret 62
+  dx_device = tensor_adjoint(x)
+  dt_device = tensor_adjoint(target)
+  defer tensor_free(dx_device)
+  defer tensor_free(dt_device)
+  dx = tensor_cpu(dx_device)
+  dt = tensor_cpu(dt_device)
+  grad = tensor_cpu(reference)
+  defer tensor_free(dx)
+  defer tensor_free(dt)
+  defer tensor_free(grad)
+  i:int = 0
+  while i < 3:
+    if !near(dx[0, i], grad[0, i]) || !near(dx[1, i], grad[1, i]): ret 63
+    i = i + 1
+  if !near(dx[0, 1], -0.1638406008742409) || !near(dx[1, 0], 0.08262047788741089): ret 64
+  if !near(dt[0, 2], 0.125) || !near(dt[1, 0], -0.09375) || !near(dt[1, 2], 0.15625): ret 65
+  ret 0
+
+fn explicit_derivatives(device:int) -> int:
+  values:[f32; 3] = [-1.0, 0.0, 3.0]
+  seeds:[f32; 3] = [2.0, 4.0, 6.0]
+  probabilities:[f32; 3] = [0.0, 0.25, 0.75]
+  a_cpu = tensor_from_array(values)
+  b_cpu = tensor_from_array(seeds)
+  p_cpu = tensor_from_array(probabilities)
+  defer tensor_free(a_cpu)
+  defer tensor_free(b_cpu)
+  defer tensor_free(p_cpu)
+  a = tensor_cuda(a_cpu, device)
+  b = tensor_cuda(b_cpu, device)
+  p = tensor_cuda(p_cpu, device)
+  defer tensor_free(a)
+  defer tensor_free(b)
+  defer tensor_free(p)
+  mse = tensor_mse_grad(a, b)
+  relu = tensor_relu_grad(a, b)
+  softmax = tensor_softmax_grad(p, b)
+  defer tensor_free(mse)
+  defer tensor_free(relu)
+  defer tensor_free(softmax)
+  if tensor_device_index(mse) != device || tensor_device_index(relu) != device || tensor_device_index(softmax) != device: ret 70
+  mg = tensor_cpu(mse)
+  rg = tensor_cpu(relu)
+  sg = tensor_cpu(softmax)
+  defer tensor_free(mg)
+  defer tensor_free(rg)
+  defer tensor_free(sg)
+  if !near(mg[0], -2.0) || !near(mg[1], -2.6666666666666667) || !near(mg[2], -2.0): ret 71
+  if rg[0] != 0.0 || rg[1] != 0.0 || rg[2] != 6.0: ret 72
+  if sg[0] != 0.0 || !near(sg[1], -0.375) || !near(sg[2], 0.375): ret 73
+  ret 0
+
+fn normalization(device:int) -> int:
+  samples:[[f32; 2]; 2] = [[1.0, 3.0], [4.0, 2.0]]
+  weights:[f32; 2] = [2.0, 4.0]
+  biases:[f32; 2] = [0.5, -1.0]
+  seed_values:[[f32; 2]; 2] = [[1.0, 2.0], [3.0, 5.0]]
+  host_x = tensor_from_array(samples)
+  host_w = tensor_from_array(weights)
+  host_b = tensor_from_array(biases)
+  host_seed = tensor_from_array(seed_values)
+  defer tensor_free(host_x)
+  defer tensor_free(host_w)
+  defer tensor_free(host_b)
+  defer tensor_free(host_seed)
+  x = tensor_cuda(host_x, device)
+  w = tensor_cuda(host_w, device)
+  b = tensor_cuda(host_b, device)
+  seed = tensor_cuda(host_seed, device)
+  defer tensor_free(x)
+  defer tensor_free(w)
+  defer tensor_free(b)
+  defer tensor_free(seed)
+  lr = tensor_layernorm_grad(x, w, seed, 3)
+  wr = tensor_layernorm_weight_grad(x, seed, 3.0)
+  br = tensor_layernorm_bias_grad(seed)
+  defer tensor_free(lr)
+  defer tensor_free(wr)
+  defer tensor_free(br)
+  rms_ref = tensor_rmsnorm_grad(x, w, seed, 3.0)
+  rw_ref = tensor_rmsnorm_weight_grad(x, seed, 3.0)
+  defer tensor_free(rms_ref)
+  defer tensor_free(rw_ref)
+  if tensor_device_index(lr) != device || tensor_device_index(wr) != device || tensor_device_index(br) != device: ret 80
+  tensor_track(x)
+  tensor_track(w)
+  tensor_track(b)
+  y = tensor_layernorm(x, w, b, 3.0)
+  prod = tensor_mul(y, seed)
+  defer tensor_free(y)
+  defer tensor_free(prod)
+  if tensor_device_index(y) != device || tensor_backprop(prod) != 0: ret 81
+  dx = tensor_adjoint(x)
+  dw = tensor_adjoint(w)
+  db = tensor_adjoint(b)
+  defer tensor_free(dx)
+  defer tensor_free(dw)
+  defer tensor_free(db)
+  dx_host = tensor_cpu(dx)
+  dw_host = tensor_cpu(dw)
+  db_host = tensor_cpu(db)
+  check_x = tensor_cpu(lr)
+  check_w = tensor_cpu(wr)
+  check_b = tensor_cpu(br)
+  defer tensor_free(dx_host)
+  defer tensor_free(dw_host)
+  defer tensor_free(db_host)
+  defer tensor_free(check_x)
+  defer tensor_free(check_w)
+  defer tensor_free(check_b)
+  if !near(dx_host[0, 0], -1.125) || !near(dx_host[1, 1], 2.625): ret 82
+  if !near(dx_host[0, 0], check_x[0, 0]) || !near(dw_host[1], check_w[1]): ret 83
+  if dw_host[0] != 1.0 || dw_host[1] != -1.5: ret 84
+  if db_host[0] != check_b[0] || db_host[1] != check_b[1] || db_host[1] != 7.0: ret 85
+  r = tensor_rmsnorm(x, w, 3.0)
+  weighted = tensor_mul(r, seed)
+  defer tensor_free(r)
+  defer tensor_free(weighted)
+  if tensor_device_index(r) != device || tensor_backprop(weighted) != 0: ret 86
+  combined_x = tensor_cpu(dx)
+  combined_w = tensor_cpu(dw)
+  check_r_x = tensor_cpu(rms_ref)
+  check_r_w = tensor_cpu(rw_ref)
+  defer tensor_free(combined_x)
+  defer tensor_free(combined_w)
+  defer tensor_free(check_r_x)
+  defer tensor_free(check_r_w)
+  if !near(combined_x[0, 0], (dx_host[0, 0] as float) + (check_r_x[0, 0] as float)): ret 87
+  if !near(combined_w[1], (dw_host[1] as float) + (check_r_w[1] as float)): ret 88
+  ret 0
+
+fn close4(lhs:Tensor<f32, 4>, rhs:Tensor<f32, 4>) -> bool:
+  a = tensor_flatten(lhs)
+  b = tensor_flatten(rhs)
+  defer tensor_free(a)
+  defer tensor_free(b)
+  n:int = tensor_numel(a)
+  if n != tensor_numel(b): ret false
+  i:int = 0
+  while i < n:
+    if !near(a[i], b[i]): ret false
+    i = i + 1
+  ret true
+
+fn attention(device:int, causal:bool) -> int:
+  qs:[[[[f32; 1]; 2]; 2]; 1] = [[[[1.0], [-1.0]], [[0.5], [2.0]]]]
+  ks:[[[[f32; 1]; 3]; 1]; 1] = [[[[0.0], [1.0], [-1.0]]]]
+  vs:[[[[f32; 2]; 3]; 1]; 1] = [[[[1.0, 2.0], [3.0, 4.0], [7.0, 8.0]]]]
+  seeds:[[[[f32; 2]; 2]; 2]; 1] = [[[[1.0, -2.0], [3.0, 5.0]], [[-1.0, 4.0], [2.0, -3.0]]]]
+  x = tensor_from_array(qs)
+  y = tensor_from_array(ks)
+  z = tensor_from_array(vs)
+  seed = tensor_from_array(seeds)
+  defer tensor_free(x)
+  defer tensor_free(y)
+  defer tensor_free(z)
+  defer tensor_free(seed)
+  ref = tensor_sdpa(x, y, z, causal)
+  ref_q = tensor_sdpa_q_grad(x, y, z, seed, causal)
+  ref_k = tensor_sdpa_k_grad(x, y, z, seed, causal)
+  ref_v = tensor_sdpa_v_grad(x, y, z, seed, causal)
+  defer tensor_free(ref)
+  defer tensor_free(ref_q)
+  defer tensor_free(ref_k)
+  defer tensor_free(ref_v)
+  q = tensor_cuda(x, device)
+  k = tensor_cuda(y, device)
+  v = tensor_cuda(z, device)
+  dy = tensor_cuda(seed, device)
+  defer tensor_free(dy)
+  explicit = tensor_sdpa_k_grad(q, k, v, dy, causal)
+  explicit_host = tensor_cpu(explicit)
+  defer tensor_free(explicit)
+  defer tensor_free(explicit_host)
+  if tensor_device_index(explicit) != device || !close4(explicit_host, ref_k): ret 90
+  tensor_track(q)
+  tensor_track(k)
+  tensor_track(v)
+  dq = tensor_adjoint(q)
+  dk = tensor_adjoint(k)
+  dv = tensor_adjoint(v)
+  defer tensor_free(dq)
+  defer tensor_free(dk)
+  defer tensor_free(dv)
+  out:Tensor<f32, [1, 2, 2, 2]> = tensor_sdpa(q, k, v, causal)
+  tensor_free(q)
+  tensor_free(k)
+  tensor_free(v)
+  defer tensor_free(out)
+  detached = tensor_detach(out)
+  observed = tensor_cpu(detached)
+  defer tensor_free(detached)
+  defer tensor_free(observed)
+  if tensor_device_index(out) != device || !close4(observed, ref): ret 91
+  loss = tensor_mul(out, dy)
+  defer tensor_free(loss)
+  if tensor_backprop(loss) != 0: ret 92
+  gq = tensor_cpu(dq)
+  gk = tensor_cpu(dk)
+  gv = tensor_cpu(dv)
+  defer tensor_free(gq)
+  defer tensor_free(gk)
+  defer tensor_free(gv)
+  if !close4(gq, ref_q) || !close4(gk, ref_k) || !close4(gv, ref_v): ret 93
+  ret 0
+
+fn rotary(device:int) -> int:
+  values:[[f32; 2]; 2] = [[1.0, 2.0], [3.0, 4.0]]
+  seeds:[[f32; 2]; 2] = [[-1.0, 3.0], [2.0, 5.0]]
+  source = tensor_from_array(values)
+  seed = tensor_from_array(seeds)
+  defer tensor_free(source)
+  defer tensor_free(seed)
+  q = tensor_cuda(source, device)
+  dy = tensor_cuda(seed, device)
+  defer tensor_free(q)
+  defer tensor_free(dy)
+  expected = tensor_rope_grad(seed, -1, 16.0)
+  defer tensor_free(expected)
+  explicit = tensor_rope_grad(dy, -1, 16.0)
+  defer tensor_free(explicit)
+  if tensor_device_index(explicit) != device: ret 94
+  reference = tensor_cpu(explicit)
+  defer tensor_free(reference)
+  if !near(reference[0, 0], expected[0, 0]) || !near(reference[0, 1], expected[0, 1]): ret 95
+  tensor_track(q)
+  out = tensor_rope(q, -1, 16.0)
+  defer tensor_free(out)
+  loss = tensor_mul(out, dy)
+  defer tensor_free(loss)
+  if tensor_device_index(out) != device || tensor_backprop(loss) != 0: ret 96
+  adjoint = tensor_adjoint(q)
+  grad = tensor_cpu(adjoint)
+  defer tensor_free(adjoint)
+  defer tensor_free(grad)
+  if !near(grad[0, 0], expected[0, 0]) || !near(grad[0, 1], expected[0, 1]): ret 97
+  if grad[1, 0] != 2.0 || grad[1, 1] != 5.0: ret 98
+  ret 0
+
+fn main() -> int:
+  count:int = tensor_cuda_count()
+  if count < 1 || tzgpu.tz_cuda_set_device(0) != 0: ret 1
+  device:int = 0
+  if count > 1: device = 1
+  status:int = broadcast(device)
+  if status == 0: status = shared_tape(device)
+  if status == 0: status = matrix(device)
+  if status == 0: status = dense_loss(device)
+  if status == 0: status = train(device)
+  if status == 0: status = classify(device)
+  if status == 0: status = explicit_derivatives(device)
+  if status == 0: status = normalization(device)
+  if status == 0: status = attention(device, true)
+  if status == 0: status = attention(device, false)
+  if status == 0: status = rotary(device)
+  if status == 0 && tzgpu.tz_cuda_current_device() != 0: ret 2
+  ret status

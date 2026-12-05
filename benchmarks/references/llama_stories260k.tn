@@ -1,0 +1,164 @@
+// Single-request FP32 baseline for the published stories260K GGUF.
+import "math"
+import "time"
+import "tzcpu"
+import "lib/stories260k_model.tn"
+
+fn rotate(projected:*f32, heads:int, position:int):
+  let pair = 0
+  let frequency:float = 1.0
+  while pair < 4:
+    let angle = (position as float) * frequency
+    let sine = math.sin(angle) as f32
+    let cosine = math.cos(angle) as f32
+    let head = 0
+    while head < heads:
+      let index = head * 8 + pair * 2
+      unsafe:
+        let a = projected[index]
+        let b = projected[index + 1]
+        projected[index] = a * cosine - b * sine
+        projected[index + 1] = a * sine + b * cosine
+      head = head + 1
+    frequency = frequency * 0.1
+    pair = pair + 1
+
+fn attention(query:*f32, keys:*f32, values:*f32, dest:*f32, position:int):
+  let scores:[f32; 128]
+  let head = 0
+  while head < 8:
+    let kv = (head / 2) * 8
+    let t = 0
+    while t <= position:
+      let sum:f32 = 0.0
+      let d = 0
+      while d < 8:
+        unsafe:
+          sum = sum + query[head * 8 + d] * keys[t * 32 + kv + d]
+        d = d + 1
+      scores[t] = sum * 0.3535533905932738
+      t = t + 1
+    unsafe:
+      tzcpu.tz_cpu_softmax_f32(stories260k_model.address(&scores[0]), 1, position + 1)
+    let d = 0
+    while d < 8:
+      let sum:f32 = 0.0
+      t = 0
+      while t <= position:
+        unsafe:
+          sum = sum + scores[t] * values[t * 32 + kv + d]
+        t = t + 1
+      unsafe:
+        dest[head * 8 + d] = sum
+      d = d + 1
+    head = head + 1
+
+fn linear(x:int, w:int, y:int, width:int, rows:int, beta:float):
+  tzcpu.tz_cpu_gemm_nt_f32(x, w, y, 1, width, rows, 1.0, beta)
+
+fn step(base:int, cache:int, token:int, position:int, logits:int) -> int:
+  let x:[f32; 64]
+  let norm:[f32; 64]
+  let query:[f32; 64]
+  let mixed:[f32; 64]
+  let gate:[f32; 172]
+  let up:[f32; 172]
+  let sigmoid:[f32; 172]
+  unsafe:
+    let xp = stories260k_model.address(&x[0])
+    let np = stories260k_model.address(&norm[0])
+    let qp = stories260k_model.address(&query[0])
+    let mp = stories260k_model.address(&mixed[0])
+    let gp = stories260k_model.address(&gate[0])
+    let uptr = stories260k_model.address(&up[0])
+    tzcpu.tz_cpu_copy_f32(base + token * 256, xp, 64)
+    let layer = 0
+    while layer < 5:
+      let w = base + 262400 + layer * stories260k_model.layer_bytes()
+      let keys = cache + layer * 32768
+      let values = keys + 16384
+      let k = keys + position * 128
+      let v = values + position * 128
+      // IEEE FP32 bit pattern for epsilon 1e-5.
+      tzcpu.tz_cpu_rmsnorm_f32(xp, w + 49152, np, 1, 64, 925353388)
+      linear(np, w, qp, 64, 64, 0.0)
+      linear(np, w + 16384, k, 64, 32, 0.0)
+      linear(np, w + 24576, v, 64, 32, 0.0)
+      rotate(&query[0], 8, position)
+      rotate(k as *f32, 4, position)
+      attention(&query[0], keys as *f32, values as *f32, &mixed[0], position)
+      linear(mp, w + 32768, xp, 64, 64, 1.0)
+      tzcpu.tz_cpu_rmsnorm_f32(xp, w + 181504, np, 1, 64, 925353388)
+      linear(np, w + 49408, gp, 64, 172, 0.0)
+      linear(np, w + 137472, uptr, 64, 172, 0.0)
+      let sp = stories260k_model.address(&sigmoid[0])
+      tzcpu.tz_cpu_sigmoid_f32(gp, sp, 172)
+      tzcpu.tz_cpu_mul_f32(gp, sp, gp, 172)
+      tzcpu.tz_cpu_mul_f32(gp, uptr, gp, 172)
+      linear(gp, w + 93440, xp, 172, 64, 1.0)
+      layer = layer + 1
+    if logits == 0: ret 0
+    tzcpu.tz_cpu_rmsnorm_f32(xp, base + 131072, np, 1, 64, 925353388)
+    linear(np, base + 131328, logits, 64, 512, 0.0)
+    if tzcpu.tz_cpu_check_finite_f32(logits, 512) != 1: ret -1
+    ret 0
+  ret -1
+
+fn main() -> int:
+  let prompt = args_count() - 2
+  if prompt < 1 || prompt >= 128:
+    say "usage: llama_stories260k MODEL OUTPUT_COUNT TOKEN_ID..."
+    ret 1
+  let count = stories260k_model.parse_count(arg(1), 128)
+  if count < 1 || count > 128 - prompt: ret 1
+  let ids:[int; 128]
+  let times:[int; 128]
+  let logits:[f32; 512]
+  let lp = 0
+  unsafe:
+    lp = stories260k_model.address(&logits[0])
+  let i = 0
+  while i < prompt:
+    let id = stories260k_model.parse_count(arg(i + 2), 511)
+    if id < 0: ret 1
+    ids[i] = id
+    i = i + 1
+  let load_start = time.monotonic_ns()
+  let weight_bytes = stories260k_model.weight_bytes()
+  let cache_bytes = stories260k_model.cache_bytes()
+  let storage = tzcpu.tz_cpu_malloc(weight_bytes + cache_bytes)
+  if storage == 0: ret 2
+  defer tzcpu.tz_cpu_free(storage)
+  if stories260k_model.load_model(arg(0), storage) != 0: ret 3
+  let loaded = time.monotonic_ns() - load_start
+  let cache = storage + weight_bytes
+  let start = time.monotonic_ns()
+  i = 0
+  while i < prompt - 1:
+    if step(storage, cache, ids[i], i, 0) != 0: ret 4
+    i = i + 1
+  if step(storage, cache, ids[i], i, lp) != 0: ret 4
+  let prefill = time.monotonic_ns() - start
+  let token = tzcpu.tz_cpu_argmax_f32(lp, 512)
+  if token < 0: ret 4
+  let first = time.monotonic_ns() - start
+  ids[0] = token
+  i = 1
+  while i < count:
+    let last = time.monotonic_ns()
+    if step(storage, cache, token, prompt + i - 1, lp) != 0: ret 4
+    token = tzcpu.tz_cpu_argmax_f32(lp, 512)
+    if token < 0: ret 4
+    times[i] = time.monotonic_ns() - last
+    ids[i] = token
+    i = i + 1
+  say "model_init_ns", loaded
+  say "prefill_ns", prefill
+  say "first_token_ns", first
+  say "model_bytes", weight_bytes + cache_bytes
+  i = 0
+  while i < count:
+    say "token", ids[i]
+    if i > 0: say "decode_ns", times[i]
+    i = i + 1
+  ret 0

@@ -1,0 +1,222 @@
+import "tensor"
+import "tztensor"
+
+fn near(a:float, b:float) -> bool:
+  d:float = a - b
+  ret d > -0.00002 && d < 0.00002
+
+fn verify_cpu_f64(causal:bool) -> int:
+  q_array:[[f64; 1]; 2] = [[1.0], [-1.0]]
+  k_array:[[f64; 1]; 3] = [[0.0], [1.0], [-1.0]]
+  v_array:[[f64; 2]; 3] = [[1.0, 2.0], [3.0, 4.0], [7.0, 8.0]]
+  dy_array:[[f64; 2]; 2] = [[1.0, -2.0], [3.0, 5.0]]
+  q = tensor_from_array(q_array)
+  k = tensor_from_array(k_array)
+  v = tensor_from_array(v_array)
+  dy = tensor_from_array(dy_array)
+  defer tensor_free(q)
+  defer tensor_free(k)
+  defer tensor_free(v)
+  defer tensor_free(dy)
+  qg = tensor_sdpa_q_grad(q, k, v, dy, causal)
+  kg = tensor_sdpa_k_grad(q, k, v, dy, causal)
+  vg = tensor_sdpa_v_grad(q, k, v, dy, causal)
+  defer tensor_free(qg)
+  defer tensor_free(kg)
+  defer tensor_free(vg)
+  tensor_track(q)
+  tensor_track(k)
+  tensor_track(v)
+  out:Tensor<f64, [2, 2]> = tensor_sdpa(q, k, v, causal)
+  defer tensor_free(out)
+  if causal && (out[0, 0] != 1.0 || out[0, 1] != 2.0): ret 1
+  if causal && (qg[0, 0] != 0.0 || kg[2, 0] != 0.0 || vg[2, 1] != 0.0): ret 2
+  sdk_y:Tensor = tensor_export_f64(out)
+  sdk_dy:Tensor = tensor_export_f64(dy)
+  defer tensor.tensor_free_tensor(sdk_y)
+  defer tensor.tensor_free_tensor(sdk_dy)
+  objective:Tensor = tensor.tensor_mul(sdk_y, sdk_dy)
+  defer tensor.tensor_free_tensor(objective)
+  if tensor.tensor_backward(objective) != 0: ret 3
+  dx = tensor_adjoint(q)
+  dk = tensor_adjoint(k)
+  dv = tensor_adjoint(v)
+  defer tensor_free(dx)
+  defer tensor_free(dk)
+  defer tensor_free(dv)
+  i:int = 0
+  while i < 3:
+    if i < 2 && !near(dx[i, 0], qg[i, 0]): ret 4
+    if !near(dk[i, 0], kg[i, 0]) || !near(dv[i, 0], vg[i, 0]) || !near(dv[i, 1], vg[i, 1]): ret 5
+    i = i + 1
+  ret tensor.tape_reset()
+
+fn verify_aliased_f32() -> int:
+  values:[[f32; 1]; 2] = [[1.0], [2.0]]
+  seeds:[[f32; 1]; 2] = [[1.0], [3.0]]
+  x = tensor_from_array(values)
+  dy = tensor_from_array(seeds)
+  defer tensor_free(dy)
+  da = tensor_sdpa_q_grad(x, x, x, dy, 0)
+  db = tensor_sdpa_k_grad(x, x, x, dy, 0)
+  dc = tensor_sdpa_v_grad(x, x, x, dy, 0)
+  defer tensor_free(da)
+  defer tensor_free(db)
+  defer tensor_free(dc)
+  tensor_track(x)
+  grad = tensor_adjoint(x)
+  defer tensor_free(grad)
+  out = tensor_sdpa(x, x, x, 0)
+  tensor_free(x)
+  root = tensor_mul(out, dy)
+  tensor_free(out)
+  defer tensor_free(root)
+  if tensor_backprop(root) != 0: ret 6
+  i:int = 0
+  while i < 2:
+    expect:float = (da[i, 0] as float) + (db[i, 0] as float) + (dc[i, 0] as float)
+    if !near(grad[i, 0], expect): ret 7
+    i = i + 1
+  ret 0
+
+fn verify_rotary_f64() -> int:
+  items:[[f64; 2]; 2] = [[1.0, 2.0], [3.0, 4.0]]
+  seeds:[[f64; 2]; 2] = [[-1.0, 3.0], [2.0, 5.0]]
+  x = tensor_from_array(items)
+  dy = tensor_from_array(seeds)
+  defer tensor_free(x)
+  defer tensor_free(dy)
+  expect = tensor_rope_grad(dy, -1, 16.0)
+  defer tensor_free(expect)
+  tensor_track(x)
+  y = tensor_rope(x, -1, 16)
+  defer tensor_free(y)
+  if y[1, 0] != 3.0 || y[1, 1] != 4.0: ret 8
+  loss = tensor_mul(y, dy)
+  defer tensor_free(loss)
+  if tensor_backprop(loss) != 0: ret 9
+  dx = tensor_adjoint(x)
+  defer tensor_free(dx)
+  if !near(dx[0, 0], expect[0, 0]) || !near(dx[0, 1], expect[0, 1]): ret 10
+  if dx[1, 0] != 2.0 || dx[1, 1] != 5.0: ret 11
+  ret tensor.tape_reset()
+
+fn verify_rank_three() -> int:
+  qs:[[[f16; 1]; 1]; 2] = [[[1.0]], [[1.0]]]
+  ks:[[[bf16; 1]; 2]; 2] = [[[0.0], [0.0]], [[0.0], [0.0]]]
+  vs:[[[f32; 1]; 2]; 2] = [[[1.0], [5.0]], [[6.0], [10.0]]]
+  seed:[[[f32; 1]; 1]; 2] = [[[2.0]], [[6.0]]]
+  q = tensor_from_array(qs)
+  k = tensor_from_array(ks)
+  v = tensor_from_array(vs)
+  dy = tensor_from_array(seed)
+  defer tensor_free(q)
+  defer tensor_free(k)
+  defer tensor_free(v)
+  defer tensor_free(dy)
+  out:Tensor<f32, [2, 1, 1]> = tensor_sdpa(q, k, v, false)
+  grad:Tensor<f32, [2, 2, 1]> = tensor_sdpa_v_grad(q, k, v, dy, 0)
+  defer tensor_free(out)
+  defer tensor_free(grad)
+  if out[0, 0, 0] != 3.0 || out[1, 0, 0] != 8.0: ret 12
+  if grad[0, 0, 0] != 1.0 || grad[0, 1, 0] != 1.0: ret 13
+  if grad[1, 0, 0] != 3.0 || grad[1, 1, 0] != 3.0: ret 14
+  ret 0
+
+fn verify_rotary_f32() -> int:
+  x = tensor_track(tensor_new<f32>(2, 2))
+  y = tensor_rope(x, 0, 16.0)
+  defer tensor_free(x)
+  defer tensor_free(y)
+  if tensor_backprop(y) != 0: ret 15
+  grad = tensor_adjoint(x)
+  defer tensor_free(grad)
+  if grad[0, 0] != 1.0 || grad[0, 1] != 1.0: ret 16
+  if !near(grad[1, 0], 1.3817732906760363) || !near(grad[1, 1], -0.30116867893975674): ret 17
+  ret 0
+
+fn verify_wide_causal_f32() -> int:
+  q = tensor_track(tensor_new<f32>(2, 4, 2, 17))
+  k = tensor_track(tensor_new<f32>(2, 2, 3, 17))
+  v = tensor_track(tensor_new<f32>(2, 2, 3, 19))
+  defer tensor_free(q)
+  defer tensor_free(k)
+  defer tensor_free(v)
+  let batch = 0
+  while batch < 2:
+    let group = 0
+    while group < 2:
+      let base = (batch * 2 + group) * 8
+      k[batch, group, 1, 0] = (2 + batch + group) as f32
+      let col = 0
+      while col < 19:
+        v[batch, group, 0, col] = (base + 1) as f32
+        v[batch, group, 1, col] = (base + 3) as f32
+        v[batch, group, 2, col] = 100.0
+        col = col + 1
+      group = group + 1
+    batch = batch + 1
+  y = tensor_sdpa(q, k, v, true)
+  defer tensor_free(y)
+  if y[0, 0, 0, 18] != 1.0 || y[1, 3, 1, 18] != 26.0: ret 18
+  if tensor_backprop(y) != 0: ret 19
+  dq = tensor_adjoint(q)
+  dk = tensor_adjoint(k)
+  dv = tensor_adjoint(v)
+  defer tensor_free(dq)
+  defer tensor_free(dk)
+  defer tensor_free(dv)
+  batch = 0
+  while batch < 2:
+    let group = 0
+    while group < 2:
+      let expected = ((2 + batch + group) as float) * 2.30408843785
+      if dq[batch, group * 2, 0, 0] != 0.0 || !near(dq[batch, group * 2 + 1, 1, 0] as float, expected): ret 20
+      if dk[batch, group, 1, 0] != 0.0 || dv[batch, group, 0, 18] != 3.0: ret 21
+      if dv[batch, group, 1, 18] != 1.0 || dv[batch, group, 2, 18] != 0.0: ret 22
+      group = group + 1
+    batch = batch + 1
+  ret 0
+
+fn verify_wide_causal_mixed() -> int:
+  q = tensor_track(tensor_new<f16>(1, 4, 2, 17))
+  k = tensor_track(tensor_new<bf16>(1, 2, 3, 17))
+  v = tensor_track(tensor_new<f32>(1, 2, 3, 19))
+  defer tensor_free(q)
+  defer tensor_free(k)
+  defer tensor_free(v)
+  let group = 0
+  while group < 2:
+    k[0, group, 1, 0] = (group + 2) as bf16
+    let col = 0
+    while col < 19:
+      v[0, group, 0, col] = (group * 4 + 1) as f32
+      v[0, group, 1, col] = (group * 4 + 3) as f32
+      v[0, group, 2, col] = 100.0
+      col = col + 1
+    group = group + 1
+  y = tensor_sdpa(q, k, v, true)
+  defer tensor_free(y)
+  if y[0, 0, 0, 18] != 1.0 || y[0, 3, 1, 18] != 6.0: ret 23
+  if tensor_backprop(y) != 0: ret 24
+  dq = tensor_adjoint(q)
+  dk = tensor_adjoint(k)
+  dv = tensor_adjoint(v)
+  defer tensor_free(dq)
+  defer tensor_free(dk)
+  defer tensor_free(dv)
+  if !near(dq[0, 3, 1, 0] as float, 6.91226531355): ret 25
+  if dk[0, 1, 1, 0] != 0.0 || dv[0, 1, 0, 18] != 3.0: ret 26
+  if dv[0, 1, 1, 18] != 1.0 || dv[0, 1, 2, 18] != 0.0: ret 27
+  ret 0
+
+fn main() -> int:
+  status:int = verify_cpu_f64(false)
+  if status == 0: status = verify_cpu_f64(true)
+  if status == 0: status = verify_aliased_f32()
+  if status == 0: status = verify_rotary_f64()
+  if status == 0: status = verify_rank_three()
+  if status == 0: status = verify_rotary_f32()
+  if status == 0: status = verify_wide_causal_f32()
+  if status == 0: status = verify_wide_causal_mixed()
+  ret status

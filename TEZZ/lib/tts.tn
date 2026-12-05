@@ -1,18 +1,16 @@
-// package-file tts/text.tn 5913CC39
-// Native speech text and PCM frontend.
-// Native trainable text-to-mel/duration baseline with own phase reconstruction.
-// Untrained states cannot synthesize. Intelligibility requires measured training;
-// OS speech services and letter oscillators never substitute for model inference.
-// Internal phoneme/acoustic helpers are preprocessing primitives only.
-// PCM playback uses the host audio device, independently of speech inference.
+// package-file tts/lexicon.tn 6CB9FDF7
+// package-file tts/lexicon_data.tn 7DBB0D92
+// package-file tts/text.tn 3359255F
+// package-file tts/voice.tn 5BB241C8
+// TezzVoice provides built-in speech, and trained model synthesis is optional.
+// PCM playback uses the host audio device independently of synthesis.
 
 import "io"
-import "math"
 import "tts.text"
-
-
+import "tts.voice"
 
 extern fn tts_play_pcm(pcm:*int, len:int, rate:int) -> int
+extern fn speech_formant_pcm(phones:*int, count:int, pcm:*int, capacity:int, rate_ppm:int, pitch_ppm:int, energy_ppm:int) -> int
 extern fn speech_tts_create(hidden:int, seed:int) -> int
 extern fn speech_tts_free(handle:int) -> int
 extern fn speech_tts_load(path:str) -> int
@@ -29,6 +27,7 @@ extern fn speech_tts_load_vocoder(path:str) -> int
 
 let TTS_OK:int  = 0
 let TTS_ERR:int = 0 - 1
+let TTS_ERR_PLAYBACK:int = 0 - 2
 
 let TTS_SAMPLE_RATE:int = 22050
 let TTS_CHANNELS:int = 1
@@ -64,7 +63,7 @@ struct TtsEngine:
   model_weights:*char // raw weight data (mmap or loaded)
   model_size:int
   model_handle:int   // native validated checkpoint or initialized training state
-  use_neural:int     // 1 to use neural vocoder, 0 for rule-based
+  use_neural:int     // 1 for explicit model mode, 0 for built-in TezzVoice
   out_path:str       // if set, write to this file instead of speaker
 
 // ─────────────────────────────────────────────────────────────
@@ -92,173 +91,55 @@ fn tts_encode_text(text:str, labels:*int, capacity:int) -> int:
   ret tts.text.encode(text, labels, capacity)
 
 // ─────────────────────────────────────────────────────────────
-// Letter-to-sound rules (simplified English phoneme mapping)
-// ─────────────────────────────────────────────────────────────
-
-fn _tts_letter_to_phoneme(c:int) -> str:
-  // Returns approximate IPA phoneme sequence for English letter
-  if c >= 65 && c <= 90: c = c + 32  // lowercase
-  if c == 97: ret "ae"   // a
-  if c == 98: ret "b"    // b
-  if c == 99: ret "k"    // c
-  if c == 100: ret "d"   // d
-  if c == 101: ret "eh"  // e
-  if c == 102: ret "f"   // f
-  if c == 103: ret "g"   // g
-  if c == 104: ret "hh"  // h
-  if c == 105: ret "ih"  // i
-  if c == 106: ret "jh"  // j
-  if c == 107: ret "k"   // k
-  if c == 108: ret "l"   // l
-  if c == 109: ret "m"   // m
-  if c == 110: ret "n"   // n
-  if c == 111: ret "oh"  // o
-  if c == 112: ret "p"   // p
-  if c == 113: ret "kw"  // q
-  if c == 114: ret "r"   // r
-  if c == 115: ret "s"   // s
-  if c == 116: ret "t"   // t
-  if c == 117: ret "uh"  // u
-  if c == 118: ret "v"   // v
-  if c == 119: ret "w"   // w
-  if c == 120: ret "ks"  // x
-  if c == 121: ret "y"   // y
-  if c == 122: ret "z"   // z
-  if c == 32: ret " "    // space
-  if c == 46: ret "..."  // period → pause
-  if c == 44: ret ".."   // comma → short pause
-  ret " "
-
-// ─────────────────────────────────────────────────────────────
-// Internal oscillator primitive, not a trained speech decoder or fallback.
-//
-// For each phoneme, generates sinusoidal PCM samples.
-// Formant frequencies approximate human speech vowels/consonants.
-// ─────────────────────────────────────────────────────────────
-
-struct Formants:
-  f1:int   // Hz
-  f2:int   // Hz
-  f3:int   // Hz
-  duration_ms:int
-
-fn _tts_phoneme_formants(ph:str) -> Formants:
-  out:Formants
-  out.f1 = 800
-  out.f2 = 1200
-  out.f3 = 2400
-  out.duration_ms = 80
-  if ph == 0:
-    out.f1 = 0; out.f2 = 0; out.f3 = 0
-    ret out
-  p0:int = (ph as *char)[0] as int
-  p1:int = 0
-  if p0 != 0: p1 = (ph as *char)[1] as int
-  if p0 <= 32:
-    out.f1 = 0; out.f2 = 0; out.f3 = 0
-    ret out
-  // Vowels
-  if p0 == 97 && p1 == 101:  // "ae" (a)
-    out.f1 = 800; out.f2 = 1770; out.f3 = 2580; out.duration_ms = 120
-  else if p0 == 101 && p1 == 104:  // "eh" (e)
-    out.f1 = 600; out.f2 = 1970; out.f3 = 2600; out.duration_ms = 100
-  else if p0 == 105 && p1 == 104:  // "ih" (i)
-    out.f1 = 400; out.f2 = 2000; out.f3 = 2550; out.duration_ms = 90
-  else if p0 == 111 && p1 == 104:  // "oh" (o)
-    out.f1 = 550; out.f2 = 1000; out.f3 = 2650; out.duration_ms = 120
-  else if p0 == 117 && p1 == 104:  // "uh" (u)
-    out.f1 = 520; out.f2 = 1190; out.f3 = 2390; out.duration_ms = 100
-  // Consonants (noise-based, shorter duration)
-  else if p0 == 115:  // s
-    out.f1 = 0; out.f2 = 0; out.f3 = 0; out.duration_ms = 70
-  else if p0 == 102:  // f
-    out.f1 = 0; out.f2 = 0; out.f3 = 0; out.duration_ms = 60
-  else if p0 == 109:  // m
-    out.f1 = 300; out.f2 = 1000; out.f3 = 2200; out.duration_ms = 80
-  else if p0 == 110:  // n
-    out.f1 = 300; out.f2 = 1700; out.f3 = 2500; out.duration_ms = 70
-  else if p0 == 108:  // l
-    out.f1 = 360; out.f2 = 1050; out.f3 = 2700; out.duration_ms = 60
-  else if p0 == 114:  // r
-    out.f1 = 300; out.f2 = 900;  out.f3 = 2200; out.duration_ms = 70
-  // Pause
-  else if p0 == 46:
-    out.f1 = 0; out.f2 = 0; out.f3 = 0; out.duration_ms = 150
-    if p1 == 46 && (ph as *char)[2] == 46 as char: out.duration_ms = 300
-  ret out
-
-fn _tts_gen_samples(eng:*TtsEngine, f1:int, f2:int, f3:int, dur_ms:int, pitch:float) -> int:
-  // Generate PCM samples for one phoneme
-  if eng == 0 || dur_ms <= 0 || dur_ms > 1000: ret TTS_ERR
-  if (*eng).voices == 0 || (*eng).current_voice < 0 || (*eng).current_voice >= (*eng).voice_count: ret TTS_ERR
-  if (*eng).sample_rate < 8000 || (*eng).sample_rate > 192000: ret TTS_ERR
-  if pitch != pitch || pitch < 0.1 || pitch > 4.0: ret TTS_ERR
-  n_samples:int = ((*eng).sample_rate * dur_ms) / 1000
-  rate:float = (*eng).voices[(*eng).current_voice].rate
-  if rate != rate || rate < 0.1 || rate > 10.0: ret TTS_ERR
-  energy:float = (*eng).voices[(*eng).current_voice].energy
-  if energy != energy || energy < 0.0 || energy > 4.0: ret TTS_ERR
-  if f1 < 0 || f2 < 0 || f3 < 0 || f1 > (*eng).sample_rate / 2 || f2 > (*eng).sample_rate / 2 || f3 > (*eng).sample_rate / 2: ret TTS_ERR
-  if (*eng).pcm_len < 0 || (*eng).pcm_len > (*eng).sample_rate * 300: ret TTS_ERR
-  n_samples = (n_samples as float / rate) as int
-  // Ensure buffer
-  needed:int = (*eng).pcm_len + n_samples + 4
-  if needed > (*eng).sample_rate * 300: ret TTS_ERR
-  if needed > (*eng).pcm_cap:
-    nc:int = needed * 2
-    nb:*int = (*int)malloc(sizeof(int) * nc)
-    if nb == 0: ret TTS_ERR
-    if (*eng).pcm_buf != 0:
-      unsafe:
-        memcpy(nb as *char, (*eng).pcm_buf as *char, sizeof(int) * (*eng).pcm_len)
-      free((*eng).pcm_buf as *char)
-    (*eng).pcm_buf = nb
-    (*eng).pcm_cap = nc
-  // Synthesize via additive synthesis
-  pi2:float = 6.283185307
-  i:int = 0
-  while i < n_samples:
-    t:float = (i as float) / ((*eng).sample_rate as float)
-    sample:float = 0.0
-    if f1 > 0:
-      freq1:float = (f1 as float) * pitch
-      sample = sample + 0.5 * math.sin(pi2 * freq1 * t)
-    if f2 > 0:
-      freq2:float = (f2 as float) * pitch
-      sample = sample + 0.3 * math.sin(pi2 * freq2 * t)
-    if f3 > 0:
-      freq3:float = (f3 as float) * pitch
-      sample = sample + 0.2 * math.sin(pi2 * freq3 * t)
-    // Apply energy envelope (linear attack/decay)
-    env:float = 1.0
-    attack:int = n_samples / 10
-    decay:int = n_samples / 10
-    if i < attack && attack > 0:
-      env = (i as float) / (attack as float)
-    if i > n_samples - decay && decay > 0:
-      env = ((n_samples - i) as float) / (decay as float)
-    // Clamp and quantize to i16
-    val:float = sample * env * (*eng).voices[(*eng).current_voice].energy * 28000.0
-    if val > 32767.0: val = 32767.0
-    if val < 0.0 - 32767.0: val = 0.0 - 32767.0
-    (*eng).pcm_buf[(*eng).pcm_len + i] = val as int
-    i = i + 1
-  (*eng).pcm_len = (*eng).pcm_len + n_samples
+// PCM buffer is owned by the engine. Callers receive borrowed samples.
+fn _tts_reserve_pcm(eng:*TtsEngine, count:int) -> int:
+  if count <= (*eng).pcm_cap: ret TTS_OK
+  let buffer:*int = (*int)malloc(sizeof(int) * count)
+  if buffer == 0: ret TTS_ERR
+  free((*eng).pcm_buf as *char)
+  (*eng).pcm_buf = buffer
+  (*eng).pcm_cap = count
   ret TTS_OK
 
+fn _tts_tezzvoice(eng:*TtsEngine, text:str) -> int:
+  let normalized:*u8 = tts.text.normalize_for_voice(text)
+  if normalized == 0: ret TTS_ERR
+  let capacity = len(normalized) * 4 + 1
+  if capacity > 65536: capacity = 65536
+  let phones:*int = (*int)malloc(sizeof(int) * capacity)
+  if phones == 0:
+    free(normalized)
+    ret TTS_ERR
+  let units = tts.voice.plan(normalized, phones, capacity)
+  free(normalized)
+  if units <= 0:
+    free(phones as *char)
+    ret TTS_ERR
+  let voice:*TtsVoice = &(*eng).voices[(*eng).current_voice]
+  let rate = ((*voice).rate * 1000000.0) as int
+  let pitch = ((*voice).pitch * 1000000.0) as int
+  let energy = ((*voice).energy * 1000000.0) as int
+  let count = speech_formant_pcm(phones, units, 0 as *int, TTS_SAMPLE_RATE * 300, rate, pitch, energy)
+  let result:int = TTS_ERR
+  if count > 0 && _tts_reserve_pcm(eng, count) == TTS_OK:
+    let written = speech_formant_pcm(phones, units, (*eng).pcm_buf, count, rate, pitch, energy)
+    if written == count:
+      (*eng).pcm_len = count
+      (*eng).sample_rate = TTS_SAMPLE_RATE
+      result = TTS_OK
+  free(phones as *char)
+  ret result
+
 fn _tts_synthesize(eng:*TtsEngine, text:str) -> int:
-  if eng == 0 || text == 0: ret TTS_ERR
+  if eng == 0: ret TTS_ERR
   (*eng).pcm_len = 0
+  if text == 0: ret TTS_ERR
+  if (*eng).use_neural == 0: ret _tts_tezzvoice(eng, text)
   if (*eng).model_loaded == 0 || (*eng).model_handle <= 0: ret TTS_ERR
   labels:[int;448]
   count:int = tts_encode_text(text, &labels[0], 448)
   if count < 1: ret TTS_ERR
-  if (*eng).pcm_cap < 480000:
-    buffer:*int = (*int)malloc(sizeof(int) * 480000)
-    if buffer == 0: ret TTS_ERR
-    if (*eng).pcm_buf != 0: free((*eng).pcm_buf as *char)
-    (*eng).pcm_buf = buffer
-    (*eng).pcm_cap = 480000
+  if _tts_reserve_pcm(eng, 480000) != TTS_OK: ret TTS_ERR
   voice:*TtsVoice = &(*eng).voices[(*eng).current_voice]
   samples:int = speech_tts_pcm((*eng).model_handle, &labels[0], count, (*eng).pcm_buf, (*eng).pcm_cap, ((*voice).rate * 1000000.0) as int, ((*voice).pitch * 1000000.0) as int, ((*voice).energy * 1000000.0) as int)
   if samples <= 0: ret TTS_ERR
@@ -269,7 +150,7 @@ fn _tts_synthesize(eng:*TtsEngine, text:str) -> int:
 fn tts_load_model(eng:*TtsEngine, model_path:str) -> int:
   if eng == 0: ret TTS_ERR
   (*eng).model_loaded = 0
-  (*eng).use_neural = 0
+  (*eng).use_neural = 1
   if (*eng).model_handle > 0: speech_tts_free((*eng).model_handle)
   (*eng).model_handle = 0
   if (*eng).model_weights != 0: free((*eng).model_weights)
@@ -281,7 +162,6 @@ fn tts_load_model(eng:*TtsEngine, model_path:str) -> int:
   if handle <= 0: ret TTS_ERR
   (*eng).model_handle = handle
   (*eng).model_loaded = 1
-  (*eng).use_neural = 1
   (*eng).sample_rate = 16000
   ret TTS_OK
 
@@ -293,7 +173,7 @@ fn tts_create_trainable(eng:*TtsEngine, hidden:int, seed:int) -> int:
   if eng == 0: ret TTS_ERR
   if (*eng).model_handle > 0: speech_tts_free((*eng).model_handle)
   (*eng).model_loaded = 0
-  (*eng).use_neural = 0
+  (*eng).use_neural = 1
   (*eng).pcm_len = 0
   (*eng).model_handle = speech_tts_create(hidden, seed)
   if (*eng).model_handle <= 0: ret TTS_ERR
@@ -303,7 +183,6 @@ fn tts_train_mel(eng:*TtsEngine, mel:*float, frames:int, labels:*int, count:int,
   if eng == 0 || (*eng).model_handle <= 0: ret TTS_ERR
   if speech_tts_train((*eng).model_handle, mel, frames, labels, count, alignment, rate_ppm, loss) != 0: ret TTS_ERR
   (*eng).model_loaded = 1
-  (*eng).use_neural = 1
   ret TTS_OK
 
 fn tts_save_model(eng:*TtsEngine, path:str) -> int:
@@ -363,7 +242,7 @@ fn _tts_write_wav(path:str, pcm:*int, n_samples:int, sample_rate:int) -> int:
       fclose(h)
       ret TTS_ERR
     i = i + 1
-  fclose(h)
+  if fclose(h) != 0: ret TTS_ERR
   ret TTS_OK
 
 // ─────────────────────────────────────────────────────────────
@@ -379,8 +258,8 @@ fn tts_new() -> *TtsEngine:
   if (*eng).voices == 0:
     free(eng)
     ret 0 as *TtsEngine
-  // Voice 0: neutral
-  (*eng).voices[0].name = "neutral"
+  // TezzVoice uses the neutral preset by default.
+  (*eng).voices[0].name = "TezzVoice"
   (*eng).voices[0].rate = 1.0
   (*eng).voices[0].pitch = 1.0
   (*eng).voices[0].energy = 1.0
@@ -427,6 +306,7 @@ fn tts_free(eng:*TtsEngine) -> int:
 
 fn tts_set_voice(eng:*TtsEngine, name:str) -> int:
   if eng == 0 || name == 0: ret TTS_ERR
+  if strcmp(name, "neutral") == 0: name = "TezzVoice"
   i:int = 0
   while i < (*eng).voice_count:
     if strcmp((*eng).voices[i].name, name) == 0:
@@ -452,9 +332,15 @@ fn tts_set_energy(eng:*TtsEngine, energy:float) -> int:
 
 fn tts_set_output_file(eng:*TtsEngine, path:str) -> int:
   if eng == 0: ret TTS_ERR
+  let copy:str = _tts_strdup(path)
+  if path != 0 && copy == 0: ret TTS_ERR
   if (*eng).out_path != 0: free((*eng).out_path)
-  (*eng).out_path = _tts_strdup(path)
+  (*eng).out_path = copy
   ret TTS_OK
+
+// Synthesize into the engine buffer for callers that handle their own output.
+fn tts_synthesize(eng:*TtsEngine, text:str) -> int:
+  ret _tts_synthesize(eng, text)
 
 fn tts_speak_to_file(eng:*TtsEngine, path:str, text:str) -> int:
   if eng == 0 || path == 0 || text == 0: ret TTS_ERR
@@ -469,12 +355,15 @@ fn tts_speak(eng:*TtsEngine, text:str) -> int:
 
   r:int = _tts_synthesize(eng, text)
   if r != TTS_OK: ret r
-  // Play via OS audio API
-  ret tts_play_pcm((*eng).pcm_buf, (*eng).pcm_len, (*eng).sample_rate)
+  if tts_play_pcm((*eng).pcm_buf, (*eng).pcm_len, (*eng).sample_rate) != 0: ret TTS_ERR_PLAYBACK
+  ret TTS_OK
 
 fn tts_say(text:str) -> int:
-  // Convenience entry point is unavailable without a trained native model.
-  ret TTS_ERR
+  let eng:*TtsEngine = tts_new()
+  if eng == 0: ret TTS_ERR
+  let result:int = tts_speak(eng, text)
+  tts_free(eng)
+  ret result
 
 fn tts_speak_wait(eng:*TtsEngine, text:str) -> int:
   // Synchronous speak — synthesize then play and wait

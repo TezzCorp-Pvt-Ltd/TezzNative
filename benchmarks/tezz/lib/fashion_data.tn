@@ -1,0 +1,86 @@
+// Read the official, uncompressed Fashion-MNIST IDX files in bounded batches.
+import "io"
+import "str"
+import "tztensor"
+
+struct FashionBatch:
+  input:int
+  labels:int
+
+struct FashionData:
+  images:*File
+  labels:*File
+  rows:int
+
+fn _read_field(file:*File) -> int:
+  let bytes:[u8;4]
+  unsafe:
+    if io.file_read(file,(&bytes[0]) as *char,4) != 4: ret -1
+  let value = 0
+  for i = 0; i < 4; i++: value = value*256+bytes[i] as int
+  ret value
+
+fn _exact_length(file:*File, length:int) -> bool:
+  ret io.file_seek(file,0,io.seek_end()) == 0 && io.file_tell(file) == length
+
+fn close(data:FashionData):
+  if data.images != 0: io.file_close(data.images)
+  if data.labels != 0: io.file_close(data.labels)
+
+fn open(directory:str, split:str) -> FashionData:
+  let none:FashionData
+  let image_path = str.str_cat3(directory,split,"-images-idx3-ubyte")
+  let label_path = str.str_cat3(directory,split,"-labels-idx1-ubyte")
+  defer free(image_path as *char)
+  defer free(label_path as *char)
+  let data:FashionData
+  if image_path == 0 || label_path == 0: ret none
+  data.images = io.file_open(image_path,"rb")
+  data.labels = io.file_open(label_path,"rb")
+  if data.images != 0 && data.labels != 0:
+    let image_magic = _read_field(data.images)
+    let rows = _read_field(data.images)
+    let height = _read_field(data.images)
+    let width = _read_field(data.images)
+    let label_magic = _read_field(data.labels)
+    let labels = _read_field(data.labels)
+    if image_magic == 2051 && label_magic == 2049 && rows > 0 && rows == labels && height == 28 && width == 28 && _exact_length(data.images,16+rows*784) && _exact_length(data.labels,8+rows):
+      data.rows = rows
+      ret data
+  close(data)
+  ret none
+
+fn batch(data:FashionData, offset:int, rows:int) -> FashionBatch:
+  let none:FashionBatch
+  if rows < 1 || rows > 256 || offset < 0 || offset > data.rows-rows: ret none
+  let source = malloc(rows*784)
+  let labels = malloc(rows)
+  defer free(source)
+  defer free(labels)
+  if source == 0 || labels == 0: ret none
+  if io.file_seek(data.images,16+offset*784,io.seek_set()) != 0 || io.file_read(data.images,source,rows*784) != rows*784: ret none
+  if io.file_seek(data.labels,8+offset,io.seek_set()) != 0 || io.file_read(data.labels,labels,rows) != rows: ret none
+  let images = tensor_new<f32>(rows,1,28,28)
+  let target = tensor_new<f32>(rows,10)
+  defer tensor_free(images)
+  defer tensor_free(target)
+  let image_handle = tensor_export_f32(images)
+  let label_handle = tensor_export_f32(target)
+  if image_handle == 0 || label_handle == 0:
+    tztensor.tensor_free(image_handle)
+    tztensor.tensor_free(label_handle)
+    ret none
+  unsafe:
+    let pixels = source as *u8
+    let classes = labels as *u8
+    for i = 0; i < rows; i++:
+      let label = classes[i] as int
+      if label >= 10:
+        tztensor.tensor_free(image_handle)
+        tztensor.tensor_free(label_handle)
+        ret none
+      target[i,label] = 1.0
+      for y = 0; y < 28; y++:
+        for x = 0; x < 28; x++:
+          images[i,0,y,x] = pixels[i*784+y*28+x] as f32/255.0
+  ret FashionBatch{input:image_handle,labels:label_handle}

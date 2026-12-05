@@ -15,7 +15,16 @@ def main():
     parser.add_argument('--library', type=Path, required=True,
                         help='Complete CUDA library built with TN_NATIVE_X64_ABI=1')
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--fixture', choices=['language_device','nn_training_device','nn_errors_device','conv1d_gpu','stt_cuda'], default='language_device')
+    parser.add_argument('--fixture', choices=['language_device', 'nn_training_device',
+                                              'nn_errors_device', 'conv1d_gpu', 'stt_cuda',
+                                              'f32_storage_device', 'f32_autograd_device',
+                                              'f32_vision_device', 'typed_f32_cuda',
+                                              'typed_f32_training', 'dynamic_vision_mixed',
+                                              'dynamic_f64_cuda_training', 'dynamic_strided_bridge',
+                                              'dynamic_slice', 'f32_sdk_view',
+                                              'dynamic_reduced_training', 'dynamic_f64_vision',
+                                              'dynamic_strided_matrix', 'dynamic_optimizer', 'optimizer_state',
+                                              'f64_sdk_device'], default='language_device')
     args = parser.parse_args()
     compiler, library, out = args.tezzc.resolve(), args.library.resolve(), args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -26,6 +35,15 @@ def main():
         shutil.copy2(compiler.parent/name, out/name)
     shutil.copy2(library, out/('tzgpu.dll' if os.name == 'nt' else 'libtzgpu-native.so'))
     folder = 'tests/regression/temporal/support/' if args.fixture in ('conv1d_gpu', 'stt_cuda') else 'tests/regression/cuda/support/'
+    env = dict(os.environ)
+    if args.fixture in ('dynamic_vision_mixed', 'dynamic_f64_cuda_training', 'dynamic_strided_bridge',
+                        'dynamic_slice', 'f32_sdk_view', 'dynamic_reduced_training', 'dynamic_f64_vision',
+                        'dynamic_strided_matrix', 'dynamic_optimizer', 'f64_sdk_device'):
+        folder = 'tests/regression/tensor_core/'
+        env['TEZZ_TEST_REQUIRE_CUDA'] = '1'
+    if args.fixture == 'optimizer_state':
+        folder = 'tests/regression/sdk_ai/'
+        env['TEZZ_TEST_REQUIRE_CUDA'] = '1'
     fixture = ROOT/(folder+args.fixture+'.tn')
     native = out/('device.exe' if os.name == 'nt' else 'device')
     commands = [[str(isolated),'check',str(fixture)],
@@ -35,7 +53,7 @@ def main():
     results=[]
     for command in commands:
         try:
-            result=subprocess.run(command,cwd=ROOT,capture_output=True,text=True,timeout=90)
+            result=subprocess.run(command,cwd=ROOT,env=env,capture_output=True,text=True,timeout=90)
         except subprocess.TimeoutExpired:
             results.append({'command':command,'timeout':True})
             (out/'results.json').write_text(json.dumps(results,indent=2)+'\n')

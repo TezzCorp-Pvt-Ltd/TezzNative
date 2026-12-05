@@ -1,0 +1,191 @@
+// Rank-two FP32 synchronized BatchNorm. The caller supplies an all-reduce
+// over small host vectors and explicitly calls backward with a global loss seed.
+import "math"
+import "nn.model"
+import "nn.tensor_ops"
+import "tztensor"
+
+extern fn tn_dyn_tensor_free(value:*char) -> int
+extern fn tn_dyn_tensor_device(value:*char) -> int
+extern fn tn_dyn_tensor_tape_values(value:*char) -> *char
+extern fn tn_dyn_tensor_read_shape(value:*char, dims:*int) -> int
+extern fn tn_tensor_storage_alloc_f32(count:int) -> *char
+extern fn tn_tensor_storage_data(storage:*char) -> *char
+extern fn tn_tensor_storage_release(storage:*char) -> int
+
+enum BatchNormPhase:
+  BATCH_NORM_MEAN = 1
+  BATCH_NORM_VARIANCE = 2
+  BATCH_NORM_BACKWARD = 3
+
+struct BatchCollective:
+  sum:fn(int,int,*float,int)->int
+  context:int
+
+struct SyncBatchNorm:
+  output:int
+  mean:int
+  variance:int
+  samples:int
+  priv normalized:*char
+  priv inverse:*char
+
+struct SyncBatchGradients:
+  input:int
+  scale:int
+  bias:int
+
+fn free_forward(state:SyncBatchNorm):
+  tztensor.tensor_free(state.output)
+  tztensor.tensor_free(state.mean)
+  tztensor.tensor_free(state.variance)
+  tn_dyn_tensor_free(state.normalized)
+  tn_dyn_tensor_free(state.inverse)
+
+fn free_backward(gradient:SyncBatchGradients):
+  tztensor.tensor_free(gradient.input)
+  tztensor.tensor_free(gradient.scale)
+  tztensor.tensor_free(gradient.bias)
+
+fn _finite(x:float) -> bool:
+  ret x > 0.0-math.INF() && x < math.INF()
+
+fn _collect(collective:BatchCollective, phase:int, data:*float, count:int) -> bool:
+  let sum = collective.sum
+  if sum == 0 || sum(collective.context,phase,data,count) != 0: ret false
+  unsafe:
+    for i = 0; i < count; i++:
+      if !_finite(data[i]): ret false
+  ret true
+
+fn _column_sum(ops:TensorOps, values:*char, rows:int, channels:int, output:*float) -> bool:
+  let sum = nn.model._column_average(ops,values,rows,1)
+  defer tn_dyn_tensor_free(sum)
+  let host = nn.model._device(sum,-1)
+  defer tn_dyn_tensor_free(host)
+  let storage = tn_dyn_tensor_tape_values(host)
+  defer tn_tensor_storage_release(storage)
+  if storage == 0: ret false
+  let source = tn_tensor_storage_data(storage) as *f32
+  unsafe:
+    for i = 0; i < channels; i++:
+      output[i] = source[i] as float
+      if !_finite(output[i]): ret false
+  ret true
+
+fn _vector(ops:TensorOps, data:*float, count:int, divisor:float, epsilon:float) -> *char:
+  let shape:[int;1] = [count]
+  let storage = tn_tensor_storage_alloc_f32(count)
+  defer tn_tensor_storage_release(storage)
+  if storage == 0: ret 0 as *char
+  let column = tn_tensor_storage_data(storage) as *f32
+  unsafe:
+    for i = 0; i < count; i++:
+      let value = data[i]/divisor
+      if epsilon > 0.0:
+        if value < 0.0: ret 0 as *char
+        value = 1.0/math.sqrt(value+epsilon)
+      if !(value >= -3.4028234663852886e38 && value <= 3.4028234663852886e38): ret 0 as *char
+      column[i] = value as f32
+    ret nn.tensor_ops.from_host(ops,3,1,&shape[0],column as *char)
+
+fn _matrix(input:int, scale:int, bias:int) -> bool:
+  if tztensor.tensor_ndim(input) != 2 || tztensor.tensor_ndim(scale) != 1 || tztensor.tensor_ndim(bias) != 1: ret false
+  let channels = tztensor.tensor_dim(input,1)
+  let ordinal = tztensor.tensor_device_index(input)
+  ret tztensor.tensor_dim(input,0) > 0 && channels > 0 && tztensor.tensor_dim(scale,0) == channels && tztensor.tensor_dim(bias,0) == channels && tztensor.tensor_device_index(scale) == ordinal && tztensor.tensor_device_index(bias) == ordinal
+
+// The mean phase reduces [local rows, channel sums]. The variance phase
+// reduces centered sum-of-squares. All participants call phases in order.
+fn forward(input:int, scale:int, bias:int, epsilon:float, collective:BatchCollective) -> SyncBatchNorm:
+  let failed = SyncBatchNorm{}
+  if !_matrix(input,scale,bias) || !(epsilon > 0.0 && _finite(epsilon)): ret failed
+  let rows = tztensor.tensor_dim(input,0)
+  let channels = tztensor.tensor_dim(input,1)
+  let ops = nn.tensor_ops.on(false,tztensor.tensor_device_index(input))
+  let x = tztensor._compiler_f32_import(input,2)
+  let gamma = tztensor._compiler_f32_import(scale,1)
+  let beta = tztensor._compiler_f32_import(bias,1)
+  defer tn_dyn_tensor_free(x)
+  defer tn_dyn_tensor_free(gamma)
+  defer tn_dyn_tensor_free(beta)
+  let scratch = tn_tensor_storage_alloc_f32(2*(channels+1))
+  defer tn_tensor_storage_release(scratch)
+  if scratch == 0 || x == 0 || gamma == 0 || beta == 0: ret failed
+  let sums = tn_tensor_storage_data(scratch) as *float
+  unsafe:
+    sums[0] = rows as float
+    if !_column_sum(ops,x,rows,channels,sums+1) || !_collect(collective,BATCH_NORM_MEAN,sums,channels+1): ret failed
+    if sums[0] < (rows as float) || sums[0] > 2147483647.0 || ((sums[0] as int) as float) != sums[0]: ret failed
+    let total = sums[0]
+    let mean = _vector(ops,sums+1,channels,total,0.0)
+    defer tn_dyn_tensor_free(mean)
+    let centered = nn.tensor_ops.sub(ops,x,mean)
+    defer tn_dyn_tensor_free(centered)
+    let squares = nn.tensor_ops.mul(ops,centered,centered)
+    defer tn_dyn_tensor_free(squares)
+    if squares == 0 || !_column_sum(ops,squares,rows,channels,sums+1) || !_collect(collective,BATCH_NORM_VARIANCE,sums+1,channels): ret failed
+    let variance = _vector(ops,sums+1,channels,total,0.0)
+    defer tn_dyn_tensor_free(variance)
+    let inverse = _vector(ops,sums+1,channels,total,epsilon)
+    let normalized = nn.tensor_ops.mul(ops,centered,inverse)
+    let scaled = nn.tensor_ops.mul(ops,normalized,gamma)
+    defer tn_dyn_tensor_free(scaled)
+    let output = nn.tensor_ops.add(ops,scaled,beta)
+    defer tn_dyn_tensor_free(output)
+    let state = SyncBatchNorm{output:tztensor._compiler_f32_export(output),mean:tztensor._compiler_f32_export(mean),variance:tztensor._compiler_f32_export(variance),samples:total as int,normalized:normalized,inverse:inverse}
+    if state.output == 0 || state.mean == 0 || state.variance == 0:
+      free_forward(state)
+      ret failed
+    ret state
+
+// The backward phase reduces [sum(dy), sum(dy*xhat)]. Scale and bias
+// gradients are global sums. Input gradients contain the worker's local rows.
+fn backward(state:SyncBatchNorm, scale:int, seed:int, collective:BatchCollective) -> SyncBatchGradients:
+  let failed = SyncBatchGradients{}
+  if state.normalized == 0 || state.samples < 1 || tztensor.tensor_ndim(seed) != 2 || tztensor.tensor_ndim(scale) != 1: ret failed
+  let rows = tztensor.tensor_dim(seed,0)
+  let channels = tztensor.tensor_dim(seed,1)
+  let ordinal = tztensor.tensor_device_index(seed)
+  if tztensor.tensor_dim(scale,0) != channels || tztensor.tensor_device_index(scale) != ordinal || tn_dyn_tensor_device(state.normalized) != ordinal: ret failed
+  let shape:[int;2]
+  unsafe:
+    if tn_dyn_tensor_read_shape(state.normalized,&shape[0]) != 2 || shape[0] != rows || shape[1] != channels: ret failed
+  let ops = nn.tensor_ops.on(false,ordinal)
+  let dy = tztensor._compiler_f32_import(seed,2)
+  let gamma = tztensor._compiler_f32_import(scale,1)
+  defer tn_dyn_tensor_free(dy)
+  defer tn_dyn_tensor_free(gamma)
+  let scratch = tn_tensor_storage_alloc_f32(4*channels)
+  defer tn_tensor_storage_release(scratch)
+  if scratch == 0 || dy == 0 || gamma == 0: ret failed
+  let sums = tn_tensor_storage_data(scratch) as *float
+  let weighted = nn.tensor_ops.mul(ops,dy,state.normalized)
+  defer tn_dyn_tensor_free(weighted)
+  if weighted == 0: ret failed
+  unsafe:
+    if !_column_sum(ops,dy,rows,channels,sums) || !_column_sum(ops,weighted,rows,channels,sums+channels): ret failed
+    if !_collect(collective,BATCH_NORM_BACKWARD,sums,2*channels): ret failed
+    let bias_gradient = _vector(ops,sums,channels,1.0,0.0)
+    let scale_gradient = _vector(ops,sums+channels,channels,1.0,0.0)
+    let bias_mean = _vector(ops,sums,channels,state.samples as float,0.0)
+    let scale_mean = _vector(ops,sums+channels,channels,state.samples as float,0.0)
+    defer tn_dyn_tensor_free(bias_gradient)
+    defer tn_dyn_tensor_free(scale_gradient)
+    defer tn_dyn_tensor_free(bias_mean)
+    defer tn_dyn_tensor_free(scale_mean)
+    let centered = nn.tensor_ops.sub(ops,dy,bias_mean)
+    let projection = nn.tensor_ops.mul(ops,state.normalized,scale_mean)
+    let corrected = nn.tensor_ops.sub(ops,centered,projection)
+    let factor = nn.tensor_ops.mul(ops,gamma,state.inverse)
+    let input_gradient = nn.tensor_ops.mul(ops,corrected,factor)
+    defer tn_dyn_tensor_free(centered)
+    defer tn_dyn_tensor_free(projection)
+    defer tn_dyn_tensor_free(corrected)
+    defer tn_dyn_tensor_free(factor)
+    defer tn_dyn_tensor_free(input_gradient)
+    let gradient = SyncBatchGradients{input:tztensor._compiler_f32_export(input_gradient),scale:tztensor._compiler_f32_export(scale_gradient),bias:tztensor._compiler_f32_export(bias_gradient)}
+    if gradient.input == 0 || gradient.scale == 0 || gradient.bias == 0:
+      free_backward(gradient)
+      ret failed
+    ret gradient

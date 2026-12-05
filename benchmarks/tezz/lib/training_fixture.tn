@@ -1,0 +1,193 @@
+import "io"
+import "tzgpu"
+import "nn.model"
+import "nn.training"
+import "nn.budget"
+import "nn.hybrid"
+import "tztensor"
+
+struct TrainingOptions:
+  valid:bool
+  cuda:bool
+  timing:bool
+  evaluation:bool
+  path:str
+  budgeted:bool
+  microbatch:int
+  host_bytes:int
+  cuda_bytes:int
+  cpu_samples:int
+  cpu_threads:int
+  automatic:bool
+  recompute:bool
+
+struct TrainingControl:
+  report:TrainingReport
+  split:WorkSplit
+  configured:bool
+  cpu_samples:int
+  cuda_samples:int
+  gradient_join_ns:int
+
+fn _nonnegative(text:str) -> int:
+  let value = 0
+  if len(text) == 0: ret -1
+  for i = 0; i < len(text); i++:
+    let digit = (text[i] as int) - 48
+    if digit < 0 || digit > 9 || value > (9223372036854775807 - digit) / 10: ret -1
+    value = value * 10 + digit
+  ret value
+
+fn parse_options(name:str) -> TrainingOptions:
+  let result:TrainingOptions
+  result.path = ""
+  result.host_bytes = -1
+  result.cuda_bytes = -1
+  result.cpu_samples = -1
+  result.cpu_threads = 1
+  let i = 0
+  while i < args_count():
+    let option = arg(i)
+    if strcmp(option, "--cuda") == 0:
+      result.cuda = true
+    else if strcmp(option, "--timing") == 0:
+      result.timing = true
+    else if strcmp(option, "--auto-placement") == 0:
+      result.budgeted = true
+      result.automatic = true
+    else if strcmp(option, "--recompute") == 0:
+      result.budgeted = true
+      result.recompute = true
+    else if (strcmp(option, "--microbatch") == 0 || strcmp(option, "--host-tensor-limit") == 0 || strcmp(option, "--cuda-tensor-limit") == 0 || strcmp(option, "--cpu-samples") == 0 || strcmp(option, "--cpu-threads") == 0) && i + 1 < args_count():
+      i = i + 1
+      let value = _nonnegative(arg(i))
+      if value < 0:
+        say "Expected a nonnegative integer for ", option
+        ret result
+      if strcmp(option, "--microbatch") == 0:
+        if value == 0:
+          say "Microbatch size must be positive"
+          ret result
+        result.microbatch = value
+      else if strcmp(option, "--host-tensor-limit") == 0: result.host_bytes = value
+      else if strcmp(option, "--cpu-samples") == 0: result.cpu_samples = value
+      else if strcmp(option, "--cpu-threads") == 0:
+        if value < 1 || value > 32:
+          say "CPU thread limit must be between 1 and 32"
+          ret result
+        result.cpu_threads = value
+      else: result.cuda_bytes = value
+      result.budgeted = true
+    else if (strcmp(option, "--export") == 0 || strcmp(option, "--eval") == 0) && i + 1 < args_count() && len(result.path) == 0:
+      result.evaluation = strcmp(option, "--eval") == 0
+      i = i + 1
+      result.path = arg(i)
+      if len(result.path) == 0: ret result
+    else:
+      say "usage:", name, "[--cuda] [--timing] [--cpu-samples N] [--cpu-threads N] [--auto-placement] [--recompute] [--microbatch N] [--host-tensor-limit BYTES] [--cuda-tensor-limit BYTES] [--export PATH | --eval PATH]"
+      ret result
+    i = i + 1
+  if result.cuda && (tzgpu.tz_cuda_device_count() < 1 || tzgpu.tz_cuda_set_device(0) != 0):
+    say "CUDA device 0 is unavailable"
+    ret result
+  result.valid = true
+  ret result
+
+fn train(optimizer:*Optimizer, input:int, labels:int, options:TrainingOptions, control:*TrainingControl) -> int:
+  if !options.budgeted: ret nn.training.train_cross_entropy(optimizer, input, labels)
+  let batch = tztensor.tensor_dim(input, 0)
+  let size = options.microbatch
+  if size == 0: size = batch
+  let settings = nn.budget.profile(options.host_bytes, options.cuda_bytes, size, true)
+  settings = nn.budget.with_cpu_threads(settings, options.cpu_threads)
+  if options.recompute: settings = nn.budget.with_recomputation(settings)
+  let status = 0
+  unsafe:
+    if options.cpu_samples >= 0 || options.automatic:
+      if !control.configured:
+        let ordinal = -1
+        if tzgpu.tz_cuda_device_count() > 0: ordinal = 0
+        let split = options.cpu_samples
+        if split < 0: split = batch / 2
+        let plan = nn.hybrid.plan(split, ordinal, settings)
+        if options.automatic:
+          let measured = nn.hybrid.calibrate_cross_entropy(optimizer, input, labels, plan, 0 as *LossScaler)
+          say "calibrated_cpu_ns", measured.cpu.elapsed_ns
+          say "calibrated_cuda_ns", measured.cuda.elapsed_ns
+          say "calibrated_combined_ns", measured.combined.elapsed_ns
+          plan = nn.hybrid.select(batch, ordinal, settings, measured)
+        control.split = plan
+        control.configured = true
+      let measured:HybridReport
+      status = nn.hybrid.train_cross_entropy(optimizer, input, labels, control.split, 0 as *LossScaler, &measured)
+      control.report = measured.training
+      control.cpu_samples = measured.cpu_samples
+      control.cuda_samples = measured.cuda_samples
+      control.gradient_join_ns = measured.gradient_join_ns
+    else:
+      status = nn.budget.train_cross_entropy(optimizer, input, labels, settings, 0 as *LossScaler, &control.report)
+  if status != 0: say "Profiled training failed ", status, " on microbatch size ", control.report.microbatch
+  ret status
+
+fn report_budget(control:*TrainingControl, peak_host:int, peak_cuda:int):
+  say "microbatch", control.report.microbatch
+  say "peak_cpu_matrix_threads", control.report.peak_cpu_threads
+  if control.configured:
+    say "cpu_samples", control.cpu_samples
+    say "cuda_samples", control.cuda_samples
+  if control.report.recomputed_segments > 0: say "recomputed_segments", control.report.recomputed_segments
+  say "peak_additional_host_tensor_bytes", peak_host
+  say "peak_additional_cuda_tensor_bytes", peak_cuda
+
+// The benchmark supplies a fixed Safetensors schema and little-endian FP32 payload.
+fn write_weights(path:str, schema:str, weights:*char, bytes:int) -> int:
+  let size = len(schema)
+  if size <= 0 || size > 65535 || bytes <= 0: ret -1
+  let file = io.file_open(path, "wb")
+  if file == 0: ret -1
+  let length:[u8;8] = [0,0,0,0,0,0,0,0]
+  length[0] = (size & 255) as u8
+  length[1] = (size >> 8) as u8
+  unsafe:
+    let written = io.file_write(file, (&length[0]) as *char, 8) == 8
+    written = written && io.file_write(file, schema as *char, size) == size
+    written = written && io.file_write(file, weights, bytes) == bytes
+    let closed = io.file_close(file)
+    if written && closed == 0: ret 0
+  ret -1
+
+fn read_weights(path:str, schema:str, weights:*char, bytes:int) -> int:
+  let size = len(schema)
+  if size <= 0 || size > 65535 || bytes <= 0: ret -1
+  let file = io.file_open(path, "rb")
+  if file == 0: ret -1
+  defer io.file_close(file)
+  let length:[u8;8]
+  unsafe:
+    let buffer:*char = malloc(size)
+    if buffer == 0: ret -1
+    defer free(buffer)
+    if io.file_read(file, (&length[0]) as *char, 8) != 8: ret -1
+    if (length[0] as int) + (length[1] as int) * 256 != size: ret -1
+    let i = 2
+    while i < 8:
+      if length[i] != 0: ret -1
+      i = i + 1
+    if io.file_read(file, buffer, size) != size: ret -1
+    i = 0
+    while i < size:
+      if buffer[i] != (schema as *char)[i]: ret -1
+      i = i + 1
+    if io.file_read(file, weights, bytes) != bytes: ret -1
+    if io.file_read(file, buffer, 1) != 0: ret -1
+  ret 0
+// Benchmark constructors take responsibility for temporary SDK descriptors.
+fn parameter(tensor:int) -> *Parameter:
+  let result = nn.model.parameter(tensor, true)
+  tztensor.tensor_free(tensor)
+  ret result
+
+fn add_layer(root:*Module, name:str, layer:*Module) -> int:
+  let status = nn.model.add(root, name, layer)
+  if status != 0: nn.model.free_module(layer)
+  ret status

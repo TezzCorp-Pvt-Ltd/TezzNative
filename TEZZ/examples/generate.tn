@@ -1,0 +1,291 @@
+// Native offline text generation with a tokenizer-bearing .tnmodel archive.
+import "nn.generation"
+import "nn.inference"
+import "nn.sampling"
+import "nn.sentencepiece"
+import "io"
+import "str"
+import "tzgpu"
+
+struct Output:
+  tokenizer:*SentencePiece
+  ids:bool
+  failed:bool
+  stop_after:int
+  seen:int
+
+fn _emit(token:int, pointer:int) -> int:
+  unsafe:
+    let output = pointer as *Output
+    output.seen = output.seen+1
+    if output.ids: say token
+    else:
+      let text:[char;1024]
+      let size = nn.sentencepiece.piece(output.tokenizer,token,&text[0],1024)
+      if size < 0 || (size > 0 && io.file_write(io.stdout_file(),&text[0],size) != size) || io.file_flush(io.stdout_file()) != 0:
+        output.failed = true
+        ret 1
+    if output.stop_after > 0 && output.seen >= output.stop_after: ret 1
+  ret 0
+
+fn _number(text:str) -> int:
+  let n = 0
+  if len(text) < 1 || len(text) > 15: ret -1
+  for i = 0; i < len(text); i++:
+    unsafe:
+      let digit = text[i] as int - 48
+      if digit < 0 || digit > 9: ret -1
+      n = n*10+digit
+  ret n
+
+fn _decimal(text:str) -> float:
+  if len(text) < 1 || len(text) > 24: ret -1.0
+  let dot = false
+  let digits = 0
+  unsafe:
+    for i = 0; i < len(text); i++:
+      let ch = text[i] as int
+      if ch == 46 && !dot: dot = true
+      else:
+        if ch < 48 || ch > 57: ret -1.0
+        digits = digits+1
+  if digits == 0: ret -1.0
+  ret str.str_to_float(text)
+
+fn _pack(mode:int) -> int:
+  let tokenizer = nn.sentencepiece.load_gguf(arg(1))
+  defer nn.sentencepiece.free_tokenizer(tokenizer)
+  let model = nn.inference.load(arg(2),-1)
+  defer nn.model.free_module(model)
+  let spec = nn.generation.layout(model)
+  if tokenizer == 0 || spec.vocabulary != tokenizer.size:
+    io.file_write_line(io.stderr_file(),"Expected compatible Llama, Qwen2, or Qwen3 tokenizer metadata and a frozen decoder graph.")
+    ret 2
+  let status = 0
+  if mode == 1: status = nn.inference.export_text_nf4(arg(3),model,tokenizer)
+  else if mode == 2: status = nn.inference.export_text_q8(arg(3),model,tokenizer)
+  else: status = nn.inference.export_text(arg(3),model,tokenizer)
+  if status != 0: ret 3
+  ret 0
+
+fn _report(result:GenerationReport, device:int):
+  say "device",device,"status",result.status,"generated",result.generated,"available",result.available
+  say "first_token_ns",result.first_token_ns,"elapsed_ns",result.elapsed_ns
+  say "cache_bytes",result.cache_bytes,"host_tensor_peak",result.host_peak,"cuda_tensor_peak",result.cuda_peak
+
+fn _prompt(tokenizer:*SentencePiece, text:str, ids:*i32, context:int, chat:bool) -> int:
+  if !chat: ret nn.sentencepiece.encode(tokenizer,text,ids,context)
+  unsafe:
+    let user = ChatMessage{role:"user",content:text}
+    ret nn.sentencepiece.encode_qwen2_chat(tokenizer,&user,1,ids,context)
+
+fn _tokenize(chat:bool) -> int:
+  let bundle = nn.inference.load_bundle(arg(1),-1)
+  defer nn.inference.free_bundle(bundle)
+  if bundle.tokenizer == 0: ret 2
+  unsafe:
+    let output = malloc(bundle.tokenizer.context*4) as *i32
+    defer free(output as *char)
+    if output == 0: ret 3
+    let count = _prompt(bundle.tokenizer,arg(2),output,bundle.tokenizer.context,chat)
+    if count < 0: ret 3
+    for i = 0; i < count; i++: say output[i]
+  ret 0
+
+fn _tokenize_file() -> int:
+  let bundle = nn.inference.load_bundle(arg(1),-1)
+  defer nn.inference.free_bundle(bundle)
+  if bundle.tokenizer == 0: ret 2
+  let input = io.file_open(arg(2),"rb")
+  if input == 0: ret 2
+  defer io.file_close(input)
+  unsafe:
+    // Dataset preparation slices the token stream into model-sized sequences.
+    let capacity = nn.sentencepiece.text_token_capacity()
+    let output = malloc(capacity*4) as *i32
+    if output == 0: ret 3
+    defer free(output as *char)
+    while true:
+      let text = io.file_read_line(input)
+      if text == 0:
+        if io.file_eof(input) != 0: ret 0
+        ret 3
+      let count = nn.sentencepiece.encode(bundle.tokenizer,text,output,capacity)
+      free(text as *char)
+      say count
+      for i = 0; i < count; i++: say output[i]
+  ret 3
+
+fn _tokenize_text() -> int:
+  let bundle = nn.inference.load_bundle(arg(1),-1)
+  defer nn.inference.free_bundle(bundle)
+  if bundle.tokenizer == 0: ret 2
+  let input = io.file_open(arg(2),"rb")
+  if input == 0: ret 2
+  defer io.file_close(input)
+  unsafe:
+    let text:[char;16386]
+    let size = io.file_read(input,&text[0],16385)
+    if size < 0 || size > 16384: ret 3
+    for i = 0; i < size; i++:
+      if text[i] == 0: ret 3
+    text[size] = 0
+    let output = malloc(bundle.tokenizer.context*4) as *i32
+    if output == 0: ret 3
+    defer free(output as *char)
+    let count = nn.sentencepiece.encode(bundle.tokenizer,(&text[0]) as str,output,bundle.tokenizer.context)
+    if count < 0: ret 3
+    say count
+    for i = 0; i < count; i++: say output[i]
+  ret 0
+
+fn _load_decoder(path:str, device:int, weight_int8:bool) -> InferenceBundle:
+  if weight_int8: ret nn.inference.load_bundle_int8(path,device)
+  ret nn.inference.load_bundle(path,device)
+
+fn _run() -> int:
+  let device = -1
+  let auto = str.str_eq(arg(1),"auto") != 0
+  if str.str_eq(arg(1),"cuda") != 0 || auto:
+    if tzgpu.tz_cuda_device_count() > 0: device = 0
+    else if !auto:
+      io.file_write_line(io.stderr_file(),"No CUDA device is available.")
+      ret 2
+  else if str.str_eq(arg(1),"cpu") == 0: ret 1
+  let options = GenerationOptions{new_tokens:_number(arg(2)),host_limit:-1,cuda_limit:-1,cpu_threads:1,prefer_cuda_graph:true}
+  let output:Output
+  let stats = false
+  let chat = false
+  let weight_int8 = false
+  let draft_path = ""
+  let draft_tokens = 0
+  let draft_cpu = false
+  let lookup_tokens = 0
+  let prefill_explicit = false
+  for i = 4; i < args_count(); i = i+2:
+    if str.str_eq(arg(i),"--draft") != 0:
+      if len(draft_path) > 0 || len(arg(i+1)) == 0: ret 1
+      draft_path = arg(i+1)
+      continue
+    if str.str_eq(arg(i),"--temperature") != 0:
+      options.sampling.temperature = _decimal(arg(i+1))
+      continue
+    if str.str_eq(arg(i),"--top-p") != 0:
+      options.sampling.top_p = _decimal(arg(i+1))
+      continue
+    let value = _number(arg(i+1))
+    if value < 0: ret 1
+    if str.str_eq(arg(i),"--host-bytes") != 0: options.host_limit = value
+    else if str.str_eq(arg(i),"--cuda-bytes") != 0: options.cuda_limit = value
+    else if str.str_eq(arg(i),"--cpu-threads") != 0: options.cpu_threads = value
+    else if str.str_eq(arg(i),"--stats") != 0: stats = value != 0
+    else if str.str_eq(arg(i),"--ids") != 0: output.ids = value != 0
+    else if str.str_eq(arg(i),"--qwen-chat") != 0:
+      if value != 1: ret 1
+      chat = true
+    else if str.str_eq(arg(i),"--stop-after") != 0: output.stop_after = value
+    else if str.str_eq(arg(i),"--kv-fp16") != 0: options.half_cache = value != 0
+    else if str.str_eq(arg(i),"--kv-int8") != 0: options.int8_cache = value != 0
+    else if str.str_eq(arg(i),"--prefill-rows") != 0:
+      options.prefill_rows = value
+      prefill_explicit = true
+    else if str.str_eq(arg(i),"--top-k") != 0: options.sampling.top_k = value
+    else if str.str_eq(arg(i),"--seed") != 0: options.sampling.seed = value
+    else if str.str_eq(arg(i),"--kv-page-rows") != 0: options.page_rows = value
+    else if str.str_eq(arg(i),"--weight-int8") != 0: weight_int8 = value != 0
+    else if str.str_eq(arg(i),"--cuda-graph") != 0:
+      options.cuda_graph = value != 0
+      options.prefer_cuda_graph = false
+    else if str.str_eq(arg(i),"--draft-tokens") != 0:
+      if value < 1 || value > 15 || draft_tokens != 0: ret 1
+      draft_tokens = value
+    else if str.str_eq(arg(i),"--draft-cpu") != 0:
+      if value != 1: ret 1
+      draft_cpu = true
+    else if str.str_eq(arg(i),"--lookup-tokens") != 0:
+      if value < 1 || value > 15 || lookup_tokens != 0: ret 1
+      lookup_tokens = value
+    else: ret 1
+  if options.new_tokens < 1 || options.cpu_threads < 1 || options.cpu_threads > 32 || (options.int8_cache && options.half_cache): ret 1
+  if options.page_rows > 256 || ((options.page_rows > 0 || len(draft_path) > 0 || lookup_tokens > 0) && options.cuda_graph): ret 1
+  if !nn.generation._valid_prefill_rows(options.prefill_rows): ret 1
+  if !nn.sampling.valid(options.sampling): ret 1
+  if len(draft_path) == 0 && (draft_tokens != 0 || draft_cpu): ret 1
+  if len(draft_path) > 0 && lookup_tokens > 0: ret 1
+  let bundle = _load_decoder(arg(0),device,weight_int8)
+  if bundle.model == 0 && auto && device >= 0:
+    device = -1
+    bundle = _load_decoder(arg(0),device,weight_int8)
+  defer nn.inference.free_bundle(bundle)
+  if !prefill_explicit && device >= 0 && options.cuda_limit < 0: options.prefill_rows = 128
+  if bundle.model == 0 || bundle.tokenizer == 0:
+    if weight_int8: io.file_write_line(io.stderr_file(),"Integer weight execution requires a Q8 decoder archive with eligible affine weights on the selected device.")
+    else: io.file_write_line(io.stderr_file(),"Could not load a tokenizer-bearing archive on the selected device.")
+    ret 2
+  let spec = nn.generation.layout(bundle.model)
+  if spec.vocabulary != bundle.tokenizer.size:
+    io.file_write_line(io.stderr_file(),"The tokenizer vocabulary does not match the decoder.")
+    ret 2
+  output.tokenizer = bundle.tokenizer
+  options.context = bundle.tokenizer.context
+  options.eos = bundle.tokenizer.eos
+  let draft:InferenceBundle
+  let draft_device = device
+  if draft_cpu: draft_device = -1
+  if len(draft_path) > 0:
+    draft = _load_decoder(draft_path,draft_device,weight_int8)
+  defer nn.inference.free_bundle(draft)
+  if len(draft_path) > 0:
+    if draft.model == 0 || !nn.sentencepiece.same_token_ids(bundle.tokenizer,draft.tokenizer):
+      io.file_write_line(io.stderr_file(),"The draft archive must load on the selected device and use the same token IDs.")
+      ret 2
+    if draft.tokenizer.context < options.context: options.context = draft.tokenizer.context
+    if draft_tokens == 0: draft_tokens = 4
+  unsafe:
+    let ids = malloc(options.context*4) as *i32
+    defer free(ids as *char)
+    if ids == 0: ret 3
+    let count = _prompt(bundle.tokenizer,arg(3),ids,options.context,chat)
+    if count < 1:
+      io.file_write_line(io.stderr_file(),"The prompt is empty, exceeds the tokenizer or model limit, or is incompatible with the chat format.")
+      ret 3
+    let result:GenerationReport
+    if draft.model != 0: result = nn.generation.generate_speculative(bundle.model,draft.model,draft_tokens,ids,count,options,_emit,(&output) as int)
+    else if lookup_tokens > 0: result = nn.generation.generate_lookup(bundle.model,lookup_tokens,ids,count,options,_emit,(&output) as int)
+    else: result = nn.generation.generate(bundle.model,ids,count,options,_emit,(&output) as int)
+    if !output.ids && result.generated != 0:
+      io.file_write(io.stdout_file(),"\n" as *char,1)
+      io.file_flush(io.stdout_file())
+    if stats || result.status < 0: _report(result,device)
+    if stats:
+      say "model_tensor_bytes",nn.model.storage_bytes(bundle.model)
+      say "prefill_chunks",result.prefill_chunks
+      say "workspace_hits",result.workspace_hits
+    if stats && weight_int8: say "weight_profile", "int8"
+    if stats && (options.cuda_graph || result.graph_workspace_bytes > 0):
+      say "graph_steps",result.graph_steps,"graph_setup_ns",result.graph_setup_ns,"graph_workspace_bytes",result.graph_workspace_bytes,"graph_weight_bytes",result.graph_weight_bytes
+    if stats && draft.model != 0:
+      say "draft_device",draft_device,"draft_model_tensor_bytes",nn.model.storage_bytes(draft.model)
+    if stats && (draft.model != 0 || lookup_tokens > 0):
+      say "draft_proposed",result.draft_proposed,"draft_accepted",result.draft_accepted,"verification_steps",result.verification_steps,"draft_ns",result.draft_ns,"verification_ns",result.verification_ns
+    if result.status < 0 || output.failed: ret 4
+  ret 0
+
+fn main() -> int:
+  if args_count() == 3 && str.str_eq(arg(0),"--tokenize") != 0: ret _tokenize(false)
+  if args_count() == 3 && str.str_eq(arg(0),"--tokenize-qwen-chat") != 0: ret _tokenize(true)
+  if args_count() == 3 && str.str_eq(arg(0),"--tokenize-file") != 0: ret _tokenize_file()
+  if args_count() == 3 && str.str_eq(arg(0),"--tokenize-text") != 0: ret _tokenize_text()
+  if args_count() == 4 && str.str_eq(arg(0),"--pack") != 0: ret _pack(0)
+  if args_count() == 4 && str.str_eq(arg(0),"--pack-nf4") != 0: ret _pack(1)
+  if args_count() == 4 && str.str_eq(arg(0),"--pack-q8") != 0: ret _pack(2)
+  if args_count() >= 4 && args_count()%2 == 0: ret _run()
+  say "generate MODEL.tnmodel cpu|cuda|auto NEW_TOKENS PROMPT [--temperature T --top-k K --top-p P --seed N] [--host-bytes N] [--cuda-bytes N] [--cpu-threads N] [--weight-int8 1] [--kv-fp16 1 | --kv-int8 1] [--kv-page-rows 0..256] [--prefill-rows 0..256] [--cuda-graph 0|1] [--draft MODEL.tnmodel] [--draft-tokens 1..15] [--draft-cpu 1] [--stats 1] [--ids 1] [--stop-after N]"
+  say "Use --lookup-tokens 1..15 for prompt lookup instead of a draft archive."
+  say "generate --pack|--pack-nf4|--pack-q8 TOKENIZER.gguf GRAPH.tnmodel OUTPUT.tnmodel"
+  say "generate --tokenize MODEL.tnmodel PROMPT"
+  say "generate --tokenize-qwen-chat MODEL.tnmodel PROMPT"
+  say "Add --qwen-chat 1 to format a Qwen2.5 Instruct prompt."
+  say "generate --tokenize-file MODEL.tnmodel TEXT_FILE"
+  say "generate --tokenize-text MODEL.tnmodel UTF8_FILE"
+  ret 1

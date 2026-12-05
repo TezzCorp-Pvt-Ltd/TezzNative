@@ -1,3 +1,4 @@
+// package-file llm/device.tn 5B622CC6
 // llm module — TezzLLM Production Inference Engine & Sampler
 //
 // GPT-style Transformer inference with KV-cache, INT8/INT4 quantization loaders,
@@ -17,6 +18,7 @@ static let r_seed:int = 54321
 // ─────────────────────────────────────────────────────────────
 
 let LLM_MAGIC:int = 1280260212  // "TLLM"
+let LLM_MAX_SLOTS:int = 9007199254740991  // Exact integer offsets in f64 header slots.
 
 // Header slots:
 //   [0] magic
@@ -47,6 +49,9 @@ fn _llm_w(s:*float, i:int, v:float) -> int:
 fn _llm_i(s:*float, i:int) -> int:
   ret _llm_f(s, i) as int
 
+fn _llm_has_magic(s:*float) -> bool:
+  ret s != 0 && _llm_i(s, 0) == LLM_MAGIC
+
 fn _llm_wi(s:*float, i:int, v:int) -> int:
   _llm_w(s, i, v as float)
   ret 0
@@ -56,6 +61,12 @@ fn _llm_wi(s:*float, i:int, v:int) -> int:
 // ─────────────────────────────────────────────────────────────
 
 fn llm_new(vocab_size:int, embed_dim:int, heads:int, layers:int, max_seq_len:int) -> *float:
+  if vocab_size <= 0 || embed_dim <= 0 || heads <= 0 || layers < 0 || max_seq_len <= 0:
+    ret 0 as *float
+  if embed_dim % heads != 0 || embed_dim > LLM_MAX_SLOTS / 16 / embed_dim:
+    ret 0 as *float
+  if vocab_size > LLM_MAX_SLOTS / 2 / embed_dim || max_seq_len > LLM_MAX_SLOTS / 2 / embed_dim:
+    ret 0 as *float
   // Compute weight sizes:
   // 1. Embedding: vocab_size * embed_dim
   // 2. Per layer:
@@ -68,13 +79,17 @@ fn llm_new(vocab_size:int, embed_dim:int, heads:int, layers:int, max_seq_len:int
   // 3. Final norm: final_gamma, final_beta: 2 * embed_dim
   // 4. Output head: embed_dim * vocab_size
   
-  layer_w:int = embed_dim * (3 * embed_dim) + embed_dim * embed_dim + embed_dim * (4 * embed_dim) + (4 * embed_dim) * embed_dim + 4 * embed_dim
+  layer_w:int = embed_dim * (12 * embed_dim + 4)
+  if layers > LLM_MAX_SLOTS / layer_w || layers > LLM_MAX_SLOTS / (2 * max_seq_len * embed_dim):
+    ret 0 as *float
   total_w:int = vocab_size * embed_dim + layers * layer_w + 2 * embed_dim + embed_dim * vocab_size
   
   // KV Cache size: layers * 2 (K and V) * max_seq_len * embed_dim
   kv_size:int = layers * 2 * max_seq_len * embed_dim
   
   total_slots:int = 16 + kv_size + total_w
+  if total_slots > LLM_MAX_SLOTS:
+    ret 0 as *float
   
   raw:*char
   unsafe:
@@ -146,18 +161,56 @@ fn _llm_matmul(in:*float, out:*float, w:*float, rows:int, cols:int, out_cols:int
 // Transformer Forward Pass (single token step with KV-cache)
 // ─────────────────────────────────────────────────────────────
 
+// Q has one row. K and V already live in their layer's cache.
+fn _llm_cached_attention(q:*float, keys:*float, values:*float, out:*float, scores:*float, count:int, dim:int, heads:int):
+  let width = dim / heads
+  let scale = 1.0 / math.sqrt(width as float)
+  let h = 0
+  while h < heads:
+    let channel = h * width
+    let peak:float = 0.0
+    let row = 0
+    while row < count:
+      let dot:float = 0.0
+      let i = 0
+      while i < width:
+        dot = dot + _llm_f(q, channel + i) * _llm_f(keys, row * dim + channel + i)
+        i = i + 1
+      let score = dot * scale
+      _llm_w(scores, row, score)
+      if row == 0 || score > peak: peak = score
+      row = row + 1
+    let sum:float = 0.0
+    row = 0
+    while row < count:
+      let weight = math.exp(_llm_f(scores, row) - peak)
+      _llm_w(scores, row, weight)
+      sum = sum + weight
+      row = row + 1
+    let i = 0
+    while i < width:
+      let weighted:float = 0.0
+      row = 0
+      while row < count:
+        weighted = weighted + _llm_f(scores, row) * _llm_f(values, row * dim + channel + i)
+        row = row + 1
+      _llm_w(out, channel + i, weighted / sum)
+      i = i + 1
+    h = h + 1
+
 // Runs one token step t.
 // token_id: current token input
 // t: time-step (0-indexed position)
 // logits: output buffer of size vocab_size
 fn llm_forward_step(model:*float, token_id:int, t:int, logits:*float) -> int:
-  if model == 0: ret 0 - 1
+  if logits == 0 || !_llm_has_magic(model): ret -1
   
   vocab_size:int = _llm_i(model, 1)
   embed_dim:int  = _llm_i(model, 2)
   heads:int      = _llm_i(model, 3)
   layers:int     = _llm_i(model, 4)
   max_seq_len:int = _llm_i(model, 5)
+  if token_id < 0 || token_id >= vocab_size || t < 0 || t >= max_seq_len: ret -1
   
   kv_off:int     = _llm_i(model, 7)
   w_off:int      = _llm_i(model, 8)
@@ -166,8 +219,10 @@ fn llm_forward_step(model:*float, token_id:int, t:int, logits:*float) -> int:
   // Temporary workspaces
   x_raw:*char
   unsafe:
-    x_raw = malloc(embed_dim * 8 * 8) // plenty of room for intermediate vectors
+    x_raw = malloc((11 * embed_dim + t + 1) * 8)
+  if x_raw == 0: ret -1
   x:*float; ln_out:*float; q:*float; k:*float; v:*float; attn_out:*float; h1:*float; h2:*float
+  scores:*float
   unsafe:
     x        = x_raw as *float
     ln_out   = (x_raw + embed_dim * 8) as *float
@@ -176,7 +231,8 @@ fn llm_forward_step(model:*float, token_id:int, t:int, logits:*float) -> int:
     v        = (x_raw + embed_dim * 8 * 4) as *float
     attn_out = (x_raw + embed_dim * 8 * 5) as *float
     h1       = (x_raw + embed_dim * 8 * 6) as *float
-    h2       = (x_raw + embed_dim * 8 * 7) as *float
+    h2       = (x_raw + embed_dim * 8 * 10) as *float
+    scores   = (x_raw + embed_dim * 8 * 11) as *float
   
   // 1. Embedding lookup
   // w_embed: [vocab_size, embed_dim] at start of w_off
@@ -217,55 +273,18 @@ fn llm_forward_step(model:*float, token_id:int, t:int, logits:*float) -> int:
     // w_qkv is mapped as a single combined weight [embed_dim, 3 * embed_dim]
     _llm_matmul(ln_out, q, model + wqkv_ptr, 1, embed_dim, 3 * embed_dim)
     
-    // Split Q, K, V
-    j:int = 0
-    while j < embed_dim:
-      _llm_w(k, j, _llm_f(q, embed_dim + j))
-      _llm_w(v, j, _llm_f(q, embed_dim * 2 + j))
-      j = j + 1
-    
-    // KV Cache update: store key/value at step t
-    // cache layout: [layers, 2, max_seq_len, embed_dim]
-    k_cache_off:int = kv_off + l * 2 * max_seq_len * embed_dim + t * embed_dim
-    v_cache_off:int = kv_off + l * 2 * max_seq_len * embed_dim + max_seq_len * embed_dim + t * embed_dim
-    
-    j = 0
+    // Q, K, and V are adjacent slices of the combined projection.
+    let key_base = kv_off + l * 2 * max_seq_len * embed_dim
+    let value_base = key_base + max_seq_len * embed_dim
+    let k_cache_off = key_base + t * embed_dim
+    let v_cache_off = value_base + t * embed_dim
+    let j = 0
     while j < embed_dim:
       _llm_w(model, k_cache_off + j, _llm_f(k, j))
       _llm_w(model, v_cache_off + j, _llm_f(v, j))
       j = j + 1
-    
-    // Attention over all previous keys/values up to step t
-    // K_full shape: [t + 1, embed_dim]
-    // V_full shape: [t + 1, embed_dim]
-    k_full_raw:*char
-    v_full_raw:*char
-    unsafe:
-      k_full_raw = malloc((t + 1) * embed_dim * 8)
-      v_full_raw = malloc((t + 1) * embed_dim * 8)
-    
-    k_full:*float = k_full_raw as *float
-    v_full:*float = v_full_raw as *float
-    
-    step:int = 0
-    while step <= t:
-      k_step_off:int = kv_off + l * 2 * max_seq_len * embed_dim + step * embed_dim
-      v_step_off:int = kv_off + l * 2 * max_seq_len * embed_dim + max_seq_len * embed_dim + step * embed_dim
-      jj:int = 0
-      while jj < embed_dim:
-        _llm_w(k_full, step * embed_dim + jj, _llm_f(model, k_step_off + jj))
-        _llm_w(v_full, step * embed_dim + jj, _llm_f(model, v_step_off + jj))
-        jj = jj + 1
-      step = step + 1
-    
-    // Single Query attention: Q shape [1, embed_dim], K [t+1, embed_dim], V [t+1, embed_dim]
-    // Uses SDPA attention
-    nn.nn_attention(q, k_full, v_full, attn_out, 1, embed_dim, heads, 0)
-    
-    unsafe:
-      free(k_full_raw)
-      free(v_full_raw)
-    
+    _llm_cached_attention(q, model + key_base, model + value_base, attn_out, scores, t + 1, embed_dim, heads)
+
     // Project Attention Out
     _llm_matmul(attn_out, ln_out, model + wproj_ptr, 1, embed_dim, embed_dim)
     

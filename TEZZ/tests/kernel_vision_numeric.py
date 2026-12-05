@@ -10,8 +10,8 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 SDK = ROOT.parent / "TEZZC"
 CASES = ["maxpool_extreme", "maxpool_backward", "topk_extreme", "masked_softmax", "kv_negative",
-         "conv_stride_zero", "conv_backward_stride_zero", "pool_stride_zero", "convolution_oracle",
-         "conv_dimensions", "conv_backward_dimensions", "pool_dimensions", "pool_backward_dimensions",
+         "conv_stride_zero", "conv_backward_stride_zero", "pool_stride_zero", "convolution_oracle", "convolution_wide",
+         "convolution_backward_wide", "conv_dimensions", "conv_backward_dimensions", "pool_dimensions", "pool_backward_dimensions",
          "topk_dimensions", "masked_dimensions", "kv_dimensions"]
 
 
@@ -31,9 +31,12 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     source = ROOT / "tests/regression/sdk_ai/support/vision_oracle.c"
     inputs = [Path(__file__), source, SDK / "lib/tzcpu/vision.h", SDK / "include/float_bits.h"]
+    inputs += [SDK / "include" / name for name in (
+        "cpu_simd.h", "tensor_conv2d_simd.h", "tensor_conv2d_backward_cpu.h",
+        "tensor_vision_shape.h", "tensor_vision_cpu.h", "tensor_vision_cpu_kernels.inc")]
     report = {"scope": "production CPU vision kernels; scalar double and finite-difference oracle",
               "sanitizer": "undefined" if args.sanitize else None,
-              "source_sha256": {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in inputs},
+              "source_sha256": {str(path.relative_to(ROOT.parent)): hashlib.sha256(path.read_bytes()).hexdigest() for path in inputs},
               "results": []}
     env = os.environ.copy()
     env["PATH"] = str(Path(shutil.which(cc) or cc).resolve().parent) + os.pathsep + env.get("PATH", "")

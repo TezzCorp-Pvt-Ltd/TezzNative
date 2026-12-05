@@ -1,0 +1,329 @@
+// Forward-mode FP32 differentiation. Tangents use ordinary tracked operations
+// so reverse-mode over a tangent can compute a Hessian-vector product.
+import "nn.tensor_ops"
+import "nn.model"
+import "tztensor"
+import "tzautodiff"
+
+extern fn tn_dyn_tensor_read_shape(value:*char, dims:*int) -> int
+extern fn tn_dyn_tensor_device(value:*char) -> int
+extern fn tn_dyn_tensor_retain(value:*char) -> *char
+extern fn tn_dyn_tensor_free(value:*char) -> int
+extern fn tn_dyn_tensor_apply(op:int, dtype:int, a:*char, b:*char, c:*char) -> *char
+extern fn tn_dyn_tensor_vision(op:int, a:*char, b:*char, c:*char, p0:int, p1:int, p2:int) -> *char
+
+let _ADD:int = 2
+let _SUB:int = 3
+let _MUL:int = 4
+let _DIV:int = 5
+let _MATMUL:int = 6
+let _TRANSPOSE:int = 8
+let _RELU:int = 9
+let _SOFTMAX:int = 12
+let _RELU_GRADIENT:int = 17
+let _SUM:int = 146
+let _MEAN:int = 147
+let _CONV2D:int = 152
+
+struct DualTensor:
+  value:*char
+  tangent:*char
+
+struct JvpResult:
+  value:int
+  tangent:int
+
+fn free_dual(dual:DualTensor):
+  tn_dyn_tensor_free(dual.value)
+  tn_dyn_tensor_free(dual.tangent)
+
+fn _own_dual(value:*char, tangent:*char) -> DualTensor:
+  let dual = DualTensor{value:value,tangent:tangent}
+  if value != 0 && tangent != 0: ret dual
+  free_dual(dual)
+  ret DualTensor{}
+
+fn retain(dual:DualTensor) -> DualTensor:
+  ret DualTensor{value:tn_dyn_tensor_retain(dual.value),tangent:tn_dyn_tensor_retain(dual.tangent)}
+
+fn _valid(dual:DualTensor) -> bool:
+  if dual.value == 0 || dual.tangent == 0 || tn_dyn_tensor_device(dual.value) != tn_dyn_tensor_device(dual.tangent): ret false
+  let value:[int;8]
+  let tangent:[int;8]
+  unsafe:
+    let rank = tn_dyn_tensor_read_shape(dual.value,&value[0])
+    if rank < 0 || rank > 8 || tn_dyn_tensor_read_shape(dual.tangent,&tangent[0]) != rank: ret false
+    for axis = 0; axis < rank; axis++:
+      if value[axis] != tangent[axis]: ret false
+  ret true
+
+fn _propagate(a:DualTensor, b:DualTensor, operation:int, product:bool) -> DualTensor:
+  if !_valid(a) || !_valid(b): ret DualTensor{}
+  let ops = nn.tensor_ops.on(true,tn_dyn_tensor_device(a.value))
+  let result = DualTensor{value:nn.tensor_ops.apply(ops,operation,a.value,b.value)}
+  if result.value == 0: ret result
+  if product:
+    let left = nn.tensor_ops.apply(ops,operation,a.tangent,b.value)
+    let right = nn.tensor_ops.apply(ops,operation,a.value,b.tangent)
+    defer tn_dyn_tensor_free(left)
+    defer tn_dyn_tensor_free(right)
+    result.tangent = nn.tensor_ops.add(ops,left,right)
+  else: result.tangent = nn.tensor_ops.apply(ops,operation,a.tangent,b.tangent)
+  if result.tangent == 0:
+    free_dual(result)
+    ret DualTensor{}
+  ret result
+
+fn add(a:DualTensor, b:DualTensor) -> DualTensor:
+  ret _propagate(a,b,_ADD,false)
+
+fn sub(a:DualTensor, b:DualTensor) -> DualTensor:
+  ret _propagate(a,b,_SUB,false)
+
+fn mul(a:DualTensor, b:DualTensor) -> DualTensor:
+  ret _propagate(a,b,_MUL,true)
+
+fn div(a:DualTensor, b:DualTensor) -> DualTensor:
+  if !_valid(a) || !_valid(b): ret DualTensor{}
+  let ops = nn.tensor_ops.on(true,tn_dyn_tensor_device(a.value))
+  let value = nn.tensor_ops.apply(ops,_DIV,a.value,b.value)
+  let correction = nn.tensor_ops.mul(ops,value,b.tangent)
+  let numerator = nn.tensor_ops.sub(ops,a.tangent,correction)
+  defer tn_dyn_tensor_free(correction)
+  defer tn_dyn_tensor_free(numerator)
+  ret _own_dual(value,nn.tensor_ops.apply(ops,_DIV,numerator,b.value))
+
+fn matmul(a:DualTensor, b:DualTensor) -> DualTensor:
+  ret _propagate(a,b,_MATMUL,true)
+
+fn affine(input:DualTensor, weights:DualTensor, bias:DualTensor) -> DualTensor:
+  let product = matmul(input,weights)
+  defer free_dual(product)
+  ret add(product,bias)
+
+fn _conv(ops:TensorOps, input:*char, weight:*char, bias:*char, padding:int, stride:int) -> *char:
+  let value = tn_dyn_tensor_vision(_CONV2D,input,weight,bias,padding,stride,0)
+  ret nn.tensor_ops.record(ops.training,_CONV2D,value,input,weight,bias)
+
+fn conv2d(input:DualTensor, weight:DualTensor, bias:DualTensor, padding:int, stride:int) -> DualTensor:
+  if !_valid(input) || !_valid(weight) || !_valid(bias): ret DualTensor{}
+  let ops = nn.tensor_ops.on(true,tn_dyn_tensor_device(input.value))
+  let value = _conv(ops,input.value,weight.value,bias.value,padding,stride)
+  let left = _conv(ops,input.tangent,weight.value,bias.tangent,padding,stride)
+  let right = _conv(ops,input.value,weight.tangent,0 as *char,padding,stride)
+  defer tn_dyn_tensor_free(left)
+  defer tn_dyn_tensor_free(right)
+  ret _own_dual(value,nn.tensor_ops.add(ops,left,right))
+
+fn _linear_unary(input:DualTensor, operation:int) -> DualTensor:
+  if !_valid(input): ret DualTensor{}
+  let ops = nn.tensor_ops.on(true,tn_dyn_tensor_device(input.value))
+  let none = 0 as *char
+  let result = DualTensor{value:nn.tensor_ops.apply(ops,operation,input.value,none),tangent:nn.tensor_ops.apply(ops,operation,input.tangent,none)}
+  if result.value == 0 || result.tangent == 0:
+    free_dual(result)
+    ret DualTensor{}
+  ret result
+
+fn transpose(input:DualTensor) -> DualTensor:
+  ret _linear_unary(input,_TRANSPOSE)
+
+fn sum(input:DualTensor) -> DualTensor:
+  ret _linear_unary(input,_SUM)
+
+fn mean(input:DualTensor) -> DualTensor:
+  ret _linear_unary(input,_MEAN)
+
+fn reshape(input:DualTensor, rank:int, dims:*int) -> DualTensor:
+  if !_valid(input): ret DualTensor{}
+  let ops = nn.tensor_ops.on(true,tn_dyn_tensor_device(input.value))
+  ret _own_dual(nn.tensor_ops.reshape(ops,input.value,rank,dims),nn.tensor_ops.reshape(ops,input.tangent,rank,dims))
+
+fn slice(input:DualTensor, axis:int, first:int, end:int, step:int) -> DualTensor:
+  if !_valid(input): ret DualTensor{}
+  let ops = nn.tensor_ops.on(true,tn_dyn_tensor_device(input.value))
+  ret _own_dual(nn.tensor_ops.slice(ops,input.value,axis,first,end,step),nn.tensor_ops.slice(ops,input.tangent,axis,first,end,step))
+
+// Indices are a constant integer tensor on the same device as the dual.
+fn gather(input:DualTensor, axis:int, indices:*char) -> DualTensor:
+  if !_valid(input): ret DualTensor{}
+  let ops = nn.tensor_ops.on(true,tn_dyn_tensor_device(input.value))
+  ret _own_dual(nn.tensor_ops.gather(ops,input.value,axis,indices),nn.tensor_ops.gather(ops,input.tangent,axis,indices))
+
+fn relu(input:DualTensor) -> DualTensor:
+  if !_valid(input): ret DualTensor{}
+  let ops = nn.tensor_ops.on(true,tn_dyn_tensor_device(input.value))
+  let none = 0 as *char
+  let dims:[int;8]
+  unsafe:
+    let rank = tn_dyn_tensor_read_shape(input.value,&dims[0])
+    let zero = nn.tensor_ops.zeros(ops,rank,&dims[0])
+    let one = nn.tensor_ops.scalar(ops,1.0)
+    let ones = nn.tensor_ops.add(ops,zero,one)
+    defer tn_dyn_tensor_free(zero)
+    defer tn_dyn_tensor_free(one)
+    defer tn_dyn_tensor_free(ones)
+    if ones == 0: ret DualTensor{}
+    // The ReLU mask is locally constant. At zero the chosen subgradient is zero.
+    let mask = tn_dyn_tensor_apply(_RELU_GRADIENT,3,input.value,ones,none)
+    defer tn_dyn_tensor_free(mask)
+    let result = DualTensor{value:nn.tensor_ops.apply(ops,_RELU,input.value,none),tangent:nn.tensor_ops.mul(ops,input.tangent,mask)}
+    if result.value == 0 || result.tangent == 0:
+      free_dual(result)
+      ret DualTensor{}
+    ret result
+
+fn _sum_last(ops:TensorOps, input:*char) -> *char:
+  let dims:[int;8]
+  unsafe:
+    let rank = tn_dyn_tensor_read_shape(input,&dims[0])
+    if rank < 1 || rank > 8 || dims[rank-1] < 1: ret 0 as *char
+    let width = dims[rank-1]
+    let rows = nn.model._size(input)/width
+    let flat_shape:[int;2] = [rows,width]
+    let column_shape:[int;2] = [width,1]
+    let flat = nn.tensor_ops.reshape(ops,input,2,&flat_shape[0])
+    let ones = nn.model._flat_f32(width,1.0,ops.ordinal)
+    let column = nn.tensor_ops.reshape(ops,ones,2,&column_shape[0])
+    let totals = nn.tensor_ops.matmul(ops,flat,column)
+    defer tn_dyn_tensor_free(flat)
+    defer tn_dyn_tensor_free(ones)
+    defer tn_dyn_tensor_free(column)
+    defer tn_dyn_tensor_free(totals)
+    dims[rank-1] = 1
+    ret nn.tensor_ops.reshape(ops,totals,rank,&dims[0])
+
+fn _mean_last(input:DualTensor) -> DualTensor:
+  if !_valid(input): ret DualTensor{}
+  let dims:[int;8]
+  unsafe:
+    let rank = tn_dyn_tensor_read_shape(input.value,&dims[0])
+    if rank < 1 || rank > 8 || dims[rank-1] < 1: ret DualTensor{}
+    let ops = nn.tensor_ops.on(true,tn_dyn_tensor_device(input.value))
+    let scale = nn.tensor_ops.scalar(ops,1.0/(dims[rank-1] as f32))
+    let value = _sum_last(ops,input.value)
+    let tangent = _sum_last(ops,input.tangent)
+    defer tn_dyn_tensor_free(scale)
+    defer tn_dyn_tensor_free(value)
+    defer tn_dyn_tensor_free(tangent)
+    ret _own_dual(nn.tensor_ops.mul(ops,value,scale),nn.tensor_ops.mul(ops,tangent,scale))
+
+fn inverse_std(input:DualTensor, epsilon:float) -> DualTensor:
+  if !_valid(input): ret DualTensor{}
+  let ops = nn.tensor_ops.on(true,tn_dyn_tensor_device(input.value))
+  let value = nn.tensor_ops.inverse_std(input.value,epsilon)
+  let square = nn.tensor_ops.mul(ops,value,value)
+  let cube = nn.tensor_ops.mul(ops,square,value)
+  let scale = nn.tensor_ops.scalar(ops,-0.5)
+  let derivative = nn.tensor_ops.mul(ops,cube,scale)
+  defer tn_dyn_tensor_free(square)
+  defer tn_dyn_tensor_free(cube)
+  defer tn_dyn_tensor_free(scale)
+  defer tn_dyn_tensor_free(derivative)
+  ret _own_dual(value,nn.tensor_ops.mul(ops,derivative,input.tangent))
+
+fn _normalize(input:DualTensor, epsilon:float) -> DualTensor:
+  let squares = mul(input,input)
+  let variance = _mean_last(squares)
+  let inverse = inverse_std(variance,epsilon)
+  defer free_dual(squares)
+  defer free_dual(variance)
+  defer free_dual(inverse)
+  ret mul(input,inverse)
+
+fn rms_norm(input:DualTensor, weight:DualTensor, epsilon:float) -> DualTensor:
+  let normalized = _normalize(input,epsilon)
+  defer free_dual(normalized)
+  ret mul(normalized,weight)
+
+fn layer_norm(input:DualTensor, weight:DualTensor, bias:DualTensor, epsilon:float) -> DualTensor:
+  let average = _mean_last(input)
+  let centered = sub(input,average)
+  let scaled = rms_norm(centered,weight,epsilon)
+  defer free_dual(average)
+  defer free_dual(centered)
+  defer free_dual(scaled)
+  ret add(scaled,bias)
+
+fn softmax(input:DualTensor) -> DualTensor:
+  if !_valid(input): ret DualTensor{}
+  let ops = nn.tensor_ops.on(true,tn_dyn_tensor_device(input.value))
+  let value = nn.tensor_ops.apply(ops,_SOFTMAX,input.value,0 as *char)
+  let weighted = nn.tensor_ops.mul(ops,value,input.tangent)
+  let total = _sum_last(ops,weighted)
+  let centered = nn.tensor_ops.sub(ops,input.tangent,total)
+  defer tn_dyn_tensor_free(weighted)
+  defer tn_dyn_tensor_free(total)
+  defer tn_dyn_tensor_free(centered)
+  let tangent = nn.tensor_ops.mul(ops,value,centered)
+  if tangent == 0:
+    tn_dyn_tensor_free(value)
+    ret DualTensor{}
+  ret DualTensor{value:value,tangent:tangent}
+
+fn sigmoid(input:DualTensor) -> DualTensor:
+  if !_valid(input): ret DualTensor{}
+  let ops = nn.tensor_ops.on(true,tn_dyn_tensor_device(input.value))
+  let value = nn.tensor_ops.sigmoid(ops,input.value)
+  let one = nn.tensor_ops.scalar(ops,1.0)
+  let complement = nn.tensor_ops.sub(ops,one,value)
+  let slope = nn.tensor_ops.mul(ops,value,complement)
+  defer tn_dyn_tensor_free(one)
+  defer tn_dyn_tensor_free(complement)
+  defer tn_dyn_tensor_free(slope)
+  let tangent = nn.tensor_ops.mul(ops,slope,input.tangent)
+  if tangent == 0:
+    tn_dyn_tensor_free(value)
+    ret DualTensor{}
+  ret DualTensor{value:value,tangent:tangent}
+
+fn silu(input:DualTensor) -> DualTensor:
+  let activated = sigmoid(input)
+  defer free_dual(activated)
+  ret mul(input,activated)
+
+fn tanh(input:DualTensor) -> DualTensor:
+  let doubled = add(input,input)
+  let activated = sigmoid(doubled)
+  defer free_dual(doubled)
+  defer free_dual(activated)
+  if !_valid(activated): ret DualTensor{}
+  let ops = nn.tensor_ops.on(true,tn_dyn_tensor_device(input.value))
+  let one = nn.tensor_ops.scalar(ops,1.0)
+  let twice = nn.tensor_ops.add(ops,activated.value,activated.value)
+  defer tn_dyn_tensor_free(one)
+  defer tn_dyn_tensor_free(twice)
+  ret _own_dual(nn.tensor_ops.sub(ops,twice,one),nn.tensor_ops.add(ops,activated.tangent,activated.tangent))
+
+// The tangent callback accepts the input, its tangent, and the computed
+// output. Both callbacks return owned FP32 tensor handles on the input device.
+fn custom_unary(input:DualTensor, forward:fn(*char)->*char, rule:fn(*char,*char,*char)->*char) -> DualTensor:
+  if forward == 0 || rule == 0 || !_valid(input): ret DualTensor{}
+  let value = forward(input.value)
+  if value == 0: ret DualTensor{}
+  let result = DualTensor{value:value,tangent:rule(input.value,input.tangent,value)}
+  if !_valid(result) || tn_dyn_tensor_device(result.value) != tn_dyn_tensor_device(input.value):
+    free_dual(result)
+    ret DualTensor{}
+  ret result
+
+// The function borrows its input dual and returns owned handles. The result
+// handles can be used independently, including backward on the tangent.
+fn jvp(value:int, direction:int, function:fn(DualTensor)->DualTensor) -> JvpResult:
+  if function == 0: ret JvpResult{}
+  let input = DualTensor{value:tztensor._compiler_f32_import(value,tztensor.tensor_ndim(value)),tangent:tztensor._compiler_f32_import(direction,tztensor.tensor_ndim(direction))}
+  defer free_dual(input)
+  if !_valid(input): ret JvpResult{}
+  let mark = tzautodiff._mark()
+  let dual = function(input)
+  defer free_dual(dual)
+  if !_valid(dual) || tn_dyn_tensor_device(dual.value) != tn_dyn_tensor_device(input.value):
+    tzautodiff._rewind(mark)
+    ret JvpResult{}
+  let result = JvpResult{value:tztensor._compiler_f32_export(dual.value),tangent:tztensor._compiler_f32_export(dual.tangent)}
+  if result.value == 0 || result.tangent == 0:
+    tztensor.tensor_free(result.value)
+    tztensor.tensor_free(result.tangent)
+    tzautodiff._rewind(mark)
+    ret JvpResult{}
+  ret result

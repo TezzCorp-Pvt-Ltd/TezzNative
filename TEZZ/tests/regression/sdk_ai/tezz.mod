@@ -12,6 +12,7 @@ dep.io = 0.1.0
 dep.json = 0.1.0
 dep.math = 0.1.0
 dep.net = 0.1.0
+dep.nn = 0.1.0
 dep.npu = 0.1.0
 dep.os = 0.1.0
 dep.runtime = 0.1.0

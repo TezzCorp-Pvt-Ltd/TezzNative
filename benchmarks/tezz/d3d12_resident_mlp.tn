@@ -1,0 +1,121 @@
+// Two-layer resident FP32 training with a deterministic regression target.
+import "nn.d3d12"
+import "time"
+
+let ROWS:int = 256
+let INPUTS:int = 192
+let HIDDEN:int = 256
+let OUTPUTS:int = 128
+
+struct Mlp:
+  hidden:ResidentDense
+  output:ResidentDense
+
+fn _valid(layer:ResidentDense) -> bool:
+  ret layer.weights > 0 && layer.bias > 0
+
+fn _release(model:Mlp):
+  nn.d3d12.free_dense(model.hidden)
+  nn.d3d12.free_dense(model.output)
+
+fn _upload(rows:int, columns:int, salt:int, scale:f32) -> int:
+  let count = rows*columns
+  unsafe:
+    let values = malloc(count*4) as *f32
+    if values == 0: ret -1
+    defer free(values as *char)
+    for i = 0; i < count; i++:
+      values[i] = (((i*salt+i/columns*31)%97-48) as f32)*scale
+    ret nn.d3d12.upload(rows,columns,values,count)
+
+fn _update(layer:ResidentDense, input:int, seed:int) -> ResidentDense:
+  let dw = nn.d3d12.weight_gradient(input,seed)
+  let db = nn.d3d12.sum_columns(seed)
+  defer nn.d3d12.free_tensor(dw)
+  defer nn.d3d12.free_tensor(db)
+  ret ResidentDense{weights:nn.d3d12.sgd(layer.weights,dw,0.25),bias:nn.d3d12.sgd(layer.bias,db,0.25)}
+
+fn _step(model:Mlp, input:int, targets:int) -> Mlp:
+  let pre = nn.d3d12.linear(input,model.hidden.weights,model.hidden.bias)
+  let hidden = nn.d3d12.relu(pre)
+  let output = nn.d3d12.linear(hidden,model.output.weights,model.output.bias)
+  let seed = nn.d3d12.mse_gradient(output,targets)
+  let projected = nn.d3d12.input_gradient(seed,model.output.weights)
+  let hidden_seed = nn.d3d12.relu_gradient(pre,projected)
+  defer nn.d3d12.free_tensor(pre)
+  defer nn.d3d12.free_tensor(hidden)
+  defer nn.d3d12.free_tensor(output)
+  defer nn.d3d12.free_tensor(seed)
+  defer nn.d3d12.free_tensor(projected)
+  defer nn.d3d12.free_tensor(hidden_seed)
+  if hidden_seed < 1: ret Mlp{}
+  ret Mlp{hidden:_update(model.hidden,input,hidden_seed),output:_update(model.output,hidden,seed)}
+
+fn _loss(model:Mlp, input:int, target:int) -> float:
+  let pre = nn.d3d12.linear(input,model.hidden.weights,model.hidden.bias)
+  let hidden = nn.d3d12.relu(pre)
+  let output = nn.d3d12.linear(hidden,model.output.weights,model.output.bias)
+  let loss = nn.d3d12.mean_squared_error(output,target)
+  defer nn.d3d12.free_tensor(pre)
+  defer nn.d3d12.free_tensor(hidden)
+  defer nn.d3d12.free_tensor(output)
+  defer nn.d3d12.free_tensor(loss)
+  let raw:[f32;1]
+  unsafe:
+    if nn.d3d12.download(loss,&raw[0],1) != 0: ret -1.0
+  ret raw[0] as float
+
+struct Trial:
+  ns:int
+  initial:float
+  final_loss:float
+  peak:int
+  submissions:int
+
+fn _trial(batched:bool, steps:int) -> Trial:
+  if nn.d3d12.begin_resident(0,2*1024*1024,16*1024*1024) != 0: ret Trial{}
+  defer nn.d3d12.end()
+  let input = _upload(ROWS,INPUTS,23,0.01)
+  let target = _upload(ROWS,OUTPUTS,41,0.005)
+  let model = Mlp{hidden:ResidentDense{weights:_upload(INPUTS,HIDDEN,19,0.0005),bias:_upload(1,HIDDEN,7,0.0)},output:ResidentDense{weights:_upload(HIDDEN,OUTPUTS,37,0.0005),bias:_upload(1,OUTPUTS,13,0.0)}}
+  if input < 1 || target < 1 || !_valid(model.hidden) || !_valid(model.output): ret Trial{}
+  let initial = _loss(model,input,target)
+  if !(initial > 0.0 && initial < 1.0): ret Trial{}
+  let before = nn.d3d12.resident_stats()
+  let start = time.monotonic_ns()
+  for i = 0; i < steps; i++:
+    if batched && nn.d3d12.record() != 0: ret Trial{}
+    let updated = _step(model,input,target)
+    if !_valid(updated.hidden) || !_valid(updated.output):
+      if batched: nn.d3d12.cancel()
+      ret Trial{}
+    if batched && nn.d3d12.commit() != 0: ret Trial{}
+    _release(model)
+    model = updated
+  let elapsed = time.monotonic_ns()-start
+  let after = nn.d3d12.resident_stats()
+  let submitted = after.submissions-before.submissions
+  let wanted = 14*steps
+  if batched: wanted = steps
+  if submitted != wanted || after.dispatches-before.dispatches != 14*steps || after.bytes != before.bytes: ret Trial{}
+  if after.downloaded_bytes != before.downloaded_bytes || after.uploaded_bytes != before.uploaded_bytes: ret Trial{}
+  let final_loss = _loss(model,input,target)
+  if !(final_loss >= 0.0 && final_loss < initial): ret Trial{}
+  ret Trial{ns:elapsed,initial:initial,final_loss:final_loss,peak:after.peak_bytes,submissions:submitted}
+
+fn main() -> int:
+  let steps = 24
+  say "rows",ROWS,"inputs",INPUTS,"hidden",HIDDEN,"outputs",OUTPUTS,"steps",steps
+  for i = 0; i < 3; i++:
+    let batched:Trial
+    let eager:Trial
+    if i%2 == 0:
+      eager = _trial(false,steps)
+      batched = _trial(true,steps)
+    else:
+      batched = _trial(true,steps)
+      eager = _trial(false,steps)
+    if eager.ns < 1 || batched.ns < 1 || eager.initial != batched.initial || eager.final_loss != batched.final_loss: ret 1
+    say "eager_ns",eager.ns,"batched_ns",batched.ns,"mse",eager.initial,batched.final_loss
+    say "eager_submissions",eager.submissions,"batched_submissions",batched.submissions,"resident_peak_bytes",batched.peak
+  ret 0

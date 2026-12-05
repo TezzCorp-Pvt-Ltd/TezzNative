@@ -1,0 +1,717 @@
+// Single-device training with bounded tensor storage and effective-batch gradients.
+import "nn.model"
+import "nn.training"
+import "nn.checkpoint"
+import "nn.dataset"
+import "nn.recompute"
+import "nn.tensor_ops"
+import "../vector.tn"
+import "tztensor"
+import "tzautodiff"
+import "tzgpu"
+
+extern fn tn_tensor_budget_begin_profile(host_bytes:int, cuda_bytes:int, cpu_threads:int) -> int
+extern fn tn_tensor_budget_cpu_peak() -> int
+extern fn tn_tensor_budget_current() -> *char
+extern fn tn_tensor_budget_attach(scope:*char) -> int
+extern fn tn_tensor_budget_end(peaks:*int) -> int
+extern fn tn_dyn_tensor_device(value:*char) -> int
+extern fn tn_dyn_tensor_read_shape(value:*char, dims:*int) -> int
+extern fn tn_dyn_tensor_retain(value:*char) -> *char
+extern fn tn_dyn_tensor_detach(value:*char) -> *char
+extern fn tn_dyn_tensor_free(value:*char) -> int
+extern fn tn_dyn_tensor_track_buffer(value:*char) -> int
+extern fn tn_dyn_tensor_adjoint_buffer(value:*char) -> *char
+extern fn tn_dyn_tensor_apply(op:int, dtype:int, a:*char, b:*char, c:*char) -> *char
+extern fn tn_dyn_tensor_reduce(op:int, a:*char, b:*char, result:*float) -> int
+
+let TRAIN_ERROR:int = -1
+let TRAIN_OVERFLOW:int = -2
+let TRAIN_BUDGET:int = -3
+let TRAIN_BATCH_DEPENDENT:int = -4
+let TRAIN_EOF:int = 1
+let _CROSS_ENTROPY:int = 151
+let _MSE:int = 150
+
+struct Profile:
+  host_bytes:int
+  cuda_bytes:int
+  microbatch:int
+  cpu_threads:int
+  shrink_to_fit:bool
+  prefetch:bool
+  recompute:bool
+  attention_mask:AttentionMask
+
+struct LossScaler:
+  scale:float
+  max_scale:float
+  growth_interval:int
+  finite_steps:int
+
+struct TrainingReport:
+  effective_batch:int
+  microbatch:int
+  microbatches:int
+  prefetched_microbatches:int
+  recomputed_segments:int
+  peak_cpu_threads:int
+  attempts:int
+  max_extra_host_bytes:int
+  max_extra_cuda_bytes:int
+  exceeded:int
+  mean_loss:float
+
+struct MemoryEstimate:
+  valid:bool
+  activation_shapes_known:bool
+  parameters_and_buffers:int
+  adjoints:int
+  optimizer_moments:int
+  staged_optimizer:int
+  activation_and_adjoint_bytes:int
+  optimizer_workspace:int
+  input_chunk_bytes:int
+  estimated_step_bytes:int
+
+struct GradientSlot:
+  parameter:*Parameter
+  previous:*char
+  detached:*char
+
+struct TrainingBatch:
+  input:*char
+  target:*char
+  samples:int
+  rank:int
+  dataset:*TrainingDataset
+  offset:int
+  prefetch:bool
+  recompute:bool
+  partitioned_rng:bool
+  shared:bool
+  attention_mask:AttentionMask
+
+struct BatchInput:
+  input:*char
+  target:*char
+
+struct DatasetRead:
+  dataset:*TrainingDataset
+  offset:int
+  count:int
+  scope:*char
+  data:BatchInput
+
+struct MicrobatchLoss:
+  status:int
+  value:float
+  adjoint:*char
+
+struct WeightedLoss:
+  status:int
+  value:float
+  root:*char
+
+fn profile(host_bytes:int, cuda_bytes:int, microbatch:int, shrink_to_fit:bool) -> Profile:
+  ret Profile{host_bytes:host_bytes, cuda_bytes:cuda_bytes, microbatch:microbatch, cpu_threads:1, shrink_to_fit:shrink_to_fit}
+
+fn with_cpu_threads(settings:Profile, threads:int) -> Profile:
+  settings.cpu_threads = threads
+  ret settings
+
+// The caller owns this row-major byte mask until the synchronous training call returns.
+// Match the attention score layout, with a head axis for multihead inputs and decoder blocks.
+fn with_attention_mask(settings:Profile, allowed:*u8, count:int) -> Profile:
+  settings.attention_mask = AttentionMask{allowed:allowed,count:count}
+  ret settings
+
+fn _cpu_limit(settings:Profile) -> int:
+  // Older callers can initialize a Profile directly and leave this field unset.
+  if settings.cpu_threads == 0: ret 1
+  ret settings.cpu_threads
+
+fn with_prefetch(settings:Profile) -> Profile:
+  settings.prefetch = true
+  ret settings
+
+fn with_recomputation(settings:Profile) -> Profile:
+  settings.recompute = true
+  ret settings
+
+fn estimate(optimizer:*Optimizer, input:ExampleShape, target:ExampleShape, microbatch:int) -> MemoryEstimate:
+  let result:MemoryEstimate
+  if !nn.training._update_ready(optimizer) || microbatch < 1: ret result
+  let input_elements = nn.dataset._elements(input)
+  let target_elements = nn.dataset._elements(target)
+  if input_elements == 0 || target_elements == 0: ret result
+  if microbatch > 268435456 / input_elements || microbatch > 268435456 / target_elements: ret result
+  result.input_chunk_bytes = 4 * microbatch * (input_elements + target_elements)
+  let state = nn.model.state(optimizer.module)
+  if state == 0: ret result
+  defer nn.model.free_state(state)
+  for index = 0; index < state.len; index++:
+    let named = vector.vector_get<NamedState>(state, index)
+    if named.canonical != index: continue
+    let width = 2
+    if nn.model.parameter_precision(named.parameter) == nn.model.fp32(): width = 4
+    result.parameters_and_buffers = result.parameters_and_buffers + width * nn.model._size(nn.model.parameter_value(named.parameter))
+  for index = 0; index < optimizer.entries.len; index++:
+    let entry = vector.vector_get<OptimizerEntry>(optimizer.entries, index)
+    let count = nn.model._size(nn.model.parameter_value(entry.parameter))
+    let width = 2
+    if nn.model.parameter_precision(entry.parameter) == nn.model.fp32(): width = 4
+    let group = vector.vector_get<Group>(optimizer.groups, entry.group)
+    let moment_count = 0
+    if nn.training.has_moments(group): moment_count = 1
+    if group.algorithm == nn.training._adam_algorithm(): moment_count = 2
+    result.adjoints = result.adjoints + count * 4
+    result.optimizer_moments = result.optimizer_moments + count * 4 * moment_count
+    result.staged_optimizer = result.staged_optimizer + count * (width + 4 * moment_count)
+    if count * 20 > result.optimizer_workspace: result.optimizer_workspace = count * 20
+  let graph:ActivationEstimate
+  graph.rank = input.rank + 1
+  graph.dimensions[0] = microbatch
+  for axis = 0; axis < input.rank; axis++:
+    graph.dimensions[axis + 1] = input.axes[axis]
+  unsafe:
+    result.activation_shapes_known = nn.model.estimate_activations(optimizer.module, &graph)
+  if result.activation_shapes_known: result.activation_and_adjoint_bytes = graph.elements * 8
+  result.estimated_step_bytes = result.input_chunk_bytes + result.adjoints + result.staged_optimizer + result.activation_and_adjoint_bytes + result.optimizer_workspace
+  result.valid = true
+  ret result
+
+fn loss_scaler(scale:float, maximum:float, growth_interval:int) -> LossScaler:
+  ret LossScaler{scale:scale, max_scale:maximum, growth_interval:growth_interval}
+
+fn _valid_scaler(scaler:*LossScaler) -> bool:
+  ret scaler != 0 && scaler.scale >= 1.0 && scaler.scale <= scaler.max_scale && scaler.max_scale <= 3.4028234663852886e38 && scaler.growth_interval > 0 && scaler.finite_steps >= 0 && scaler.finite_steps < scaler.growth_interval
+
+fn save_scaler(scaler:*LossScaler, progress:*Progress) -> int:
+  if !_valid_scaler(scaler) || progress == 0: ret -1
+  progress.loss_scale = scaler.scale
+  progress.finite_steps = scaler.finite_steps
+  ret 0
+
+fn restore_scaler(scaler:*LossScaler, progress:Progress) -> int:
+  if scaler == 0: ret -1
+  let saved = LossScaler{scale:progress.loss_scale, max_scale:scaler.max_scale, growth_interval:scaler.growth_interval, finite_steps:progress.finite_steps}
+  unsafe:
+    if !_valid_scaler(&saved): ret -1
+    *scaler = saved
+  ret 0
+
+fn _advance_scaler(scaler:*LossScaler, status:int):
+  if scaler == 0: ret
+  if status == TRAIN_OVERFLOW:
+    scaler.scale = scaler.scale * 0.5
+    if scaler.scale < 1.0: scaler.scale = 1.0
+    scaler.finite_steps = 0
+  if status == 0:
+    scaler.finite_steps = scaler.finite_steps + 1
+    if scaler.finite_steps >= scaler.growth_interval:
+      scaler.finite_steps = 0
+      scaler.scale = scaler.scale * 2.0
+      if scaler.scale > scaler.max_scale: scaler.scale = scaler.max_scale
+
+fn _free_gradient_slot(slot:GradientSlot):
+  tn_dyn_tensor_free(slot.previous)
+  tn_dyn_tensor_free(slot.detached)
+
+fn _free_gradient_slots(slots:*Vector<GradientSlot>):
+  for i = 0; i < slots.len; i++:
+    _free_gradient_slot(*vector.vector_get<GradientSlot>(slots, i))
+  vector.vector_free<GradientSlot>(slots)
+
+fn _prepare_gradients(optimizer:*Optimizer, slots:*Vector<GradientSlot>) -> int:
+  if vector.vector_reserve<GradientSlot>(slots, optimizer.entries.len) != 0: ret -1
+  for i = 0; i < optimizer.entries.len; i++:
+    let parameter = vector.vector_get<OptimizerEntry>(optimizer.entries, i).parameter
+    let value = nn.model.parameter_value(parameter)
+    let slot = GradientSlot{parameter:parameter, previous:tn_dyn_tensor_retain(value), detached:tn_dyn_tensor_detach(value)}
+    unsafe:
+      if slot.previous == 0 || slot.detached == 0 || vector.vector_push<GradientSlot>(slots, &slot) != 0:
+        _free_gradient_slot(slot)
+        ret -1
+  for i = 0; i < slots.len; i++:
+    let slot = vector.vector_get<GradientSlot>(slots, i)
+    nn.model.replace_parameter(slot.parameter, slot.detached)
+    slot.detached = 0 as *char
+  ret 0
+
+fn _finish_gradients(slots:*Vector<GradientSlot>, committed:*bool):
+  unsafe:
+    if !*committed:
+      for i = 0; i < slots.len; i++:
+        let slot = vector.vector_get<GradientSlot>(slots, i)
+        nn.model.replace_parameter(slot.parameter, slot.previous)
+        slot.previous = 0 as *char
+
+fn _to_batch(input:int, target:int, device:int, operation:int) -> TrainingBatch:
+  let rank = tztensor.tensor_ndim(target)
+  let empty:TrainingBatch
+  if tztensor.tensor_ndim(input) < 1 || rank < 1: ret empty
+  if operation == _CROSS_ENTROPY && rank < 2: ret empty
+  let rows = tztensor.tensor_dim(input, 0)
+  if rows < 1 || rows != tztensor.tensor_dim(target, 0): ret empty
+  let x = tztensor._compiler_f32_import(input, tztensor.tensor_ndim(input))
+  let y = tztensor._compiler_f32_import(target, rank)
+  defer tn_dyn_tensor_free(x)
+  defer tn_dyn_tensor_free(y)
+  if x == 0 || y == 0: ret empty
+  let x_device = tn_dyn_tensor_device(x)
+  let y_device = tn_dyn_tensor_device(y)
+  if (x_device >= 0 && x_device != device) || (y_device >= 0 && y_device != device): ret empty
+  let plain_x = tn_dyn_tensor_detach(x)
+  let plain_y = tn_dyn_tensor_detach(y)
+  if plain_x == 0 || plain_y == 0:
+    tn_dyn_tensor_free(plain_x)
+    tn_dyn_tensor_free(plain_y)
+    ret empty
+  ret TrainingBatch{input:plain_x, target:plain_y, samples:rows, rank:rank}
+
+fn _chunk(t:*char, first:int, end:int, device:int) -> *char:
+  let no_tape = nn.tensor_ops.on(false, device)
+  let slice = nn.tensor_ops.slice(no_tape, t, 0, first, end, 1)
+  if slice == 0: ret slice
+  defer tn_dyn_tensor_free(slice)
+  ret nn.model._device(slice, device)
+
+fn _stream_tensor(batch:TrainingBatch, input:bool, first:int, end:int, device:int) -> *char:
+  let host = 0 as *char
+  if input: host = nn.dataset.read_input(batch.dataset, batch.offset + first, end - first)
+  else: host = nn.dataset.read_target(batch.dataset, batch.offset + first, end - first)
+  if host == 0: ret host
+  defer tn_dyn_tensor_free(host)
+  ret nn.model._device(host, device)
+
+fn _microbatch(module:*Module, batch:TrainingBatch, first:int, end:int, operation:int, scale:float, report:*TrainingReport) -> int:
+  let device = nn.model.device(module)
+  let x = 0 as *char
+  let y = 0 as *char
+  if batch.dataset == 0:
+    x = _chunk(batch.input, first, end, device)
+    y = _chunk(batch.target, first, end, device)
+  else:
+    x = _stream_tensor(batch, true, first, end, device)
+    y = _stream_tensor(batch, false, first, end, device)
+  defer tn_dyn_tensor_free(x)
+  defer tn_dyn_tensor_free(y)
+  ret _microbatch_compute(module, batch, x, y, end - first, operation, scale, report)
+
+fn _microbatch_compute(module:*Module, batch:TrainingBatch, x:*char, y:*char, count:int, operation:int, scale:float, report:*TrainingReport) -> int:
+  if x == 0 || y == 0: ret TRAIN_ERROR
+  let input = tztensor._compiler_f32_export(x)
+  defer tztensor.tensor_free(input)
+  if input == 0: ret TRAIN_ERROR
+  let initial = 0 as *Vector<RandomState>
+  if batch.recompute:
+    initial = nn.model.random_state(module)
+    if initial == 0: ret TRAIN_ERROR
+  defer vector.vector_free<RandomState>(initial)
+  let fraction = (count as float) / (batch.samples as float)
+  let gradients = _backward_loss(module, batch, input, y, operation, scale * fraction)
+  defer tn_dyn_tensor_free(gradients.adjoint)
+  if gradients.status != 0: ret gradients.status
+  if batch.recompute:
+    if nn.recompute.backward(module, input, gradients.adjoint, initial) != 0: ret TRAIN_ERROR
+    report.recomputed_segments = report.recomputed_segments + nn.model.sequential_size(module)
+  report.mean_loss = report.mean_loss + gradients.value * fraction
+  report.microbatches = report.microbatches + 1
+  ret 0
+
+fn _backward_loss(module:*Module, batch:TrainingBatch, input:int, y:*char, operation:int, weight:float) -> MicrobatchLoss:
+  let failed = MicrobatchLoss{status:TRAIN_ERROR}
+  let predictions = 0
+  if batch.recompute: predictions = nn.recompute.predict(module, input)
+  else: predictions = nn.model.forward(module, input)
+  defer tztensor.tensor_free(predictions)
+  if predictions == 0: ret failed
+  let scores = tztensor._compiler_f32_import(predictions, batch.rank)
+  defer tn_dyn_tensor_free(scores)
+  if scores == 0: ret failed
+  if batch.recompute && tn_dyn_tensor_track_buffer(scores) != 0: ret failed
+  let weighted = _weighted_loss(nn.model.device(module),scores,y,operation,weight)
+  defer tn_dyn_tensor_free(weighted.root)
+  if weighted.status != 0: ret MicrobatchLoss{status:weighted.status}
+  if tztensor._compiler_f32_backprop(weighted.root) != 0: ret failed
+  let result = MicrobatchLoss{value:weighted.value}
+  if batch.recompute:
+    result.adjoint = tn_dyn_tensor_adjoint_buffer(scores)
+    if result.adjoint == 0: ret failed
+  ret result
+
+fn _weighted_loss(device:int, scores:*char, y:*char, operation:int, weight:float) -> WeightedLoss:
+  let failed = WeightedLoss{status:TRAIN_ERROR}
+  let overflow = WeightedLoss{status:TRAIN_OVERFLOW}
+  let none = 0 as *char
+  let loss = tn_dyn_tensor_apply(operation, 3, scores, y, none)
+  defer tn_dyn_tensor_free(loss)
+  if loss == 0: ret failed
+  let value:float
+  unsafe:
+    if tn_dyn_tensor_reduce(13, loss, none, &value) != 0: ret failed
+  if !(value >= 0.0 - 3.4028234663852886e38 && value <= 3.4028234663852886e38): ret overflow
+  // Keep the loss multiplication finite when using a high loss scale.
+  if !(value * weight >= 0.0 - 3.4028234663852886e38 && value * weight <= 3.4028234663852886e38): ret overflow
+  if tztensor._compiler_f32_record(loss, scores, y, none, operation) != 0: ret failed
+  let ops = nn.tensor_ops.on(true, device)
+  let multiplier = nn.tensor_ops.scalar(ops, weight as f32)
+  defer tn_dyn_tensor_free(multiplier)
+  let root = nn.tensor_ops.mul(ops, loss, multiplier)
+  if root == 0: ret failed
+  ret WeightedLoss{value:value,root:root}
+
+fn _release_input(data:BatchInput):
+  tn_dyn_tensor_free(data.input)
+  tn_dyn_tensor_free(data.target)
+
+fn _read_pair(dataset:*TrainingDataset, first:int, count:int) -> BatchInput:
+  let x = nn.dataset.read_input(dataset, first, count)
+  if x == 0: ret BatchInput{}
+  let y = nn.dataset.read_target(dataset, first, count)
+  if y == 0:
+    tn_dyn_tensor_free(x)
+    ret BatchInput{}
+  ret BatchInput{input:x, target:y}
+
+fn _offload_read(job:*DatasetRead) -> int:
+  if tn_tensor_budget_attach(job.scope) != 0: ret -1
+  let peaks:[int;2]
+  unsafe:
+    defer tn_tensor_budget_end(&peaks[0])
+    job.data = _read_pair(job.dataset, job.offset, job.count)
+  if job.data.input == 0: ret -1
+  ret 0
+
+fn _prepared_batch(module:*Module, batch:TrainingBatch, data:BatchInput, count:int, operation:int, scale:float, report:*TrainingReport) -> int:
+  let ordinal = nn.model.device(module)
+  let x = nn.model._device(data.input, ordinal)
+  let y = nn.model._device(data.target, ordinal)
+  defer tn_dyn_tensor_free(x)
+  defer tn_dyn_tensor_free(y)
+  ret _microbatch_compute(module, batch, x, y, count, operation, scale, report)
+
+fn _range_size(current:int, upper:int, microbatch:int) -> int:
+  let size = upper - current
+  if size > microbatch: size = microbatch
+  ret size
+
+fn _prefetch_range(module:*Module, batch:TrainingBatch, first:int, upper:int, operation:int, scale:float, report:*TrainingReport) -> int:
+  let count = _range_size(first, upper, report.microbatch)
+  let data = _read_pair(batch.dataset, batch.offset + first, count)
+  while data.input != 0:
+    let next = first + count
+    if next == upper:
+      let status = _prepared_batch(module, batch, data, count, operation, scale, report)
+      _release_input(data)
+      ret status
+    let next_count = _range_size(next, upper, report.microbatch)
+    let job = DatasetRead{dataset:batch.dataset, offset:batch.offset + next, count:next_count, scope:tn_tensor_budget_current()}
+    unsafe:
+      let pending = offload(_offload_read(&job))
+      let status = _prepared_batch(module, batch, data, count, operation, scale, report)
+      _release_input(data)
+      let read = await pending
+      if status != 0 || !result_is_ok(read) || result_value(read) != 0:
+        _release_input(job.data)
+        if status != 0: ret status
+        ret TRAIN_ERROR
+    data = job.data
+    first = next
+    count = next_count
+    report.prefetched_microbatches = report.prefetched_microbatches + 1
+  ret TRAIN_ERROR
+
+fn _attempt(optimizer:*Optimizer, batch:TrainingBatch, operation:int, scale:float, report:*TrainingReport) -> int:
+  let module = optimizer.module
+  let snapshot = nn.model.snapshot_forward(module)
+  if snapshot.buffers == 0: ret TRAIN_ERROR
+  let committed = false
+  let completion = 0 as *bool
+  unsafe:
+    completion = &committed
+  defer nn.model.finish_forward(snapshot, completion)
+  let slots = vector.vector_new<GradientSlot>()
+  if slots == 0: ret TRAIN_ERROR
+  defer _free_gradient_slots(slots)
+  if _prepare_gradients(optimizer, slots) != 0: ret TRAIN_ERROR
+  defer _finish_gradients(slots, completion)
+  let accumulated = 0
+  if batch.shared:
+    let none:*Module
+    if nn.model.device(module) < 0: accumulated = _accumulate_shared(module,none,batch,batch.samples,operation,scale,report)
+    else: accumulated = _accumulate_shared(none,module,batch,0,operation,scale,report)
+  else: accumulated = _accumulate_range(module, batch, 0, batch.samples, operation, scale, report)
+  if accumulated != 0: ret accumulated
+  let status = nn.training.update_scaled(optimizer, scale)
+  committed = status == 0
+  ret status
+
+fn _accumulate_range(module:*Module, batch:TrainingBatch, lower:int, upper:int, operation:int, scale:float, report:*TrainingReport) -> int:
+  let previous_mode = nn.model.is_training(module)
+  let grad_mode = tzautodiff.autodiff_grad_mode()
+  if grad_mode < 0 || tzautodiff.autodiff_set_grad_enabled(1) != 0: ret TRAIN_ERROR
+  defer tzautodiff.autodiff_set_grad_enabled(grad_mode)
+  defer tzautodiff.autodiff_reset()
+  nn.model.train(module, true)
+  defer nn.model.train(module, previous_mode)
+  if nn.model.zero_and_track(module) != 0: ret TRAIN_ERROR
+  if batch.prefetch && batch.dataset != 0: ret _prefetch_range(module, batch, lower, upper, operation, scale, report)
+  let rng = 0 as *Vector<RandomState>
+  if batch.partitioned_rng:
+    rng = nn.model.random_state(module)
+    if rng == 0: ret TRAIN_ERROR
+  defer vector.vector_free<RandomState>(rng)
+  defer nn.model.clear_random_partition(rng)
+  let first = lower
+  while first < upper:
+    let remaining = upper - first
+    let end = upper
+    if report.microbatch < remaining: end = first + report.microbatch
+    if batch.partitioned_rng: nn.model.partition_random_state(rng, first)
+    let status = _microbatch(module, batch, first, end, operation, scale, report)
+    if status != 0: ret status
+    first = end
+  ret 0
+
+fn _reset_report(report:*TrainingReport):
+  if report == 0: ret
+  unsafe:
+    let empty:TrainingReport
+    *report = empty
+
+fn _validate_attention_mask(module:*Module, batch:TrainingBatch, settings:Profile) -> bool:
+  let mask = settings.attention_mask
+  if mask.allowed == 0: ret mask.count == 0
+  let heads = nn.model._mask_heads(module)
+  ret batch.dataset == 0 && heads >= 0 && nn.model._attention_mask_valid(batch.input,mask,heads)
+
+fn _placed_input(module:*Module, batch:TrainingBatch, first:int, end:int) -> *char:
+  let placed = 0 as *char
+  if batch.dataset == 0: placed = _chunk(batch.input,first,end,nn.model.device(module))
+  else: placed = _stream_tensor(batch,true,first,end,nn.model.device(module))
+  defer tn_dyn_tensor_free(placed)
+  let input = tztensor._compiler_f32_export(placed)
+  defer tztensor.tensor_free(input)
+  if input == 0: ret 0 as *char
+  ret nn.model._compute_input(module,input)
+
+fn _append_chunks(chunks:*Vector<TensorChunk>, module:*Module, batch:TrainingBatch, lower:int, upper:int, size:int) -> int:
+  let first = lower
+  while first < upper:
+    let end = upper
+    if size < upper - first: end = first + size
+    let chunk = TensorChunk{value:_placed_input(module,batch,first,end),first:first,end:end,gpu:nn.model.device(module) >= 0}
+    unsafe:
+      if chunk.value == 0 || vector.vector_push<TensorChunk>(chunks,&chunk) != 0:
+        tn_dyn_tensor_free(chunk.value)
+        ret TRAIN_ERROR
+    first = end
+  ret 0
+
+fn _chunk_loss(module:*Module, chunk:*TensorChunk, batch:TrainingBatch, operation:int, weight:float) -> WeightedLoss:
+  let ordinal = nn.model.device(module)
+  let scores = nn.model._fp32(module,chunk.value)
+  let target = 0 as *char
+  if batch.dataset == 0: target = _chunk(batch.target,chunk.first,chunk.end,ordinal)
+  else: target = _stream_tensor(batch,false,chunk.first,chunk.end,ordinal)
+  defer tn_dyn_tensor_free(scores)
+  defer tn_dyn_tensor_free(target)
+  if scores == 0 || target == 0: ret WeightedLoss{status:TRAIN_ERROR}
+  ret _weighted_loss(ordinal,scores,target,operation,weight)
+
+fn _shared_losses(cpu:*Module, cuda:*Module, chunks:*Vector<TensorChunk>, batch:TrainingBatch, operation:int, scale:float, report:*TrainingReport) -> WeightedLoss:
+  let cpu_sum = 0 as *char
+  let gpu_sum = 0 as *char
+  for i = 0; i < chunks.len; i++:
+    let part = vector.vector_get<TensorChunk>(chunks,i)
+    let module = nn.model._chunk_module(cpu,cuda,part.gpu)
+    let fraction = ((part.end-part.first) as float) / (batch.samples as float)
+    let loss = _chunk_loss(module,part,batch,operation,scale*fraction)
+    if loss.status != 0:
+      tn_dyn_tensor_free(cpu_sum)
+      tn_dyn_tensor_free(gpu_sum)
+      ret loss
+    report.mean_loss = report.mean_loss + loss.value*fraction
+    let ops = nn.tensor_ops.on(true,nn.model.device(module))
+    if part.gpu:
+      gpu_sum = nn.model._sum_owned(ops,gpu_sum,loss.root)
+      if gpu_sum != 0: continue
+    else:
+      cpu_sum = nn.model._sum_owned(ops,cpu_sum,loss.root)
+      if cpu_sum != 0: continue
+    tn_dyn_tensor_free(cpu_sum)
+    tn_dyn_tensor_free(gpu_sum)
+    ret WeightedLoss{status:TRAIN_ERROR}
+  ret WeightedLoss{root:nn.recompute._combine_shared_loss(TensorSplit{cpu:cpu_sum,cuda:gpu_sum},nn.model.device(cuda))}
+
+struct SharedSeeds:
+  status:int
+  chunks:*Vector<TensorChunk>
+
+fn _shared_seeds(cpu:*Module, cuda:*Module, stages:*Vector<SharedStage>, inputs:*Vector<TensorChunk>, batch:TrainingBatch, operation:int, scale:float, report:*TrainingReport) -> SharedSeeds:
+  let collected = nn.recompute.shared_prefix(stages,inputs,stages.len,batch.attention_mask)
+  if collected == 0: ret SharedSeeds{status:TRAIN_ERROR}
+  let predicted = nn.recompute.detached_chunks(collected)
+  nn.model._free_chunks(collected)
+  defer nn.model._free_chunks(predicted)
+  if predicted == 0 || nn.recompute._track_chunks(predicted) != 0: ret SharedSeeds{status:TRAIN_ERROR}
+  defer tzautodiff.autodiff_reset()
+  let loss = _shared_losses(cpu,cuda,predicted,batch,operation,scale,report)
+  defer tn_dyn_tensor_free(loss.root)
+  if loss.status != 0: ret SharedSeeds{status:loss.status}
+  if loss.root == 0 || nn.recompute.shared_backprop(loss.root,nn.model.device(cuda)) != 0: ret SharedSeeds{status:TRAIN_ERROR}
+  let seeds = nn.recompute.adjoint_chunks(predicted)
+  if seeds == 0: ret SharedSeeds{status:TRAIN_ERROR}
+  ret SharedSeeds{chunks:seeds}
+
+fn _recompute_shared(cpu:*Module, cuda:*Module, chunks:*Vector<TensorChunk>, batch:TrainingBatch, operation:int, scale:float, report:*TrainingReport) -> int:
+  let stages = vector.vector_new<SharedStage>()
+  defer vector.vector_free<SharedStage>(stages)
+  if stages == 0 || nn.recompute._collect_stages(cpu,cuda,stages) != 0: ret TRAIN_ERROR
+  let initial = nn.recompute.shared_snapshot(cpu,cuda)
+  defer nn.recompute.free_shared_snapshot(initial)
+  if !nn.recompute.valid_shared_snapshot(cpu,cuda,initial): ret TRAIN_ERROR
+  let seed = _shared_seeds(cpu,cuda,stages,chunks,batch,operation,scale,report)
+  defer nn.model._free_chunks(seed.chunks)
+  if seed.status != 0: ret seed.status
+  let final = nn.recompute.shared_snapshot(cpu,cuda)
+  defer nn.recompute.free_shared_snapshot(final)
+  if !nn.recompute.valid_shared_snapshot(cpu,cuda,final): ret TRAIN_ERROR
+  if nn.recompute.backward_shared(cpu,cuda,stages,chunks,seed.chunks,initial,batch.attention_mask,nn.model.device(cuda)) != 0: ret TRAIN_ERROR
+  if nn.recompute.restore_shared(cpu,cuda,final) != 0: ret TRAIN_ERROR
+  report.microbatches = chunks.len
+  report.recomputed_segments = stages.len
+  ret 0
+
+fn _restore_ordinal(ordinal:int):
+  if ordinal >= 0: tzgpu.tz_cuda_set_device(ordinal)
+
+fn _accumulate_shared(cpu:*Module, cuda:*Module, batch:TrainingBatch, cpu_rows:int, operation:int, scale:float, report:*TrainingReport) -> int:
+  let ordinal = nn.model.device(cuda)
+  let previous = -1
+  if cuda != 0:
+    previous = tzgpu.tz_cuda_current_device()
+    if previous < 0 || tzgpu.tz_cuda_set_device(ordinal) != 0: ret TRAIN_ERROR
+  defer _restore_ordinal(previous)
+  let grad_mode = tzautodiff.autodiff_grad_mode()
+  if grad_mode < 0 || tzautodiff.autodiff_set_grad_enabled(1) != 0: ret TRAIN_ERROR
+  defer tzautodiff.autodiff_set_grad_enabled(grad_mode)
+  defer tzautodiff.autodiff_reset()
+  let old_cpu = nn.model.is_training(cpu)
+  let old_cuda = nn.model.is_training(cuda)
+  nn.model.train(cpu,true)
+  nn.model.train(cuda,true)
+  defer nn.model.train(cpu,old_cpu)
+  defer nn.model.train(cuda,old_cuda)
+  let cpu_rng = nn.model.random_state(cpu)
+  let gpu_rng = nn.model.random_state(cuda)
+  defer vector.vector_free<RandomState>(cpu_rng)
+  defer vector.vector_free<RandomState>(gpu_rng)
+  if cpu != 0 && (cpu_rng == 0 || nn.model.zero_and_track(cpu) != 0): ret TRAIN_ERROR
+  if cuda != 0 && (gpu_rng == 0 || nn.model.zero_and_track(cuda) != 0): ret TRAIN_ERROR
+  nn.model.partition_random_state(cpu_rng,0)
+  nn.model.partition_random_state(gpu_rng,cpu_rows)
+  defer nn.model.clear_random_partition(cpu_rng)
+  defer nn.model.clear_random_partition(gpu_rng)
+  let chunks = vector.vector_new<TensorChunk>()
+  defer nn.model._free_chunks(chunks)
+  if chunks == 0: ret TRAIN_ERROR
+  if _append_chunks(chunks,cpu,batch,0,cpu_rows,report.microbatch) != 0: ret TRAIN_ERROR
+  if _append_chunks(chunks,cuda,batch,cpu_rows,batch.samples,report.microbatch) != 0: ret TRAIN_ERROR
+  if batch.recompute: ret _recompute_shared(cpu,cuda,chunks,batch,operation,scale,report)
+  if nn.model._forward_chunks(cpu,cuda,chunks,batch.attention_mask) != 0: ret TRAIN_ERROR
+  let loss = _shared_losses(cpu,cuda,chunks,batch,operation,scale,report)
+  defer tn_dyn_tensor_free(loss.root)
+  if loss.status != 0: ret loss.status
+  if loss.root == 0 || nn.recompute.shared_backprop(loss.root,ordinal) != 0: ret TRAIN_ERROR
+  report.microbatches = chunks.len
+  ret 0
+
+fn _run(optimizer:*Optimizer, batch:TrainingBatch, operation:int, settings:Profile, scaler:*LossScaler, report:*TrainingReport) -> int:
+  if report == 0: ret TRAIN_ERROR
+  if !nn.training._update_ready(optimizer) || tzautodiff._autodiff_node_count() != 0: ret TRAIN_ERROR
+  if settings.host_bytes < -1 || settings.cuda_bytes < -1 || settings.microbatch < 1: ret TRAIN_ERROR
+  if scaler != 0 && !_valid_scaler(scaler): ret TRAIN_ERROR
+  report.effective_batch = batch.samples
+  report.microbatch = settings.microbatch
+  if report.microbatch > batch.samples: report.microbatch = batch.samples
+  let can_split = nn.model.supports_microbatch(optimizer.module)
+  if !_validate_attention_mask(optimizer.module,batch,settings): ret TRAIN_BATCH_DEPENDENT
+  batch.attention_mask = settings.attention_mask
+  batch.shared = settings.attention_mask.allowed != 0 || (!can_split && (report.microbatch < batch.samples || settings.recompute))
+  if settings.recompute && !batch.shared && !nn.recompute.supported(optimizer.module): ret TRAIN_BATCH_DEPENDENT
+  let scale = 1.0
+  if scaler != 0: scale = scaler.scale
+  batch.prefetch = settings.prefetch && !batch.shared
+  batch.recompute = settings.recompute
+  while true:
+    if tn_tensor_budget_begin_profile(settings.host_bytes, settings.cuda_bytes, _cpu_limit(settings)) != 0: ret TRAIN_ERROR
+    report.attempts = report.attempts + 1
+    report.mean_loss = 0.0
+    report.microbatches = 0
+    report.prefetched_microbatches = 0
+    report.recomputed_segments = 0
+    let status = _attempt(optimizer, batch, operation, scale, report)
+    let threads = tn_tensor_budget_cpu_peak()
+    if threads > report.peak_cpu_threads: report.peak_cpu_threads = threads
+    let peaks:[int;2]
+    let exceeded = 0
+    unsafe:
+      exceeded = tn_tensor_budget_end(&peaks[0])
+    if peaks[0] > report.max_extra_host_bytes: report.max_extra_host_bytes = peaks[0]
+    if peaks[1] > report.max_extra_cuda_bytes: report.max_extra_cuda_bytes = peaks[1]
+    if exceeded < 0: ret TRAIN_ERROR
+    report.exceeded = report.exceeded | exceeded
+    if status != 0 && exceeded != 0:
+      if settings.shrink_to_fit && batch.prefetch && batch.dataset != 0:
+        batch.prefetch = false
+        continue
+      if !settings.shrink_to_fit || report.microbatch == 1: ret TRAIN_BUDGET
+      report.microbatch = (report.microbatch + 1) / 2
+      if !can_split:
+        batch.shared = true
+        batch.prefetch = false
+      continue
+    _advance_scaler(scaler, status)
+    ret status
+  ret TRAIN_ERROR
+
+fn _train(optimizer:*Optimizer, input:int, target:int, operation:int, settings:Profile, scaler:*LossScaler, report:*TrainingReport) -> int:
+  _reset_report(report)
+  if optimizer == 0: ret TRAIN_ERROR
+  let batch = _to_batch(input, target, nn.model.device(optimizer.module), operation)
+  if batch.input == 0: ret TRAIN_ERROR
+  defer tn_dyn_tensor_free(batch.input)
+  defer tn_dyn_tensor_free(batch.target)
+  ret _run(optimizer, batch, operation, settings, scaler, report)
+
+fn _stream(optimizer:*Optimizer, dataset:*TrainingDataset, progress:*Progress, samples:int, operation:int, settings:Profile, scaler:*LossScaler, report:*TrainingReport) -> int:
+  _reset_report(report)
+  if dataset == 0 || progress == 0 || samples < 1 || report == 0: ret TRAIN_ERROR
+  let total = nn.dataset.rows(dataset)
+  if progress.sample < 0 || progress.sample > total: ret TRAIN_ERROR
+  if progress.sample == total: ret TRAIN_EOF
+  let rank = nn.dataset.target_rank(dataset)
+  if operation == _CROSS_ENTROPY && rank < 2: ret TRAIN_ERROR
+  let remaining = total - progress.sample
+  if samples > remaining: samples = remaining
+  let batch = TrainingBatch{dataset:dataset, offset:progress.sample, samples:samples, rank:rank}
+  let result = _run(optimizer, batch, operation, settings, scaler, report)
+  if result == 0: progress.sample = progress.sample + samples
+  if scaler != 0 && (result == 0 || result == TRAIN_OVERFLOW):
+    save_scaler(scaler, progress)
+  ret result
+
+fn train_cross_entropy(optimizer:*Optimizer, input:int, target:int, settings:Profile, scaler:*LossScaler, report:*TrainingReport) -> int:
+  ret _train(optimizer, input, target, _CROSS_ENTROPY, settings, scaler, report)
+
+fn train_mean_squared_error(optimizer:*Optimizer, input:int, target:int, settings:Profile, scaler:*LossScaler, report:*TrainingReport) -> int:
+  ret _train(optimizer, input, target, _MSE, settings, scaler, report)
+
+fn train_cross_entropy_stream(optimizer:*Optimizer, dataset:*TrainingDataset, progress:*Progress, samples:int, settings:Profile, scaler:*LossScaler, report:*TrainingReport) -> int:
+  ret _stream(optimizer, dataset, progress, samples, _CROSS_ENTROPY, settings, scaler, report)
+
+fn train_mean_squared_error_stream(optimizer:*Optimizer, dataset:*TrainingDataset, progress:*Progress, samples:int, settings:Profile, scaler:*LossScaler, report:*TrainingReport) -> int:
+  ret _stream(optimizer, dataset, progress, samples, _MSE, settings, scaler, report)

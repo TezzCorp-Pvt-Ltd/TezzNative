@@ -1,0 +1,45 @@
+import "llm"
+import "math"
+
+fn verify(model:*float) -> int:
+  unsafe:
+    let tokens:[int;4] = [1, 3, 2, 4]
+    // Scalar reference for the seeded weights below. The reference attends
+    // independently to the full prefix for each of the two heads.
+    let expected:[float;20] = [
+      -0.273023979016254, -0.0752159649824021, 0.980865982774461, -0.118459841671728, -0.369384729959715,
+      -0.0412247341390548, -0.211021788759621, 1.195858905529, -0.229042331457789, -0.351560650242905,
+      -0.817908310818709, 0.404063160449099, 0.318400805778139, 0.0955562412729017, -0.371438110617633,
+      -0.557250335960179, 0.0480270921749439, 0.708492475915822, 0.032269993643233, -0.418442957338007
+    ]
+    let logits:[float;5]
+    let i = 0
+    while i < 4:
+      if llm.llm_forward_step(model, tokens[i], i, &logits[0]) != 0: ret 2
+      let j = 0
+      while j < 5:
+        let value = logits[j]
+        if value != value || math.absf(value - expected[i * 5 + j]) > 1.0e-8: ret 3
+        j = j + 1
+      i = i + 1
+    if llm.llm_forward_step(model, 5, 0, &logits[0]) != -1: ret 4
+    if llm.llm_forward_step(model, 0, 4, &logits[0]) != -1: ret 5
+    if llm.llm_forward_step(model, 0, 0, 0 as *float) != -1: ret 6
+  ret 0
+
+fn main() -> int:
+  if llm.llm_new(5, 4, 3, 1, 4) != 0: ret 7
+  if llm.llm_new(5, 4, 2, 1, 9223372036854775807) != 0: ret 8
+  let model = llm.llm_new(5, 4, 2, 1, 4)
+  if model == 0: ret 1
+  let offset = llm._llm_i(model, 8)
+  let count = llm._llm_i(model, 6)
+  let seed = 37
+  let i = 0
+  while i < count:
+    seed = (seed * 73 + 19) % 997
+    llm._llm_w(model, offset + i, (seed - 498) as float / 499.0)
+    i = i + 1
+  let result = verify(model)
+  llm.llm_free(model)
+  ret result

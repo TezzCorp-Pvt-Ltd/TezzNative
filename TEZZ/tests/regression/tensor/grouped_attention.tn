@@ -1,0 +1,93 @@
+import "tensor"
+
+fn close(a:float, b:float) -> bool:
+  delta:float = a - b
+  ret delta >= -1e-12 && delta <= 1e-12
+
+fn main() -> int:
+  if tensor.tape_init() != 0: ret 1
+  q_store:Tensor = tensor.tensor_zeros_4d(1, 4, 2, 4)
+  defer tensor.tensor_free_tensor(q_store)
+  k:Tensor = tensor.tensor_zeros_4d(1, 2, 3, 2)
+  defer tensor.tensor_free_tensor(k)
+  v:Tensor = tensor.tensor_zeros_4d(1, 2, 3, 3)
+  defer tensor.tensor_free_tensor(v)
+  qa:[[[[f64; 2]; 2]; 4]; 1]
+  ka:[[[[f64; 2]; 3]; 2]; 1]
+  va:[[[[f64; 3]; 3]; 2]; 1]
+  upstream:[[[[f64; 3]; 2]; 4]; 1]
+  i:int = 0
+  while i < 16:
+    h:int = i / 4
+    r:int = (i / 2) % 2
+    d:int = i % 2
+    x:f64 = ((i as f64) - 5.0) / 7.0
+    qa[0][h][r][d] = x
+    tensor.tensor_set4(q_store, 0, h, r, 2 * d + 1, x)
+    i = i + 1
+  i = 0
+  while i < 12:
+    h:int = i / 6
+    r:int = (i / 2) % 3
+    d:int = i % 2
+    x:f64 = ((i as f64) - 4.0) / 5.0
+    ka[0][h][r][d] = x
+    tensor.tensor_set4(k, 0, h, r, d, x)
+    i = i + 1
+  i = 0
+  while i < 18:
+    h:int = i / 9
+    r:int = (i / 3) % 3
+    d:int = i % 3
+    x:f64 = ((i as f64) - 8.0) / 3.0
+    va[0][h][r][d] = x
+    tensor.tensor_set4(v, 0, h, r, d, x)
+    i = i + 1
+  i = 0
+  while i < 24:
+    upstream[0][i / 6][(i / 3) % 2][i % 3] = 1.0
+    i = i + 1
+  q_store = tensor.tensor_require_grad(q_store)
+  k = tensor.tensor_require_grad(k)
+  v = tensor.tensor_require_grad(v)
+  q:Tensor = tensor.tensor_slice(q_store, 3, 1, 4, 2)
+  out:Tensor = tensor.tensor_sdpa(q, k, v, 0)
+  defer tensor.tensor_free_tensor(out)
+  tensor.tensor_free_tensor(q)
+  if out.size != 24 || tensor.tape_len() != 2: ret 2
+  expected = tensor_sdpa(qa, ka, va, false)
+  i = 0
+  while i < 24:
+    h:int = i / 6
+    r:int = (i / 3) % 2
+    d:int = i % 3
+    if !close(tensor.tensor_get4(out, 0, h, r, d), expected[0][h][r][d]): ret 3
+    i = i + 1
+  // The backward pass uses the forward values saved by the tape.
+  tensor.tensor_set4(q_store, 0, 0, 0, 1, 99.0)
+  tensor.tensor_set4(k, 0, 0, 0, 0, 99.0)
+  tensor.tensor_set4(v, 0, 0, 0, 0, 99.0)
+  if tensor.tensor_backward(out) != 0 || tensor.tensor_backward(out) != 0: ret 4
+  dq = tensor_sdpa_q_grad(qa, ka, va, upstream, false)
+  dk = tensor_sdpa_k_grad(qa, ka, va, upstream, false)
+  dv = tensor_sdpa_v_grad(qa, ka, va, upstream, false)
+  i = 0
+  while i < 16:
+    if tensor.tensor_grad_item(q_store, 2 * i) != 0.0: ret 5
+    if !close(tensor.tensor_grad_item(q_store, 2 * i + 1), 2.0 * dq[0][i / 4][(i / 2) % 2][i % 2]): ret 6
+    i = i + 1
+  i = 0
+  while i < 12:
+    if !close(tensor.tensor_grad_item(k, i), 2.0 * dk[0][i / 6][(i / 2) % 3][i % 2]): ret 7
+    i = i + 1
+  i = 0
+  while i < 18:
+    if !close(tensor.tensor_grad_item(v, i), 2.0 * dv[0][i / 9][(i / 3) % 3][i % 3]): ret 8
+    i = i + 1
+  bad_q:Tensor = tensor.tensor_ones_4d(1, 3, 2, 2)
+  defer tensor.tensor_free_tensor(bad_q)
+  bad:Tensor = tensor.tensor_sdpa(bad_q, k, v, 0)
+  defer tensor.tensor_free_tensor(bad)
+  if bad.size != 0 || tensor.tape_len() != 2: ret 9
+  tensor.tape_reset()
+  ret 0

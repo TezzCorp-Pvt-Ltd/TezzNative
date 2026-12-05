@@ -1,0 +1,197 @@
+import "nn.d3d12"
+import "str"
+import "time"
+
+fn close(a:float, b:float) -> bool:
+  let difference = a-b
+  ret difference > -0.00005 && difference < 0.00005
+
+fn matrix(n:int, backward:bool) -> int:
+  let a = tensor_new<f32>(n,n)
+  let b = tensor_new<f32>(n,n)
+  defer tensor_free(a)
+  defer tensor_free(b)
+  for i = 0; i < n; i++:
+    for j = 0; j < n; j++:
+      a[i,j] = 0.25
+      b[i,j] = 0.125
+  if backward:
+    tensor_track(a)
+    tensor_track(b)
+  let start = time.monotonic_ns()
+  let y = tensor_matmul(a,b)
+  if backward && tensor_backprop(y) != 0: ret -1
+  let elapsed = time.monotonic_ns()-start
+  defer tensor_free(y)
+  if !close(y[n-1,n-1],n as float/32.0): ret -1
+  if backward:
+    let dx = tensor_adjoint(a)
+    let dw = tensor_adjoint(b)
+    defer tensor_free(dx)
+    defer tensor_free(dw)
+    if !close(dx[n-1,n-1],n as float/8.0) || !close(dw[n-1,n-1],n as float/4.0): ret -1
+  ret elapsed
+
+fn convolution(n:int, backward:bool) -> int:
+  let x = tensor_new<f32>(1,4,n,n)
+  let w = tensor_new<f32>(8,4,3,3)
+  defer tensor_free(x)
+  defer tensor_free(w)
+  for c = 0; c < 4; c++:
+    for i = 0; i < n; i++:
+      for j = 0; j < n; j++: x[0,c,i,j] = 0.25
+  for o = 0; o < 8; o++:
+    for c = 0; c < 4; c++:
+      for i = 0; i < 3; i++:
+        for j = 0; j < 3; j++: w[o,c,i,j] = 0.125
+  if backward:
+    tensor_track(x)
+    tensor_track(w)
+  let start = time.monotonic_ns()
+  let y = tensor_conv2d(x,w,1,1)
+  if backward && tensor_backprop(y) != 0: ret -1
+  let elapsed = time.monotonic_ns()-start
+  defer tensor_free(y)
+  if !close(y[0,7,n-2,n-2],1.125): ret -1
+  if backward:
+    let dx = tensor_adjoint(x)
+    let dw = tensor_adjoint(w)
+    defer tensor_free(dx)
+    defer tensor_free(dw)
+    if !close(dx[0,0,n-2,n-2],9.0) || !close(dw[0,0,1,1],(n*n) as float/4.0): ret -1
+  ret elapsed
+
+fn attention(n:int, backward:bool) -> int:
+  let q = tensor_new<f32>(n,16)
+  let k = tensor_new<f32>(n,16)
+  let v = tensor_new<f32>(n,16)
+  defer tensor_free(q)
+  defer tensor_free(k)
+  defer tensor_free(v)
+  for i = 0; i < n; i++:
+    for j = 0; j < 16; j++:
+      q[i,j] = 0.125
+      k[i,j] = 0.125
+      v[i,j] = 0.25
+  if backward:
+    tensor_track(q)
+    tensor_track(k)
+    tensor_track(v)
+  let start = time.monotonic_ns()
+  let y = tensor_sdpa(q,k,v,false)
+  if backward && tensor_backprop(y) != 0: ret -1
+  let elapsed = time.monotonic_ns()-start
+  defer tensor_free(y)
+  if !close(y[n-1,15],0.25): ret -1
+  if backward:
+    let dq = tensor_adjoint(q)
+    let dk = tensor_adjoint(k)
+    let dv = tensor_adjoint(v)
+    defer tensor_free(dq)
+    defer tensor_free(dk)
+    defer tensor_free(dv)
+    if !close(dq[n-1,15],0.0) || !close(dk[n-1,15],0.0) || !close(dv[n-1,15],1.0): ret -1
+  ret elapsed
+
+fn relu(n:int) -> int:
+  let x = tensor_new<f32>(n)
+  defer tensor_free(x)
+  x[n-1] = 2.0
+  x[n-2] = -1.0
+  let start = time.monotonic_ns()
+  let y = tensor_relu(x)
+  let elapsed = time.monotonic_ns()-start
+  defer tensor_free(y)
+  if y[n-1] != 2.0 || y[n-2] != 0.0: ret -1
+  ret elapsed
+
+fn adamw(n:int) -> int:
+  let p = tensor_new<f32>(n)
+  let g = tensor_new<f32>(n)
+  let m = tensor_new<f32>(n)
+  let v = tensor_new<f32>(n)
+  defer tensor_free(p)
+  defer tensor_free(g)
+  defer tensor_free(m)
+  defer tensor_free(v)
+  for i = 0; i < n; i++:
+    p[i] = 0.5
+    g[i] = 0.125
+  let start = time.monotonic_ns()
+  if tensor_adamw_step(p,g,m,v,1,0.125,0.5,0.5,0.125,0.25) != 0: ret -1
+  let elapsed = time.monotonic_ns()-start
+  if !close(p[n-1],0.421875) || !close(m[n-1],0.0625) || !close(v[n-1],0.0078125): ret -1
+  ret elapsed
+
+fn sample(family:int, size:int) -> int:
+  if family == 0 || family == 1: ret matrix(size,family == 1)
+  if family == 2 || family == 3: ret convolution(size,family == 3)
+  if family == 4 || family == 5: ret attention(size,family == 5)
+  if family == 6: ret relu(size)
+  ret adamw(size)
+
+fn size_for(family:int, index:int) -> int:
+  let matrix_sizes:[int;5] = [24,64,128,256,512]
+  let conv_sizes:[int;5] = [8,16,32,64,96]
+  let attention_sizes:[int;5] = [16,32,64,128,256]
+  let unary_sizes:[int;5] = [128,2048,8192,32768,131072]
+  if family < 2: ret matrix_sizes[index]
+  if family < 4: ret conv_sizes[index]
+  if family < 6: ret attention_sizes[index]
+  ret unary_sizes[index]
+
+fn run(family:int, size:int, ordinal:int) -> int:
+  let gpu = ordinal >= 0
+  if gpu:
+    if nn.d3d12.begin_auto(16777216,67108864,1) != 0 || nn.d3d12.device_ordinal() != ordinal: ret 1
+  let warmed = sample(family,size)
+  if warmed < 1: ret 2
+  for trial = 0; trial < 5; trial++:
+    let elapsed = sample(family,size)
+    if elapsed < 1: ret 3
+    say family,",",size,",",ordinal,",",trial,",",elapsed
+  if gpu:
+    let staged = nn.d3d12.stats()
+    let resident = nn.d3d12.resident_stats()
+    if family < 2 && staged.forward != 6: ret 4
+    if family == 1 && staged.backward != 12: ret 5
+    if family == 6 && staged.activations != 6: ret 6
+    if family != 0 && family != 1 && family != 6:
+      let expected = 6
+      if family == 3 || family == 5: expected = 12
+      if resident.submissions != expected: ret 7
+    let queue_total = 6
+    if family == 1: queue_total = 18
+    if family == 3 || family == 5: queue_total = 12
+    if nn.d3d12.queue_submissions() != queue_total: ret 9
+    if nn.d3d12.end() != 0: ret 8
+  ret 0
+
+fn main() -> int:
+  if args_count() > 1 || (args_count() == 1 && str.str_eq(arg(0),"--extended") == 0): ret 1
+  let extended = args_count() == 1
+  if nn.d3d12.begin_auto(16777216,67108864,1) != 0: ret 1
+  let ordinal = nn.d3d12.device_ordinal()
+  if ordinal < 0 || nn.d3d12.end() != 0: ret 2
+  say "case,size,adapter,trial,nanoseconds"
+  for family = 0; family < 8; family++:
+    if extended && (family < 2 || family >= 6): continue
+    let sizes = 5
+    if extended: sizes = 2
+    for i = 0; i < sizes; i++:
+      let size = 0
+      if extended:
+        if family < 4: size = 128+i*64
+        else: size = 384+i*128
+      else: size = size_for(family,i)
+      let first = -1
+      let second = ordinal
+      if i%2 != 0:
+        first = ordinal
+        second = -1
+      let status = run(family,size,first)
+      if status == 0: status = run(family,size,second)
+      if status != 0:
+        say "Placement benchmark failed",family,size,status
+        ret 10+status
+  ret 0

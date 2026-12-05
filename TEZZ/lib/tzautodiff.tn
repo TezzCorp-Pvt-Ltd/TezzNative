@@ -1,7 +1,13 @@
 // Dynamic f32 reverse-mode tape. Backward consumes the recorded graph.
-// Keep tensor handles and externally supplied pool masks alive until backward.
+// The tape owns descriptor pins until backward or reset.
 import "tzcpu"
+import "tzgpu"
 import "tztensor"
+import "tensor.backward"
+
+extern fn tn_dyn_tensor_vjp_with_third(plan:*int, a:int, b:int, c:int, y:int, dy:int, da:int, db:int, dc:int) -> int
+extern fn tn_autodiff_thread_slot() -> *int
+extern fn tn_dyn_tensor_vjp_free(plan:*char) -> int
 
 let OP_NONE:int = 0
 let OP_LINEAR:int = 1
@@ -18,14 +24,45 @@ let OP_SLICE:int = 11
 let OP_SUB:int = 12
 let OP_SOFTMAX:int = 13
 let OP_COPY:int = 14
+let OP_TYPED:int = 15
+let OP_CUSTOM_UNARY:int = 16
+let DEVICE_COPY:int = 169
 
 let MAX_TAPE_NODES:int = 2048
-let NODE_WORDS:int = 18
-// State: tape pointer, length, enabled, initialized, error.
-let g_autodiff_state:int = 0
+let NODE_WORDS:int = 20
+// State: tape pointer, length, enabled, initialized, error, CPU cast count, sequence, device copies.
+fn _autodiff_state() -> int:
+  unsafe:
+    ret *tn_autodiff_thread_slot()
+
+fn _autodiff_next_sequence() -> int:
+  if autodiff_ensure_init() != 0: ret 0
+  unsafe:
+    let state = _autodiff_state() as *int
+    state[6] = state[6] + 1
+    ret state[6]
+
+fn _autodiff_has_cpu_bridge() -> bool:
+  if _autodiff_state() == 0: ret false
+  unsafe:
+    ret (_autodiff_state() as *int)[5] != 0
+
+fn _autodiff_node_count() -> int:
+  if _autodiff_state() == 0: ret 0
+  unsafe:
+    ret (_autodiff_state() as *int)[1]
+
+fn _autodiff_node(index:int) -> *int:
+  unsafe:
+    ret ((_autodiff_state() as *int)[0] as *int) + index * NODE_WORDS
+
+fn _autodiff_has_error() -> bool:
+  if _autodiff_state() == 0: ret false
+  unsafe:
+    ret (_autodiff_state() as *int)[4] != 0
 
 fn autodiff_ensure_init() -> int:
-  if g_autodiff_state != 0:
+  if _autodiff_state() != 0:
     ret 0
   state:int = tzcpu.tz_cpu_malloc(64)
   tape:int = tzcpu.tz_cpu_malloc(MAX_TAPE_NODES * NODE_WORDS * 8)
@@ -39,38 +76,99 @@ fn autodiff_ensure_init() -> int:
     (state as *int)[2] = 1
     (state as *int)[3] = 1
     (state as *int)[4] = 0
-  g_autodiff_state = state
+    (state as *int)[5] = 0
+    (state as *int)[6] = 0
+    (state as *int)[7] = 0
+    *tn_autodiff_thread_slot() = state
   ret 0
 
 fn autodiff_set_grad_enabled(enabled:int) -> int:
   if autodiff_ensure_init() != 0: ret 0 - 1
   unsafe:
-    (g_autodiff_state as *int)[2] = enabled
+    (_autodiff_state() as *int)[2] = enabled
   ret 0
 
 fn autodiff_is_grad_enabled() -> int:
   if autodiff_ensure_init() != 0: ret 0
   unsafe:
-    ret (g_autodiff_state as *int)[2]
+    ret (_autodiff_state() as *int)[2]
+
+fn autodiff_grad_mode() -> int:
+  if autodiff_ensure_init() != 0: ret -1
+  ret autodiff_is_grad_enabled() != 0
+
+struct TapeMark:
+  length:int
+  error:int
+  cpu_casts:int
+  device_copies:int
+
+struct UnaryBackward:
+  context:*char
+  apply:fn(*char,int,int)->int
+  release:fn(*char)
+
+fn _free_unary(rule:*UnaryBackward):
+  if rule == 0: ret
+  let release = rule.release
+  release(rule.context)
+  free(rule as *char)
+
+fn _mark() -> TapeMark:
+  if _autodiff_state() == 0: ret TapeMark{}
+  unsafe:
+    let state = _autodiff_state() as *int
+    ret TapeMark{length:state[1],error:state[4],cpu_casts:state[5],device_copies:state[7]}
+
+fn _rewind(mark:TapeMark):
+  if _autodiff_state() == 0: ret
+  unsafe:
+    let state = _autodiff_state() as *int
+    if mark.length < 0 || mark.length > state[1]: ret
+    tape:*int = state[0] as *int
+    index:int = mark.length
+    while index < state[1]:
+      offset:int = index * NODE_WORDS
+      if tape[offset] == OP_CROSS_ENTROPY && tape[offset + 7] != 0:
+        output:int = tape[offset + 1]
+        if tztensor._tensor_is_cuda(output) != 0:
+          tzgpu.tz_cuda_free_on(tape[offset + 6], tztensor.tensor_device_index(output))
+        else:
+          tzcpu.tz_cpu_free(tape[offset + 6])
+      if tape[offset] == OP_TYPED:
+        tn_dyn_tensor_vjp_free(tape[offset + 6] as *char)
+      if tape[offset] == OP_CUSTOM_UNARY:
+        _free_unary(tape[offset + 6] as *UnaryBackward)
+      slot:int = 1
+      while slot <= 5:
+        tztensor._tensor_tape_unpin(tape[offset + slot])
+        slot = slot + 1
+      tztensor._tensor_tape_unpin(tape[offset + 17])
+      index = index + 1
+    state[1] = mark.length
+    state[4] = mark.error
+    state[5] = mark.cpu_casts
+    state[7] = mark.device_copies
 
 fn autodiff_reset() -> int:
   if autodiff_ensure_init() != 0: ret 0 - 1
-  unsafe:
-    tape:*int = (g_autodiff_state as *int)[0] as *int
-    index:int = 0
-    while index < (g_autodiff_state as *int)[1]:
-      offset:int = index * NODE_WORDS
-      if tape[offset] == OP_CROSS_ENTROPY && tape[offset + 7] != 0:
-        tzcpu.tz_cpu_free(tape[offset + 6])
-      index = index + 1
-    (g_autodiff_state as *int)[1] = 0
-    (g_autodiff_state as *int)[4] = 0
+  _rewind(TapeMark{})
   ret 0
 
+// Release all per-thread tape allocations after an offloaded training job.
+fn autodiff_release_thread():
+  let state = _autodiff_state()
+  if state == 0: ret
+  autodiff_reset()
+  unsafe:
+    tzcpu.tz_cpu_free((state as *int)[0])
+    *tn_autodiff_thread_slot() = 0
+  tzcpu.tz_cpu_free(state)
+
 fn _autodiff_fail() -> int:
-  if g_autodiff_state != 0:
+  if _autodiff_state() != 0:
     unsafe:
-      (g_autodiff_state as *int)[4] = 1
+      (_autodiff_state() as *int)[4] = 1
   ret 0 - 1
 
 fn _autodiff_grad(t:int) -> int:
@@ -79,21 +177,74 @@ fn _autodiff_grad(t:int) -> int:
   ret tztensor.tensor_grad(t)
 
 fn autodiff_record(op_id:int, out_t:int, in0:int, in1:int, in2:int, in3:int, saved0:int, saved1:int) -> int:
+  ret _autodiff_record(op_id, out_t, in0, in1, in2, in3, saved0, saved1, 0)
+
+fn autodiff_record_typed(out_t:int, a:int, b:int, c:int, plan:*char) -> int:
+  before:int = _autodiff_node_count()
+  status:int = _autodiff_record(OP_TYPED, out_t, a, b, c, 0, plan as int, 0, 0)
+  if status == 0 && a != 0 && _autodiff_node_count() > before:
+    unsafe:
+      let state = _autodiff_state() as *int
+      if (plan as *int)[0] == DEVICE_COPY: state[7] = 1
+      if tztensor._tensor_is_cuda(out_t) == 0 && tztensor._tensor_adjoint_width(out_t) != tztensor._tensor_adjoint_width(a):
+        _autodiff_node(before)[19] = 1
+        state[5] = state[5] + 1
+  ret status
+
+// Ownership of the rule's context passes to the tape, including on failure.
+fn record_unary(out:int, input:int, context:*char, apply:fn(*char,int,int)->int, release:fn(*char)) -> int:
+  if release == 0: ret -1
+  if apply == 0:
+    release(context)
+    ret -1
+  unsafe:
+    let owned = malloc(sizeof(UnaryBackward)) as *UnaryBackward
+    if owned == 0:
+      release(context)
+      ret -1
+    *owned = UnaryBackward{context:context,apply:apply,release:release}
+    let before = _autodiff_node_count()
+    let status = _autodiff_record(OP_CUSTOM_UNARY,out,input,0,0,0,owned as int,0,0)
+    if _autodiff_node_count() == before: _free_unary(owned)
+    ret status
+
+fn autodiff_record_pool(out_t:int, in0:int, mask:int) -> int:
+  if autodiff_ensure_init() != 0: ret 0 - 1
+  if autodiff_is_grad_enabled() == 0 || _autodiff_grad(in0) == 0: ret 0
+  if tztensor._tensor_same_shape(out_t, mask) == 0 || tztensor._tensor_same_device(out_t, mask) == 0: ret _autodiff_fail()
+  // Keep one immutable snapshot per node so callers can reuse their mask buffer.
+  saved:int = tztensor._tensor_snapshot_data(mask)
+  if saved == 0: ret _autodiff_fail()
+  status:int = _autodiff_record(OP_MAXPOOL2D, out_t, in0, 0, 0, 0, tztensor.tensor_data(saved), 0, saved)
+  tztensor.tensor_free(saved)
+  ret status
+
+fn _autodiff_record(op_id:int, out_t:int, in0:int, in1:int, in2:int, in3:int, saved0:int, saved1:int, saved_tensor:int) -> int:
   if autodiff_ensure_init() != 0: ret 0 - 1
   if autodiff_is_grad_enabled() == 0: ret 0
   if _autodiff_grad(in0) == 0 && _autodiff_grad(in1) == 0 && _autodiff_grad(in2) == 0 && _autodiff_grad(in3) == 0:
     ret 0
   if out_t == 0: ret _autodiff_fail()
-  if out_t == in0 || out_t == in1 || out_t == in2 || out_t == in3:
-    ret _autodiff_fail()
+  if op_id != OP_COPY:
+    if tztensor._tensor_view(in0) != 0 || tztensor._tensor_view(in1) != 0: ret _autodiff_fail()
+    if tztensor._tensor_view(in2) != 0 || tztensor._tensor_view(in3) != 0: ret _autodiff_fail()
+  output_data:int = tztensor.tensor_data(out_t)
+  if output_data == 0: ret _autodiff_fail()
+  if op_id == OP_TYPED:
+    gradient:int = _autodiff_grad(out_t)
+    if saved0 == 0 || gradient == 0 || gradient == _autodiff_grad(in0) || gradient == _autodiff_grad(in1) || gradient == _autodiff_grad(in2) || gradient == _autodiff_grad(in3):
+      ret _autodiff_fail()
+  else:
+    if output_data == tztensor.tensor_data(in0) || output_data == tztensor.tensor_data(in1) || output_data == tztensor.tensor_data(in2) || output_data == tztensor.tensor_data(in3):
+      ret _autodiff_fail()
   if tztensor.tensor_set_requires_grad(out_t, 1) != 0:
     ret _autodiff_fail()
   if tztensor.tensor_grad(out_t) == 0:
     ret _autodiff_fail()
   unsafe:
-    idx:int = (g_autodiff_state as *int)[1]
+    idx:int = (_autodiff_state() as *int)[1]
     if idx >= MAX_TAPE_NODES: ret _autodiff_fail()
-    tape:*int = (g_autodiff_state as *int)[0] as *int
+    tape:*int = (_autodiff_state() as *int)[0] as *int
     offset:int = idx * NODE_WORDS
     j:int = 0
     while j < NODE_WORDS:
@@ -107,7 +258,14 @@ fn autodiff_record(op_id:int, out_t:int, in0:int, in1:int, in2:int, in3:int, sav
     tape[offset + 5] = in3
     tape[offset + 6] = saved0
     tape[offset + 7] = saved1
-    (g_autodiff_state as *int)[1] = idx + 1
+    tape[offset + 17] = saved_tensor
+    tape[offset + 18] = _autodiff_next_sequence()
+    j = 1
+    while j <= 5:
+      tztensor._tensor_tape_pin(tape[offset + j])
+      j = j + 1
+    tztensor._tensor_tape_pin(saved_tensor)
+    (_autodiff_state() as *int)[1] = idx + 1
   ret 0
 
 fn autodiff_record_slice(out_t:int, in0:int, s0:int, e0:int, s1:int, e1:int, s2:int, e2:int, s3:int, e3:int) -> int:
@@ -116,8 +274,8 @@ fn autodiff_record_slice(out_t:int, in0:int, s0:int, e0:int, s1:int, e1:int, s2:
   if autodiff_record(OP_SLICE, out_t, in0, 0, 0, 0, 0, 0) != 0:
     ret 0 - 1
   unsafe:
-    idx:int = (g_autodiff_state as *int)[1] - 1
-    tape:*int = (g_autodiff_state as *int)[0] as *int
+    idx:int = (_autodiff_state() as *int)[1] - 1
+    tape:*int = (_autodiff_state() as *int)[0] as *int
     offset:int = idx * NODE_WORDS
     tape[offset + 8] = s0
     tape[offset + 9] = e0
@@ -130,11 +288,13 @@ fn autodiff_record_slice(out_t:int, in0:int, s0:int, e0:int, s1:int, e1:int, s2:
   ret 0
 
 fn _autodiff_producer(t:int, before:int) -> int:
+  gradient:int = _autodiff_grad(t)
+  if gradient == 0: ret -1
   unsafe:
-    tape:*int = (g_autodiff_state as *int)[0] as *int
+    tape:*int = (_autodiff_state() as *int)[0] as *int
     index:int = before - 1
     while index >= 0:
-      if tape[index * NODE_WORDS + 1] == t:
+      if tztensor.tensor_grad(tape[index * NODE_WORDS + 1]) == gradient:
         ret index
       index = index - 1
   ret 0 - 1
@@ -172,11 +332,7 @@ fn _autodiff_multiply(input:int, other:int, out:int) -> int:
 fn _autodiff_softmax(input:int, out:int) -> int:
   target:int = _autodiff_grad(input)
   if target == 0: ret 0
-  cols:int = tztensor.tensor_d0(input)
-  rank:int = tztensor.tensor_ndim(input)
-  if rank == 2: cols = tztensor.tensor_d1(input)
-  if rank == 3: cols = tztensor.tensor_d2(input)
-  if rank == 4: cols = tztensor.tensor_d3(input)
+  cols:int = tztensor._tensor_last_dim(input)
   if cols <= 0: ret _autodiff_fail()
   rows:int = tztensor.tensor_numel(input) / cols
   unsafe:
@@ -200,28 +356,248 @@ fn _autodiff_softmax(input:int, out:int) -> int:
       row = row + 1
   ret 0
 
-// CPU kernels implement every operation currently recorded by this module.
-// GPU inputs are explicitly rejected until a device-specific VJP is available.
+fn _autodiff_cuda_supported(op:int) -> int:
+  ret op == OP_TYPED || op == OP_CUSTOM_UNARY || op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_COPY || op == OP_RELU || op == OP_GELU || op == OP_SOFTMAX || op == OP_LINEAR || op == OP_MATMUL || op == OP_CROSS_ENTROPY || op == OP_SLICE || op == OP_CONV2D || op == OP_MAXPOOL2D
+
+fn _autodiff_device_matches(t:int, device:int, ordinal:int) -> int:
+  if tztensor._tensor_descriptor_valid(t) == 0 || tztensor.tensor_device(t) != device: ret 0
+  if tztensor._tensor_is_cuda(t) != 0:
+    ret tztensor.tensor_device_index(t) == ordinal && tztensor.tensor_numel(t) <= 2147483647
+  ret 1
+
+fn _autodiff_cuda_axpy(input:int, upstream:int, scale:float) -> int:
+  target:int = _autodiff_grad(input)
+  if target == 0: ret 0
+  ret tzgpu.tz_gpu_axpy_f32(target, upstream, scale, tztensor.tensor_numel(input))
+
+fn _autodiff_cuda_linear(x:int, w:int, b:int, dy:int) -> int:
+  batch:int = tztensor.tensor_d0(x)
+  inputs:int = tztensor.tensor_d1(x)
+  outputs:int = tztensor.tensor_d0(w)
+  dx:int = _autodiff_grad(x)
+  dw:int = _autodiff_grad(w)
+  db:int = _autodiff_grad(b)
+  if dw != 0 && tzgpu.tz_gpu_gemm_tn_f32(dy, tztensor.tensor_data(x), dw, outputs, batch, inputs, 1.0, 1.0) != 0: ret 0 - 1
+  if db != 0 && tzgpu.tz_gpu_reduce_sum_cols_f32(dy, db, batch, outputs) != 0: ret 0 - 1
+  if dx != 0:
+    ret tzgpu.tz_gpu_gemm_f32(dy, tztensor.tensor_data(w), dx, batch, outputs, inputs, 1.0, 1.0)
+  ret 0
+
+fn _autodiff_cuda_matmul(a:int, b:int, dy:int) -> int:
+  rows:int = tztensor.tensor_d0(a)
+  inner:int = tztensor.tensor_d1(a)
+  cols:int = tztensor.tensor_d1(b)
+  da:int = _autodiff_grad(a)
+  db:int = _autodiff_grad(b)
+  if da != 0 && tzgpu.tz_gpu_gemm_nt_f32(dy, tztensor.tensor_data(b), da, rows, cols, inner, 1.0, 1.0) != 0: ret 0 - 1
+  if db != 0:
+    ret tzgpu.tz_gpu_gemm_tn_f32(tztensor.tensor_data(a), dy, db, inner, rows, cols, 1.0, 1.0)
+  ret 0
+
+fn _autodiff_typed_step(node:*int) -> int:
+  unsafe:
+    out:int = node[1]
+    a:int = node[2]
+    b:int = node[3]
+    c:int = node[4]
+    ret tn_dyn_tensor_vjp_with_third(node[6] as *int, tztensor.tensor_data(a), tztensor.tensor_data(b), tztensor.tensor_data(c), tztensor.tensor_data(out), tztensor.tensor_grad(out), _autodiff_grad(a), _autodiff_grad(b), _autodiff_grad(c))
+
+fn _autodiff_custom_unary_step(node:*int) -> int:
+  unsafe:
+    let rule = node[6] as *UnaryBackward
+    let apply = rule.apply
+    ret apply(rule.context,node[1],node[2])
+
+fn _autodiff_cuda_step(node:*int) -> int:
+  unsafe:
+    op:int = node[0]
+    out:int = node[1]
+    a:int = node[2]
+    b:int = node[3]
+    dy:int = tztensor.tensor_grad(out)
+    da:int = _autodiff_grad(a)
+    db:int = _autodiff_grad(b)
+    if op == OP_TYPED: ret _autodiff_typed_step(node)
+    if op == OP_CUSTOM_UNARY: ret _autodiff_custom_unary_step(node)
+    size:int = tztensor.tensor_numel(a)
+    if op == OP_ADD || op == OP_SUB:
+      if _autodiff_cuda_axpy(a, dy, 1.0) != 0: ret 0 - 1
+      sign:float = 1.0
+      if op == OP_SUB: sign = 0.0 - 1.0
+      ret _autodiff_cuda_axpy(b, dy, sign)
+    if op == OP_COPY:
+      ret _autodiff_cuda_axpy(a, dy, 1.0)
+    if op == OP_MUL:
+      if da != 0 && tzgpu.tz_gpu_mul_accumulate_f32(dy, tztensor.tensor_data(b), da, size) != 0: ret 0 - 1
+      if db != 0: ret tzgpu.tz_gpu_mul_accumulate_f32(dy, tztensor.tensor_data(a), db, size)
+      ret 0
+    if op == OP_LINEAR: ret _autodiff_cuda_linear(a, b, node[4], dy)
+    if op == OP_MATMUL: ret _autodiff_cuda_matmul(a, b, dy)
+    if op == OP_CONV2D:
+      ret tzgpu.tz_gpu_conv2d_accumulate_f32(dy, tztensor.tensor_data(a), tztensor.tensor_data(b), da, db, _autodiff_grad(node[4]), tztensor.tensor_d0(a), tztensor.tensor_d1(a), tztensor.tensor_d2(a), tztensor.tensor_d3(a), tztensor.tensor_d0(b), tztensor.tensor_d2(b), tztensor.tensor_d3(b), node[6], node[7])
+    if da == 0: ret 0
+    if op == OP_MAXPOOL2D:
+      ret tzgpu.tz_gpu_maxpool2d_accumulate_f32(dy, node[6], da, tztensor.tensor_d0(a), tztensor.tensor_d1(a), tztensor.tensor_d2(a), tztensor.tensor_d3(a), tztensor.tensor_d2(out), tztensor.tensor_d3(out))
+    if op == OP_RELU || op == OP_GELU:
+      gelu:int = 0
+      if op == OP_GELU: gelu = 1
+      ret tzgpu.tz_gpu_activation_accumulate_f32(dy, tztensor.tensor_data(a), da, size, gelu)
+    if op == OP_SOFTMAX:
+      cols:int = tztensor._tensor_last_dim(a)
+      ret tzgpu.tz_gpu_softmax_accumulate_f32(dy, tztensor.tensor_data(out), da, size / cols, cols)
+    if op == OP_CROSS_ENTROPY:
+      ret tzgpu.tz_gpu_cross_entropy_accumulate_f32(dy, node[6], tztensor.tensor_data(b), da, tztensor.tensor_d0(a), tztensor.tensor_d1(a))
+    if op == OP_SLICE:
+      ret tzgpu.tz_gpu_slice4d_f32(da, dy, tztensor.tensor_d0(a), tztensor.tensor_d1(a), tztensor.tensor_d2(a), tztensor.tensor_d3(a), node[8], node[9], node[10], node[11], node[12], node[13], node[14], node[15], 1)
+  ret 0 - 1
+
+fn _autodiff_cpu_step(node:*int) -> int:
+  unsafe:
+    op:int = node[0]
+    out:int = node[1]
+    in0:int = node[2]
+    in1:int = node[3]
+    in2:int = node[4]
+    saved0:int = node[6]
+    saved1:int = node[7]
+    out_g:int = tztensor.tensor_grad(out)
+    g0:int = _autodiff_grad(in0)
+    g1:int = _autodiff_grad(in1)
+    if op == OP_TYPED:
+      if _autodiff_typed_step(&node[0]) != 0: ret _autodiff_fail()
+    else if op == OP_CUSTOM_UNARY:
+      if _autodiff_custom_unary_step(&node[0]) != 0: ret _autodiff_fail()
+    else if op == OP_ADD || op == OP_SUB:
+      _autodiff_accumulate(in0, out_g, 1.0)
+      sign:float = 1.0
+      if op == OP_SUB: sign = 0.0 - 1.0
+      _autodiff_accumulate(in1, out_g, sign)
+    else if op == OP_MUL:
+      _autodiff_multiply(in0, in1, out)
+      _autodiff_multiply(in1, in0, out)
+    else if op == OP_COPY:
+      _autodiff_accumulate(in0, out_g, 1.0)
+    else if op == OP_SOFTMAX:
+      _autodiff_softmax(in0, out)
+    else if op == OP_RELU || op == OP_GELU:
+      _autodiff_activation(op, in0, out)
+    else if op == OP_LINEAR:
+      batch:int = tztensor.tensor_d0(in0)
+      inputs:int = tztensor.tensor_d1(in0)
+      outputs:int = tztensor.tensor_d0(in1)
+      if g1 != 0:
+        tzcpu.tz_cpu_gemm_tn_f32(out_g, tztensor.tensor_data(in0), g1, outputs, batch, inputs, 1.0, 1.0)
+      if _autodiff_grad(in2) != 0:
+        tzcpu.tz_cpu_reduce_sum_cols_f32(out_g, _autodiff_grad(in2), batch, outputs)
+      if g0 != 0:
+        tzcpu.tz_cpu_gemm_f32(out_g, tztensor.tensor_data(in1), g0, batch, outputs, inputs, 1.0, 1.0)
+    else if op == OP_MATMUL:
+      m:int = tztensor.tensor_d0(in0)
+      k:int = tztensor.tensor_d1(in0)
+      n:int = tztensor.tensor_d1(in1)
+      if g0 != 0:
+        tzcpu.tz_cpu_gemm_nt_f32(out_g, tztensor.tensor_data(in1), g0, m, n, k, 1.0, 1.0)
+      if g1 != 0:
+        tzcpu.tz_cpu_gemm_tn_f32(tztensor.tensor_data(in0), out_g, g1, k, m, n, 1.0, 1.0)
+    else if op == OP_CROSS_ENTROPY:
+      if g0 != 0:
+        batch:int = tztensor.tensor_d0(in0)
+        classes:int = tztensor.tensor_d1(in0)
+        temporary:int = tzcpu.tz_cpu_zeros(batch * classes)
+        if temporary == 0: ret _autodiff_fail()
+        probabilities:int = saved0
+        if probabilities == 0: ret _autodiff_fail()
+        tzcpu.tz_cpu_cross_entropy_bwd_f32(probabilities, tztensor.tensor_data(in1), temporary, batch, classes)
+        values:*f32 = temporary as *f32
+        upstream:*f32 = out_g as *f32
+        i:int = 0
+        while i < batch * classes:
+          values[i] = ((values[i] as float) * (upstream[i / classes] as float) * (batch as float)) as f32
+          i = i + 1
+        _autodiff_accumulate(in0, temporary, 1.0)
+        tzcpu.tz_cpu_free(temporary)
+    else if op == OP_RMSNORM:
+      tzcpu.tz_cpu_rmsnorm_bwd_f32(out_g, tztensor.tensor_data(in0), tztensor.tensor_data(in1), g0, g1, tztensor.tensor_d0(in0), tztensor.tensor_d1(in0), saved0)
+    else if op == OP_CONV2D:
+      temporary:int = 0
+      if g0 != 0:
+        temporary = tzcpu.tz_cpu_zeros(tztensor.tensor_numel(in0))
+        if temporary == 0: ret _autodiff_fail()
+      tzcpu.tz_cpu_conv2d_bwd_f32(out_g, tztensor.tensor_data(in0), tztensor.tensor_data(in1), temporary, g1, _autodiff_grad(in2), tztensor.tensor_d0(in0), tztensor.tensor_d1(in0), tztensor.tensor_d2(in0), tztensor.tensor_d3(in0), tztensor.tensor_d0(in1), tztensor.tensor_d2(in1), tztensor.tensor_d3(in1), saved0, saved1)
+      _autodiff_accumulate(in0, temporary, 1.0)
+      tzcpu.tz_cpu_free(temporary)
+    else if op == OP_MAXPOOL2D:
+      if g0 != 0:
+        temporary:int = tzcpu.tz_cpu_zeros(tztensor.tensor_numel(in0))
+        if temporary == 0: ret _autodiff_fail()
+        tzcpu.tz_cpu_maxpool2d_bwd_f32(out_g, saved0, temporary, tztensor.tensor_d0(in0), tztensor.tensor_d1(in0), tztensor.tensor_d2(in0), tztensor.tensor_d3(in0), tztensor.tensor_d2(out), tztensor.tensor_d3(out))
+        _autodiff_accumulate(in0, temporary, 1.0)
+        tzcpu.tz_cpu_free(temporary)
+    else if op == OP_SLICE:
+      if g0 != 0:
+        tzcpu.tz_cpu_slice4d_bwd_f32(out_g, g0, tztensor.tensor_d0(in0), tztensor.tensor_d1(in0), tztensor.tensor_d2(in0), tztensor.tensor_d3(in0), node[8], node[9], node[10], node[11], node[12], node[13], node[14], node[15])
+    else:
+      ret _autodiff_fail()
+  ret 0
+
 fn autodiff_backward(root_loss:int) -> int:
+  unsafe:
+    if _autodiff_state() != 0 && (_autodiff_state() as *int)[7] != 0:
+      let previous = tzgpu.tz_cuda_current_device()
+      if previous < 0: ret -1
+      let status = _backward_graph(root_loss,-1,true)
+      if tzgpu.tz_cuda_current_device() != previous && tzgpu.tz_cuda_set_device(previous) != 0: ret -1
+      ret status
+  ret _backward(root_loss, -1)
+
+fn _select_backward_device(tensor:int) -> int:
+  if tztensor._tensor_is_cuda(tensor) == 0: ret 0
+  let wanted = tztensor.tensor_device_index(tensor)
+  let current = tzgpu.tz_cuda_current_device()
+  if wanted == current: ret 0
+  if (current >= 0 && tzgpu.tz_cuda_sync() != 0) || tzgpu.tz_cuda_set_device(wanted) != 0: ret -1
+  ret 0
+
+// A nonnegative placement restricts every CUDA node to the supplied ordinal.
+fn _backward(root_loss:int, placement:int) -> int:
+  ret _backward_graph(root_loss,placement,false)
+
+fn _backward_graph(root_loss:int, placement:int, multiple:bool) -> int:
   if autodiff_ensure_init() != 0: ret 0 - 1
   if root_loss == 0 || _autodiff_grad(root_loss) == 0:
     ret 0 - 1
+  device:int = tztensor.tensor_device(root_loss)
+  is_cuda:int = tztensor._tensor_is_cuda(root_loss)
+  let placed = placement >= 0 || multiple
+  ordinal:int = 0 - 1
+  if is_cuda != 0 || placed:
+    ordinal = tzgpu.tz_cuda_current_device()
+    if ordinal < 0 || (placement >= 0 && ordinal != placement): ret 0 - 1
+  let root_ordinal = ordinal
+  if multiple: root_ordinal = tztensor.tensor_device_index(root_loss)
+  if _autodiff_device_matches(root_loss, device, root_ordinal) == 0: ret 0 - 1
+  if is_cuda == 0 && placement < 0 && _autodiff_has_cpu_bridge():
+    status:int = tensor.backward._tensor_backward_mixed(tztensor.tensor_grad(root_loss), tztensor.tensor_numel(root_loss), tztensor._tensor_adjoint_width(root_loss))
+    if status != 1: ret status
   unsafe:
-    if (g_autodiff_state as *int)[4] != 0: ret 0 - 1
-    tape_len:int = (g_autodiff_state as *int)[1]
-    tape:*int = (g_autodiff_state as *int)[0] as *int
+    if (_autodiff_state() as *int)[4] != 0: ret 0 - 1
+    tape_len:int = (_autodiff_state() as *int)[1]
+    tape:*int = (_autodiff_state() as *int)[0] as *int
     index:int = 0
     while index < tape_len:
       tape[index * NODE_WORDS + 16] = 0
       index = index + 1
     root_index:int = _autodiff_producer(root_loss, tape_len)
     if root_index < 0:
-      if tztensor.tensor_device(root_loss) != 0: ret 0 - 1
-      gradient:*f32 = tztensor.tensor_grad(root_loss) as *f32
-      index = 0
-      while index < tztensor.tensor_numel(root_loss):
-        gradient[index] = gradient[index] + (1.0 as f32)
-        index = index + 1
+      if is_cuda != 0:
+        if multiple && _select_backward_device(root_loss) != 0: ret _autodiff_fail()
+        if tztensor._cuda_seed_gradient(root_loss, 1.0, 1) != 0 || tzgpu.tz_cuda_sync() != 0: ret _autodiff_fail()
+      else:
+        gradient:*f32 = tztensor.tensor_grad(root_loss) as *f32
+        index = 0
+        while index < tztensor.tensor_numel(root_loss):
+          gradient[index] = gradient[index] + (1.0 as f32)
+          index = index + 1
       autodiff_reset()
       ret 0
     tape[root_index * NODE_WORDS + 16] = 1
@@ -230,12 +606,32 @@ fn autodiff_backward(root_loss:int) -> int:
       offset:int = index * NODE_WORDS
       if tape[offset + 16] != 0:
         out:int = tape[offset + 1]
-        if tztensor.tensor_device(out) != 0: ret 0 - 1
+        let node_device = device
+        let node_ordinal = ordinal
+        if placed: node_device = tztensor.tensor_device(out)
+        if multiple: node_ordinal = tztensor.tensor_device_index(out)
+        if _autodiff_device_matches(out, node_device, node_ordinal) == 0 || tztensor.tensor_grad(out) == 0: ret 0 - 1
+        let op = tape[offset]
+        let transfer = false
+        if placed:
+          if (!multiple && op != OP_TYPED && op != OP_CUSTOM_UNARY) || tztensor._tensor_adjoint_width(out) != 4: ret 0 - 1
+          // A typed copy is the only edge whose input may reside on a different device.
+          transfer = op == OP_TYPED && (tape[offset + 6] as *int)[0] == DEVICE_COPY
+        if tztensor._tensor_is_cuda(out) != 0:
+          if _autodiff_cuda_supported(op) == 0: ret 0 - 1
+          if op == OP_CROSS_ENTROPY && tape[offset + 6] == 0: ret 0 - 1
+          if op == OP_MAXPOOL2D:
+            mask:int = tape[offset + 17]
+            if _autodiff_device_matches(mask, node_device, node_ordinal) == 0 || tztensor._tensor_same_shape(out, mask) == 0: ret 0 - 1
         arg:int = 2
         while arg <= 5:
           input:int = tape[offset + arg]
           if input != 0:
-            if tztensor.tensor_device(input) != 0: ret 0 - 1
+            let input_device = node_device
+            let input_ordinal = node_ordinal
+            if transfer: input_device = tztensor.tensor_device(input)
+            if transfer && multiple: input_ordinal = tztensor.tensor_device_index(input)
+            if _autodiff_device_matches(input, input_device, input_ordinal) == 0: ret 0 - 1
             producer:int = _autodiff_producer(input, index)
             if producer >= 0 && _autodiff_grad(input) != 0:
               tape[producer * NODE_WORDS + 16] = 1
@@ -244,96 +640,26 @@ fn autodiff_backward(root_loss:int) -> int:
     index = 0
     while index < tape_len:
       if tape[index * NODE_WORDS + 16] != 0:
-        tztensor.tensor_zero_grad(tape[index * NODE_WORDS + 1])
+        let output = tape[index * NODE_WORDS + 1]
+        if multiple && _select_backward_device(output) != 0: ret _autodiff_fail()
+        if tztensor.tensor_zero_grad(output) != 0: ret _autodiff_fail()
       index = index + 1
-    tzcpu.tz_cpu_fill_f32(tztensor.tensor_grad(root_loss), tztensor.tensor_numel(root_loss), 1.0)
+    if is_cuda != 0:
+      if multiple && _select_backward_device(root_loss) != 0: ret _autodiff_fail()
+      if tztensor._cuda_seed_gradient(root_loss, 1.0, 0) != 0: ret _autodiff_fail()
+    else:
+      tzcpu.tz_cpu_fill_f32(tztensor.tensor_grad(root_loss), tztensor.tensor_numel(root_loss), 1.0)
     index = root_index
     while index >= 0:
       offset:int = index * NODE_WORDS
       if tape[offset + 16] != 0:
-        op:int = tape[offset]
-        out:int = tape[offset + 1]
-        in0:int = tape[offset + 2]
-        in1:int = tape[offset + 3]
-        in2:int = tape[offset + 4]
-        saved0:int = tape[offset + 6]
-        saved1:int = tape[offset + 7]
-        out_g:int = tztensor.tensor_grad(out)
-        g0:int = _autodiff_grad(in0)
-        g1:int = _autodiff_grad(in1)
-        if op == OP_ADD || op == OP_SUB:
-          _autodiff_accumulate(in0, out_g, 1.0)
-          sign:float = 1.0
-          if op == OP_SUB: sign = 0.0 - 1.0
-          _autodiff_accumulate(in1, out_g, sign)
-        else if op == OP_MUL:
-          _autodiff_multiply(in0, in1, out)
-          _autodiff_multiply(in1, in0, out)
-        else if op == OP_COPY:
-          _autodiff_accumulate(in0, out_g, 1.0)
-        else if op == OP_SOFTMAX:
-          _autodiff_softmax(in0, out)
-        else if op == OP_RELU || op == OP_GELU:
-          _autodiff_activation(op, in0, out)
-        else if op == OP_LINEAR:
-          batch:int = tztensor.tensor_d0(in0)
-          inputs:int = tztensor.tensor_d1(in0)
-          outputs:int = tztensor.tensor_d0(in1)
-          if g1 != 0:
-            tzcpu.tz_cpu_gemm_tn_f32(out_g, tztensor.tensor_data(in0), g1, outputs, batch, inputs, 1.0, 1.0)
-          if _autodiff_grad(in2) != 0:
-            tzcpu.tz_cpu_reduce_sum_cols_f32(out_g, _autodiff_grad(in2), batch, outputs)
-          if g0 != 0:
-            tzcpu.tz_cpu_gemm_f32(out_g, tztensor.tensor_data(in1), g0, batch, outputs, inputs, 1.0, 1.0)
-        else if op == OP_MATMUL:
-          m:int = tztensor.tensor_d0(in0)
-          k:int = tztensor.tensor_d1(in0)
-          n:int = tztensor.tensor_d1(in1)
-          if g0 != 0:
-            tzcpu.tz_cpu_gemm_nt_f32(out_g, tztensor.tensor_data(in1), g0, m, n, k, 1.0, 1.0)
-          if g1 != 0:
-            tzcpu.tz_cpu_gemm_tn_f32(tztensor.tensor_data(in0), out_g, g1, k, m, n, 1.0, 1.0)
-        else if op == OP_CROSS_ENTROPY:
-          if g0 != 0:
-            batch:int = tztensor.tensor_d0(in0)
-            classes:int = tztensor.tensor_d1(in0)
-            temporary:int = tzcpu.tz_cpu_zeros(batch * classes)
-            if temporary == 0: ret _autodiff_fail()
-            probabilities:int = saved0
-            if probabilities == 0: ret _autodiff_fail()
-            tzcpu.tz_cpu_cross_entropy_bwd_f32(probabilities, tztensor.tensor_data(in1), temporary, batch, classes)
-            values:*f32 = temporary as *f32
-            upstream:*f32 = out_g as *f32
-            i:int = 0
-            while i < batch * classes:
-              values[i] = ((values[i] as float) * (upstream[i / classes] as float) * (batch as float)) as f32
-              i = i + 1
-            _autodiff_accumulate(in0, temporary, 1.0)
-            tzcpu.tz_cpu_free(temporary)
-        else if op == OP_RMSNORM:
-          tzcpu.tz_cpu_rmsnorm_bwd_f32(out_g, tztensor.tensor_data(in0), tztensor.tensor_data(in1), g0, g1, tztensor.tensor_d0(in0), tztensor.tensor_d1(in0), saved0)
-        else if op == OP_CONV2D:
-          temporary:int = 0
-          if g0 != 0:
-            temporary = tzcpu.tz_cpu_zeros(tztensor.tensor_numel(in0))
-            if temporary == 0: ret _autodiff_fail()
-          tzcpu.tz_cpu_conv2d_bwd_f32(out_g, tztensor.tensor_data(in0), tztensor.tensor_data(in1), temporary, g1, _autodiff_grad(in2), tztensor.tensor_d0(in0), tztensor.tensor_d1(in0), tztensor.tensor_d2(in0), tztensor.tensor_d3(in0), tztensor.tensor_d0(in1), tztensor.tensor_d2(in1), tztensor.tensor_d3(in1), saved0, saved1)
-          _autodiff_accumulate(in0, temporary, 1.0)
-          tzcpu.tz_cpu_free(temporary)
-        else if op == OP_MAXPOOL2D:
-          if g0 != 0:
-            temporary:int = tzcpu.tz_cpu_zeros(tztensor.tensor_numel(in0))
-            if temporary == 0: ret _autodiff_fail()
-            tzcpu.tz_cpu_maxpool2d_bwd_f32(out_g, saved0, temporary, tztensor.tensor_d0(in0), tztensor.tensor_d1(in0), tztensor.tensor_d2(in0), tztensor.tensor_d3(in0), tztensor.tensor_d2(out), tztensor.tensor_d3(out))
-            _autodiff_accumulate(in0, temporary, 1.0)
-            tzcpu.tz_cpu_free(temporary)
-        else if op == OP_SLICE:
-          if g0 != 0:
-            tzcpu.tz_cpu_slice4d_bwd_f32(out_g, g0, tztensor.tensor_d0(in0), tztensor.tensor_d1(in0), tztensor.tensor_d2(in0), tztensor.tensor_d3(in0), tape[offset + 8], tape[offset + 9], tape[offset + 10], tape[offset + 11], tape[offset + 12], tape[offset + 13], tape[offset + 14], tape[offset + 15])
-        else:
-          ret _autodiff_fail()
+        if tztensor._tensor_is_cuda(tape[offset + 1]) != 0:
+          if multiple && _select_backward_device(tape[offset + 1]) != 0: ret _autodiff_fail()
+          if _autodiff_cuda_step(&tape[offset]) != 0: ret _autodiff_fail()
+        else if _autodiff_cpu_step(&tape[offset]) != 0: ret _autodiff_fail()
       index = index - 1
-    status:int = (g_autodiff_state as *int)[4]
+    if (is_cuda != 0 || placed) && tzgpu.tz_cuda_sync() != 0: ret _autodiff_fail()
+    status:int = (_autodiff_state() as *int)[4]
     autodiff_reset()
     if status != 0: ret 0 - 1
   ret 0

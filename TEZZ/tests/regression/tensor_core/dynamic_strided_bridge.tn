@@ -1,0 +1,51 @@
+import "str"
+import "tensor"
+
+extern fn get_env(name:str) -> str
+
+fn main() -> int:
+  source = tensor.tensor_zeros_2d(2, 3)
+  tensor.tensor_set2(source, 0, 0, 1.0)
+  tensor.tensor_set2(source, 0, 1, 2.0)
+  tensor.tensor_set2(source, 0, 2, 3.0)
+  tensor.tensor_set2(source, 1, 0, 4.0)
+  tensor.tensor_set2(source, 1, 1, 5.0)
+  tensor.tensor_set2(source, 1, 2, 6.0)
+  tracked = tensor.tensor_require_grad(source)
+  defer tensor.tensor_free_tensor(tracked)
+  transposed = tensor.tensor_transpose(tracked, 0, 1)
+  window = tensor.tensor_slice(transposed, 0, 1, 3, 1)
+  view = tensor_import_f64<Tensor<f64, [2, 2]>>(window)
+  tensor.tensor_free_tensor(window)
+  tensor.tensor_free_tensor(transposed)
+  defer tensor_free(view)
+  if view[0, 0] != 2.0 || view[1, 1] != 6.0: ret 1
+  view[0, 1] = 7.0
+  roundtrip = tensor_export_f64(view)
+  defer tensor.tensor_free_tensor(roundtrip)
+  if tensor.tensor_get2(tracked, 1, 1) != 7.0 || tensor.tensor_get2(roundtrip, 0, 1) != 7.0: ret 2
+  if roundtrip.offset != 1 || tensor.tensor_stride(roundtrip, 0) != 1 || tensor.tensor_stride(roundtrip, 1) != 3: ret 3
+  buffer = tensor_to_array<[[f64; 2]; 2]>(view)
+  if buffer[0][1] != 7.0 || buffer[1][0] != 3.0: ret 4
+  detached = tensor_detach(view)
+  defer tensor_free(detached)
+  if tensor_sum(detached) != 18.0: ret 5
+  if str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"), "1") != 0:
+    if tensor_cuda_count() == 0: ret 6
+    gpu = tensor_cuda(detached, 0)
+    host = tensor_cpu(gpu)
+    defer tensor_free(gpu)
+    defer tensor_free(host)
+    if host[0, 1] != 7.0 || host[1, 0] != 3.0: ret 7
+  flat = tensor_flatten(view)
+  product = tensor_mul(flat, flat)
+  result = tensor_loss_sum(product)
+  defer tensor_free(flat)
+  defer tensor_free(product)
+  defer tensor_free(result)
+  if tensor_backprop(result) != 0: ret 8
+  gradient = tensor.tensor_get_grad(tracked)
+  if tensor.tensor_get2(gradient, 0, 0) != 0.0 || tensor.tensor_get2(gradient, 1, 0) != 0.0: ret 9
+  if tensor.tensor_get2(gradient, 0, 1) != 4.0 || tensor.tensor_get2(gradient, 0, 2) != 6.0: ret 10
+  if tensor.tensor_get2(gradient, 1, 1) != 14.0 || tensor.tensor_get2(gradient, 1, 2) != 12.0: ret 11
+  ret 0

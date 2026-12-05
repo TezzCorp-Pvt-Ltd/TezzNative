@@ -1,6 +1,7 @@
 const vscode = require('vscode');
 const fs = require('fs');
 const path = require('path');
+const { execFile } = require('node:child_process');
 const { LanguageClient, TransportKind } = require('vscode-languageclient/node');
 
 let client;
@@ -22,24 +23,44 @@ function resolveServerPath(configuredPath) {
     return configuredPath || 'tezz_lsp';
 }
 
-function activate(context) {
-    console.log('TezzNative language support extension is now active!');
+function compilerPath(config) {
+    const configured = config.get('compilerPath');
+    if (configured) return configured;
+    const binary = process.platform === 'win32' ? 'tezzc.exe' : 'tezzc';
+    if (process.env.TEZZ_SDK_ROOT) {
+        const installed = path.join(process.env.TEZZ_SDK_ROOT, 'bin', binary);
+        if (fs.existsSync(installed)) return installed;
+    }
+    return binary;
+}
 
-    const configuredServerPath = vscode.workspace.getConfiguration('tezznative').get('serverPath', 'tezz_lsp');
-    const serverPath = resolveServerPath(configuredServerPath);
+function supportsCompilerServer(compiler) {
+    return new Promise(resolve => {
+        execFile(compiler, ['lsp', '--capabilities'], { windowsHide: true, timeout: 4000 },
+            (error, stdout) => resolve(!error && stdout.trim() === 'tezz-lsp-v1'));
+    });
+}
+
+async function activate(context) {
+    const config = vscode.workspace.getConfiguration('tezznative');
+    const configuredServerPath = config.get('serverPath', 'tezz_lsp');
+    const compiler = compilerPath(config);
+    const output = vscode.window.createOutputChannel('TezzNative Language Server');
+    context.subscriptions.push(output);
+    const useCompiler = configuredServerPath === 'tezz_lsp' && await supportsCompilerServer(compiler);
     const serverOptions = {
-        run: { command: serverPath, args: [], transport: TransportKind.stdio },
-        debug: { command: serverPath, args: [], transport: TransportKind.stdio }
+        command: useCompiler ? compiler : resolveServerPath(configuredServerPath),
+        args: useCompiler ? ['lsp'] : [],
+        transport: TransportKind.stdio
     };
 
+    const watchers = ['**/*.tn', '**/*.tng', '**/tezz.mod', '**/tezz.lock']
+        .map(pattern => vscode.workspace.createFileSystemWatcher(pattern));
+    context.subscriptions.push(...watchers);
     const clientOptions = {
         documentSelector: [{ scheme: 'file', language: 'tezznative' }],
-        synchronize: {
-            fileEvents: [
-                vscode.workspace.createFileSystemWatcher('**/*.tn'),
-                vscode.workspace.createFileSystemWatcher('**/*.tnx')
-            ]
-        }
+        outputChannel: output,
+        synchronize: { fileEvents: watchers }
     };
 
     client = new LanguageClient(
@@ -49,14 +70,11 @@ function activate(context) {
         clientOptions
     );
 
-    client.start();
+    return client.start();
 }
 
-function deactivate() {
-    if (!client) {
-        return undefined;
-    }
-    return client.stop();
+async function deactivate() {
+    await client?.stop();
 }
 
 module.exports = {

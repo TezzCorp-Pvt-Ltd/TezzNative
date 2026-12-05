@@ -6,6 +6,16 @@ import "str"
 import "tensor.state"
 import "tensor.tape"
 
+extern fn tn_tensor_storage_alloc(count:int) -> *char
+extern fn tn_tensor_storage_data(handle:*char) -> *float
+extern fn tn_tensor_storage_retain(handle:*char) -> int
+extern fn tn_tensor_storage_release(handle:*char) -> int
+extern fn tn_tensor_gradient_retain(payload:*Tensor) -> int
+extern fn tn_tensor_gradient_release(payload:*Tensor) -> int
+extern fn tn_dyn_tensor_retain(handle:*char) -> *char
+extern fn tn_dyn_tensor_free(handle:*char) -> int
+extern fn tn_dyn_tensor_f64_fill_device_view(handle:*char, value:float) -> int
+
 fn _tensor_alloc_shape(shape:Tensor) -> Tensor:
   out:Tensor = shape
   out.offset = 0
@@ -13,6 +23,8 @@ fn _tensor_alloc_shape(shape:Tensor) -> Tensor:
   out.requires_grad = 0
   out.node_id = 0
   out.data = 0 as *float
+  out.storage = 0 as *char
+  out.device_handle = 0 as *char
   out.grad = 0 as *Tensor
   out.size = 0
   if shape.ndim < 0 || shape.ndim > 8:
@@ -25,15 +37,19 @@ fn _tensor_alloc_shape(shape:Tensor) -> Tensor:
     axis:int = 0
     while axis < shape.ndim:
       d:int = tensor_shape(shape, axis)
-      if d <= 0 || total > 1152921504606846975 / d:
-        ret out
-      total = total * d
+      if d < 0: ret out
+      if d == 0:
+        if shape.storage == 0: ret out
+        total = 0
+      else:
+        if total > 1152921504606846975 / d: ret out
+        total = total * d
       axis = axis + 1
     out = tensor_calc_strides(out)
-  out.size = total
-  out.data = (*float)malloc(total * 8)
-  if out.data == 0 as *float:
-    out.size = 0
+  out.storage = tn_tensor_storage_alloc(total)
+  if out.storage != 0 as *char:
+    out.data = tn_tensor_storage_data(out.storage)
+    out.size = total
   ret out
 
 fn _tensor_zeros_like(t:Tensor) -> Tensor:
@@ -57,6 +73,9 @@ fn _tensor_track_copy(out_value:Tensor, source:Tensor) -> Tensor:
   ret out
 
 fn _tensor_track_view(view_value:Tensor, source:Tensor) -> Tensor:
+  if view_value.device_handle != 0: ret tensor_empty_raw(0, 0, 0, 0, 0)
+  if tn_tensor_storage_retain(view_value.storage) != 0:
+    ret tensor_empty_raw(0, 0, 0, 0, 0)
   out:Tensor = view_value
   out.grad = 0 as *Tensor
   out.requires_grad = 0
@@ -66,22 +85,22 @@ fn _tensor_track_view(view_value:Tensor, source:Tensor) -> Tensor:
     tensor.tape._tape_record_view(out, source)
   ret out
 
+fn tensor_retain(t:Tensor) -> Tensor:
+  if t.device_handle != 0:
+    out:Tensor = t
+    out.device_handle = tn_dyn_tensor_retain(t.device_handle)
+    if out.device_handle == 0: ret tensor_empty_raw(0, 0, 0, 0, 0)
+    ret out
+  if t.storage == 0 as *char || tn_tensor_storage_retain(t.storage) != 0:
+    ret tensor_empty_raw(0, 0, 0, 0, 0)
+  _tensor_gradient_retain(t.grad)
+  ret t
+
 fn _tensor_gradient_retain(g:*Tensor) -> int:
-  if g != 0 as *Tensor:
-    owner:*TensorGradient = (*TensorGradient)g
-    (*owner).refs = (*owner).refs + 1
-  ret 0
+  ret tn_tensor_gradient_retain(g)
 
 fn _tensor_gradient_release(g:*Tensor) -> int:
-  if g == 0 as *Tensor:
-    ret 0
-  owner:*TensorGradient = (*TensorGradient)g
-  (*owner).refs = (*owner).refs - 1
-  if (*owner).refs <= 0:
-    if (*g).data != 0 as *float:
-      free((*g).data as *char)
-    free(g as *char)
-  ret 0
+  ret tn_tensor_gradient_release(g)
 
 fn tensor_clone(t:Tensor) -> Tensor:
   ret _tensor_track_copy(_tensor_clone_raw(t), t)
@@ -239,6 +258,7 @@ fn tensor_empty_raw(ndim:int, d0:int, d1:int, d2:int, d3:int) -> Tensor:
   unsafe:
     t.grad = 0 as *Tensor
     t.data = 0 as *float
+    t.storage = 0 as *char
   ret _tensor_alloc_shape(t)
 
 fn tensor_1d(d0:int) -> Tensor:
@@ -254,6 +274,7 @@ fn tensor_4d(d0:int, d1:int, d2:int, d3:int) -> Tensor:
   ret tensor_empty_raw(4, d0, d1, d2, d3)
 
 fn tensor_fill(t:Tensor, val:float) -> int:
+  if t.device_handle != 0: ret tn_dyn_tensor_f64_fill_device_view(t.device_handle, val)
   if t.data == 0 as *float || t.size <= 0:
     ret 0
   i:int = 0
@@ -330,17 +351,25 @@ fn tensor_randn_2d(d0:int, d1:int, mean:float, std:float) -> Tensor:
     i = i + 1
   ret t
 
-// Free tensor data if owner
+// Release the reference held by this descriptor.
 
 fn tensor_free_tensor(t:Tensor) -> int:
+  if t.device_handle != 0: ret tn_dyn_tensor_free(t.device_handle)
   _tensor_gradient_release(t.grad)
-  if t.is_view == 0 && t.data != 0 as *float:
+  if t.storage != 0 as *char:
+    tn_tensor_storage_release(t.storage)
+  else if t.is_view == 0 && t.data != 0 as *float:
     free(t.data as *char)
   ret 0
 
 // Fast element accessors
 
 fn tensor_get1(t:Tensor, i:int) -> float:
+  if t.data == 0 as *float || t.size <= 0: ret 0.0
+  if t.ndim == 0:
+    if i != 0: ret 0.0
+    ret t.data[t.offset]
+  if t.ndim != 1 || i < 0 || i >= t.shape0: ret 0.0
   idx:int = t.offset + i * t.stride0
   v:float = 0.0
   unsafe:
@@ -348,12 +377,20 @@ fn tensor_get1(t:Tensor, i:int) -> float:
   ret v
 
 fn tensor_set1(t:Tensor, i:int, val:float) -> int:
+  if t.data == 0 as *float || t.size <= 0: ret 0 - 1
+  if t.ndim == 0:
+    if i != 0: ret 0 - 1
+    t.data[t.offset] = val
+    ret 0
+  if t.ndim != 1 || i < 0 || i >= t.shape0: ret 0 - 1
   idx:int = t.offset + i * t.stride0
   unsafe:
     t.data[idx] = val
   ret 0
 
 fn tensor_get2(t:Tensor, i:int, j:int) -> float:
+  if t.data == 0 as *float || t.size <= 0 || t.ndim != 2: ret 0.0
+  if i < 0 || i >= t.shape0 || j < 0 || j >= t.shape1: ret 0.0
   idx:int = t.offset + i * t.stride0 + j * t.stride1
   v:float = 0.0
   unsafe:
@@ -361,12 +398,16 @@ fn tensor_get2(t:Tensor, i:int, j:int) -> float:
   ret v
 
 fn tensor_set2(t:Tensor, i:int, j:int, val:float) -> int:
+  if t.data == 0 as *float || t.size <= 0 || t.ndim != 2: ret 0 - 1
+  if i < 0 || i >= t.shape0 || j < 0 || j >= t.shape1: ret 0 - 1
   idx:int = t.offset + i * t.stride0 + j * t.stride1
   unsafe:
     t.data[idx] = val
   ret 0
 
 fn tensor_get3(t:Tensor, i:int, j:int, k:int) -> float:
+  if t.data == 0 as *float || t.size <= 0 || t.ndim != 3: ret 0.0
+  if i < 0 || i >= t.shape0 || j < 0 || j >= t.shape1 || k < 0 || k >= t.shape2: ret 0.0
   idx:int = t.offset + i * t.stride0 + j * t.stride1 + k * t.stride2
   v:float = 0.0
   unsafe:
@@ -374,12 +415,16 @@ fn tensor_get3(t:Tensor, i:int, j:int, k:int) -> float:
   ret v
 
 fn tensor_set3(t:Tensor, i:int, j:int, k:int, val:float) -> int:
+  if t.data == 0 as *float || t.size <= 0 || t.ndim != 3: ret 0 - 1
+  if i < 0 || i >= t.shape0 || j < 0 || j >= t.shape1 || k < 0 || k >= t.shape2: ret 0 - 1
   idx:int = t.offset + i * t.stride0 + j * t.stride1 + k * t.stride2
   unsafe:
     t.data[idx] = val
   ret 0
 
 fn tensor_get4(t:Tensor, b:int, h:int, s:int, d:int) -> float:
+  if t.data == 0 as *float || t.size <= 0 || t.ndim != 4: ret 0.0
+  if b < 0 || b >= t.shape0 || h < 0 || h >= t.shape1 || s < 0 || s >= t.shape2 || d < 0 || d >= t.shape3: ret 0.0
   idx:int = t.offset + b * t.stride0 + h * t.stride1 + s * t.stride2 + d * t.stride3
   v:float = 0.0
   unsafe:
@@ -387,6 +432,8 @@ fn tensor_get4(t:Tensor, b:int, h:int, s:int, d:int) -> float:
   ret v
 
 fn tensor_set4(t:Tensor, b:int, h:int, s:int, d:int, val:float) -> int:
+  if t.data == 0 as *float || t.size <= 0 || t.ndim != 4: ret 0 - 1
+  if b < 0 || b >= t.shape0 || h < 0 || h >= t.shape1 || s < 0 || s >= t.shape2 || d < 0 || d >= t.shape3: ret 0 - 1
   idx:int = t.offset + b * t.stride0 + h * t.stride1 + s * t.stride2 + d * t.stride3
   unsafe:
     t.data[idx] = val
@@ -436,7 +483,7 @@ fn tensor_contiguous(t:Tensor) -> Tensor:
 // Deep copy of tensor
 
 fn _tensor_clone_raw(t:Tensor) -> Tensor:
-  if t.data == 0 as *float || t.size <= 0:
+  if t.data == 0 as *float || t.size < 0:
     ret tensor_empty_raw(0, 0, 0, 0, 0)
   out:Tensor = _tensor_alloc_shape(t)
   if out.data == 0 as *float:
@@ -555,111 +602,54 @@ fn tensor_unsqueeze(t:Tensor, axis:int) -> Tensor:
 
 // Reshape tensor (zero-copy if contiguous, repack if non-contiguous)
 
-fn tensor_reshape_2d(t:Tensor, d0:int, d1:int) -> Tensor:
+fn _tensor_reshape(t:Tensor, rank:int, d0:int, d1:int, d2:int, d3:int) -> Tensor:
+  if t.device_handle != 0: ret tensor_empty_raw(0, 0, 0, 0, 0)
   requested:Tensor = tensor_empty_raw(0, 0, 0, 0, 0)
-  requested.ndim = 2
-  requested.shape0 = d0
-  requested.shape1 = d1
-  total:int = 1
-  ax:int = 0
-  while ax < requested.ndim:
-    d:int = tensor_shape(requested, ax)
-    if d <= 0 || total > 1152921504606846975 / d:
-      ret tensor_empty_raw(0, 0, 0, 0, 0)
-    total = total * d
-    ax = ax + 1
-  if total != t.size:
-    ret tensor_empty_raw(0, 0, 0, 0, 0)
-  v:Tensor = t
-  copied:int = 0
-  if tensor_is_contiguous(t) == 0:
-    v = _tensor_clone_raw(t)
-    copied = 1
-  v.ndim = requested.ndim
-  v.shape0 = requested.shape0
-  v.shape1 = requested.shape1
-  v.shape2 = requested.shape2
-  v.shape3 = requested.shape3
-  v.shape4 = 0
-  v.shape5 = 0
-  v.shape6 = 0
-  v.shape7 = 0
-  v = tensor_calc_strides(v)
-  v.is_view = 1 - copied
-  v.grad = 0 as *Tensor
-  v.requires_grad = 0
-  ret _tensor_track_copy(v, t)
-
-fn tensor_reshape_1d(t:Tensor, d0:int) -> Tensor:
-  requested:Tensor = tensor_empty_raw(0, 0, 0, 0, 0)
-  requested.ndim = 1
-  requested.shape0 = d0
-  total:int = 1
-  ax:int = 0
-  while ax < requested.ndim:
-    d:int = tensor_shape(requested, ax)
-    if d <= 0 || total > 1152921504606846975 / d:
-      ret tensor_empty_raw(0, 0, 0, 0, 0)
-    total = total * d
-    ax = ax + 1
-  if total != t.size:
-    ret tensor_empty_raw(0, 0, 0, 0, 0)
-  v:Tensor = t
-  copied:int = 0
-  if tensor_is_contiguous(t) == 0:
-    v = _tensor_clone_raw(t)
-    copied = 1
-  v.ndim = requested.ndim
-  v.shape0 = requested.shape0
-  v.shape1 = requested.shape1
-  v.shape2 = requested.shape2
-  v.shape3 = requested.shape3
-  v.shape4 = 0
-  v.shape5 = 0
-  v.shape6 = 0
-  v.shape7 = 0
-  v = tensor_calc_strides(v)
-  v.is_view = 1 - copied
-  v.grad = 0 as *Tensor
-  v.requires_grad = 0
-  ret _tensor_track_copy(v, t)
-
-fn tensor_reshape_4d(t:Tensor, d0:int, d1:int, d2:int, d3:int) -> Tensor:
-  requested:Tensor = tensor_empty_raw(0, 0, 0, 0, 0)
-  requested.ndim = 4
+  requested.ndim = rank
   requested.shape0 = d0
   requested.shape1 = d1
   requested.shape2 = d2
   requested.shape3 = d3
   total:int = 1
   ax:int = 0
-  while ax < requested.ndim:
+  while ax < rank:
     d:int = tensor_shape(requested, ax)
     if d <= 0 || total > 1152921504606846975 / d:
       ret tensor_empty_raw(0, 0, 0, 0, 0)
     total = total * d
     ax = ax + 1
-  if total != t.size:
+  if total != t.size || t.data == 0 as *float:
     ret tensor_empty_raw(0, 0, 0, 0, 0)
+
   v:Tensor = t
-  copied:int = 0
-  if tensor_is_contiguous(t) == 0:
+  if tensor_is_contiguous(t) != 0:
+    if tn_tensor_storage_retain(t.storage) != 0: ret tensor_empty_raw(0, 0, 0, 0, 0)
+    v.is_view = 1
+  else:
     v = _tensor_clone_raw(t)
-    copied = 1
-  v.ndim = requested.ndim
-  v.shape0 = requested.shape0
-  v.shape1 = requested.shape1
-  v.shape2 = requested.shape2
-  v.shape3 = requested.shape3
+    if v.data == 0 as *float: ret v
+  v.ndim = rank
+  v.shape0 = d0
+  v.shape1 = d1
+  v.shape2 = d2
+  v.shape3 = d3
   v.shape4 = 0
   v.shape5 = 0
   v.shape6 = 0
   v.shape7 = 0
-  v = tensor_calc_strides(v)
-  v.is_view = 1 - copied
   v.grad = 0 as *Tensor
   v.requires_grad = 0
-  ret _tensor_track_copy(v, t)
+  v.node_id = 0
+  ret _tensor_track_copy(tensor_calc_strides(v), t)
+
+fn tensor_reshape_2d(t:Tensor, d0:int, d1:int) -> Tensor:
+  ret _tensor_reshape(t, 2, d0, d1, 0, 0)
+
+fn tensor_reshape_1d(t:Tensor, d0:int) -> Tensor:
+  ret _tensor_reshape(t, 1, d0, 0, 0, 0)
+
+fn tensor_reshape_4d(t:Tensor, d0:int, d1:int, d2:int, d3:int) -> Tensor:
+  ret _tensor_reshape(t, 4, d0, d1, d2, d3)
 
 fn tensor_flatten(t:Tensor) -> Tensor:
   ret tensor_reshape_1d(t, t.size)

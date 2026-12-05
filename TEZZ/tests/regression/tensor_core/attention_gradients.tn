@@ -1,0 +1,121 @@
+fn close(a:f64, b:f64, tolerance:f64) -> bool:
+  d:f64 = a - b
+  ret d >= -tolerance && d <= tolerance
+
+fn objective(q:[[f64; 2]; 2], k:[[f64; 2]; 3], v:[[f64; 3]; 3], dy:[[f64; 3]; 2], causal:bool) -> f64:
+  ret tensor_sum(tensor_mul(tensor_sdpa(q, k, v, causal), dy))
+
+fn verify(causal:bool) -> int:
+  q:[[f64; 2]; 2] = [[1.0, 2.0], [0.0, -1.0]]
+  k:[[f64; 2]; 3] = [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]
+  v:[[f64; 3]; 3] = [[3.0, 4.0, 5.0], [0.5, -2.0, 1.0], [-1.0, 1.0, 0.2]]
+  dy:[[f64; 3]; 2] = [[0.5, -0.25, 2.0], [1.25, 0.0, -1.0]]
+  dq = tensor_sdpa_q_grad(q, k, v, dy, causal)
+  dk = tensor_sdpa_k_grad(q, k, v, dy, causal)
+  dv = tensor_sdpa_v_grad(q, k, v, dy, causal)
+  if causal:
+    output = tensor_sdpa(q, k, v, causal)
+    if output[0][0] != 3.0 || output[0][2] != 5.0: ret 1
+    if dq[0][0] != 0.0 || dk[2][0] != 0.0 || dv[2][2] != 0.0: ret 2
+  step:f64 = 1e-5
+  i:int = 0
+  while i < 4:
+    row:int = i / 2
+    col:int = i % 2
+    x:f64 = q[row][col]
+    q[row][col] = x + step
+    plus:f64 = objective(q, k, v, dy, causal)
+    q[row][col] = x - step
+    minus:f64 = objective(q, k, v, dy, causal)
+    q[row][col] = x
+    if !close(dq[row][col], (plus - minus) / (2.0 * step), 2e-9): ret 3
+    i = i + 1
+  i = 0
+  while i < 6:
+    row:int = i / 2
+    col:int = i % 2
+    x:f64 = k[row][col]
+    k[row][col] = x + step
+    plus:f64 = objective(q, k, v, dy, causal)
+    k[row][col] = x - step
+    minus:f64 = objective(q, k, v, dy, causal)
+    k[row][col] = x
+    if !close(dk[row][col], (plus - minus) / (2.0 * step), 2e-9): ret 4
+    i = i + 1
+  i = 0
+  while i < 9:
+    row:int = i / 3
+    col:int = i % 3
+    x:f64 = v[row][col]
+    v[row][col] = x + step
+    plus:f64 = objective(q, k, v, dy, causal)
+    v[row][col] = x - step
+    minus:f64 = objective(q, k, v, dy, causal)
+    v[row][col] = x
+    if !close(dv[row][col], (plus - minus) / (2.0 * step), 2e-9): ret 5
+    i = i + 1
+  ret 0
+
+fn verify_mixed_wide(causal:bool) -> int:
+  let q:[[f16; 17]; 2]
+  let k:[[bf16; 17]; 3]
+  let v:[[f32; 19]; 3]
+  let dy:[[f32; 19]; 2]
+  let row = 0
+  while row < 3:
+    let col = 0
+    while col < 17:
+      k[row][col] = (((row + col) % 5 - 2) as f32 / 4.0) as bf16
+      if row < 2: q[row][col] = (((row * 2 + col) % 7 - 3) as f32 / 4.0) as f16
+      col = col + 1
+    col = 0
+    while col < 19:
+      v[row][col] = ((row * 3 + col) % 11 - 5) as f32 / 8.0
+      if row < 2: dy[row][col] = ((row + col) % 3 - 1) as f32 / 4.0
+      col = col + 1
+    row = row + 1
+  q64 = tensor_cast<f64>(q)
+  k64 = tensor_cast<f64>(k)
+  v64 = tensor_cast<f64>(v)
+  dy64 = tensor_cast<f64>(dy)
+  y = tensor_sdpa(q, k, v, causal)
+  dq = tensor_sdpa_q_grad(q, k, v, dy, causal)
+  dk = tensor_sdpa_k_grad(q, k, v, dy, causal)
+  dv = tensor_sdpa_v_grad(q, k, v, dy, causal)
+  y64 = tensor_sdpa(q64, k64, v64, causal)
+  dq64 = tensor_sdpa_q_grad(q64, k64, v64, dy64, causal)
+  dk64 = tensor_sdpa_k_grad(q64, k64, v64, dy64, causal)
+  dv64 = tensor_sdpa_v_grad(q64, k64, v64, dy64, causal)
+  row = 0
+  while row < 3:
+    let col = 0
+    while col < 17:
+      if !close(dk[row][col] as f64, dk64[row][col], 1e-6): ret 15
+      if row < 2 && !close(dq[row][col] as f64, dq64[row][col], 1e-6): ret 16
+      col = col + 1
+    col = 0
+    while col < 19:
+      if !close(dv[row][col] as f64, dv64[row][col], 1e-6): ret 17
+      if row < 2 && !close(y[row][col] as f64, y64[row][col], 1e-6): ret 18
+      col = col + 1
+    row = row + 1
+  ret 0
+
+fn main() -> int:
+  result:int = verify(false)
+  if result != 0: ret result
+  result = verify(true)
+  if result != 0: ret result + 5
+  q:[[[[f16; 1]; 1]; 4]; 1] = [[[[1.0]], [[1.0]], [[1.0]], [[1.0]]]]
+  k:[[[[bf16; 1]; 2]; 2]; 1] = [[[[2.0], [2.0]], [[0.0], [0.0]]]]
+  v:[[[[f32; 1]; 2]; 2]; 1] = [[[[1.0], [5.0]], [[6.0], [8.0]]]]
+  dy:[[[[f32; 1]; 1]; 4]; 1] = [[[[1.0]], [[2.0]], [[4.0]], [[8.0]]]]
+  out:[[[[f32; 1]; 1]; 4]; 1] = tensor_sdpa(q, k, v, 0)
+  if out[0][0][0][0] != 3.0 || out[0][1][0][0] != 3.0: ret 11
+  if out[0][2][0][0] != 7.0 || out[0][3][0][0] != 7.0: ret 12
+  grad:[[[[f32; 1]; 2]; 2]; 1] = tensor_sdpa_v_grad(q, k, v, dy, 0)
+  if grad[0][0][0][0] != 1.5 || grad[0][0][1][0] != 1.5: ret 13
+  if grad[0][1][0][0] != 6.0 || grad[0][1][1][0] != 6.0: ret 14
+  result = verify_mixed_wide(false)
+  if result != 0: ret result
+  ret verify_mixed_wide(true)

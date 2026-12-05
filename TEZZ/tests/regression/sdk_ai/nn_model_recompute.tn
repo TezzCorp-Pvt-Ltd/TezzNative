@@ -1,0 +1,157 @@
+import "nn.model"
+import "nn.training"
+import "nn.budget"
+import "tztensor"
+import "str"
+
+extern fn get_env(name:str) -> str
+
+fn fixture(device:int, shared:bool) -> *Module:
+  let w = tensor_new<f32>(16, 16)
+  let b = tensor_new<f32>(16)
+  defer tensor_free(w)
+  defer tensor_free(b)
+  for index = 0; index < 16; index++: w[index,index] = 0.5
+  let wd = tensor_export_f32(w)
+  let bd = tensor_export_f32(b)
+  defer tztensor.tensor_free(wd)
+  defer tztensor.tensor_free(bd)
+  let weight = nn.model.parameter(wd, true)
+  let bias = nn.model.parameter(bd, true)
+  defer nn.model.parameter_release(weight)
+  defer nn.model.parameter_release(bias)
+  let root = nn.model.sequential()
+  if shared:
+    let ones = tensor_new<f32>(16)
+    defer tensor_free(ones)
+    for i = 0; i < 16; i++: ones[i] = 1.0
+    let values = tensor_export_f32(ones)
+    defer tztensor.tensor_free(values)
+    let scale = nn.model.parameter(values,true)
+    defer nn.model.parameter_release(scale)
+    let norm = nn.model.batch_norm(scale,bias,0.00001,0.1)
+    if nn.model.add(root,"batch_norm",norm) != 0:
+      nn.model.free_module(norm)
+      nn.model.free_module(root)
+      let failed:*Module
+      ret failed
+  for index = 0; index < 24; index++:
+    let name = str.int_to_str(index)
+    let layer:*Module
+    if index == 0 || index == 23: layer = nn.model.linear(weight, bias)
+    else if shared && index == 7: layer = nn.model.dropout(0.125,917)
+    else: layer = nn.model.relu()
+    let added = nn.model.add(root, name, layer)
+    unsafe:
+      free(name as *char)
+    if added != 0:
+      nn.model.free_module(layer)
+      nn.model.free_module(root)
+      let failed:*Module
+      ret failed
+  if nn.model.place(root, device, nn.model.fp32()) != 0:
+    nn.model.free_module(root)
+    let failed:*Module
+    ret failed
+  nn.model.train(root, false)
+  ret root
+
+fn shared_memory(device:int, input:int, target:int, local_input:int) -> int:
+  let plain = fixture(device,true)
+  let replay = fixture(device,true)
+  defer nn.model.free_module(plain)
+  defer nn.model.free_module(replay)
+  let optimizer = nn.training.optimizer(plain,nn.training.sgd(0.05,0.0,0.0),1.0)
+  let other = nn.training.optimizer(replay,nn.training.sgd(0.05,0.0,0.0),1.0)
+  defer nn.training.free_optimizer(optimizer)
+  defer nn.training.free_optimizer(other)
+  if optimizer == 0 || other == 0: ret 20
+  let settings = nn.budget.profile(-1,-1,5,false)
+  let retained:TrainingReport
+  let recomputed:TrainingReport
+  unsafe:
+    for step = 0; step < 2; step++:
+      if nn.budget.train_mean_squared_error(optimizer,input,target,settings,0 as *LossScaler,&retained) != 0: ret 21
+      if nn.budget.train_mean_squared_error(other,input,target,nn.budget.with_recomputation(settings),0 as *LossScaler,&recomputed) != 0: ret 22
+      let delta = retained.mean_loss - recomputed.mean_loss
+      if delta < -0.000001 || delta > 0.000001: ret 23
+  if recomputed.microbatches != 5 || recomputed.recomputed_segments != 25 || other.step != 2: ret 24
+  let normal_peak = retained.max_extra_host_bytes
+  let replay_peak = recomputed.max_extra_host_bytes
+  if device >= 0:
+    normal_peak = retained.max_extra_cuda_bytes
+    replay_peak = recomputed.max_extra_cuda_bytes
+  if str.str_eq(get_env("TEZZ_PHASE3_REPORT"),"1") != 0: say "shared activation peaks",normal_peak,replay_peak
+  if replay_peak >= normal_peak: ret 25
+  let cap = (normal_peak + replay_peak) / 2
+  let bounded = nn.budget.profile(cap,-1,5,false)
+  if device >= 0: bounded = nn.budget.profile(-1,cap,5,false)
+  let a = nn.model.forward(plain,local_input)
+  let b = nn.model.forward(replay,local_input)
+  defer tztensor.tensor_free(a)
+  defer tztensor.tensor_free(b)
+  let error:float
+  unsafe:
+    if nn.training.mean_squared_error(a,b,&error) != 0 || error > 0.000000000001: ret 26
+    if nn.budget.train_mean_squared_error(optimizer,input,target,bounded,0 as *LossScaler,&retained) != -3: ret 27
+    if nn.budget.train_mean_squared_error(other,input,target,nn.budget.with_recomputation(bounded),0 as *LossScaler,&recomputed) != 0: ret 28
+  if optimizer.step != 2 || other.step != 3: ret 29
+  ret 0
+
+fn main() -> int:
+  let device = -1
+  if str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"), "1") != 0:
+    if tensor_cuda_count() < 1: ret 1
+    device = 0
+  let plain = fixture(device,false)
+  let replay = fixture(device,false)
+  defer nn.model.free_module(plain)
+  defer nn.model.free_module(replay)
+  let optimizer = nn.training.optimizer(plain, nn.training.sgd(0.05, 0.0, 0.0), 1.0)
+  let other = nn.training.optimizer(replay, nn.training.sgd(0.05, 0.0, 0.0), 1.0)
+  defer nn.training.free_optimizer(optimizer)
+  defer nn.training.free_optimizer(other)
+  if optimizer == 0 || other == 0: ret 10
+  let x = tensor_new<f32>(24, 16)
+  let y = tensor_new<f32>(24, 16)
+  defer tensor_free(x)
+  defer tensor_free(y)
+  for row = 0; row < 24; row++:
+    for c = 0; c < 16; c++:
+      x[row,c] = ((row + c + 1) as f32) * 0.0625
+      y[row,c] = 0.25
+  let input = tensor_export_f32(x)
+  let target = tensor_export_f32(y)
+  defer tztensor.tensor_free(input)
+  defer tztensor.tensor_free(target)
+  let settings = nn.budget.profile(-1, -1, 24, false)
+  let actual:TrainingReport
+  let recomputed:TrainingReport
+  unsafe:
+    if nn.budget.train_mean_squared_error(optimizer, input, target, settings, 0 as *LossScaler, &actual) != 0: ret 11
+    if nn.budget.train_mean_squared_error(other, input, target, nn.budget.with_recomputation(settings), 0 as *LossScaler, &recomputed) != 0: ret 12
+  if recomputed.recomputed_segments != 24 || other.step != 1: ret 13
+  let normal_peak = actual.max_extra_host_bytes
+  let replay_peak = recomputed.max_extra_host_bytes
+  if device >= 0:
+    normal_peak = actual.max_extra_cuda_bytes
+    replay_peak = recomputed.max_extra_cuda_bytes
+  if str.str_eq(get_env("TEZZ_PHASE3_REPORT"), "1") != 0: say "activation peaks ", normal_peak, " ", replay_peak
+  if 2 * replay_peak >= normal_peak:
+    say "activation peaks ", normal_peak, " ", replay_peak
+    ret 14
+  let src = tensor_retain(x)
+  if device >= 0:
+    tensor_free(src)
+    src = tensor_cuda(x, device)
+  defer tensor_free(src)
+  let source = tensor_export_f32(src)
+  defer tztensor.tensor_free(source)
+  let a = nn.model.forward(plain, source)
+  let b = nn.model.forward(replay, source)
+  defer tztensor.tensor_free(a)
+  defer tztensor.tensor_free(b)
+  let difference:float
+  unsafe:
+    if nn.training.mean_squared_error(a, b, &difference) != 0 || difference > 0.000000000001: ret 15
+  ret shared_memory(device,input,target,source)

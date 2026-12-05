@@ -1,0 +1,87 @@
+import "io"
+import "nn.sparse"
+import "str"
+import "time"
+import "tzautodiff"
+import "tzgpu"
+import "tztensor"
+
+extern fn tn_dyn_tensor_adjoint_buffer(value:*char) -> *char
+extern fn tn_dyn_tensor_free(value:*char) -> int
+
+fn setup_pattern(rows:int, entries:int) -> *CsrPattern:
+  unsafe:
+    let offsets = malloc((rows+1)*4) as *i32
+    let columns = malloc(rows*entries*4) as *i32
+    defer free(offsets as *char)
+    defer free(columns as *char)
+    if offsets == 0 || columns == 0: ret 0 as *CsrPattern
+    for row = 0; row < rows; row++:
+      offsets[row] = (row*entries) as i32
+      for band = 0; band < entries; band++:
+        columns[row*entries+band] = ((row*29+band*67)%rows) as i32
+    offsets[rows] = (rows*entries) as i32
+    ret nn.sparse.pattern(rows,rows,offsets,columns,rows*entries)
+
+fn adjoint(value:int, rank:int) -> int:
+  let raw = tztensor._compiler_f32_import(value,rank)
+  defer tn_dyn_tensor_free(raw)
+  let gradient = tn_dyn_tensor_adjoint_buffer(raw)
+  defer tn_dyn_tensor_free(gradient)
+  ret tztensor._compiler_f32_export(gradient)
+
+fn write_values(file:*File, tensor:int) -> bool:
+  if tensor == 0 || tztensor.tensor_cpu(tensor) == 0: ret false
+  let bytes = tztensor.tensor_numel(tensor)*4
+  unsafe: ret io.file_write(file,tztensor.tensor_data(tensor) as *char,bytes) == bytes
+
+fn benchmark(layout:*CsrPattern, cells:int, dense:int, cuda:bool, rounds:int, path:str) -> int:
+  for i = 0; i < rounds+3; i++:
+    if tztensor.tensor_zero_grad(cells) != 0 || tztensor.tensor_zero_grad(dense) != 0: ret 5
+    let start = time.monotonic_ns()
+    let output = nn.sparse.matmul(layout,cells,dense)
+    if output == 0: ret 6
+    defer tztensor.tensor_free(output)
+    if tztensor.tensor_backward(output) != 0 || (cuda && tzgpu.tz_cuda_sync() != 0): ret 7
+    let elapsed = time.monotonic_ns()-start
+    if i >= 3: say "step_ns",elapsed
+    if i == rounds+2:
+      let file = io.file_open(path,"wb")
+      if file == 0: ret 8
+      defer io.file_close(file)
+      let dv = adjoint(cells,1)
+      let db = adjoint(dense,2)
+      defer tztensor.tensor_free(dv)
+      defer tztensor.tensor_free(db)
+      if !write_values(file,output) || !write_values(file,dv) || !write_values(file,db): ret 9
+    tzautodiff.autodiff_reset()
+  ret 0
+
+fn main() -> int:
+  if args_count() != 4: ret 1
+  let cuda = str.str_eq(arg(0),"cuda") != 0
+  if !cuda && str.str_eq(arg(0),"cpu") == 0: ret 1
+  let rows = str.str_to_int(arg(1))
+  let rounds = str.str_to_int(arg(2))
+  if rows < 1024 || rows > 16384 || rounds < 1: ret 1
+  let entries = 12
+  let width = 64
+  let layout = setup_pattern(rows,entries)
+  defer nn.sparse.free_pattern(layout)
+  let values = tensor_new<f32>(rows*entries)
+  let right = tensor_new<f32>(rows,width)
+  defer tensor_free(values)
+  defer tensor_free(right)
+  if layout == 0: ret 2
+  for i = 0; i < rows*entries; i++: values[i] = ((i*7)%127-63) as f32/32.0
+  for row = 0; row < rows; row++:
+    for feature = 0; feature < width; feature++:
+      right[row,feature] = (((row*width+feature)*11)%97-48) as f32/64.0
+  let a = tensor_export_f32(values)
+  let b = tensor_export_f32(right)
+  defer tztensor.tensor_free(a)
+  defer tztensor.tensor_free(b)
+  if a == 0 || b == 0: ret 2
+  if cuda && (tztensor.tensor_cuda(a) == 0 || tztensor.tensor_cuda(b) == 0): ret 3
+  if tztensor.tensor_set_requires_grad(a,1) != 0 || tztensor.tensor_set_requires_grad(b,1) != 0: ret 4
+  ret benchmark(layout,a,b,cuda,rounds,arg(3))

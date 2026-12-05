@@ -1,0 +1,245 @@
+// Recurrent cells with an explicit time axis and backpropagation through time.
+import "nn.tensor_ops"
+import "../vector.tn"
+
+extern fn tn_dyn_tensor_read_shape(t:*char, dims:*int) -> int
+extern fn tn_dyn_tensor_apply(op:int, dtype:int, a:*char, b:*char, c:*char) -> *char
+extern fn tn_dyn_tensor_retain(t:*char) -> *char
+extern fn tn_dyn_tensor_free(t:*char) -> int
+
+let RNN:int = 135
+let GRU:int = 136
+let LSTM:int = 137
+
+struct CellState:
+  hidden:*char
+  cell:*char
+
+struct RecurrentWeights:
+  input:*char
+  hidden:*char
+  input_bias:*char
+  hidden_bias:*char
+
+struct RecurrentRun:
+  ops:TensorOps
+  kind:int
+  width:int
+  one:*char
+  two:*char
+
+struct SequenceStep:
+  value:*char
+
+struct RecurrentResult:
+  output:*char
+  hidden:*char
+  cell:*char
+
+fn rnn_kind() -> int:
+  ret RNN
+
+fn gru_kind() -> int:
+  ret GRU
+
+fn lstm_kind() -> int:
+  ret LSTM
+
+fn is_recurrent(kind:int) -> bool:
+  ret kind == RNN || kind == GRU || kind == LSTM
+
+fn initial_state(hidden:*char, cell:*char) -> CellState:
+  ret CellState{hidden:hidden, cell:cell}
+
+fn parameters(wx:*char, wh:*char, bx:*char, bh:*char) -> RecurrentWeights:
+  ret RecurrentWeights{input:wx, hidden:wh, input_bias:bx, hidden_bias:bh}
+
+fn gate_count(kind:int) -> int:
+  if kind == GRU: ret 3
+  if kind == LSTM: ret 4
+  ret 1
+
+fn _sigmoid(run:RecurrentRun, x:*char) -> *char:
+  ret nn.tensor_ops.sigmoid(run.ops, x)
+
+fn _tanh(run:RecurrentRun, x:*char) -> *char:
+  let scaled = nn.tensor_ops.mul(run.ops, x, run.two)
+  defer tn_dyn_tensor_free(scaled)
+  let probability = _sigmoid(run, scaled)
+  defer tn_dyn_tensor_free(probability)
+  let doubled = nn.tensor_ops.mul(run.ops, probability, run.two)
+  defer tn_dyn_tensor_free(doubled)
+  ret nn.tensor_ops.sub(run.ops, doubled, run.one)
+
+fn _gate(run:RecurrentRun, x:*char, index:int) -> *char:
+  ret nn.tensor_ops.slice(run.ops, x, 1, index * run.width, (index + 1) * run.width, 1)
+
+fn _gated_sum(run:RecurrentRun, x:*char, h:*char, gate:int) -> *char:
+  let a = _gate(run, x, gate)
+  let b = _gate(run, h, gate)
+  defer tn_dyn_tensor_free(a)
+  defer tn_dyn_tensor_free(b)
+  let sum = nn.tensor_ops.add(run.ops, a, b)
+  defer tn_dyn_tensor_free(sum)
+  ret _sigmoid(run, sum)
+
+fn _gru(run:RecurrentRun, x:*char, h:*char, previous:*char) -> *char:
+  let reset = _gated_sum(run, x, h, 0)
+  let update = _gated_sum(run, x, h, 1)
+  let x_candidate = _gate(run, x, 2)
+  let h_candidate = _gate(run, h, 2)
+  defer tn_dyn_tensor_free(reset)
+  defer tn_dyn_tensor_free(update)
+  defer tn_dyn_tensor_free(x_candidate)
+  defer tn_dyn_tensor_free(h_candidate)
+  let gated = nn.tensor_ops.mul(run.ops, reset, h_candidate)
+  defer tn_dyn_tensor_free(gated)
+  let preactivation = nn.tensor_ops.add(run.ops, x_candidate, gated)
+  defer tn_dyn_tensor_free(preactivation)
+  let candidate = _tanh(run, preactivation)
+  defer tn_dyn_tensor_free(candidate)
+  let replace = nn.tensor_ops.sub(run.ops, run.one, update)
+  defer tn_dyn_tensor_free(replace)
+  let proposed = nn.tensor_ops.mul(run.ops, replace, candidate)
+  let kept = nn.tensor_ops.mul(run.ops, update, previous)
+  defer tn_dyn_tensor_free(proposed)
+  defer tn_dyn_tensor_free(kept)
+  ret nn.tensor_ops.add(run.ops, proposed, kept)
+
+fn _lstm(run:RecurrentRun, gates:*char, previous:*char) -> CellState:
+  let input_gate = _gate(run, gates, 0)
+  let forget_gate = _gate(run, gates, 1)
+  let candidate = _gate(run, gates, 2)
+  let output_gate = _gate(run, gates, 3)
+  defer tn_dyn_tensor_free(input_gate)
+  defer tn_dyn_tensor_free(forget_gate)
+  defer tn_dyn_tensor_free(candidate)
+  defer tn_dyn_tensor_free(output_gate)
+  let input_probability = _sigmoid(run, input_gate)
+  let forget_probability = _sigmoid(run, forget_gate)
+  let output_probability = _sigmoid(run, output_gate)
+  let proposal = _tanh(run, candidate)
+  defer tn_dyn_tensor_free(input_probability)
+  defer tn_dyn_tensor_free(forget_probability)
+  defer tn_dyn_tensor_free(output_probability)
+  defer tn_dyn_tensor_free(proposal)
+  let remembered = nn.tensor_ops.mul(run.ops, forget_probability, previous)
+  let written = nn.tensor_ops.mul(run.ops, input_probability, proposal)
+  defer tn_dyn_tensor_free(remembered)
+  defer tn_dyn_tensor_free(written)
+  let next_cell = nn.tensor_ops.add(run.ops, remembered, written)
+  let visible = _tanh(run, next_cell)
+  defer tn_dyn_tensor_free(visible)
+  let hidden = nn.tensor_ops.mul(run.ops, output_probability, visible)
+  ret CellState{hidden:hidden, cell:next_cell}
+
+fn _affine(ops:TensorOps, x:*char, w:*char, b:*char) -> *char:
+  let y = tn_dyn_tensor_apply(7, 3, x, w, b)
+  ret nn.tensor_ops.record(ops.training, 7, y, x, w, b)
+
+fn _step(run:RecurrentRun, x:*char, weights:RecurrentWeights, previous:CellState) -> CellState:
+  let h = _affine(run.ops, previous.hidden, weights.hidden, weights.hidden_bias)
+  defer tn_dyn_tensor_free(h)
+  if h == 0: ret CellState{}
+  if run.kind == GRU: ret CellState{hidden:_gru(run, x, h, previous.hidden)}
+  let gates = nn.tensor_ops.add(run.ops, x, h)
+  defer tn_dyn_tensor_free(gates)
+  if run.kind == LSTM: ret _lstm(run, gates, previous.cell)
+  ret CellState{hidden:_tanh(run, gates)}
+
+fn _state(ops:TensorOps, input:*char, batch:int, width:int) -> *char:
+  unsafe:
+    if input == 0:
+      let shape:[int;2] = [batch, width]
+      ret nn.tensor_ops.zeros(ops, 2, &shape[0])
+    let dims:[int;8]
+    if tn_dyn_tensor_read_shape(input, &dims[0]) != 2 || dims[0] != batch || dims[1] != width: ret 0 as *char
+  ret tn_dyn_tensor_retain(input)
+
+fn _free_steps(steps:*Vector<SequenceStep>):
+  if steps == 0: ret
+  for i = 0; i < steps.len; i++:
+    tn_dyn_tensor_free(vector.vector_get<SequenceStep>(steps, i).value)
+  vector.vector_free<SequenceStep>(steps)
+
+// Assemble the sequence with a balanced tree to avoid copying the full sequence for every step.
+fn _sequence(ops:TensorOps, steps:*Vector<SequenceStep>, batch:int, width:int, first:int, end:int) -> *char:
+  let shape:[int;3] = [batch, end - first, width]
+  unsafe:
+    if end == first + 1:
+      ret nn.tensor_ops.reshape(ops, vector.vector_get<SequenceStep>(steps, first).value, 3, &shape[0])
+    let middle = first + (end - first) / 2
+    let left = _sequence(ops, steps, batch, width, first, middle)
+    let right = _sequence(ops, steps, batch, width, middle, end)
+    defer tn_dyn_tensor_free(left)
+    defer tn_dyn_tensor_free(right)
+    if left == 0 || right == 0: ret 0 as *char
+    let blank = nn.tensor_ops.zeros(ops, 3, &shape[0])
+    defer tn_dyn_tensor_free(blank)
+    let partial = nn.tensor_ops.scatter(ops, blank, left, 1, 0, 1, middle - first)
+    defer tn_dyn_tensor_free(partial)
+    ret nn.tensor_ops.scatter(ops, partial, right, 1, middle - first, 1, end - middle)
+
+fn free_result(result:RecurrentResult):
+  tn_dyn_tensor_free(result.output)
+  tn_dyn_tensor_free(result.hidden)
+  tn_dyn_tensor_free(result.cell)
+
+fn forward(ops:TensorOps, kind:int, input:*char, weights:RecurrentWeights, initial:CellState, reverse:bool, sequence:bool) -> RecurrentResult:
+  let dims:[int;8]
+  let hidden_dims:[int;8]
+  unsafe:
+    if tn_dyn_tensor_read_shape(input, &dims[0]) != 3: ret RecurrentResult{}
+    if tn_dyn_tensor_read_shape(weights.hidden, &hidden_dims[0]) != 2: ret RecurrentResult{}
+  if dims[0] < 1 || dims[1] < 1 || dims[2] < 1: ret RecurrentResult{}
+  if kind != LSTM && initial.cell != 0: ret RecurrentResult{}
+  let batch = dims[0]
+  let length = dims[1]
+  let width = hidden_dims[0]
+  let projection = _affine(ops, input, weights.input, weights.input_bias)
+  defer tn_dyn_tensor_free(projection)
+  let one = nn.tensor_ops.scalar(ops, 1.0)
+  let two = nn.tensor_ops.scalar(ops, 2.0)
+  defer tn_dyn_tensor_free(one)
+  defer tn_dyn_tensor_free(two)
+  if projection == 0 || one == 0 || two == 0: ret RecurrentResult{}
+  let steps = vector.vector_new<SequenceStep>()
+  if steps == 0: ret RecurrentResult{}
+  defer _free_steps(steps)
+  if sequence:
+    for t = 0; t < length; t++:
+      let step:SequenceStep
+      unsafe:
+        if vector.vector_push<SequenceStep>(steps, &step) != 0: ret RecurrentResult{}
+  let state = CellState{hidden:_state(ops, initial.hidden, batch, width)}
+  if kind == LSTM: state.cell = _state(ops, initial.cell, batch, width)
+  let gate_shape:[int;2] = [batch, width * gate_count(kind)]
+  for index = 0; index < length && state.hidden != 0; index++:
+    if kind == LSTM && state.cell == 0: break
+    let t = index
+    if reverse: t = length - 1 - index
+    let time_slice = nn.tensor_ops.slice(ops, projection, 1, t, t + 1, 1)
+    let x = 0 as *char
+    unsafe:
+      if time_slice != 0: x = nn.tensor_ops.reshape(ops, time_slice, 2, &gate_shape[0])
+    let next:CellState
+    if x != 0: next = _step(RecurrentRun{ops:ops, kind:kind, width:width, one:one, two:two}, x, weights, state)
+    tn_dyn_tensor_free(time_slice)
+    tn_dyn_tensor_free(x)
+    tn_dyn_tensor_free(state.hidden)
+    tn_dyn_tensor_free(state.cell)
+    state = next
+    if sequence && state.hidden != 0:
+      vector.vector_get<SequenceStep>(steps, t).value = tn_dyn_tensor_retain(state.hidden)
+  let result = RecurrentResult{hidden:state.hidden, cell:state.cell}
+  if result.hidden == 0 || (kind == LSTM && result.cell == 0):
+    free_result(result)
+    ret RecurrentResult{}
+  result.output = tn_dyn_tensor_retain(result.hidden)
+  if sequence:
+    tn_dyn_tensor_free(result.output)
+    result.output = _sequence(ops, steps, batch, width, 0, length)
+  if result.output == 0:
+    free_result(result)
+    ret RecurrentResult{}
+  ret result

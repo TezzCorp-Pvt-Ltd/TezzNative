@@ -1,0 +1,205 @@
+// Train against a rank-two perturbation of a pretrained feed-forward projection.
+import "io"
+import "str"
+import "time"
+import "tztensor"
+import "nn.model"
+import "nn.training"
+import "nn.budget"
+import "nn.checkpoint"
+import "nn.dataset"
+import "nn.hybrid"
+
+let INPUTS:int = 576
+let OUTPUTS:int = 1536
+let RANK:int = 8
+let TRAIN_ROWS:int = 64
+let CPU_ROWS:int = 16
+let CHECK_ROWS:int = 32
+let TARGET_LOSS:float = 0.0025
+let MAX_STEPS:int = 256
+
+fn next_random(state:int) -> int:
+  state = (state ^ (state << 13)) & 4294967295
+  state = state ^ (state >> 17)
+  ret (state ^ (state << 5)) & 4294967295
+
+fn samples(rows:int, seed:int) -> Tensor<f32,2>:
+  let data = tensor_new<f32>(rows,INPUTS)
+  for i = 0; i < rows; i++:
+    for col = 0; col < INPUTS; col++:
+      seed = next_random(seed)
+      let magnitude = 0.0025
+      if col < 2: magnitude = 0.5
+      data[i,col] = (magnitude * (((seed & 65535) as float) / 32767.5 - 1.0)) as f32
+  ret data
+
+fn parameter(value:int, trainable:bool) -> *Parameter:
+  defer tztensor.tensor_free(value)
+  ret nn.model.parameter(value,trainable)
+
+fn read_weight(path:str) -> int:
+  let file = io.file_open(path,"rb")
+  if file == 0: ret 0
+  defer io.file_close(file)
+  let bytes = INPUTS * OUTPUTS * 4
+  if io.file_seek(file,0,io.seek_end()) != 0 || io.file_tell(file) != bytes: ret 0
+  if io.file_seek(file,0,io.seek_set()) != 0: ret 0
+  let matrix = tensor_new<f32>(INPUTS,OUTPUTS)
+  defer tensor_free(matrix)
+  let data = tensor_export_f32(matrix)
+  if data == 0: ret 0
+  unsafe:
+    if io.file_read(file,tztensor.tensor_data(data) as *char,bytes) != bytes:
+      tztensor.tensor_free(data)
+      ret 0
+  ret data
+
+fn placed(matrix:Tensor<f32,2>, device:int) -> int:
+  let copy = tensor_retain(matrix)
+  if device >= 0:
+    tensor_free(copy)
+    copy = tensor_cuda(matrix,device)
+  defer tensor_free(copy)
+  ret tensor_export_f32(copy)
+
+fn targets(teacher:*Module, input:Tensor<f32,2>, on_device:int, device:int) -> int:
+  let prediction = nn.model.forward(teacher,on_device)
+  if prediction == 0: ret 0
+  if tztensor.tensor_cpu(prediction) == 0:
+    tztensor.tensor_free(prediction)
+    ret 0
+  let values = tensor_import_f32<Tensor<f32,2>>(prediction)
+  defer tensor_free(values)
+  for sample = 0; sample < tztensor.tensor_dim(prediction,0); sample++:
+    let first = input[sample,0] * 0.5
+    let second = input[sample,1] * 0.35
+    for col = 0; col < OUTPUTS; col++:
+      values[sample,col] = values[sample,col] + first * (((col % 5 - 2) as f32) * 0.5) + second * ((col % 3 - 1) as f32)
+  if device >= 0 && tztensor.tensor_cuda(prediction) == 0:
+    tztensor.tensor_free(prediction)
+    ret 0
+  ret prediction
+
+fn make_model(source:int, quantized:bool) -> *Module:
+  let zero = tensor_new<f32>(OUTPUTS)
+  defer tensor_free(zero)
+  let w = nn.model.parameter(source,!quantized)
+  let b = parameter(tensor_export_f32(zero),!quantized)
+  defer nn.model.parameter_release(w)
+  defer nn.model.parameter_release(b)
+  if !quantized: ret nn.model.linear(w,b)
+  let down = tensor_new<f32>(INPUTS,RANK)
+  let up = tensor_new<f32>(RANK,OUTPUTS)
+  defer tensor_free(down)
+  defer tensor_free(up)
+  let random = 8173
+  for i = 0; i < INPUTS; i++:
+    for j = 0; j < RANK; j++:
+      random = next_random(random)
+      down[i,j] = (((random & 65535) as float) / 32767.5 - 1.0) * 0.028
+  let a = parameter(tensor_export_f32(down),true)
+  let c = parameter(tensor_export_f32(up),true)
+  defer nn.model.parameter_release(a)
+  defer nn.model.parameter_release(c)
+  ret nn.model.qlora_linear(w,b,a,c,8.0)
+
+fn evaluate(module:*Module, input:int, target:int, loss:*float) -> int:
+  let prediction = nn.model.forward(module,input)
+  defer tztensor.tensor_free(prediction)
+  if prediction == 0: ret -1
+  ret nn.training.mean_squared_error(prediction,target,loss)
+
+fn main() -> int:
+  if args_count() < 3 || args_count() > 5:
+    say "usage: qlora_projection WEIGHT.f32 full|qlora cpu|cuda|combined [CPU_THREADS] [EXPORT.ckpt]"
+    ret 1
+  let quantized = str.str_eq(arg(1),"qlora") != 0
+  let combined = str.str_eq(arg(2),"combined") != 0
+  let gpu = combined || str.str_eq(arg(2),"cuda") != 0
+  if !quantized && str.str_eq(arg(1),"full") == 0: ret 1
+  if !gpu && str.str_eq(arg(2),"cpu") == 0: ret 1
+  let device = -1
+  if gpu:
+    if tensor_cuda_count() < 1: ret 2
+    device = 0
+  let threads = 1
+  if args_count() > 3: threads = str.str_to_int(arg(3))
+  if threads < 1 || threads > 32: ret 1
+  let source = read_weight(arg(0))
+  defer tztensor.tensor_free(source)
+  if source == 0: ret 3
+  let teacher = make_model(source,false)
+  let model = make_model(source,quantized)
+  defer nn.model.free_module(teacher)
+  defer nn.model.free_module(model)
+  if teacher == 0 || model == 0: ret 4
+  if nn.model.place(teacher,device,nn.model.fp32()) != 0 || nn.model.place(model,device,nn.model.fp32()) != 0: ret 4
+  nn.model.train(teacher,false)
+  nn.model.train(model,false)
+  let features = samples(TRAIN_ROWS,8317)
+  let held_out = samples(CHECK_ROWS,104729)
+  defer tensor_free(features)
+  defer tensor_free(held_out)
+  let train_input = placed(features,device)
+  let check_input = placed(held_out,device)
+  defer tztensor.tensor_free(train_input)
+  defer tztensor.tensor_free(check_input)
+  let train_target = targets(teacher,features,train_input,device)
+  let check_target = targets(teacher,held_out,check_input,device)
+  defer tztensor.tensor_free(train_target)
+  defer tztensor.tensor_free(check_target)
+  if train_target == 0 || check_target == 0: ret 5
+  let rate = 0.004
+  if quantized: rate = 0.018
+  let optimizer = nn.training.optimizer(model,nn.training.adamw(rate,0.9,0.99,0.000001,0.0),1.0)
+  defer nn.training.free_optimizer(optimizer)
+  if optimizer == 0: ret 6
+  let input_shape = ExampleShape{rank:1,axes:[INPUTS,1,1,1,1,1,1]}
+  let target_shape = ExampleShape{rank:1,axes:[OUTPUTS,1,1,1,1,1,1]}
+  let memory = nn.budget.estimate(optimizer,input_shape,target_shape,32)
+  let settings = nn.budget.with_cpu_threads(nn.budget.profile(-1,-1,32,false),threads)
+  let placement = nn.hybrid.plan(CPU_ROWS,device,settings)
+  let before:float
+  let current:float
+  let report:TrainingReport
+  let peak_host = 0
+  let peak_cuda = 0
+  unsafe:
+    if evaluate(model,check_input,check_target,&before) != 0: ret 7
+  let started = time.monotonic_ns()
+  for step = 0; step < MAX_STEPS; step++:
+    unsafe:
+      if combined:
+        let hybrid:HybridReport
+        let status = nn.hybrid.train_mean_squared_error(optimizer,train_input,train_target,placement,0 as *LossScaler,&hybrid)
+        if status != 0:
+          say "combined training failed",status,"after",hybrid.training.microbatches,"microbatches"
+          ret 8
+        report = hybrid.training
+      else:
+        if nn.budget.train_mean_squared_error(optimizer,train_input,train_target,settings,0 as *LossScaler,&report) != 0: ret 8
+      if evaluate(model,check_input,check_target,&current) != 0: ret 9
+    if report.max_extra_host_bytes > peak_host: peak_host = report.max_extra_host_bytes
+    if report.max_extra_cuda_bytes > peak_cuda: peak_cuda = report.max_extra_cuda_bytes
+    if current <= TARGET_LOSS: break
+  let elapsed = time.monotonic_ns() - started
+  say "mode",arg(1),"device",arg(2),"steps",optimizer.step
+  say "validation_mse",before,current
+  say "time_ns",elapsed
+  say "resident_parameter_payload_bytes",memory.parameters_and_buffers
+  say "peak_additional_host_tensor_bytes",peak_host
+  say "peak_additional_cuda_tensor_bytes",peak_cuda
+  if current > TARGET_LOSS: ret 10
+  if quantized && args_count() == 5:
+    if nn.checkpoint.export_merged_lora(arg(4),model) != 0: ret 11
+    let merged = nn.checkpoint.load_frozen_linear(arg(4),INPUTS,OUTPUTS,-1)
+    defer nn.model.free_module(merged)
+    if merged == 0: ret 12
+    if gpu && (tztensor.tensor_cpu(check_input) == 0 || tztensor.tensor_cpu(check_target) == 0): ret 13
+    let deployed:float
+    unsafe:
+      if evaluate(merged,check_input,check_target,&deployed) != 0: ret 14
+    say "merged_cpu_validation_mse",deployed
+    if deployed > TARGET_LOSS: ret 15
+  ret 0

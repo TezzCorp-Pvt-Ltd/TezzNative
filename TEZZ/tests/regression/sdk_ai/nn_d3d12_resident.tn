@@ -1,0 +1,180 @@
+import "nn.d3d12"
+
+extern fn get_env(name:str) -> str
+
+struct DenseBatch:
+  input:int
+  target:int
+  model:ResidentDense
+
+fn example_batch() -> DenseBatch:
+  let input:[f32;6] = [1.0,0.0,0.0,2.0,3.0,1.0]
+  let target:[f32;6] = [2.0,-1.75,1.0,5.25,6.5,-0.75]
+  let weights:[f32;4] = [2.0,-1.0,0.5,3.0]
+  let bias:[f32;2] = [1.0,0.25]
+  unsafe:
+    ret DenseBatch{input:nn.d3d12.upload(3,2,&input[0],6),target:nn.d3d12.upload(3,2,&target[0],6),model:ResidentDense{weights:nn.d3d12.upload(2,2,&weights[0],4),bias:nn.d3d12.upload(1,2,&bias[0],2)}}
+
+fn release(batch:DenseBatch):
+  nn.d3d12.free_tensor(batch.input)
+  nn.d3d12.free_tensor(batch.target)
+  nn.d3d12.free_dense(batch.model)
+
+fn equals(tensor:int, expected:*f32, elements:int) -> bool:
+  let values:[f32;6]
+  unsafe:
+    if elements < 1 || elements > 6 || nn.d3d12.download(tensor,&values[0],elements) != 0: ret false
+    for i = 0; i < elements; i++:
+      let delta = values[i]-expected[i]
+      if !(delta >= -0.00002 && delta <= 0.00002): ret false
+  ret true
+
+fn closed_on_other_thread(tensor:int) -> int:
+  if nn.d3d12.dim(tensor,0) != -1 || nn.d3d12.free_tensor(tensor) != -1: ret 1
+  ret 0
+
+fn operators(batch:DenseBatch) -> int:
+  let seed_data:[f32;6] = [1.0,1.0,1.0,1.0,1.0,1.0]
+  let seed = -1
+  unsafe:
+    seed = nn.d3d12.upload(3,2,&seed_data[0],6)
+  defer nn.d3d12.free_tensor(seed)
+  let product = nn.d3d12.matmul(batch.input,batch.model.weights)
+  let result = nn.d3d12.linear(batch.input,batch.model.weights,batch.model.bias)
+  let positive = nn.d3d12.relu(result)
+  let rx = nn.d3d12.relu_gradient(result,seed)
+  let dx = nn.d3d12.input_gradient(seed,batch.model.weights)
+  let dw = nn.d3d12.weight_gradient(batch.input,seed)
+  let db = nn.d3d12.sum_columns(seed)
+  let added = nn.d3d12.add(batch.input,batch.input)
+  let loss = nn.d3d12.mean_squared_error(result,batch.target)
+  let dloss = nn.d3d12.mse_gradient(result,batch.target)
+  defer nn.d3d12.free_tensor(product)
+  defer nn.d3d12.free_tensor(result)
+  defer nn.d3d12.free_tensor(positive)
+  defer nn.d3d12.free_tensor(rx)
+  defer nn.d3d12.free_tensor(dx)
+  defer nn.d3d12.free_tensor(dw)
+  defer nn.d3d12.free_tensor(db)
+  defer nn.d3d12.free_tensor(added)
+  defer nn.d3d12.free_tensor(loss)
+  defer nn.d3d12.free_tensor(dloss)
+  if nn.d3d12.dim(result,0) != 3 || nn.d3d12.dim(result,1) != 2 || nn.d3d12.dim(result,2) != -1: ret 1
+  if nn.d3d12.matmul(batch.model.bias,batch.model.bias) != -1 || nn.d3d12.add(batch.input,batch.model.weights) != -1: ret 2
+  let p:[f32;6] = [2.0,-1.0,1.0,6.0,6.5,0.0]
+  let y:[f32;6] = [3.0,-0.75,2.0,6.25,7.5,0.25]
+  let act:[f32;6] = [3.0,0.0,2.0,6.25,7.5,0.25]
+  let gate:[f32;6] = [1.0,0.0,1.0,1.0,1.0,1.0]
+  let x_grad:[f32;6] = [1.0,3.5,1.0,3.5,1.0,3.5]
+  let w_grad:[f32;4] = [4.0,4.0,3.0,3.0]
+  let b_grad:[f32;2] = [3.0,3.0]
+  let sum:[f32;6] = [2.0,0.0,0.0,4.0,6.0,2.0]
+  let one:[f32;1] = [1.0]
+  let third = (1.0 as f32)/3.0
+  let grad:[f32;6] = [third,third,third,third,third,third]
+  unsafe:
+    if !equals(product,&p[0],6) || !equals(result,&y[0],6): ret 3
+    if !equals(positive,&act[0],6) || !equals(rx,&gate[0],6): ret 4
+    if !equals(dx,&x_grad[0],6) || !equals(dw,&w_grad[0],4) || !equals(db,&b_grad[0],2): ret 5
+    if !equals(added,&sum[0],6) || !equals(loss,&one[0],1) || !equals(dloss,&grad[0],6): ret 6
+    let untouched:[f32;1] = [19.0]
+    if nn.d3d12.download(result,&untouched[0],1) != -1 || untouched[0] != 19.0: ret 7
+  let pending = await offload(closed_on_other_thread(result))
+  if !result_is_ok(pending) || result_value(pending) != 0: ret 8
+  ret 0
+
+fn training(batch:DenseBatch) -> int:
+  let state = nn.d3d12.resident_stats()
+  let current = nn.d3d12.dense_mse_step(batch.model,batch.input,batch.target,0.08,false)
+  if current.weights < 1: ret 1
+  for i = 1; i < 80; i++:
+    let next = nn.d3d12.dense_mse_step(current,batch.input,batch.target,0.08,false)
+    nn.d3d12.free_dense(current)
+    if next.weights < 1: ret 2
+    current = next
+  defer nn.d3d12.free_dense(current)
+  let prediction = nn.d3d12.linear(batch.input,current.weights,current.bias)
+  defer nn.d3d12.free_tensor(prediction)
+  let loss = nn.d3d12.mean_squared_error(prediction,batch.target)
+  defer nn.d3d12.free_tensor(loss)
+  let final = nn.d3d12.resident_stats()
+  if final.uploaded_bytes != state.uploaded_bytes || final.downloaded_bytes != state.downloaded_bytes: ret 3
+  if final.dispatches-state.dispatches != 482 || final.submissions-state.submissions != 82: ret 4
+  let value:[f32;1]
+  unsafe:
+    if nn.d3d12.download(loss,&value[0],1) != 0: ret 5
+  if !(value[0] >= 0.0 && value[0] < 0.025): ret 6
+  let relu_step = nn.d3d12.dense_mse_step(batch.model,batch.input,batch.target,0.05,true)
+  defer nn.d3d12.free_dense(relu_step)
+  if relu_step.weights < 1 || relu_step.bias < 1: ret 7
+  let updated_weights:[f32;4] = [1.9333333,-1.05,0.45,2.95]
+  let updated_bias:[f32;2] = [0.95,0.21666667]
+  unsafe:
+    if !equals(relu_step.weights,&updated_weights[0],4) || !equals(relu_step.bias,&updated_bias[0],2): ret 8
+  ret 0
+
+fn recording(batch:DenseBatch) -> int:
+  let before = nn.d3d12.resident_stats()
+  if nn.d3d12.commit() != -1 || nn.d3d12.cancel() != -1: ret 1
+  if nn.d3d12.record() != 0 || nn.d3d12.record() != -1: ret 2
+  let first = nn.d3d12.linear(batch.input,batch.model.weights,batch.model.bias)
+  let second = nn.d3d12.relu(first)
+  if first < 1 || second < 1 || nn.d3d12.free_tensor(first) != 0: ret 3
+  if nn.d3d12.dim(first,0) != -1 || nn.d3d12.dim(second,0) != 3: ret 4
+  let values:[f32;6] = [3.0,0.0,2.0,6.25,7.5,0.25]
+  unsafe:
+    if nn.d3d12.upload(3,2,&values[0],6) != -1: ret 5
+    if nn.d3d12.download(second,&values[0],6) != -1: ret 6
+  if nn.d3d12.commit() != 0: ret 7
+  unsafe:
+    if !equals(second,&values[0],6): ret 8
+  if nn.d3d12.free_tensor(second) != 0: ret 9
+  if nn.d3d12.record() != 0: ret 10
+  let canceled = nn.d3d12.relu(batch.input)
+  if canceled < 1 || nn.d3d12.cancel() != 0 || nn.d3d12.dim(canceled,0) != -1: ret 11
+  if nn.d3d12.record() != 0: ret 12
+  let rolled_back = nn.d3d12.relu(batch.input)
+  if rolled_back < 1 || nn.d3d12.linear(batch.input,batch.model.weights,0) != -1: ret 13
+  if nn.d3d12.commit() != -1 || nn.d3d12.dim(rolled_back,0) != -1: ret 14
+  let after = nn.d3d12.resident_stats()
+  if after.bytes != before.bytes || nn.d3d12.dim(batch.input,0) != 3: ret 15
+  if after.dispatches-before.dispatches != 2 || after.submissions-before.submissions != 1: ret 16
+  if after.uploaded_bytes != before.uploaded_bytes || after.downloaded_bytes-before.downloaded_bytes != 24: ret 17
+  ret 0
+
+fn budget() -> int:
+  if nn.d3d12.begin_resident(0,64,160) != 0: ret 1
+  defer nn.d3d12.end()
+  let batch = example_batch()
+  defer release(batch)
+  if nn.d3d12.resident_stats().bytes != 72: ret 2
+  let failed = nn.d3d12.dense_mse_step(batch.model,batch.input,batch.target,0.08,false)
+  if failed.weights != -1 || failed.bias != -1: ret 3
+  let state = nn.d3d12.resident_stats()
+  if state.bytes != 72 || state.peak_bytes != 160 || state.dispatches != 0 || state.submissions != 0: ret 4
+  let weights:[f32;4] = [2.0,-1.0,0.5,3.0]
+  let bias:[f32;2] = [1.0,0.25]
+  unsafe:
+    if !equals(batch.model.weights,&weights[0],4) || !equals(batch.model.bias,&bias[0],2): ret 5
+  ret 0
+
+fn main() -> int:
+  if nn.d3d12.begin_resident(0,64,0) != -1 || nn.d3d12.free_tensor(1) != -1: ret 1
+  if strcmp(get_env("TEZZ_TEST_REQUIRE_D3D12"),"1") != 0: ret 0
+  if nn.d3d12.begin_resident(0,256,4096) != 0: ret 2
+  let batch = example_batch()
+  if batch.model.weights < 1 || batch.input < 1 || batch.target < 1: ret 3
+  let result = operators(batch)
+  if result != 0: ret 10+result
+  let learned = training(batch)
+  if learned != 0: ret 20+learned
+  let recorded = recording(batch)
+  if recorded != 0: ret 60+recorded
+  let stale = batch.input
+  release(batch)
+  if nn.d3d12.resident_stats().bytes != 0: ret 30
+  if nn.d3d12.end() != 0 || nn.d3d12.dim(stale,0) != -1 || nn.d3d12.free_tensor(stale) != -1: ret 31
+  let limited = budget()
+  if limited != 0: ret 40+limited
+  if nn.d3d12.free_tensor(stale) != -1: ret 50
+  ret 0

@@ -1,0 +1,926 @@
+// Bounded, single-stream generation from a frozen causal decoder.
+import "nn.model"
+import "nn.sampling"
+import "nn.tensor_ops"
+import "tzcpu"
+import "tzgpu"
+import "tztensor"
+import "time"
+import "../vector.tn"
+
+extern fn tn_dyn_tensor_create(dtype:int, rank:int, dims:*int, source:*char) -> *char
+extern fn tn_dyn_tensor_read_shape(value:*char, dims:*int) -> int
+extern fn tn_dyn_tensor_slice(value:*char, axis:int, from:int, to:int, step:int) -> *char
+extern fn tn_dyn_tensor_retain(value:*char) -> *char
+extern fn tn_dyn_tensor_free(value:*char) -> int
+extern fn tn_dyn_tensor_tape_values(value:*char) -> *char
+extern fn tn_dyn_tensor_tape_storage(value:*char, adjoint:int) -> *char
+extern fn tn_dyn_tensor_f32_storage(value:*char, adjoint:int) -> *char
+extern fn tn_dyn_tensor_cuda_scratch_f32(count:int, ordinal:int) -> *char
+extern fn tn_dyn_tensor_workspace_new(ordinal:int, max_bytes:int) -> *char
+extern fn tn_dyn_tensor_workspace_begin(workspace:*char) -> int
+extern fn tn_dyn_tensor_workspace_begin_generation(workspace:*char) -> int
+extern fn tn_dyn_tensor_workspace_end(workspace:*char) -> int
+extern fn tn_dyn_tensor_workspace_hits(workspace:*char) -> int
+extern fn tn_dyn_tensor_workspace_free(workspace:*char) -> int
+extern fn tn_dyn_tensor_kv8_append(cache:*char, input:*char, offset:int) -> int
+extern fn tn_dyn_tensor_kv8_attention(query:*char, keys:*char, values:*char, offset:int) -> *char
+extern fn tn_dyn_tensor_paged_attention(query:*char, pages:*char, count:int, stride:int, offset:int, format:int) -> *char
+extern fn tn_tensor_storage_data(storage:*char) -> *char
+extern fn tn_tensor_storage_alloc_f32(count:int) -> *char
+extern fn tn_tensor_storage_device(storage:*char) -> int
+extern fn tn_tensor_storage_release(storage:*char) -> int
+extern fn tn_tensor_budget_begin_profile(host_bytes:int, cuda_bytes:int, cpu_threads:int) -> int
+extern fn tn_tensor_budget_end(peaks:*int) -> int
+
+enum GenerationStatus:
+  GENERATE_INVALID = -1
+  GENERATE_CONTEXT = -2
+  GENERATE_MEMORY = -3
+  GENERATE_BACKEND = -4
+  GENERATE_GRAPH = -5
+  GENERATE_LIMIT = 0
+  GENERATE_EOS = 1
+  GENERATE_CANCELLED = 2
+
+let _PREFILL_ROWS:int = 16
+let _MAX_PREFILL_ROWS:int = 256
+let _MAX_DRAFT_TOKENS:int = 15
+let _LOOKUP_WINDOW:int = 8192
+let _LOOKUP_SUFFIX:int = 8
+let _LOOKUP_MIN:int = 3
+let _KV_FP32:int = 0
+let _KV_FP16:int = 1
+let _KV_INT8:int = 2
+
+struct DecoderLayout:
+  vocabulary:int
+  indexed:bool
+  width:int
+  layers:int
+  cache_row_bytes:int
+  int8_row_bytes:int
+
+struct CacheLayer:
+  key:*char
+  value:*char
+
+struct CachePool:
+  layers:*Vector<CacheLayer>
+  max_pages:int
+  reused:int
+
+struct DecoderCache:
+  layers:*Vector<CacheLayer>
+  page_rows:int
+  layer_count:int
+  format:int
+  row_bytes:int
+  sealed_rows:int
+  pool:*CachePool
+  sampling:SamplingOptions
+
+struct GenerationOptions:
+  context:int
+  new_tokens:int
+  eos:int
+  host_limit:int
+  cuda_limit:int
+  cpu_threads:int
+  half_cache:bool
+  int8_cache:bool
+  cuda_graph:bool
+  page_rows:int
+  prefill_rows:int
+  sampling:SamplingOptions
+  prefer_cuda_graph:bool
+
+struct GenerationReport:
+  status:int
+  generated:int
+  available:int
+  cache_bytes:int
+  host_peak:int
+  cuda_peak:int
+  first_token_ns:int
+  elapsed_ns:int
+  graph_steps:int
+  graph_setup_ns:int
+  graph_workspace_bytes:int
+  graph_weight_bytes:int
+  draft_proposed:int
+  draft_accepted:int
+  verification_steps:int
+  draft_ns:int
+  verification_ns:int
+  prefill_chunks:int
+  workspace_hits:int
+
+fn _begin_workspace(model:*Module) -> *char:
+  let none = 0 as *char
+  let ordinal = nn.model.device(model)
+  if ordinal < 0: ret none
+  let workspace = tn_dyn_tensor_workspace_new(ordinal,33554432)
+  if workspace == 0: ret none
+  if tn_dyn_tensor_workspace_begin_generation(workspace) == 0: ret workspace
+  tn_dyn_tensor_workspace_free(workspace)
+  ret none
+
+fn _end_workspace(workspace:*char) -> int:
+  if workspace == 0: ret 0
+  let status = tn_dyn_tensor_workspace_end(workspace)
+  let released = tn_dyn_tensor_workspace_free(workspace)
+  if status != 0 || released != 0: ret -1
+  ret 0
+
+// The following fixed-width records match the CUDA decoder graph provider.
+struct DecodeAffine:
+  weights:int
+  bias:int
+  format:int
+  relu:int
+
+struct CudaSampling:
+  temperature:float
+  top_p:float
+  top_k:int
+  seed:int
+
+struct DecodeGraphModel:
+  width:int
+  vocabulary:int
+  capacity:int
+  cache_format:int
+  indexed:int
+  embedding:int
+  embedding_q8:int
+  norm:int
+  epsilon:float
+  embedding_projection:DecodeAffine
+  logits:DecodeAffine
+
+struct DecodeGraphLayer:
+  heads:int
+  kv_heads:int
+  head_width:int
+  hidden:int
+  keys:int
+  values:int
+  attention_norm:int
+  feedforward_norm:int
+  rope:float
+  attention_epsilon:float
+  feedforward_epsilon:float
+  query:DecodeAffine
+  key:DecodeAffine
+  value:DecodeAffine
+  projection:DecodeAffine
+  gate:DecodeAffine
+  up:DecodeAffine
+  down:DecodeAffine
+
+struct DecodeGraphLayerV2:
+  base:DecodeGraphLayer
+  query_norm:int
+  key_norm:int
+  query_epsilon:float
+  key_epsilon:float
+
+struct DecodeReplay:
+  handle:int
+  scratch:*char
+  bytes:int
+  weights:*Vector<ReplayWeight>
+
+struct ReplayWeight:
+  value:*char
+  bytes:int
+
+fn layout(model:*Module) -> DecoderLayout:
+  let invalid:DecoderLayout
+  let size = nn.model.sequential_size(model)
+  if size < 4 || nn.model.is_training(model) || nn.model.precision(model) != nn.model.fp32(): ret invalid
+  let embedding = nn.model.sequential_child(model,0)
+  let norm = nn.model.sequential_child(model,size-2)
+  let logits = nn.model.sequential_child(model,size-1)
+  let mode = nn.model._decoder_input_mode(embedding)
+  if mode < 0 || !nn.model._decoder_output_valid(norm,logits): ret invalid
+  let weight:[int;8]
+  let projection:[int;8]
+  unsafe:
+    if !nn.model._decoder_projection_shape(embedding,&weight[0]) || !nn.model._decoder_projection_shape(logits,&projection[0]): ret invalid
+  if weight[0] < 1 || weight[0] > 16777216 || weight[1] < 1 || weight[1] > 65536 || projection[0] != weight[1] || projection[1] != weight[0]:
+    ret invalid
+  let result = DecoderLayout{vocabulary:weight[0], indexed:mode == 1, width:weight[1], layers:size-3}
+  for i = 1; i <= result.layers; i++:
+    let block = nn.model.sequential_child(model,i)
+    let layer = nn.model._inference_layout(block)
+    if !nn.model._decoder_block_valid(block,result.width):
+      ret invalid
+    result.cache_row_bytes = result.cache_row_bytes + 8 * layer.p1 * layer.p2
+    result.int8_row_bytes = result.int8_row_bytes + 8 * layer.p1 * _kv8_words(layer.p2)
+  ret result
+
+fn _kv8_words(width:int) -> int:
+  ret 1+(width+3)/4
+
+fn _cache_tensor(block:*Module, rows:int, format:int) -> *char:
+  let layout = nn.model._inference_layout(block)
+  let shape:[int;4] = [1,layout.p1,rows,layout.p2]
+  if format == _KV_INT8: shape[3] = _kv8_words(layout.p2)
+  let dtype = nn.model.fp32()
+  if format == _KV_FP16: dtype = nn.model.fp16()
+  let none = 0 as *char
+  let host:*char
+  unsafe:
+    host = tn_dyn_tensor_create(dtype,4,&shape[0],none)
+  defer tn_dyn_tensor_free(host)
+  ret nn.model._device(host,nn.model.device(block))
+
+fn _truncate_cache(cache:*Vector<CacheLayer>, count:int):
+  for i = count; i < cache.len; i++:
+    let layer = vector.vector_get<CacheLayer>(cache,i)
+    tn_dyn_tensor_free(layer.key)
+    tn_dyn_tensor_free(layer.value)
+  cache.len = count
+
+fn _free_cache(cache:*Vector<CacheLayer>):
+  if cache == 0: ret
+  _truncate_cache(cache,0)
+  vector.vector_free<CacheLayer>(cache)
+
+fn _new_cache_pool(max_pages:int) -> CachePool:
+  if max_pages == 0: ret CachePool{}
+  ret CachePool{layers:vector.vector_new<CacheLayer>(),max_pages:max_pages}
+
+fn _recycle_cache(cache:*DecoderCache):
+  if cache.layers == 0: ret
+  let pool = cache.pool
+  if cache.page_rows > 0 && pool != 0 && pool.layers != 0:
+    let first = cache.sealed_rows/cache.page_rows*cache.layer_count
+    let private_pages = (cache.layers.len-first)/cache.layer_count
+    let available = pool.max_pages-pool.layers.len/cache.layer_count
+    if available > private_pages: available = private_pages
+    let slots = available*cache.layer_count
+    if slots > 0 && vector.vector_reserve<CacheLayer>(pool.layers,pool.layers.len+slots) == 0:
+      let from = cache.layers.len-slots
+      unsafe:
+        for i = 0; i < slots; i++: pool.layers.data[pool.layers.len+i] = cache.layers.data[from+i]
+      pool.layers.len = pool.layers.len+slots
+      cache.layers.len = from
+  _free_cache(cache.layers)
+
+fn _add_cache_page(model:*Module, cache:*DecoderCache, rows:int) -> bool:
+  let start = cache.layers.len
+  if vector.vector_reserve<CacheLayer>(cache.layers,start+cache.layer_count) != 0: ret false
+  let pool = cache.pool
+  if pool != 0 && pool.layers != 0 && pool.layers.len >= cache.layer_count:
+    let from = pool.layers.len-cache.layer_count
+    unsafe:
+      for i = 0; i < cache.layer_count; i++: cache.layers.data[start+i] = pool.layers.data[from+i]
+    cache.layers.len = start+cache.layer_count
+    pool.layers.len = from
+    pool.reused = pool.reused+1
+    ret true
+  for i = 0; i < cache.layer_count; i++:
+    let block = nn.model.sequential_child(model,i+1)
+    let layer = CacheLayer{key:_cache_tensor(block,rows,cache.format),value:_cache_tensor(block,rows,cache.format)}
+    unsafe:
+      if layer.key == 0 || layer.value == 0 || vector.vector_push<CacheLayer>(cache.layers,&layer) != 0:
+        tn_dyn_tensor_free(layer.key)
+        tn_dyn_tensor_free(layer.value)
+        _truncate_cache(cache.layers,start)
+        ret false
+  ret true
+
+fn _ensure_cache_page(model:*Module, cache:*DecoderCache, position:int, report:*GenerationReport) -> bool:
+  if cache.page_rows == 0 || position/cache.page_rows < cache.layers.len/cache.layer_count: ret true
+  if !_add_cache_page(model,cache,cache.page_rows): ret false
+  report.cache_bytes = report.cache_bytes+cache.page_rows*cache.row_bytes
+  ret true
+
+fn _cache_values(block:*Module, source:*char, half:bool) -> *char:
+  if !half: ret tn_dyn_tensor_tape_values(source)
+  let packed = nn.model._cast_compute(block,source,nn.model.fp16())
+  defer tn_dyn_tensor_free(packed)
+  ret tn_dyn_tensor_tape_values(packed)
+
+fn _append(block:*Module, destination:*char, source:*char, offset:int, half:bool) -> int:
+  let device = nn.model.device(block)
+  let from_shape:[int;8]
+  let to_shape:[int;8]
+  unsafe:
+    if tn_dyn_tensor_read_shape(source,&from_shape[0]) != 4 || tn_dyn_tensor_read_shape(destination,&to_shape[0]) != 4: ret -1
+  if from_shape[0] != 1 || to_shape[0] != 1 || from_shape[1] != to_shape[1] || from_shape[3] != to_shape[3] || from_shape[2] > to_shape[2]-offset: ret -1
+  let from_storage = _cache_values(block,source,half)
+  let to_storage = tn_dyn_tensor_tape_values(destination)
+  defer tn_tensor_storage_release(from_storage)
+  defer tn_tensor_storage_release(to_storage)
+  if from_storage == 0 || to_storage == 0: ret -1
+  let width = 4
+  if half: width = 2
+  unsafe:
+    let from = tn_tensor_storage_data(from_storage) as int
+    let to = tn_tensor_storage_data(to_storage) as int
+    let bytes = from_shape[2] * from_shape[3] * width
+    let pitch = to_shape[2]*to_shape[3]*width
+    let start = to+offset*to_shape[3]*width
+    if device >= 0: ret tzgpu.tz_cuda_copy_rows_on(start,from,bytes,pitch,from_shape[1],device)
+    for i = 0; i < from_shape[1]; i++:
+      if tzcpu.tz_cpu_memcpy(start+i*pitch,from+i*bytes,bytes) != 0: ret -1
+  ret 0
+
+fn _cached_attention(block:*Module, cache:*DecoderCache, index:int, projected:DecoderProjection, offset:int, rows:int) -> *char:
+  let none = 0 as *char
+  if projected.query == 0 || offset < cache.sealed_rows: ret none
+  let page = index
+  let local_offset = offset
+  if cache.page_rows > 0:
+    page = index+(offset/cache.page_rows)*cache.layer_count
+    local_offset = offset%cache.page_rows
+  let pair = vector.vector_get<CacheLayer>(cache.layers,page)
+  if cache.format == _KV_INT8:
+    if tn_dyn_tensor_kv8_append(pair.key,projected.key,local_offset) != 0 || tn_dyn_tensor_kv8_append(pair.value,projected.value,local_offset) != 0: ret none
+  else:
+    let half = cache.format == _KV_FP16
+    if _append(block,pair.key,projected.key,local_offset,half) != 0 || _append(block,pair.value,projected.value,local_offset,half) != 0: ret none
+  if cache.page_rows > 0:
+    let first = vector.vector_get<CacheLayer>(cache.layers,index)
+    ret tn_dyn_tensor_paged_attention(projected.query,first as *char,cache.layers.len/cache.layer_count,cache.layer_count,offset,cache.format)
+  if cache.format == _KV_INT8: ret tn_dyn_tensor_kv8_attention(projected.query,pair.key,pair.value,offset)
+  let keys = tn_dyn_tensor_slice(pair.key,2,0,offset+rows,1)
+  let values = tn_dyn_tensor_slice(pair.value,2,0,offset+rows,1)
+  defer tn_dyn_tensor_free(keys)
+  defer tn_dyn_tensor_free(values)
+  ret nn.model._decoder_cached_attention(projected,keys,values,offset)
+
+fn _cached_block(block:*Module, cache:*DecoderCache, index:int, input:*char, offset:int, rows:int) -> *char:
+  let projected = nn.model._decoder_project(block,input,offset,true)
+  defer nn.model._free_decoder_projection(projected)
+  let attention = _cached_attention(block,cache,index,projected,offset,rows)
+  defer tn_dyn_tensor_free(attention)
+  let combined = nn.model._decoder_attention_output(block,attention)
+  defer tn_dyn_tensor_free(combined)
+  ret nn.model._decoder_residual(block,input,combined)
+
+fn _embedding(model:*Module, spec:DecoderLayout, tokens:*i32, count:int) -> *char:
+  let none = 0 as *char
+  let width = 1
+  if !spec.indexed: width = spec.vocabulary
+  let shape:[int;3] = [1,count,width]
+  unsafe:
+    let host = tn_dyn_tensor_create(nn.model.fp32(),3,&shape[0],none)
+    defer tn_dyn_tensor_free(host)
+    let storage = tn_dyn_tensor_tape_values(host)
+    defer tn_tensor_storage_release(storage)
+    if storage == 0: ret none
+    let data = tn_tensor_storage_data(storage) as *f32
+    for i = 0; i < count; i++:
+      if tokens[i] < 0 || tokens[i] >= spec.vocabulary: ret none
+      if spec.indexed: data[i] = tokens[i] as f32
+      else: data[i*width+tokens[i]] = 1.0
+    let input = tn_dyn_tensor_retain(host)
+    if !spec.indexed:
+      tn_dyn_tensor_free(input)
+      input = nn.model._device(host,nn.model.device(model))
+    defer tn_dyn_tensor_free(input)
+    ret nn.model._forward(nn.model.sequential_child(model,0),input)
+
+fn _logits(model:*Module, spec:DecoderLayout, hidden:*char) -> *char:
+  let norm = nn.model._forward(nn.model.sequential_child(model,spec.layers+1),hidden)
+  defer tn_dyn_tensor_free(norm)
+  if norm == 0: ret 0 as *char
+  ret nn.model._forward(nn.model.sequential_child(model,spec.layers+2),norm)
+
+fn _advance_hidden(model:*Module, spec:DecoderLayout, cache:*DecoderCache, tokens:*i32, offset:int, count:int) -> *char:
+  let current = _embedding(model,spec,tokens,count)
+  for i = 0; i < spec.layers && current != 0; i++:
+    let next = _cached_block(nn.model.sequential_child(model,i+1),cache,i,current,offset,count)
+    tn_dyn_tensor_free(current)
+    current = next
+  ret current
+
+fn _sample_rows(values:int, device:int, vocabulary:int, rows:int, tokens:*i32, options:SamplingOptions, positions:*SamplingPosition) -> int:
+  unsafe:
+    if device < 0:
+      for i = 0; i < rows; i++:
+        let row = (values+i*vocabulary*4) as *f32
+        let unit = nn.sampling._unit(positions[i].seed,positions[i].position)
+        let token = nn.sampling.sample(row,vocabulary,options,unit)
+        if token < 0: ret -1
+        tokens[i] = token as i32
+      ret 0
+    let previous = tzgpu.tz_cuda_current_device()
+    if previous < 0 || (previous != device && tzgpu.tz_cuda_set_device(device) != 0): ret -1
+    defer tzgpu.tz_cuda_set_device(previous)
+    let settings = CudaSampling{temperature:options.temperature,top_p:options.top_p,top_k:options.top_k}
+    let words = tzgpu.tz_gpu_sample_words(vocabulary,(&settings) as int)
+    if words < 1: ret -1
+    let scratch = tn_dyn_tensor_cuda_scratch_f32(words,device)
+    let ids = tn_dyn_tensor_cuda_scratch_f32(rows,device)
+    defer tztensor._storage_release(scratch)
+    defer tztensor._storage_release(ids)
+    if scratch == 0 || ids == 0: ret -1
+    let workspace = tn_tensor_storage_data(scratch) as int
+    let output = tn_tensor_storage_data(ids) as int
+    for i = 0; i < rows; i++:
+      settings.seed = positions[i].seed
+      if tzgpu.tz_gpu_sample_f32(values+i*vocabulary*4,output+i*4,vocabulary,workspace,words,(&settings) as int,positions[i].position) != 0: ret -1
+    if tzgpu.tz_cuda_memcpy(tokens as int,output,rows*4,2) != 0: ret -1
+    for i = 0; i < rows; i++:
+      if tokens[i] < 0: ret -1
+  ret 0
+
+fn _select_rows(model:*Module, spec:DecoderLayout, hidden:*char, rows:int, tokens:*i32, options:SamplingOptions, positions:*SamplingPosition) -> int:
+  let result = _logits(model,spec,hidden)
+  defer tn_dyn_tensor_free(result)
+  let storage = tn_dyn_tensor_tape_values(result)
+  defer tn_tensor_storage_release(storage)
+  if storage == 0: ret -1
+  unsafe:
+    let values = tn_tensor_storage_data(storage) as int
+    let device = nn.model.device(model)
+    if options.temperature > 0.0: ret _sample_rows(values,device,spec.vocabulary,rows,tokens,options,positions)
+    if device < 0:
+      for i = 0; i < rows; i++:
+        let token = tzcpu.tz_cpu_argmax_f32(values+i*spec.vocabulary*4,spec.vocabulary)
+        if token < 0: ret -1
+        tokens[i] = token as i32
+      ret 0
+    let previous = tzgpu.tz_cuda_current_device()
+    if previous < 0 || (previous != device && tzgpu.tz_cuda_set_device(device) != 0): ret -1
+    defer tzgpu.tz_cuda_set_device(previous)
+    let scratch = tn_dyn_tensor_cuda_scratch_f32(rows,device)
+    defer tztensor._storage_release(scratch)
+    if scratch == 0: ret -1
+    let output = tn_tensor_storage_data(scratch) as int
+    let selected = 0
+    if rows == 1: selected = tzgpu.tz_gpu_argmax_f32(values,output,spec.vocabulary)
+    else: selected = tzgpu.tz_gpu_argmax_rows_f32(values,output,rows,spec.vocabulary)
+    if selected != 0 || tzgpu.tz_cuda_memcpy(tokens as int,output,rows*4,2) != 0: ret -1
+    for i = 0; i < rows; i++:
+      if tokens[i] < 0: ret -1
+    ret 0
+
+fn _advance(model:*Module, spec:DecoderLayout, cache:*DecoderCache, tokens:*i32, offset:int, count:int, logits:bool) -> int:
+  let current = _advance_hidden(model,spec,cache,tokens,offset,count)
+  defer tn_dyn_tensor_free(current)
+  if current == 0: ret -1
+  if !logits: ret 0
+  let last = tn_dyn_tensor_slice(current,1,count-1,count,1)
+  defer tn_dyn_tensor_free(last)
+  let token:i32
+  let sample_at = SamplingPosition{seed:cache.sampling.seed,position:offset+count-1}
+  unsafe:
+    if last == 0 || _select_rows(model,spec,last,1,&token,cache.sampling,&sample_at) != 0: ret -1
+  ret token as int
+
+fn _replay_address(value:*char, ordinal:int, opaque:bool) -> int:
+  let storage = tn_dyn_tensor_f32_storage(value,0)
+  if opaque: storage = tn_dyn_tensor_tape_storage(value,0)
+  if storage == 0 || tn_tensor_storage_device(storage) != ordinal: ret 0
+  unsafe:
+    ret tn_tensor_storage_data(storage) as int
+
+fn _replay_affine(module:*Module, ordinal:int, inner:int, columns:int, weights:*Vector<ReplayWeight>) -> DecodeAffine:
+  if module == 0: ret DecodeAffine{}
+  let layout = nn.model._inference_layout(module)
+  if layout.dtype != nn.model.fp32() || layout.compute_dtype != 0: ret DecodeAffine{}
+  let format = nn.model._inference_affine_format(module,inner,columns)
+  if format < 0: ret DecodeAffine{}
+  let weight = nn.model._slot_value(module,0)
+  let bias = nn.model._slot_value(module,1)
+  let dims:[int;8]
+  unsafe:
+    if format == 0:
+      if tn_dyn_tensor_read_shape(weight,&dims[0]) != 2 || dims[0] != inner || dims[1] != columns: ret DecodeAffine{}
+    if tn_dyn_tensor_read_shape(bias,&dims[0]) != 1 || dims[0] != columns: ret DecodeAffine{}
+    if format == 3 && tn_tensor_storage_device(tn_dyn_tensor_tape_storage(weight,0)) != ordinal:
+      let resident = nn.model._device(weight,ordinal)
+      if resident == 0: ret DecodeAffine{}
+      let entry = ReplayWeight{value:resident,bytes:nn.model._size(resident)*4}
+      if vector.vector_push<ReplayWeight>(weights,&entry) != 0:
+        tn_dyn_tensor_free(resident)
+        ret DecodeAffine{}
+      weight = resident
+  ret DecodeAffine{weights:_replay_address(weight,ordinal,format != 0),bias:_replay_address(bias,ordinal,false),format:format,relu:layout.p2}
+
+fn _replay_norm(module:*Module, ordinal:int, width:int) -> int:
+  let layout = nn.model._inference_layout(module)
+  if layout.dtype != nn.model.fp32() || layout.compute_dtype != 0: ret 0
+  let strength = nn.model._slot_value(module,0)
+  let dims:[int;8]
+  unsafe:
+    if tn_dyn_tensor_read_shape(strength,&dims[0]) != 1 || dims[0] != width: ret 0
+  ret _replay_address(strength,ordinal,false)
+
+fn _replay_layer(block:*Module, cache:*CacheLayer, width:int, ordinal:int, weights:*Vector<ReplayWeight>) -> DecodeGraphLayer:
+  let layout = nn.model._inference_layout(block)
+  let attention_norm = nn.model._child(block,"attention_norm")
+  let feedforward_norm = nn.model._child(block,"feedforward_norm")
+  let gate = nn.model._child(block,"gate")
+  let dims:[int;8]
+  unsafe:
+    if layout.dtype != nn.model.fp32() || !nn.model._decoder_projection_shape(gate,&dims[0]) || dims[0] != width: ret DecodeGraphLayer{}
+  let hidden = dims[1]
+  let kv = layout.p1*layout.p2
+  let projected = layout.p0*layout.p2
+  let result = DecodeGraphLayer{heads:layout.p0,kv_heads:layout.p1,head_width:layout.p2,hidden:hidden,rope:layout.epsilon}
+  result.keys = _replay_address(cache.key,ordinal,true)
+  result.values = _replay_address(cache.value,ordinal,true)
+  result.attention_norm = _replay_norm(attention_norm,ordinal,width)
+  result.attention_epsilon = nn.model._inference_layout(attention_norm).epsilon
+  result.feedforward_norm = _replay_norm(feedforward_norm,ordinal,width)
+  result.feedforward_epsilon = nn.model._inference_layout(feedforward_norm).epsilon
+  result.query = _replay_affine(nn.model._child(block,"query"),ordinal,width,projected,weights)
+  result.key = _replay_affine(nn.model._child(block,"key"),ordinal,width,kv,weights)
+  result.value = _replay_affine(nn.model._child(block,"value"),ordinal,width,kv,weights)
+  result.projection = _replay_affine(nn.model._child(block,"projection"),ordinal,projected,width,weights)
+  result.gate = _replay_affine(gate,ordinal,width,hidden,weights)
+  result.up = _replay_affine(nn.model._child(block,"up"),ordinal,width,hidden,weights)
+  result.down = _replay_affine(nn.model._child(block,"down"),ordinal,hidden,width,weights)
+  ret result
+
+fn _capture_replay(model:*Module, spec:DecoderLayout, cache:*Vector<CacheLayer>, capacity:int, format:int, position:int, token:int, weights:*Vector<ReplayWeight>, options:SamplingOptions) -> DecodeReplay:
+  let ordinal = nn.model.device(model)
+  let previous = tzgpu.tz_cuda_current_device()
+  if previous < 0 || (previous != ordinal && tzgpu.tz_cuda_set_device(ordinal) != 0): ret DecodeReplay{}
+  defer tzgpu.tz_cuda_set_device(previous)
+  let norm = nn.model.sequential_child(model,spec.layers+1)
+  let embedding = nn.model.sequential_child(model,0)
+  let settings = DecodeGraphModel{width:spec.width,vocabulary:spec.vocabulary,capacity:capacity,cache_format:format,indexed:spec.indexed as int}
+  if spec.indexed:
+    let encoding = nn.model._inference_embedding_format(embedding)
+    if encoding < 0: ret DecodeReplay{}
+    settings.embedding_q8 = encoding
+    settings.embedding = _replay_address(nn.model._slot_value(embedding,0),ordinal,encoding != 0)
+  else:
+    settings.embedding_projection = _replay_affine(embedding,ordinal,spec.vocabulary,spec.width,weights)
+  settings.norm = _replay_norm(norm,ordinal,spec.width)
+  settings.epsilon = nn.model._inference_layout(norm).epsilon
+  settings.logits = _replay_affine(nn.model.sequential_child(model,spec.layers+2),ordinal,spec.width,spec.vocabulary,weights)
+  let extended = false
+  for i = 0; i < spec.layers; i++:
+    let block = nn.model.sequential_child(model,i+1)
+    let layer = nn.model._inference_layout(block)
+    if layer.p0*layer.p2 != spec.width || nn.model._child(block,"query_norm") != 0: extended = true
+  let layer_bytes = sizeof(DecodeGraphLayer)
+  if extended: layer_bytes = sizeof(DecodeGraphLayerV2)
+  let layers = malloc(spec.layers*layer_bytes)
+  if layers == 0: ret DecodeReplay{}
+  defer free(layers)
+  unsafe:
+    for i = 0; i < spec.layers; i++:
+      let child = nn.model.sequential_child(model,i+1)
+      let layer = _replay_layer(child,vector.vector_get<CacheLayer>(cache,i),spec.width,ordinal,weights)
+      if extended:
+        let extended_layer = DecodeGraphLayerV2{base:layer}
+        let query = nn.model._child(child,"query_norm")
+        let key = nn.model._child(child,"key_norm")
+        if query != 0:
+          extended_layer.query_norm = _replay_norm(query,ordinal,layer.head_width)
+          extended_layer.key_norm = _replay_norm(key,ordinal,layer.head_width)
+          if extended_layer.query_norm == 0 || extended_layer.key_norm == 0: ret DecodeReplay{}
+          extended_layer.query_epsilon = nn.model._inference_layout(query).epsilon
+          extended_layer.key_epsilon = nn.model._inference_layout(key).epsilon
+        (layers as *DecodeGraphLayerV2)[i] = extended_layer
+      else: (layers as *DecodeGraphLayer)[i] = layer
+    let sampling = CudaSampling{temperature:options.temperature,top_p:options.top_p,top_k:options.top_k,seed:options.seed}
+    let sample_address = 0
+    if options.temperature > 0.0: sample_address = (&sampling) as int
+    let words = 0
+    if extended: words = tzgpu.tz_gpu_decoder_graph_words_v2((&settings) as int,layers as int,spec.layers,sample_address)
+    else if sample_address != 0: words = tzgpu.tz_gpu_decoder_sample_words((&settings) as int,layers as int,spec.layers,sample_address)
+    else: words = tzgpu.tz_gpu_decoder_graph_words((&settings) as int,layers as int,spec.layers)
+    if words < 1: ret DecodeReplay{}
+    let scratch = tn_dyn_tensor_cuda_scratch_f32(words,ordinal)
+    if scratch == 0: ret DecodeReplay{}
+    let address = tn_tensor_storage_data(scratch) as int
+    let graph = 0
+    if extended: graph = tzgpu.tz_gpu_decoder_graph_create_v2((&settings) as int,layers as int,spec.layers,address,words,position,token,sample_address)
+    else if sample_address != 0: graph = tzgpu.tz_gpu_decoder_sample_graph_create((&settings) as int,layers as int,spec.layers,address,words,position,token,sample_address)
+    else: graph = tzgpu.tz_gpu_decoder_graph_create((&settings) as int,layers as int,spec.layers,address,words,position,token)
+    if graph <= 0:
+      tztensor._storage_release(scratch)
+      ret DecodeReplay{}
+    ret DecodeReplay{handle:graph,scratch:scratch,bytes:words*4,weights:weights}
+
+fn _free_replay_weights(weights:*Vector<ReplayWeight>):
+  if weights == 0: ret
+  for i = 0; i < weights.len; i++:
+    tn_dyn_tensor_free(vector.vector_get<ReplayWeight>(weights,i).value)
+  vector.vector_free<ReplayWeight>(weights)
+
+fn _create_replay(model:*Module, spec:DecoderLayout, cache:*Vector<CacheLayer>, capacity:int, format:int, position:int, token:int, options:SamplingOptions) -> DecodeReplay:
+  let weights = vector.vector_new<ReplayWeight>()
+  if weights == 0: ret DecodeReplay{}
+  let replay = _capture_replay(model,spec,cache,capacity,format,position,token,weights,options)
+  if replay.handle == 0: _free_replay_weights(weights)
+  ret replay
+
+fn _destroy_replay(replay:DecodeReplay):
+  if replay.handle > 0: tzgpu.tz_gpu_decoder_graph_free(replay.handle)
+  tztensor._storage_release(replay.scratch)
+  _free_replay_weights(replay.weights)
+
+fn _replay_next(replay:DecodeReplay, ordinal:int) -> int:
+  let previous = tzgpu.tz_cuda_current_device()
+  if previous < 0 || (previous != ordinal && tzgpu.tz_cuda_set_device(ordinal) != 0): ret -1
+  defer tzgpu.tz_cuda_set_device(previous)
+  ret tzgpu.tz_gpu_decoder_graph_next(replay.handle)
+
+fn _valid_prefill_rows(rows:int) -> bool:
+  ret rows >= 0 && rows <= _MAX_PREFILL_ROWS
+
+fn _prefill_chunk_rows(cache:*DecoderCache, count:int, step:int, chunk_rows:int) -> int:
+  if chunk_rows == 0: chunk_rows = _PREFILL_ROWS
+  let rows = count-step
+  if rows > chunk_rows: rows = chunk_rows
+  if cache.page_rows > 0:
+    let remaining = cache.page_rows-step%cache.page_rows
+    if remaining < rows: rows = remaining
+  ret rows
+
+fn _prefill_from(model:*Module, spec:DecoderLayout, cache:*DecoderCache, prompt:*i32, count:int, first:int, chunk_rows:int, report:*GenerationReport, select:bool) -> int:
+  let step = first
+  let token = -1
+  while step < count:
+    let rows = _prefill_chunk_rows(cache,count,step,chunk_rows)
+    unsafe:
+      if !_ensure_cache_page(model,cache,step,report): ret GENERATE_MEMORY
+      token = _advance(model,spec,cache,prompt+step,step,rows,select && step+rows == count)
+    if token < 0: ret GENERATE_BACKEND
+    report.prefill_chunks = report.prefill_chunks+1
+    step = step + rows
+  ret token
+
+fn _reserve_cache(model:*Module, cache:*DecoderCache, capacity:int, report:*GenerationReport) -> bool:
+  if cache.layers == 0: ret false
+  if cache.page_rows > 0: ret true
+  if !_add_cache_page(model,cache,capacity): ret false
+  report.cache_bytes = report.cache_bytes+capacity*cache.row_bytes
+  ret true
+
+// A callback returns nonzero to cancel after consuming the supplied token.
+fn _decode(model:*Module, spec:DecoderLayout, prompt:*i32, count:int, options:GenerationOptions, report:*GenerationReport, emit:fn(int,int)->int, user:int, format:int) -> int:
+  let cache = _new_cache(spec,options.page_rows,format)
+  cache.sampling = options.sampling
+  defer _free_cache(cache.layers)
+  let token = -1
+  unsafe:
+    if !_reserve_cache(model,&cache,count+options.new_tokens-1,report): ret GENERATE_MEMORY
+    token = _prefill_from(model,spec,&cache,prompt,count,0,options.prefill_rows,report,true)
+  if token < 0: ret token
+  if token == options.eos: ret GENERATE_EOS
+  report.first_token_ns = time.monotonic_ns()
+  report.generated = 1
+  if emit(token,user) != 0: ret GENERATE_CANCELLED
+  if options.new_tokens == 1: ret GENERATE_LIMIT
+  let replay:DecodeReplay
+  let prefer = options.prefer_cuda_graph && options.page_rows == 0 && nn.model.device(model) >= 0
+  if options.cuda_graph || prefer:
+    let started = time.monotonic_ns()
+    replay = _create_replay(model,spec,cache.layers,count+options.new_tokens-1,format,count,token,options.sampling)
+    if replay.handle == 0:
+      if options.cuda_graph: ret GENERATE_GRAPH
+    else:
+      report.graph_setup_ns = time.monotonic_ns()-started
+      report.graph_workspace_bytes = replay.bytes
+      for index = 0; index < replay.weights.len; index++:
+        report.graph_weight_bytes = report.graph_weight_bytes + vector.vector_get<ReplayWeight>(replay.weights,index).bytes
+  defer _destroy_replay(replay)
+  for i = 1; i < options.new_tokens; i++:
+    if replay.handle > 0:
+      token = _replay_next(replay,nn.model.device(model))
+      if token >= 0: report.graph_steps = report.graph_steps+1
+    else:
+      let next = token as i32
+      let position = count+i-1
+      unsafe:
+        if !_ensure_cache_page(model,&cache,position,report): ret GENERATE_MEMORY
+        token = _advance(model,spec,&cache,&next,position,1,true)
+    if token < 0: ret GENERATE_BACKEND
+    if token == options.eos: ret GENERATE_EOS
+    report.generated = report.generated + 1
+    if emit(token,user) != 0: ret GENERATE_CANCELLED
+  ret GENERATE_LIMIT
+
+fn _cache_row_bytes(spec:DecoderLayout, format:int) -> int:
+  if format == _KV_INT8: ret spec.int8_row_bytes
+  if format == _KV_FP16: ret spec.cache_row_bytes/2
+  ret spec.cache_row_bytes
+
+fn _cache_format(options:GenerationOptions) -> int:
+  if options.half_cache: ret _KV_FP16
+  if options.int8_cache: ret _KV_INT8
+  ret _KV_FP32
+
+fn _new_cache(spec:DecoderLayout, page_rows:int, format:int) -> DecoderCache:
+  ret DecoderCache{layers:vector.vector_new<CacheLayer>(),page_rows:page_rows,layer_count:spec.layers,format:format,row_bytes:_cache_row_bytes(spec,format)}
+
+// Match the longest recent suffix against earlier tokens, then copy only
+// continuations already present in the prompt or committed output.
+fn _lookup_proposals(history:*i32, length:int, tile:*i32, limit:int) -> int:
+  if length <= _LOOKUP_MIN || limit < 1: ret 0
+  let floor = length-_LOOKUP_WINDOW
+  if floor < 0: floor = 0
+  let best = _LOOKUP_MIN-1
+  let start = 0
+  let proposed = 0
+  unsafe:
+    let last = history[length-1]
+    let end = length-1
+    while end-floor >= best:
+      if history[end-1] == last:
+        let matched = 1
+        while matched < _LOOKUP_SUFFIX && matched < end-floor && history[end-matched-1] == history[length-matched-1]:
+          matched = matched+1
+        let available = length-end
+        if available > limit: available = limit
+        if matched >= _LOOKUP_MIN && (matched > best || (matched == best && available > proposed)):
+          best = matched
+          start = end
+          proposed = available
+          if best == _LOOKUP_SUFFIX && proposed == limit: break
+      end = end-1
+    if start == 0: ret 0
+    for i = 0; i < proposed; i++: tile[i] = history[start+i]
+    ret proposed
+
+fn _speculate(model:*Module, spec:DecoderLayout, draft:*Module, proposal:DecoderLayout, prompt:*i32, count:int, options:GenerationOptions, lookahead:int, report:*GenerationReport, emit:fn(int,int)->int, user:int, format:int) -> int:
+  let target_cache = _new_cache(spec,options.page_rows,format)
+  target_cache.sampling = options.sampling
+  let draft_cache:DecoderCache
+  if draft != 0:
+    draft_cache = _new_cache(proposal,options.page_rows,format)
+    draft_cache.sampling = options.sampling
+  defer _free_cache(target_cache.layers)
+  defer _free_cache(draft_cache.layers)
+  unsafe:
+    let capacity = count+options.new_tokens-1
+    if !_reserve_cache(model,&target_cache,capacity,report): ret GENERATE_MEMORY
+    let token = _prefill_from(model,spec,&target_cache,prompt,count,0,options.prefill_rows,report,true)
+    if token < 0: ret token
+    if token == options.eos: ret GENERATE_EOS
+    report.first_token_ns = time.monotonic_ns()
+    report.generated = 1
+    if emit(token,user) != 0: ret GENERATE_CANCELLED
+    if options.new_tokens == 1: ret GENERATE_LIMIT
+    let draft_started = time.monotonic_ns()
+    let history_storage:*char
+    let history:*i32
+    if draft != 0:
+      if !_reserve_cache(draft,&draft_cache,capacity,report): ret GENERATE_MEMORY
+      let prepared = _prefill_from(draft,proposal,&draft_cache,prompt,count,0,options.prefill_rows,report,false)
+      if prepared < 0: ret prepared
+    else:
+      history_storage = tn_tensor_storage_alloc_f32(capacity+1)
+      if history_storage == 0: ret GENERATE_MEMORY
+      history = tn_tensor_storage_data(history_storage) as *i32
+      for i = 0; i < count; i++: history[i] = prompt[i]
+      history[count] = token as i32
+    defer tn_tensor_storage_release(history_storage)
+    report.draft_ns = time.monotonic_ns()-draft_started
+    let position = count
+    let window = lookahead
+    let cooldown = 0
+    if history != 0 && window > 3: window = 3
+    let tile:[i32;16]
+    let predicted:[i32;16]
+    let positions:[SamplingPosition;16]
+    while report.generated < options.new_tokens:
+      let rows = options.new_tokens-report.generated
+      if rows > window+1: rows = window+1
+      if cooldown > 0:
+        rows = 1
+        cooldown = cooldown-1
+      if options.page_rows > 0:
+        let remaining = options.page_rows-position%options.page_rows
+        if rows > remaining: rows = remaining
+      if !_ensure_cache_page(model,&target_cache,position,report): ret GENERATE_MEMORY
+      let proposed_at = time.monotonic_ns()
+      tile[0] = token as i32
+      if draft != 0:
+        if !_ensure_cache_page(draft,&draft_cache,position,report): ret GENERATE_MEMORY
+        for i = 1; i < rows; i++:
+          let next = _advance(draft,proposal,&draft_cache,&tile[i-1],position+i-1,1,true)
+          if next < 0: ret GENERATE_BACKEND
+          tile[i] = next as i32
+      else:
+        rows = 1+_lookup_proposals(history,position+1,&tile[1],rows-1)
+      report.draft_ns = report.draft_ns+time.monotonic_ns()-proposed_at
+      report.draft_proposed = report.draft_proposed+rows-1
+      let offered = rows
+      let verified_at = time.monotonic_ns()
+      let hidden = _advance_hidden(model,spec,&target_cache,&tile[0],position,rows)
+      let selected = -1
+      if hidden != 0:
+        if options.sampling.temperature > 0.0:
+          for i = 0; i < rows; i++: positions[i] = SamplingPosition{seed:options.sampling.seed,position:position+i}
+        // The target always draws at the same positions as ordinary decode.
+        // A proposal only saves work when it equals that target draw.
+        selected = _select_rows(model,spec,hidden,rows,&predicted[0],options.sampling,&positions[0])
+      tn_dyn_tensor_free(hidden)
+      if selected != 0 && rows > 1:
+        rows = 1
+        let next = _advance(model,spec,&target_cache,&tile[0],position,1,true)
+        if next >= 0:
+          predicted[0] = next as i32
+          selected = 0
+      if selected != 0: ret GENERATE_BACKEND
+      report.verification_steps = report.verification_steps+1
+      report.verification_ns = report.verification_ns+time.monotonic_ns()-verified_at
+      let committed = 0
+      for i = 0; i < rows; i++:
+        token = predicted[i] as int
+        if token == options.eos: ret GENERATE_EOS
+        committed = committed+1
+        if history != 0: history[position+committed] = token as i32
+        report.generated = report.generated+1
+        let accepted = i+1 < rows && tile[i+1] == predicted[i]
+        if accepted: report.draft_accepted = report.draft_accepted+1
+        if emit(token,user) != 0: ret GENERATE_CANCELLED
+        if !accepted: break
+      if report.generated == options.new_tokens: ret GENERATE_LIMIT
+      if history != 0 && offered > 1:
+        if committed == offered:
+          window = window*2
+          if window > lookahead: window = lookahead
+        else if committed == 1:
+          window = 1
+          cooldown = 8
+        else: window = committed-1
+      // Only committed positions are visible on the next pass. A rejected
+      // suffix is overwritten before either model can attend to those rows.
+      if draft != 0 && committed == rows:
+        let sync_at = time.monotonic_ns()
+        if _advance(draft,proposal,&draft_cache,&tile[rows-1],position+rows-1,1,false) < 0: ret GENERATE_BACKEND
+        report.draft_ns = report.draft_ns+time.monotonic_ns()-sync_at
+      position = position+committed
+  ret GENERATE_LIMIT
+
+fn _generate(model:*Module, draft:*Module, lookahead:int, prompt:*i32, count:int, options:GenerationOptions, emit:fn(int,int)->int, user:int) -> GenerationReport:
+  let report = GenerationReport{status:GENERATE_INVALID}
+  let spec = layout(model)
+  if spec.layers == 0 || prompt == 0 || count < 1 || options.context < 1 || options.context > 1048576 || options.new_tokens < 1 || options.eos < -1 || options.eos >= spec.vocabulary || options.host_limit < -1 || options.cuda_limit < -1 || options.cpu_threads < 1 || options.cpu_threads > 32 || emit == 0:
+    ret report
+  if options.half_cache && options.int8_cache: ret report
+  if options.page_rows < 0 || options.page_rows > 256: ret report
+  if !_valid_prefill_rows(options.prefill_rows): ret report
+  if !nn.sampling.valid(options.sampling): ret report
+  if lookahead < 0 || lookahead > _MAX_DRAFT_TOKENS: ret report
+  let proposal:DecoderLayout
+  if draft != 0:
+    proposal = layout(draft)
+    if proposal.layers == 0 || proposal.vocabulary != spec.vocabulary || lookahead < 1: ret report
+  if options.cuda_graph && (lookahead > 0 || options.page_rows > 0 || nn.model.device(model) < 0):
+    report.status = GENERATE_GRAPH
+    ret report
+  for i = 0; i < count && i < options.context; i++:
+    if prompt[i] < 0 || prompt[i] >= spec.vocabulary: ret report
+  report.available = options.context-count
+  if report.available < 0: report.available = 0
+  if options.new_tokens > report.available:
+    report.status = GENERATE_CONTEXT
+    ret report
+  let limit = options.host_limit
+  if nn.model.device(model) >= 0: limit = options.cuda_limit
+  let format = _cache_format(options)
+  let row_bytes = _cache_row_bytes(spec,format)
+  if limit >= 0 && options.page_rows == 0 && draft == 0:
+    let capacity = limit/row_bytes-count+1
+    if capacity < report.available: report.available = capacity
+    if report.available < 0: report.available = 0
+    if options.new_tokens > report.available:
+      report.status = GENERATE_MEMORY
+      ret report
+  if tn_tensor_budget_begin_profile(options.host_limit,options.cuda_limit,options.cpu_threads) != 0:
+    report.status = GENERATE_MEMORY
+    ret report
+  let start = time.monotonic_ns()
+  let workspace = _begin_workspace(model)
+  let peaks:[int;2]
+  unsafe:
+    if lookahead > 0: report.status = _speculate(model,spec,draft,proposal,prompt,count,options,lookahead,&report,emit,user,format)
+    else: report.status = _decode(model,spec,prompt,count,options,&report,emit,user,format)
+    report.workspace_hits = tn_dyn_tensor_workspace_hits(workspace)
+    if _end_workspace(workspace) != 0 && report.status >= 0: report.status = GENERATE_BACKEND
+    let exceeded = tn_tensor_budget_end(&peaks[0])
+    if report.status < 0 && exceeded > 0: report.status = GENERATE_MEMORY
+  report.elapsed_ns = time.monotonic_ns()-start
+  if report.first_token_ns != 0: report.first_token_ns = report.first_token_ns-start
+  report.host_peak = peaks[0]
+  report.cuda_peak = peaks[1]
+  ret report
+
+fn generate(model:*Module, prompt:*i32, count:int, options:GenerationOptions, emit:fn(int,int)->int, user:int) -> GenerationReport:
+  ret _generate(model,0 as *Module,0,prompt,count,options,emit,user)
+
+// Both models must use the same token IDs. The caller owns the frozen models.
+fn generate_speculative(model:*Module, draft:*Module, lookahead:int, prompt:*i32, count:int, options:GenerationOptions, emit:fn(int,int)->int, user:int) -> GenerationReport:
+  if draft == 0: ret GenerationReport{status:GENERATE_INVALID}
+  ret _generate(model,draft,lookahead,prompt,count,options,emit,user)
+
+fn generate_lookup(model:*Module, lookahead:int, prompt:*i32, count:int, options:GenerationOptions, emit:fn(int,int)->int, user:int) -> GenerationReport:
+  if lookahead < 1: ret GenerationReport{status:GENERATE_INVALID}
+  ret _generate(model,0 as *Module,lookahead,prompt,count,options,emit,user)

@@ -1,0 +1,460 @@
+// FP32 inference for llm's GPT-style weights. Each session owns its weights,
+// KV cache and scratch on CPU (-1) or a CUDA device ordinal.
+import "llm"
+import "tzcpu"
+import "tzgpu"
+
+let _CUDA_TOKEN_CHUNK:int = 16
+let _PREFILL_ROWS:int = 32
+let _PREFILL_BYTES:int = 8388608
+
+struct DeviceDecoder:
+  storage:int
+  device:int
+  vocab:int
+  dim:int
+  heads:int
+  layers:int
+  context:int
+  weight_count:int
+  position:int
+  has_hidden:bool
+  has_logits:bool
+  bytes:int
+  cache:int
+  scratch:int
+  logits:int
+  scores:int
+  token:int
+  prefill_workspace:int
+  prefill_rows:int
+  prefill_workspace_bytes:int
+
+fn _enter(device:int) -> int:
+  let previous = tzgpu.tz_cuda_current_device()
+  if previous < 0: ret -1
+  if device != previous && tzgpu.tz_cuda_set_device(device) != 0: ret -1
+  ret previous
+
+fn _leave(device:int, previous:int) -> int:
+  if device == previous: ret 0
+  ret tzgpu.tz_cuda_set_device(previous)
+
+fn _upload(host:int, bytes:int, device:int) -> int:
+  let previous = _enter(device)
+  if previous < 0: ret 0
+  let allocation = tzgpu.tz_cuda_malloc(bytes)
+  if allocation != 0 && tzgpu.tz_cuda_memcpy(allocation, host, bytes, 1) != 0:
+    tzgpu.tz_cuda_free(allocation)
+    allocation = 0
+  if _leave(device, previous) != 0:
+    if allocation != 0: tzgpu.tz_cuda_free_on(allocation, device)
+    ret 0
+  ret allocation
+
+// source is a live model returned by llm_new or llm_load. The caller owns it
+// and can release it once create returns.
+fn create(source:*float, device:int) -> *DeviceDecoder:
+  if device < -1 || !llm._llm_has_magic(source):
+    ret 0 as *DeviceDecoder
+  let vocab = llm._llm_i(source, 1)
+  let dim = llm._llm_i(source, 2)
+  let heads = llm._llm_i(source, 3)
+  let layers = llm._llm_i(source, 4)
+  let context = llm._llm_i(source, 5)
+  let limit = 536870911
+  if vocab <= 0 || dim <= 0 || heads <= 0 || layers < 0 || context <= 0:
+    ret 0 as *DeviceDecoder
+  if dim % heads != 0 || dim > limit / 16 / dim || vocab > limit / 2 / dim || context > limit / 2 / dim:
+    ret 0 as *DeviceDecoder
+  let layer_weights = dim * (12 * dim + 4)
+  let layer_cache = 2 * context * dim
+  if layers > limit / layer_weights || layers > limit / layer_cache:
+    ret 0 as *DeviceDecoder
+  let weights = 2 * vocab * dim + layers * layer_weights + 2 * dim
+  let cache = layers * layer_cache
+  let token_slots = 1
+  if device >= 0: token_slots = _CUDA_TOKEN_CHUNK
+  let count = weights + cache + 11 * dim + vocab + heads * context + token_slots
+  if count > limit || llm._llm_i(source, 6) != weights || llm._llm_i(source, 8) != 16 + cache:
+    ret 0 as *DeviceDecoder
+
+  let bytes = count * 4
+  let host = tzcpu.tz_cpu_malloc(bytes)
+  if host == 0: ret 0 as *DeviceDecoder
+  unsafe:
+    let values = host as *f32
+    let i = 0
+    while i < weights:
+      values[i] = llm._llm_f(source, 16 + cache + i) as f32
+      i = i + 1
+    // The upload includes the reserved workspace. Clear it before copying.
+    while i < count:
+      values[i] = 0.0 as f32
+      i = i + 1
+  if tzcpu.tz_cpu_check_finite_f32(host, weights) != 1:
+    tzcpu.tz_cpu_free(host)
+    ret 0 as *DeviceDecoder
+
+  let model:*DeviceDecoder
+  unsafe:
+    model = malloc(sizeof(DeviceDecoder)) as *DeviceDecoder
+  if model == 0:
+    tzcpu.tz_cpu_free(host)
+    ret model
+  let storage = host
+  if device >= 0:
+    storage = _upload(host, bytes, device)
+    tzcpu.tz_cpu_free(host)
+    if storage == 0:
+      unsafe:
+        free(model as *char)
+      ret 0 as *DeviceDecoder
+  model.storage = storage
+  model.device = device
+  model.vocab = vocab
+  model.dim = dim
+  model.heads = heads
+  model.layers = layers
+  model.context = context
+  model.weight_count = weights
+  model.position = 0
+  model.has_hidden = false
+  model.has_logits = false
+  model.bytes = bytes
+  model.cache = storage + weights * 4
+  model.scratch = model.cache + cache * 4
+  model.logits = model.scratch + 11 * dim * 4
+  model.scores = model.logits + vocab * 4
+  model.token = model.scores + heads * context * 4
+  model.prefill_workspace = 0
+  model.prefill_rows = 0
+  model.prefill_workspace_bytes = 0
+  ret model
+
+fn release(model:*DeviceDecoder) -> int:
+  if model == 0: ret 0
+  let status = 0
+  if model.device >= 0:
+    if model.prefill_workspace != 0:
+      status = tzgpu.tz_cuda_free_on(model.prefill_workspace, model.device)
+    if tzgpu.tz_cuda_free_on(model.storage, model.device) != 0: status = -1
+  else:
+    if model.prefill_workspace != 0: tzcpu.tz_cpu_free(model.prefill_workspace)
+    tzcpu.tz_cpu_free(model.storage)
+  unsafe:
+    free(model as *char)
+  ret status
+
+fn reset(model:*DeviceDecoder) -> int:
+  if model == 0: ret -1
+  model.position = 0
+  model.has_hidden = false
+  model.has_logits = false
+  ret 0
+
+fn _copy(src:int, dst:int, count:int, cuda:bool) -> int:
+  if cuda: ret tzgpu.tz_gpu_copy_f32(src, dst, count)
+  ret tzcpu.tz_cpu_copy_f32(src, dst, count)
+
+fn _norm(input:int, out:int, gamma:int, dim:int, rows:int, cuda:bool) -> int:
+  if cuda: ret tzgpu.tz_gpu_layernorm_into_f32(input, out, gamma, gamma + dim * 4, rows, dim, 0.00001)
+  if _copy(input, out, rows * dim, false) != 0: ret -1
+  ret tzcpu.tz_cpu_layernorm_f32(out, gamma, gamma + dim * 4, rows, dim, 0.00001)
+
+fn _project(input:int, weights:int, out:int, k:int, n:int, cuda:bool) -> int:
+  if cuda: ret tzgpu.tz_gpu_gemm_f32(input, weights, out, 1, k, n, 1.0, 0.0)
+  ret tzcpu.tz_cpu_gemm_f32(input, weights, out, 1, k, n, 1.0, 0.0)
+
+fn _project_residual(input:int, weights:int, residual:int, scratch:int, k:int, dim:int, cuda:bool) -> int:
+  if cuda: ret tzgpu.tz_gpu_gemm_f32(input, weights, residual, 1, k, dim, 1.0, 1.0)
+  if _project(input, weights, scratch, k, dim, false) != 0: ret -1
+  ret tzcpu.tz_cpu_add_f32(residual, scratch, residual, dim)
+
+fn _project_relu(input:int, weights:int, out:int, k:int, n:int, cuda:bool) -> int:
+  if cuda: ret tzgpu.tz_gpu_gemv_relu_f32(input, weights, out, k, n)
+  if _project(input, weights, out, k, n, false) != 0: ret -1
+  ret tzcpu.tz_cpu_relu_f32(out, out, n)
+
+fn _forward(model:*DeviceDecoder, token:int, device_token:int, position:int, cuda:bool) -> int:
+  let dim = model.dim
+  let x = model.scratch
+  let norm = x + dim * 4
+  let qkv = x + 2 * dim * 4
+  let attention = x + 5 * dim * 4
+  let project = x + 6 * dim * 4
+  let hidden = x + 7 * dim * 4
+  if device_token != 0:
+    if tzgpu.tz_gpu_decoder_embed_f32(model.storage, device_token, x, model.vocab, dim) != 0: ret -1
+  else:
+    if _copy(model.storage + token * dim * 4, x, dim, cuda) != 0: ret -1
+  let weights = model.storage + model.vocab * dim * 4
+  let layer_cache = model.context * dim * 4
+  let layer = 0
+  while layer < model.layers:
+    let wp = weights + 3 * dim * dim * 4
+    let up = wp + dim * dim * 4
+    let down = up + 4 * dim * dim * 4
+    let gamma = down + 4 * dim * dim * 4
+    if _norm(x, norm, gamma, dim, 1, cuda) != 0 || _project(norm, weights, qkv, dim, 3 * dim, cuda) != 0:
+      ret -1
+    let key = model.cache + layer * 2 * layer_cache
+    let value = key + layer_cache
+    let status = 0
+    if cuda:
+      status = tzgpu.tz_gpu_cached_attention_f32(qkv, key, value, attention, model.scores, dim, model.heads, position)
+    else:
+      status = tzcpu.tz_cpu_cached_attention_f32(qkv, key, value, attention, model.scores, dim, model.heads, position)
+    if status != 0 || _project_residual(attention, wp, x, project, dim, dim, cuda) != 0:
+      ret -1
+    if _norm(x, norm, gamma + 2 * dim * 4, dim, 1, cuda) != 0: ret -1
+    if _project_relu(norm, up, hidden, dim, 4 * dim, cuda) != 0: ret -1
+    if _project_residual(hidden, down, x, project, 4 * dim, dim, cuda) != 0: ret -1
+    weights = gamma + 4 * dim * 4
+    layer = layer + 1
+  ret 0
+
+fn _project_logits(model:*DeviceDecoder, cuda:bool) -> int:
+  let dim = model.dim
+  let x = model.scratch
+  let norm = x + dim * 4
+  let weights = model.storage + (model.weight_count - dim * (2 + model.vocab)) * 4
+  if _norm(x, norm, weights, dim, 1, cuda) != 0: ret -1
+  ret _project(norm, weights + 2 * dim * 4, model.logits, dim, model.vocab, cuda)
+
+fn _pick(model:*DeviceDecoder, cuda:bool) -> int:
+  if _project_logits(model, cuda) != 0: ret -1
+  if cuda:
+    if tzgpu.tz_gpu_argmax_f32(model.logits, model.token, model.vocab) != 0: ret -1
+    let result:i32 = -1 as i32
+    unsafe:
+      if tzgpu.tz_cuda_memcpy((&result) as int, model.token, 4, 2) != 0: ret -1
+    ret result as int
+  if tzcpu.tz_cpu_check_finite_f32(model.logits, model.vocab) != 1: ret -1
+  ret tzcpu.tz_cpu_argmax_f32(model.logits, model.vocab)
+
+fn _append(model:*DeviceDecoder, token:int, sample:bool, cuda:bool) -> int:
+  if _forward(model, token, 0, model.position, cuda) != 0: ret -1
+  if sample: ret _pick(model, cuda)
+  ret 0
+
+// Append one token. sample=false advances the cache without projecting logits.
+// A successful sampled step returns the lowest token ID with the largest logit.
+fn push(model:*DeviceDecoder, token:int, sample:bool) -> int:
+  if model == 0 || token < 0 || token >= model.vocab || model.position >= model.context: ret -1
+  model.has_hidden = false
+  model.has_logits = false
+  let result = -1
+  if model.device >= 0:
+    let previous = _enter(model.device)
+    if previous < 0: ret -1
+    result = _append(model, token, sample, true)
+    if _leave(model.device, previous) != 0: ret -1
+  else:
+    result = _append(model, token, sample, false)
+  if result < 0: ret -1
+  model.position = model.position + 1
+  model.has_hidden = true
+  model.has_logits = sample
+  ret result
+
+fn _reserve_prefill(model:*DeviceDecoder, cuda:bool) -> int:
+  if model.prefill_workspace != 0: ret model.prefill_rows
+  // CUDA also stages IDs and keeps scores for all concurrently active queries.
+  let row_bytes = 10 * model.dim * 4
+  if cuda: row_bytes = row_bytes + (1 + model.heads * model.context) * 4
+  let rows = _PREFILL_BYTES / row_bytes
+  if rows > _PREFILL_ROWS: rows = _PREFILL_ROWS
+  if rows > model.context: rows = model.context
+  if rows < 2: ret 0
+  let storage = 0
+  if cuda:
+    storage = tzgpu.tz_cuda_malloc(rows * row_bytes)
+  else:
+    storage = tzcpu.tz_cpu_malloc(rows * row_bytes)
+  if storage == 0: ret 0
+  model.prefill_workspace = storage
+  model.prefill_rows = rows
+  model.prefill_workspace_bytes = rows * row_bytes
+  ret rows
+
+fn _prefill_embed(model:*DeviceDecoder, tokens:*i32, x:int, rows:int, cuda:bool) -> int:
+  let dim = model.dim
+  unsafe:
+    if cuda:
+      let ids = model.prefill_workspace
+      if tzgpu.tz_cuda_memcpy(ids, tokens as int, rows * 4, 1) != 0: ret -1
+      ret tzgpu.tz_gpu_prefill_embed_f32(model.storage, ids, x, model.vocab, dim, rows)
+    let row = 0
+    while row < rows:
+      let source = model.storage + (tokens[row] as int) * dim * 4
+      if tzcpu.tz_cpu_copy_f32(source, x + row * dim * 4, dim) != 0: ret -1
+      row = row + 1
+  ret 0
+
+fn _prefill_gemm(input:int, weight:int, out:int, rows:int, k:int, n:int, beta:float, cuda:bool) -> int:
+  if cuda: ret tzgpu.tz_gpu_gemm_f32(input, weight, out, rows, k, n, 1.0, beta)
+  ret tzcpu.tz_cpu_gemm_f32(input, weight, out, rows, k, n, 1.0, beta)
+
+fn _prefill_attention(model:*DeviceDecoder, qkv:int, key:int, value:int, out:int, scores:int, rows:int, position:int, cuda:bool) -> int:
+  if cuda:
+    ret tzgpu.tz_gpu_prefill_attention_f32(qkv, key, value, out, scores, model.dim, model.heads, position, rows)
+  ret tzcpu.tz_cpu_prefill_attention_f32(qkv, key, value, out, model.scores, model.dim, model.heads, position, rows)
+
+fn _prefill_tile(model:*DeviceDecoder, tokens:*i32, rows:int, position:int, cuda:bool) -> int:
+  let dim = model.dim
+  let row_span = rows * dim * 4
+  let x = model.prefill_workspace
+  if cuda: x = x + rows * 4
+  let norm = x + row_span
+  let qkv = norm + row_span
+  let attention = qkv + 3 * row_span
+  let hidden = attention + row_span
+  let scores = hidden + 4 * row_span
+  if _prefill_embed(model, tokens, x, rows, cuda) != 0: ret -1
+  let weights = model.storage + model.vocab * dim * 4
+  let layer_cache = model.context * dim * 4
+  let layer = 0
+  while layer < model.layers:
+    let wp = weights + 3 * dim * dim * 4
+    let up = wp + dim * dim * 4
+    let down = up + 4 * dim * dim * 4
+    let gamma = down + 4 * dim * dim * 4
+    let key = model.cache + layer * 2 * layer_cache
+    let value = key + layer_cache
+    if _norm(x, norm, gamma, dim, rows, cuda) != 0: ret -1
+    if _prefill_gemm(norm, weights, qkv, rows, dim, 3 * dim, 0.0, cuda) != 0: ret -1
+    if _prefill_attention(model, qkv, key, value, attention, scores, rows, position, cuda) != 0: ret -1
+    if _prefill_gemm(attention, wp, x, rows, dim, dim, 1.0, cuda) != 0: ret -1
+    if _norm(x, norm, gamma + 2 * dim * 4, dim, rows, cuda) != 0: ret -1
+    if _prefill_gemm(norm, up, hidden, rows, dim, 4 * dim, 0.0, cuda) != 0: ret -1
+    let relu_status = 0
+    if cuda:
+      relu_status = tzgpu.tz_gpu_relu_f32(hidden, hidden, rows * 4 * dim)
+    else:
+      relu_status = tzcpu.tz_cpu_relu_f32(hidden, hidden, rows * 4 * dim)
+    if relu_status != 0 || _prefill_gemm(hidden, down, x, rows, 4 * dim, dim, 1.0, cuda) != 0: ret -1
+    weights = gamma + 4 * dim * 4
+    layer = layer + 1
+  ret _copy(x + (rows - 1) * dim * 4, model.scratch, dim, cuda)
+
+fn _prefill_tokens(model:*DeviceDecoder, tokens:*i32, count:int, cuda:bool) -> int:
+  let rows = 0
+  if count >= 4 || (cuda && count > 1): rows = _reserve_prefill(model, cuda)
+  let offset = 0
+  unsafe:
+    while offset < count:
+      if rows == 0:
+        if _forward(model, tokens[offset] as int, 0, model.position + offset, cuda) != 0: ret -1
+        offset = offset + 1
+      else:
+        let size = count - offset
+        if size > rows: size = rows
+        if _prefill_tile(model, &tokens[offset], size, model.position + offset, cuda) != 0: ret -1
+        offset = offset + size
+  if cuda: ret tzgpu.tz_cuda_sync()
+  ret 0
+
+// Append a host prompt to the cached prefix. Use predict to sample after
+// the last prompt token. Invalid input leaves the session unchanged.
+fn prefill(model:*DeviceDecoder, tokens:*i32, count:int) -> int:
+  if model == 0 || tokens == 0 || count <= 0: ret -1
+  if count > model.context - model.position: ret -1
+  unsafe:
+    let i = 0
+    while i < count:
+      let token = tokens[i] as int
+      if token < 0 || token >= model.vocab: ret -1
+      i = i + 1
+  model.has_hidden = false
+  model.has_logits = false
+  let status = -1
+  if model.device >= 0:
+    let previous = _enter(model.device)
+    if previous < 0: ret -1
+    status = _prefill_tokens(model, tokens, count, true)
+    if _leave(model.device, previous) != 0: ret -1
+  else:
+    status = _prefill_tokens(model, tokens, count, false)
+  if status != 0: ret -1
+  model.position = model.position + count
+  model.has_hidden = true
+  ret 0
+
+fn _generate_cuda(model:*DeviceDecoder, first:int, out:*i32, count:int) -> int:
+  let token = first
+  let done = 0
+  while done < count:
+    let size = count - done
+    if size > _CUDA_TOKEN_CHUNK: size = _CUDA_TOKEN_CHUNK
+    let previous = 0
+    let i = 0
+    while i < size:
+      if _forward(model, token, previous, model.position + done + i, true) != 0: ret -1
+      if _project_logits(model, true) != 0: ret -1
+      let next = model.token + i * 4
+      if previous == 0:
+        if tzgpu.tz_gpu_argmax_f32(model.logits, next, model.vocab) != 0: ret -1
+      else:
+        if tzgpu.tz_gpu_decoder_next_f32(model.logits, previous, next, model.vocab) != 0: ret -1
+      previous = next
+      i = i + 1
+    unsafe:
+      if tzgpu.tz_cuda_memcpy((&out[done]) as int, model.token, size * 4, 2) != 0: ret -1
+      i = 0
+      while i < size:
+        token = out[done + i] as int
+        if token < 0 || token >= model.vocab: ret -1
+        i = i + 1
+    done = done + size
+  ret 0
+
+// Consume first and count-1 generated tokens, returning count greedy IDs.
+// out must have room for count i32s. On a backend error, position stays
+// unchanged, hidden state and logits are invalidated, and out may be partial.
+fn generate(model:*DeviceDecoder, first:int, out:*i32, count:int) -> int:
+  if model == 0 || out == 0 || count <= 0: ret -1
+  if first < 0 || first >= model.vocab || count > model.context - model.position: ret -1
+  model.has_hidden = false
+  model.has_logits = false
+  if model.device >= 0:
+    let previous = _enter(model.device)
+    if previous < 0: ret -1
+    let status = _generate_cuda(model, first, out, count)
+    if _leave(model.device, previous) != 0 || status != 0: ret -1
+  else:
+    let token = first
+    let i = 0
+    while i < count:
+      if _forward(model, token, 0, model.position + i, false) != 0: ret -1
+      token = _pick(model, false)
+      if token < 0: ret -1
+      unsafe:
+        out[i] = token as i32
+      i = i + 1
+  model.position = model.position + count
+  model.has_hidden = true
+  model.has_logits = true
+  ret 0
+
+// Project the final hidden state after a prefill without consuming a token.
+fn predict(model:*DeviceDecoder) -> int:
+  if model == 0 || !model.has_hidden: ret -1
+  model.has_logits = false
+  let result = -1
+  if model.device >= 0:
+    let previous = _enter(model.device)
+    if previous < 0: ret -1
+    result = _pick(model, true)
+    if _leave(model.device, previous) != 0: ret -1
+  else:
+    result = _pick(model, false)
+  if result >= 0: model.has_logits = true
+  ret result
+
+fn read_logits(model:*DeviceDecoder, out:*f32, count:int) -> int:
+  if model == 0 || out == 0 || !model.has_logits || count != model.vocab: ret -1
+  unsafe:
+    if model.device >= 0:
+      ret tzgpu.tz_cuda_memcpy_on(out as int, model.logits, count * 4, 2, model.device)
+    ret tzcpu.tz_cpu_copy_f32(model.logits, out as int, count)

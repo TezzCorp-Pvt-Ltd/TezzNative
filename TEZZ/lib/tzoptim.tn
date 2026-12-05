@@ -1,97 +1,226 @@
-// lib/tzoptim.tn -- TezzNative High-Level Optimizer Suite v2.1
+import "math"
 import "tzcpu"
+import "tzgpu"
 import "tztensor"
 
-// ── Adam Optimizer ────────────────────────────────────────────────────────────
+extern fn tn_dyn_tensor_detach(handle:*char) -> *char
+extern fn tn_dyn_tensor_free(handle:*char) -> int
+extern fn tn_dyn_tensor_adjoint_f32(handle:*char) -> *char
+extern fn tn_dyn_tensor_optimizer_step(op:int, params:*char, grad:*char, first:*char, second:*char, options:*char) -> int
 
-fn adam_create(numel: int, lr: float) -> int:
-  if numel <= 0 || lr < 0.0:
-    ret 0
-  opt: int = tzcpu.tz_cpu_malloc(88)
-  m_p: int = tzcpu.tz_cpu_zeros(numel)
-  v_p: int = tzcpu.tz_cpu_zeros(numel)
-  if opt == 0 || m_p == 0 || v_p == 0:
-    tzcpu.tz_cpu_free(opt)
-    tzcpu.tz_cpu_free(m_p)
-    tzcpu.tz_cpu_free(v_p)
-    ret 0
-  unsafe:
-    (opt as *int)[0] = m_p
-    (opt as *int)[1] = v_p
-    (opt as *int)[2] = numel
-    (opt as *float)[3] = lr
-    (opt as *float)[4] = 1.0
-    (opt as *float)[5] = 1.0
-    (opt as *int)[10] = 0
-  ret opt
+let OPTIMIZER_MOMENTUM:int = 1
+let OPTIMIZER_ADAMW:int = 2
 
-fn adam_step(opt: int, t: int, max_grad_norm: float) -> int:
-  if opt == 0 || t == 0 || tztensor.tensor_device(t) != 0:
-    ret 0 - 1
-  m_p: int = 0
-  v_p: int = 0
-  numel: int = tztensor.tensor_numel(t)
-  param_p: int = tztensor.tensor_data(t)
-  grad_p: int = tztensor.tensor_grad(t)
-  unsafe:
-    m_p = (opt as *int)[0]
-    v_p = (opt as *int)[1]
-    if (opt as *int)[2] != numel:
-      ret 0 - 1
-  if grad_p == 0:
+struct OptimizerOptions:
+  rate:float
+  decay:float
+  beta1:float
+  beta2:float
+  epsilon:float
+  step:int
+
+struct AdamState:
+  count:int
+  device:int
+  first:int
+  second:int
+  rate:float
+  beta1_power:float
+  beta2_power:float
+  step:int
+
+struct MomentumState:
+  count:int
+  device:int
+  velocity:int
+
+fn _optimizer_f32_scalar(value:float) -> bool:
+  ret value >= -3.4028234663852886e38 && value <= 3.4028234663852886e38
+
+fn _optimizer_zero_state(count:int, device:int) -> int:
+  state:int = tztensor._tensor_new_on(1, count, 1, 1, 1, 0, device)
+  if state != 0 && tztensor.tensor_fill(state, 0.0 as f32) != 0:
+    tztensor.tensor_free(state)
     ret 0
-  if max_grad_norm > 0.0:
-    tzcpu.tz_cpu_grad_clip_f32(grad_p, numel, max_grad_norm)
+  ret state
+
+fn _optimizer_view_update(op:int, t:int, first:int, second:int, options:*OptimizerOptions) -> int:
+  tracked:*char = tztensor._compiler_f32_import(t, tztensor.tensor_ndim(t))
+  if tracked == 0: ret -1
+  defer tn_dyn_tensor_free(tracked)
+  parameter:*char = tn_dyn_tensor_detach(tracked)
+  gradient:*char = tn_dyn_tensor_adjoint_f32(tracked)
+  state1:*char = tztensor._compiler_f32_import(first, 1)
+  state2:*char = 0 as *char
+  if second != 0: state2 = tztensor._compiler_f32_import(second, 1)
+  defer tn_dyn_tensor_free(parameter)
+  defer tn_dyn_tensor_free(gradient)
+  defer tn_dyn_tensor_free(state1)
+  defer tn_dyn_tensor_free(state2)
+  ret tn_dyn_tensor_optimizer_step(op, parameter, gradient, state1, state2, options as *char)
+
+fn _optimizer_ordinal(t:int) -> int:
+  device:int = tztensor.tensor_device_index(t)
+  if tztensor.tensor_device(t) == 0:
+    if device != -1: ret -2
+  else if device < 0:
+    ret -2
+  ret device
+
+fn _optimizer_clip_cuda(grad:int, count:int, limit:float) -> int:
+  sum:int = tzgpu.tz_cuda_malloc(4)
+  if sum == 0: ret -1
+  defer tzgpu.tz_cuda_free(sum)
+  if tzgpu.tz_gpu_fill_f32(sum, 1, 0.0) != 0: ret -1
+  if tzgpu.tz_gpu_reduce_sum_sq_f32(grad, sum, count) != 0: ret -1
+  host:f32 = 0.0 as f32
   unsafe:
-    (opt as *float)[4] = (opt as *float)[4] * 0.9
-    (opt as *float)[5] = (opt as *float)[5] * 0.999
-    (opt as *int)[10] = (opt as *int)[10] + 1
-    tzcpu.tz_cpu_adam_f32(param_p, grad_p, m_p, v_p, (opt as *float)[3], 0.9, 0.999, 0.00000001, (opt as *float)[4], (opt as *float)[5], numel)
+    if tzgpu.tz_cuda_memcpy((&host) as int, sum, 4, 2) != 0: ret -1
+  ret tzgpu.tz_gpu_grad_clip_f32(grad, count, limit, math.sqrt(host as float))
+
+fn adam_create(numel:int, lr:float) -> int:
+  if numel <= 0 || numel > 2147483647 || lr < 0.0 || !_optimizer_f32_scalar(lr): ret 0
+  opt:*AdamState = tzcpu.tz_cpu_malloc(sizeof(AdamState)) as *AdamState
+  if opt == 0: ret 0
+  (*opt).count = numel
+  (*opt).device = -2
+  (*opt).first = 0
+  (*opt).second = 0
+  (*opt).rate = lr
+  (*opt).beta1_power = 1.0
+  (*opt).beta2_power = 1.0
+  (*opt).step = 0
+  ret opt as int
+
+fn _adam_update(opt:*AdamState, t:int, grad:int, device:int, limit:float) -> int:
+  count:int = (*opt).count
+  if (*opt).step == 9223372036854775807: ret -1
+  step:int = (*opt).step + 1
+  first:int = (*opt).first
+  second:int = (*opt).second
+  fresh:bool = first == 0
+  if fresh:
+    first = _optimizer_zero_state(count, device)
+    if first == 0: ret -1
+    second = _optimizer_zero_state(count, device)
+    if second == 0:
+      tztensor.tensor_free(first)
+      ret -1
+  status:int = 0
+  beta1_power:float = (*opt).beta1_power * 0.9
+  beta2_power:float = (*opt).beta2_power * 0.999
+  first_data:int = tztensor.tensor_data(first)
+  second_data:int = tztensor.tensor_data(second)
+  if limit > 0.0:
+    if device < 0: status = tzcpu.tz_cpu_grad_clip_f32(grad, count, limit)
+    else: status = _optimizer_clip_cuda(grad, count, limit)
+  if status == 0:
+    param:int = tztensor.tensor_data(t)
+    if tztensor._tensor_view(t) != 0:
+      options:OptimizerOptions
+      options.rate = (*opt).rate
+      options.beta1 = 0.9
+      options.beta2 = 0.999
+      options.epsilon = 0.00000001
+      options.step = step
+      unsafe:
+        status = _optimizer_view_update(OPTIMIZER_ADAMW, t, first, second, &options)
+    else if device < 0:
+      status = tzcpu.tz_cpu_adam_f32(param, grad, first_data, second_data, (*opt).rate, 0.9, 0.999, 0.00000001, beta1_power, beta2_power, count)
+    else:
+      status = tzgpu.tz_gpu_adam_f32(param, grad, first_data, second_data, (*opt).rate, 0.9, 0.999, 0.00000001, beta1_power, beta2_power, count)
+  if status != 0:
+    if fresh:
+      tztensor.tensor_free(first)
+      tztensor.tensor_free(second)
+    ret status
+  (*opt).first = first
+  (*opt).second = second
+  (*opt).device = device
+  (*opt).beta1_power = beta1_power
+  (*opt).beta2_power = beta2_power
+  (*opt).step = step
   ret 0
 
-fn adam_free(opt: int) -> int:
+fn adam_step(opt:int, t:int, max_grad_norm:float) -> int:
+  state:*AdamState = opt as *AdamState
+  if state == 0 || tztensor._tensor_descriptor_valid(t) == 0 || !_optimizer_f32_scalar(max_grad_norm): ret -1
+  if (*state).count != tztensor.tensor_numel(t): ret -1
+  grad:int = tztensor.tensor_grad(t)
+  device:int = _optimizer_ordinal(t)
+  if device < -1 || ((*state).device != -2 && (*state).device != device): ret -1
+  if grad == 0: ret 0
+  if device < 0: ret _adam_update(state, t, grad, device, max_grad_norm)
+  previous:int = tzgpu.tz_cuda_current_device()
+  if previous < 0 || (previous != device && tzgpu.tz_cuda_set_device(device) != 0): ret -1
+  status:int = _adam_update(state, t, grad, device, max_grad_norm)
+  if previous != device && tzgpu.tz_cuda_set_device(previous) != 0: ret -1
+  ret status
+
+fn adam_free(opt:int) -> int:
   if opt != 0:
-    m_p: int = 0
-    v_p: int = 0
-    unsafe:
-      m_p = (opt as *int)[0]
-      v_p = (opt as *int)[1]
-    if m_p != 0:
-      tzcpu.tz_cpu_free(m_p)
-    if v_p != 0:
-      tzcpu.tz_cpu_free(v_p)
+    state:*AdamState = opt as *AdamState
+    tztensor.tensor_free((*state).first)
+    tztensor.tensor_free((*state).second)
     tzcpu.tz_cpu_free(opt)
   ret 0
 
-// ── SGD with Momentum ─────────────────────────────────────────────────────────
+fn sgd_create(numel:int, lr:float, momentum:float, weight_decay:float) -> int:
+  if numel <= 0 || numel > 2147483647: ret 0
+  opt:*MomentumState = tzcpu.tz_cpu_malloc(sizeof(MomentumState)) as *MomentumState
+  if opt == 0: ret 0
+  (*opt).count = numel
+  (*opt).device = -2
+  (*opt).velocity = 0
+  ret opt as int
 
-fn sgd_create(numel: int, lr: float, momentum: float, weight_decay: float) -> int:
-  opt: int = tzcpu.tz_cpu_malloc(64)
-  vel_p: int = tzcpu.tz_cpu_zeros(numel)
-  unsafe:
-    (opt as *int)[0] = vel_p
-    (opt as *int)[1] = numel
-    (opt as *int)[5] = 0
-  ret opt
-
-fn sgd_step(opt: int, t: int, lr: float, momentum: float, wd: float) -> int:
-  vel_p: int = 0
-  numel: int = tztensor.tensor_numel(t)
-  param_p: int = tztensor.tensor_data(t)
-  grad_p: int = tztensor.tensor_grad(t)
-  unsafe:
-    vel_p = (opt as *int)[0]
-  if grad_p == 0:
-    ret 0
-  tzcpu.tz_cpu_sgd_f32(param_p, grad_p, vel_p, lr, momentum, wd, numel)
+fn _sgd_update(opt:*MomentumState, t:int, grad:int, device:int, lr:float, momentum:float, wd:float) -> int:
+  count:int = (*opt).count
+  velocity:int = (*opt).velocity
+  fresh:bool = velocity == 0
+  if fresh:
+    velocity = _optimizer_zero_state(count, device)
+    if velocity == 0: ret -1
+  data:int = tztensor.tensor_data(velocity)
+  param:int = tztensor.tensor_data(t)
+  status:int = 0
+  if tztensor._tensor_view(t) != 0:
+    options:OptimizerOptions
+    options.rate = lr
+    options.beta1 = momentum
+    options.decay = wd
+    unsafe:
+      status = _optimizer_view_update(OPTIMIZER_MOMENTUM, t, velocity, 0, &options)
+  else if device < 0:
+    status = tzcpu.tz_cpu_sgd_f32(param, grad, data, lr, momentum, wd, count)
+  else:
+    status = tzgpu.tz_gpu_sgd_f32(param, grad, data, lr, momentum, wd, count)
+  if status != 0:
+    if fresh: tztensor.tensor_free(velocity)
+    ret status
+  (*opt).velocity = velocity
+  (*opt).device = device
   ret 0
 
-fn sgd_free(opt: int) -> int:
+fn sgd_step(opt:int, t:int, lr:float, momentum:float, wd:float) -> int:
+  state:*MomentumState = opt as *MomentumState
+  if state == 0 || tztensor._tensor_descriptor_valid(t) == 0: ret -1
+  if (*state).count != tztensor.tensor_numel(t): ret -1
+  if lr < 0.0 || !_optimizer_f32_scalar(lr) || !_optimizer_f32_scalar(momentum) || !_optimizer_f32_scalar(wd): ret -1
+  grad:int = tztensor.tensor_grad(t)
+  device:int = _optimizer_ordinal(t)
+  if device < -1 || ((*state).device != -2 && (*state).device != device): ret -1
+  if grad == 0: ret 0
+  if device < 0: ret _sgd_update(state, t, grad, device, lr, momentum, wd)
+  previous:int = tzgpu.tz_cuda_current_device()
+  if previous < 0 || (previous != device && tzgpu.tz_cuda_set_device(device) != 0): ret -1
+  status:int = _sgd_update(state, t, grad, device, lr, momentum, wd)
+  if previous != device && tzgpu.tz_cuda_set_device(previous) != 0: ret -1
+  ret status
+
+fn sgd_free(opt:int) -> int:
   if opt != 0:
-    vel_p: int = 0
-    unsafe:
-      vel_p = (opt as *int)[0]
-    if vel_p != 0:
-      tzcpu.tz_cpu_free(vel_p)
+    state:*MomentumState = opt as *MomentumState
+    tztensor.tensor_free((*state).velocity)
     tzcpu.tz_cpu_free(opt)
   ret 0

@@ -1,0 +1,51 @@
+import "tensor"
+import "tensor.state"
+import "math"
+
+fn main() -> int:
+  if tensor.tape_init() != 0: ret 1
+  owner:Tensor = tensor.tensor_ones_4d(2, 3, 2, 4)
+  defer tensor.tensor_free_tensor(owner)
+  expanded:Tensor = tensor.tensor_retain(owner)
+  axis:int = 0
+  while axis < 4:
+    next:Tensor = tensor.tensor_unsqueeze(expanded, axis)
+    tensor.tensor_free_tensor(expanded)
+    expanded = next
+    axis = axis + 1
+  expanded = tensor.tensor_require_grad(expanded)
+  defer tensor.tensor_free_tensor(expanded)
+  transformed:Tensor = tensor.tensor_rotary(expanded, -1, 100.0)
+  defer tensor.tensor_free_tensor(transformed)
+  if transformed.ndim != 8 || transformed.size != 48 || transformed.data == owner.data: ret 2
+  if tensor.tape_len() != 1 || tensor.tensor_backward(transformed) != 0: ret 3
+  // The second sequence row has position zero and an identity Jacobian.
+  i:int = 0
+  while i < 48:
+    g:float = tensor.tensor_grad_item(expanded, i)
+    if i % 8 >= 4:
+      if g != 1.0: ret 4
+    else if i % 4 == 0:
+      if !(math.absf(g - (-0.3011686789397567)) <= 1e-12): ret 5
+    i = i + 1
+  odd:Tensor = tensor.tensor_ones_2d(2, 3)
+  defer tensor.tensor_free_tensor(odd)
+  fail:Tensor = tensor.tensor_rotary(odd, 0, 100.0)
+  if fail.size != 0: ret 6
+  fail = tensor.tensor_rotary(expanded, 0, 0.0)
+  if fail.size != 0: ret 7
+  fail = tensor.tensor_rotary(expanded, 9223372036854775807, 100.0)
+  if fail.size != 0 || tensor.tape_len() != 1: ret 8
+  unsafe:
+    tape_limit:int = (*tensor.state._state__tape_cap())
+    (*tensor.state._state__tape_cap()) = 1
+    fail = tensor.tensor_rotary(expanded, 0, 100.0)
+    (*tensor.state._state__tape_cap()) = tape_limit
+  if fail.size != 0 || tensor.tape_len() != 1: ret 9
+  tensor.tape_reset()
+  tensor.tape_set_enabled(0)
+  detached:Tensor = tensor.tensor_rotary(expanded, 0, 100.0)
+  defer tensor.tensor_free_tensor(detached)
+  tensor.tape_set_enabled(1)
+  if detached.size != 48 || detached.requires_grad != 0 || tensor.tape_len() != 0: ret 10
+  ret 0

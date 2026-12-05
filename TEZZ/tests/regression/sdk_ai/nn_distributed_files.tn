@@ -1,0 +1,329 @@
+import "nn.model"
+import "nn.training"
+import "nn.budget"
+import "nn.checkpoint"
+import "nn.distributed_files"
+import "tztensor"
+import "tzgpu"
+import "str"
+import "io"
+import "net"
+import "../../../lib/vector.tn"
+
+extern fn tn_dyn_tensor_reduce(op:int, a:*char, b:*char, answer:*float) -> int
+extern fn tn_dyn_tensor_free(t:*char) -> int
+extern fn get_env(name:str) -> str
+
+struct Fixture:
+  model:*Module
+  optimizer:*Optimizer
+
+fn setup(device:int) -> Fixture:
+  let weights:[[f32;2];2] = [[0.25,-0.5],[0.125,0.25]]
+  let w = tensor_from_array(weights)
+  let b = tensor_new<f32>(2)
+  defer tensor_free(w)
+  defer tensor_free(b)
+  let wd = tensor_export_f32(w)
+  let bd = tensor_export_f32(b)
+  defer tztensor.tensor_free(wd)
+  defer tztensor.tensor_free(bd)
+  let weight = nn.model.parameter(wd,true)
+  let bias = nn.model.parameter(bd,true)
+  defer nn.model.parameter_release(weight)
+  defer nn.model.parameter_release(bias)
+  if weight == 0 || bias == 0: ret Fixture{}
+  let layer = nn.model.linear(weight,bias)
+  if layer == 0: ret Fixture{}
+  if nn.model.place(layer,device,nn.model.fp32()) != 0:
+    nn.model.free_module(layer)
+    ret Fixture{}
+  let optimizer = nn.training.optimizer(layer,nn.training.adamw(0.025,0.9,0.99,0.000001,0.01),0.75)
+  ret Fixture{model:layer,optimizer:optimizer}
+
+fn release(fixture:Fixture):
+  nn.training.free_optimizer(fixture.optimizer)
+  nn.model.free_module(fixture.model)
+
+fn batch(first:int, count:int, classification:bool) -> [int;2]:
+  let x = tensor_new<f32>(count,2)
+  let y = tensor_new<f32>(count,2)
+  defer tensor_free(x)
+  defer tensor_free(y)
+  for i = 0; i < count; i++:
+    let row = first+i
+    x[i,0] = ((row%13)-6) as f32/8.0
+    x[i,1] = ((row%7)-3) as f32/4.0
+    if classification: y[i,row%2] = 1.0
+    else:
+      y[i,0] = 0.375*x[i,0]-0.25*x[i,1]
+      y[i,1] = 0.125*x[i,0]+0.5*x[i,1]
+  ret [tensor_export_f32(x),tensor_export_f32(y)]
+
+fn same(a:*char,b:*char) -> bool:
+  if a == 0 || b == 0: ret a == b
+  let left = nn.model._device(a,-1)
+  let right = nn.model._device(b,-1)
+  defer tn_dyn_tensor_free(left)
+  defer tn_dyn_tensor_free(right)
+  if left == 0 || right == 0: ret false
+  let error:float
+  unsafe:
+    if tn_dyn_tensor_reduce(15,left,right,&error) != 0: ret false
+  ret error >= 0.0 && error < 0.00000000001
+
+fn compare(a:*Optimizer,b:*Optimizer) -> bool:
+  if a.step != b.step || a.entries.len != b.entries.len: ret false
+  for i = 0; i < a.entries.len; i++:
+    let x:*OptimizerEntry = vector.vector_get<OptimizerEntry>(a.entries,i)
+    let y:*OptimizerEntry = vector.vector_get<OptimizerEntry>(b.entries,i)
+    if x.steps != y.steps || x.group != y.group: ret false
+    if !same(nn.model.parameter_value(x.parameter),nn.model.parameter_value(y.parameter)): ret false
+    if !same(x.first,y.first) || !same(x.second,y.second): ret false
+  ret true
+
+fn load(path:str, optimizer:*Optimizer) -> int:
+  let progress:Progress
+  unsafe:
+    ret nn.checkpoint.load(path,optimizer,&progress)
+
+fn write_shard(path:str, optimizer:*Optimizer, round:GradientRound, first:int, count:int) -> int:
+  let shard = batch(first,count,round.cross_entropy)
+  defer tztensor.tensor_free(shard[0])
+  defer tztensor.tensor_free(shard[1])
+  ret nn.distributed_files.save_shard(path,optimizer,shard[0],shard[1],round,GradientShard{first:first,microbatch:2})
+
+fn full_step(optimizer:*Optimizer, round:GradientRound, loss:*float) -> int:
+  let examples = batch(0,round.samples,round.cross_entropy)
+  defer tztensor.tensor_free(examples[0])
+  defer tztensor.tensor_free(examples[1])
+  let profile = nn.budget.profile(-1,-1,2,false)
+  let report:TrainingReport
+  unsafe:
+    let status = 0
+    if round.cross_entropy:
+      status = nn.budget.train_cross_entropy(optimizer,examples[0],examples[1],profile,0 as *LossScaler,&report)
+    else:
+      status = nn.budget.train_mean_squared_error(optimizer,examples[0],examples[1],profile,0 as *LossScaler,&report)
+    *loss = report.mean_loss
+    ret status
+
+fn corrupt_footer(path:str) -> int:
+  let f = fopen(path,"r+b")
+  if f == 0: ret -1
+  defer fclose(f)
+  if fseek(f,-1,2) != 0: ret -1
+  let value:[u8;1]
+  unsafe:
+    if fread((&value[0]) as *char,1,1,f) != 1: ret -1
+    if fseek(f,-1,2) != 0: ret -1
+    value[0] = value[0] ^ 1
+    if fwrite((&value[0]) as *char,1,1,f) != 1: ret -1
+  ret 0
+
+struct ShardBuffer:
+  data:[char;512]
+  cursor:int
+  limit:int
+
+fn buffer_write(context:int, bytes:*char, count:int) -> int:
+  unsafe:
+    let sink = context as *ShardBuffer
+    if count > sink.limit-sink.cursor: ret -1
+    for i = 0; i < count; i++: sink.data[sink.cursor+i] = bytes[i]
+    sink.cursor = sink.cursor+count
+  ret count
+
+fn buffer_read(context:int, bytes:*char, count:int) -> int:
+  unsafe:
+    let source = context as *ShardBuffer
+    if count > source.limit-source.cursor: ret -1
+    for i = 0; i < count; i++: bytes[i] = source.data[source.cursor+i]
+    source.cursor = source.cursor+count
+  ret count
+
+fn stream_examples(write:fn(int,*char,int)->int, context:int, optimizer:*Optimizer, round:GradientRound, first:int, count:int) -> int:
+  let shard = batch(first,count,round.cross_entropy)
+  defer tztensor.tensor_free(shard[0])
+  defer tztensor.tensor_free(shard[1])
+  ret nn.distributed_files.stream_shard(write,context,optimizer,shard[0],shard[1],round,GradientShard{first:first,microbatch:2})
+
+fn test_streams(device:int) -> int:
+  let reference = setup(device)
+  let joined = setup(device)
+  defer release(reference)
+  defer release(joined)
+  if reference.optimizer == 0 || joined.optimizer == 0: ret 20
+  let bytes = nn.distributed_files.shard_bytes(joined.optimizer)
+  if bytes != 184: ret 21
+  let first:ShardBuffer
+  let second:ShardBuffer
+  let round = GradientRound{token:679,samples:7}
+  unsafe:
+    let sources:[GradientSource;2] = [GradientSource{read:buffer_read,context:(&first) as int,bytes:bytes},GradientSource{read:buffer_read,context:(&second) as int,bytes:bytes}]
+    for step = 0; step < 2; step++:
+      round.cross_entropy = step == 1
+      first.cursor = 0
+      first.limit = bytes-1
+      if stream_examples(buffer_write,(&first) as int,joined.optimizer,round,0,3) != -1: ret 22
+      if !compare(reference.optimizer,joined.optimizer): ret 23
+      first.cursor = 0
+      first.limit = bytes
+      second.cursor = 0
+      second.limit = bytes
+      if stream_examples(buffer_write,(&first) as int,joined.optimizer,round,0,3) != 0 || first.cursor != bytes: ret 24
+      if stream_examples(buffer_write,(&second) as int,joined.optimizer,round,3,4) != 0 || second.cursor != bytes: ret 25
+      first.cursor = 0
+      second.cursor = 0
+      let measured:float = -1.0
+      second.limit = bytes-1
+      if nn.distributed_files.commit_streams(joined.optimizer,&sources[0],2,round,bytes,&measured) != -1: ret 26
+      if measured != -1.0 || !compare(reference.optimizer,joined.optimizer): ret 27
+      first.cursor = 0
+      second.cursor = 0
+      second.limit = bytes
+      second.data[bytes-1] = second.data[bytes-1] ^ 1
+      if nn.distributed_files.commit_streams(joined.optimizer,&sources[0],2,round,bytes,&measured) != -1: ret 26
+      if measured != -1.0 || !compare(reference.optimizer,joined.optimizer): ret 27
+      first.cursor = 0
+      second.cursor = 0
+      second.data[bytes-1] = second.data[bytes-1] ^ 1
+      let expected:float
+      if full_step(reference.optimizer,round,&expected) != 0: ret 28
+      if nn.distributed_files.commit_streams(joined.optimizer,&sources[0],2,round,bytes,&measured) != 0: ret 29
+      if !compare(reference.optimizer,joined.optimizer) || measured < expected-0.000001 || measured > expected+0.000001: ret 30
+  ret 0
+
+fn local() -> int:
+  let first = "distributed-first.grad"
+  let second = "distributed-second.grad"
+  defer io.file_delete(first)
+  defer io.file_delete(second)
+  let reference = setup(-1)
+  let joined = setup(-1)
+  defer release(reference)
+  defer release(joined)
+  if reference.optimizer == 0 || joined.optimizer == 0: ret 1
+  let round = GradientRound{token:897,samples:7}
+  for step = 0; step < 2; step++:
+    round.cross_entropy = step == 1
+    if write_shard(first,joined.optimizer,round,0,3) != 0: ret 2
+    if write_shard(second,joined.optimizer,round,3,4) != 0: ret 3
+    let paths:[str;2] = [first,second]
+    let duplicate:[str;2] = [first,first]
+    let measured:float = -1.0
+    let expected:float
+    unsafe:
+      if nn.distributed_files.commit_round(joined.optimizer,&paths[0],1,round,4096,&measured) != -1: ret 4
+      if nn.distributed_files.commit_round(joined.optimizer,&duplicate[0],2,round,4096,&measured) != -1: ret 5
+      if nn.distributed_files.commit_round(joined.optimizer,&paths[0],2,round,104,&measured) != -1: ret 6
+      if corrupt_footer(second) != 0: ret 7
+      if nn.distributed_files.commit_round(joined.optimizer,&paths[0],2,round,4096,&measured) != -1: ret 8
+      if measured != -1.0 || !compare(reference.optimizer,joined.optimizer): ret 9
+      if corrupt_footer(second) != 0: ret 10
+      if full_step(reference.optimizer,round,&expected) != 0: ret 11
+      if nn.distributed_files.commit_round(joined.optimizer,&paths[0],2,round,4096,&measured) != 0: ret 12
+      if nn.distributed_files.commit_round(joined.optimizer,&paths[0],2,round,4096,&measured) != -1: ret 13
+    if !compare(reference.optimizer,joined.optimizer): ret 14
+    if measured < expected-0.000001 || measured > expected+0.000001: ret 15
+  ret 0
+
+fn worker_command() -> int:
+  if args_count() != 6 || tensor_cuda_count() < 1 || tzgpu.tz_cuda_set_device(0) != 0: ret 1
+  let first = str.str_to_int(arg(3))
+  let count = str.str_to_int(arg(4))
+  let fixture = setup(0)
+  defer release(fixture)
+  if fixture.optimizer == 0 || load(arg(1),fixture.optimizer) != 0: ret 2
+  let round = GradientRound{token:str.str_to_int(arg(5)),samples:7,cross_entropy:fixture.optimizer.step%2 == 1}
+  let status = write_shard(arg(2),fixture.optimizer,round,first,count)
+  say "CUDA worker",first,count,"step",fixture.optimizer.step,"status",status
+  if status != 0: ret 3
+  ret 0
+
+fn socket_write(socket:int, buffer:*char, count:int) -> int:
+  ret net.tcp_send_all(socket,buffer,count)
+
+fn socket_read(socket:int, buffer:*char, count:int) -> int:
+  ret net._recv_exact(socket,buffer,count)
+
+fn stream_worker_command() -> int:
+  if args_count() != 6 || tensor_cuda_count() < 1 || tzgpu.tz_cuda_set_device(0) != 0: ret 1
+  let fixture = setup(0)
+  defer release(fixture)
+  if fixture.optimizer == 0 || load(arg(1),fixture.optimizer) != 0: ret 2
+  let listen = net.tcp_listen("127.0.0.1",str.str_to_int(arg(2)),1)
+  if listen < 0: ret 3
+  defer net.close(listen)
+  say "Gradient worker ready on loopback"
+  let peer = net.accept_timeout(listen,40000)
+  if peer < 0: ret 4
+  defer net.close(peer)
+  if net.set_timeout(peer,20000) != 0: ret 5
+  let first = str.str_to_int(arg(3))
+  let count = str.str_to_int(arg(4))
+  let round = GradientRound{token:str.str_to_int(arg(5)),samples:7,cross_entropy:fixture.optimizer.step%2 == 1}
+  if stream_examples(socket_write,peer,fixture.optimizer,round,first,count) != 0: ret 6
+  say "CUDA streamed",nn.distributed_files.shard_bytes(fixture.optimizer),"bytes",count,"samples"
+  ret 0
+
+fn _commit_sockets(fixture:Fixture, round:GradientRound, loss:*float) -> int:
+  let first = net.tcp_connect_timeout("127.0.0.1",str.str_to_int(arg(2)),5000)
+  if first < 0: ret -1
+  defer net.close(first)
+  let second = net.tcp_connect_timeout("127.0.0.1",str.str_to_int(arg(3)),5000)
+  if second < 0: ret -1
+  defer net.close(second)
+  if net.set_timeout(first,20000) != 0 || net.set_timeout(second,20000) != 0: ret -1
+  let bytes = nn.distributed_files.shard_bytes(fixture.optimizer)
+  let sources:[GradientSource;2] = [GradientSource{read:socket_read,context:first,bytes:bytes},GradientSource{read:socket_read,context:second,bytes:bytes}]
+  unsafe: ret nn.distributed_files.commit_streams(fixture.optimizer,&sources[0],2,round,bytes,loss)
+
+fn coordinator_command() -> int:
+  let device = -1
+  if strcmp(get_env("TEZZ_DISTRIBUTED_COORDINATOR_CUDA"),"1") == 0:
+    if tensor_cuda_count() < 1 || tzgpu.tz_cuda_set_device(0) != 0: ret 1
+    device = 0
+  let fixture = setup(device)
+  defer release(fixture)
+  if fixture.optimizer == 0: ret 1
+  let progress:Progress
+  if args_count() == 2 && strcmp(arg(0),"init") == 0:
+    ret nn.checkpoint.save(arg(1),fixture.optimizer,progress)
+  let verify = strcmp(arg(0),"verify") == 0
+  let streamed = strcmp(arg(0),"stream-commit") == 0
+  if verify && args_count() != 3: ret 2
+  if !verify && (args_count() != 6 || (!streamed && strcmp(arg(0),"commit") != 0)): ret 2
+  let reference = setup(-1)
+  defer release(reference)
+  if verify:
+    if reference.optimizer == 0 || load(arg(1),fixture.optimizer) != 0 || load(arg(2),reference.optimizer) != 0: ret 3
+    if !compare(fixture.optimizer,reference.optimizer): ret 6
+    say "Matching checkpoint state at step",fixture.optimizer.step
+    ret 0
+  if reference.optimizer == 0 || load(arg(1),fixture.optimizer) != 0 || load(arg(1),reference.optimizer) != 0: ret 3
+  let round = GradientRound{token:str.str_to_int(arg(5)),samples:7,cross_entropy:fixture.optimizer.step%2 == 1}
+  let paths:[str;2] = [arg(2),arg(3)]
+  let measured:float
+  let expected:float
+  unsafe:
+    if full_step(reference.optimizer,round,&expected) != 0: ret 4
+    if streamed:
+      if _commit_sockets(fixture,round,&measured) != 0: ret 5
+    else if nn.distributed_files.commit_round(fixture.optimizer,&paths[0],2,round,4096,&measured) != 0: ret 5
+  if !compare(fixture.optimizer,reference.optimizer) || measured < expected-0.000001 || measured > expected+0.000001: ret 6
+  say "Commit",fixture.optimizer.step,"loss",measured,"reference",expected
+  progress.sample = fixture.optimizer.step*round.samples
+  ret nn.checkpoint.save(arg(4),fixture.optimizer,progress)
+
+fn main() -> int:
+  if strcmp(arg(0),"worker") == 0: ret worker_command()
+  if strcmp(arg(0),"stream-worker") == 0: ret stream_worker_command()
+  if strcmp(arg(0),"init") == 0 || strcmp(arg(0),"commit") == 0 || strcmp(arg(0),"stream-commit") == 0 || strcmp(arg(0),"verify") == 0: ret coordinator_command()
+  let status = local()
+  if status != 0: ret status
+  let device = -1
+  if strcmp(get_env("TEZZ_TEST_REQUIRE_CUDA"),"1") == 0:
+    if tensor_cuda_count() < 1 || tzgpu.tz_cuda_set_device(0) != 0: ret 31
+    device = 0
+  ret test_streams(device)

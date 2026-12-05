@@ -1,0 +1,110 @@
+// Compare one active request with a continuously refilled four-request batch.
+import "nn.serving"
+import "nn.inference"
+import "nn.sentencepiece"
+import "str"
+import "time"
+
+struct ServingRun:
+  prompts:[[i32;512];6]
+  lengths:[int;6]
+  emitted:[int;6]
+  output:[[int;48];6]
+  statuses:[int;6]
+  admitted:[int;6]
+  first_token:[int;6]
+  finished:[int;6]
+  received:int
+
+fn receive(user:int, active:int, request:*GenerationRequest) -> int:
+  unsafe:
+    let state = user as *ServingRun
+    let index = state.received
+    if index >= 6: ret 2
+    state.received = index+1
+    state.admitted[index] = time.monotonic_ns()
+    *request = GenerationRequest{id:index,prompt:&state.prompts[index][0],length:state.lengths[index],new_tokens:48-index}
+  ret 1
+
+fn emit(user:int, id:int, token:int) -> int:
+  unsafe:
+    let state = user as *ServingRun
+    if state.emitted[id] == 0: state.first_token[id] = time.monotonic_ns()
+    state.output[id][state.emitted[id]] = token
+    state.emitted[id] = state.emitted[id]+1
+  ret 0
+
+fn completed(user:int, id:int, status:int, count:int) -> int:
+  unsafe:
+    let state = user as *ServingRun
+    state.finished[id] = time.monotonic_ns()
+    state.statuses[id] = status
+    if state.emitted[id] != count: state.statuses[id] = -99
+  ret 0
+
+fn main() -> int:
+  let prefix = args_count() == 3 && str.str_eq(arg(2),"prefix") != 0
+  if args_count() != 2 && !prefix:
+    say "serving_decoder MODEL.tnmodel cpu|cuda [prefix]"
+    ret 1
+  let ordinal = -1
+  if str.str_eq(arg(1),"cuda") != 0: ordinal = 0
+  else if str.str_eq(arg(1),"cpu") == 0: ret 1
+  let bundle = nn.inference.load_bundle(arg(0),ordinal)
+  defer nn.inference.free_bundle(bundle)
+  if bundle.model == 0 || bundle.tokenizer == 0: ret 2
+  let prompts:[str;6] = ["Once upon a time, a young scientist walked through a quiet forest.","A small cat woke up and watched the birds by the window.","The tallest mountain stood at the edge of a village where everyone wanted to find the hidden paths in the woods.","Once upon a time","A blue bird flew above the little blue cottage and heard thunder.","Long ago, in a quiet forest, a little fox found a book and opened it."]
+  let options = GenerationOptions{context:bundle.tokenizer.context,eos:bundle.tokenizer.eos,host_limit:67108864,cuda_limit:67108864,cpu_threads:4,page_rows:16,int8_cache:true}
+  let state:ServingRun
+  let expected:[[int;48];6]
+  let counts:[int;6]
+  unsafe:
+    for i = 0; i < 6; i++:
+      state.lengths[i] = nn.sentencepiece.encode(bundle.tokenizer,prompts[i],&state.prompts[i][0],128)
+      if state.lengths[i] < 1: ret 3
+    if prefix:
+      let common:[i32;256]
+      let source = "A long time ago, beyond the edge of the forest, an old bridge crossed a wide silver river. Every morning the children went down to the banks to watch the little boats pass. One morning the mist was thick. A single boat appeared by itself, with nobody aboard and a folded letter on the seat. The children looked at one another and wondered what they should do next."
+      let length = nn.sentencepiece.encode(bundle.tokenizer,source,&common[0],256)
+      if length < 32: ret 3
+      length = length/16*16
+      for id = 0; id < 6; id++:
+        let suffix = state.lengths[id]
+        if id < 2: suffix = 1
+        let index = suffix-1
+        while index > 0:
+          state.prompts[id][length+index-1] = state.prompts[id][index]
+          index = index-1
+        for i = 0; i < length; i++: state.prompts[id][i] = common[i]
+        state.lengths[id] = length+suffix-1
+    let callbacks = ServingCallbacks{receive:receive,emit:emit,complete:completed,user:(&state) as int}
+    for trial = 0; trial < 4; trial++:
+      for slot = 0; slot < 2; slot++:
+        let limit = 1
+        if (trial+slot)%2 != 0: limit = 4
+        state.received = 0
+        state.emitted = [0,0,0,0,0,0]
+        let storage:ServingCacheOptions
+        if prefix:
+          if limit == 4: storage = ServingCacheOptions{prefix_bytes:16777216,idle_pages:32}
+          limit = 4
+        let result = nn.serving.serve_cached(bundle.model,limit,options,storage,callbacks)
+        if result.status != 0 || result.requests != 6 || result.budget_flags != 0: ret 4
+        let first_token_max = 0
+        let completion_max = 0
+        for request = 0; request < 6; request++:
+          if state.statuses[request] < 0 || state.emitted[request] == 0: ret 5
+          if trial == 0 && slot == 0:
+            counts[request] = state.emitted[request]
+            for token = 0; token < counts[request]; token++: expected[request][token] = state.output[request][token]
+          else:
+            if state.emitted[request] != counts[request]: ret 6
+            for token = 0; token < counts[request]; token++:
+              if expected[request][token] != state.output[request][token]: ret 7
+          let first_token = state.first_token[request]-state.admitted[request]
+          let completion = state.finished[request]-state.admitted[request]
+          if first_token > first_token_max: first_token_max = first_token
+          if completion > completion_max: completion_max = completion
+        if trial != 0:
+          say "limit",limit,"trial",trial,"generated",result.generated,"widest",result.widest_batch,"steps",result.decode_steps,"elapsed_ns",result.elapsed_ns,"host_peak",result.host_peak,"cuda_peak",result.cuda_peak,"max_first_token_ns",first_token_max,"max_completion_ns",completion_max,"prefix_hits",result.prefix_hits,"full_hits",result.prefix_full_hits,"prefix_rows",result.prefix_rows,"recycled_pages",result.recycled_pages
+  ret 0

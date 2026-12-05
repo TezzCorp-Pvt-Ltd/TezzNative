@@ -1,0 +1,103 @@
+import "str"
+import "tensor"
+
+extern fn get_env(name:str) -> str
+
+fn adamw(cuda:bool) -> int:
+  params:[f64; 4] = [2.0, 91.0, 4.0, 92.0]
+  gradients:[f64; 4] = [4.0, 93.0, 8.0, 94.0]
+  state:[f64; 4] = [0.0, 95.0, 0.0, 96.0]
+  host = tensor_from_array(params)
+  host_grad = tensor_from_array(gradients)
+  host_first = tensor_from_array(state)
+  host_second = tensor_from_array(state)
+  p = tensor_retain(host)
+  g = tensor_retain(host_grad)
+  m = tensor_retain(host_first)
+  v = tensor_retain(host_second)
+  if cuda:
+    tensor_free(p)
+    tensor_free(g)
+    tensor_free(m)
+    tensor_free(v)
+    p = tensor_cuda(host, 0)
+    g = tensor_cuda(host_grad, 0)
+    m = tensor_cuda(host_first, 0)
+    v = tensor_cuda(host_second, 0)
+  defer tensor_free(host)
+  defer tensor_free(host_grad)
+  defer tensor_free(host_first)
+  defer tensor_free(host_second)
+  defer tensor_free(p)
+  defer tensor_free(g)
+  defer tensor_free(m)
+  defer tensor_free(v)
+  pv = tensor_slice(p, 0, 0, 4, 2)
+  gv = tensor_slice(g, 0, 0, 4, 2)
+  mv = tensor_slice(m, 0, 0, 4, 2)
+  vv = tensor_slice(v, 0, 0, 4, 2)
+  defer tensor_free(pv)
+  defer tensor_free(gv)
+  defer tensor_free(mv)
+  defer tensor_free(vv)
+  if tensor_adamw_step(pv, gv, mv, mv, 1, 0.125, 0.5, 0.5, 0.5, 0.25) >= 0: ret 2
+  if tensor_adamw_step(pv, gv, mv, vv, 1, 0.125, 0.5, 0.5, -0.5, 0.25) >= 0: ret 3
+  if tensor_adamw_step(pv, gv, mv, vv, 1, 0.125, 0.5, 0.5, 0.5, 0.25) != 0: ret 4
+  if tensor_adamw_step(pv, gv, mv, vv, 2, 0.125, 0.5, 0.5, 0.5, 0.25) != 0: ret 5
+  values = tensor_cpu(p)
+  first = tensor_cpu(m)
+  second = tensor_cpu(v)
+  defer tensor_free(values)
+  defer tensor_free(first)
+  defer tensor_free(second)
+  expected0:f64 = (2.0 * 0.96875 - 0.5 / 4.5) * 0.96875 - 0.5 / 4.5
+  expected2:f64 = (4.0 * 0.96875 - 1.0 / 8.5) * 0.96875 - 1.0 / 8.5
+  if values[0] < expected0 - 0.000000000000001 || values[0] > expected0 + 0.000000000000001: ret 6
+  if values[2] < expected2 - 0.000000000000001 || values[2] > expected2 + 0.000000000000001: ret 7
+  if values[1] != 91.0 || values[3] != 92.0 || first[1] != 95.0 || second[3] != 96.0: ret 8
+  if first[0] != 3.0 || first[2] != 6.0 || second[0] != 12.0 || second[2] != 48.0: ret 9
+  ret 0
+
+fn momentum(cuda:bool) -> int:
+  params:[f32; 4] = [1.0, 91.0, 2.0, 92.0]
+  gradients:[f32; 2] = [2.0, 4.0]
+  host = tensor_from_array(params)
+  host_grad = tensor_from_array(gradients)
+  host_state = tensor_new<f32>(2)
+  p = tensor_retain(host)
+  g = tensor_retain(host_grad)
+  velocity = tensor_retain(host_state)
+  if cuda:
+    tensor_free(p)
+    tensor_free(g)
+    tensor_free(velocity)
+    p = tensor_cuda(host, 0)
+    g = tensor_cuda(host_grad, 0)
+    velocity = tensor_cuda(host_state, 0)
+  defer tensor_free(host)
+  defer tensor_free(host_grad)
+  defer tensor_free(host_state)
+  defer tensor_free(p)
+  defer tensor_free(g)
+  defer tensor_free(velocity)
+  low = tensor_cast<f16>(p)
+  view = tensor_slice(low, 0, 0, 4, 2)
+  defer tensor_free(low)
+  defer tensor_free(view)
+  if tensor_momentum_step(view, g, velocity, 0.125, 0.5, 0.0) != 0: ret 10
+  if tensor_momentum_step(view, g, velocity, 0.125, 0.5, 0.0) != 0: ret 11
+  result = tensor_cpu(low)
+  state = tensor_cpu(velocity)
+  defer tensor_free(result)
+  defer tensor_free(state)
+  if result[0] as float != 0.375 || result[2] as float != 0.75: ret 12
+  if result[1] as float != 91.0 || result[3] as float != 92.0: ret 13
+  if state[0] != 3.0 || state[1] != 6.0: ret 14
+  ret 0
+
+fn main() -> int:
+  cuda:bool = str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"), "1") != 0
+  if cuda && tensor_cuda_count() < 1: ret 1
+  status:int = adamw(cuda)
+  if status != 0: ret status
+  ret momentum(cuda)

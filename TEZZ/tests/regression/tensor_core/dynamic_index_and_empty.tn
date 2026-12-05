@@ -1,0 +1,110 @@
+import "str"
+import "tztensor"
+import "tzautodiff"
+
+extern fn get_env(name:str) -> str
+
+fn main() -> int:
+  let wide:i64 = 9007199254740993
+  let scalar = tensor_scalar(wide)
+  let x = tensor_scalar(2.0 as f32)
+  let doubled = tensor_mul(x, x)
+  defer tensor_free(scalar)
+  defer tensor_free(x)
+  defer tensor_free(doubled)
+  if tensor_rank(scalar) != 0 || tensor_numel(scalar) != 1: ret 1
+  if tensor_item(scalar) != wide || tensor_item(doubled) != 4.0: ret 2
+  defer tzautodiff.autodiff_reset()
+  tensor_track(x)
+  squared = tensor_mul(x, x)
+  defer tensor_free(squared)
+  if tensor_backprop(squared) != 0: ret 11
+  adj = tensor_adjoint(x)
+  defer tensor_free(adj)
+  if tensor_item(adj) != 4.0: ret 12
+
+  let numbers:[[i64; 4]; 2] = [[wide, 2, 3, 4], [5, 6, 7, 8]]
+  let offsets:[i64; 3] = [2, 0, 2]
+  let flags:[[bool; 4]; 2] = [[true, false, false, true], [false, true, false, false]]
+  let replacement:[[i64; 3]; 2] = [[20, 21, 22], [30, 31, 32]]
+  let gpu = str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"), "1") != 0
+  if gpu && tensor_cuda_count() == 0: ret 3
+  let data = tensor_from_array(numbers)
+  let ids = tensor_from_array(offsets)
+  let mask = tensor_from_array(flags)
+  let updates = tensor_from_array(replacement)
+  defer tensor_free(data)
+  defer tensor_free(ids)
+  defer tensor_free(mask)
+  defer tensor_free(updates)
+  let source = tensor_retain(data)
+  let index = tensor_retain(ids)
+  let selection = tensor_retain(mask)
+  let values = tensor_retain(updates)
+  if gpu:
+    tensor_free(source)
+    tensor_free(index)
+    tensor_free(selection)
+    tensor_free(values)
+    source = tensor_cuda(data, 0)
+    index = tensor_cuda(ids, 0)
+    selection = tensor_cuda(mask, 0)
+    values = tensor_cuda(updates, 0)
+  defer tensor_free(source)
+  defer tensor_free(index)
+  defer tensor_free(selection)
+  defer tensor_free(values)
+  let gathered = tensor_gather(source, 1, index)
+  let scattered = tensor_scatter(source, 1, index, values)
+  let masked = tensor_mask_select(source, selection)
+  let flipped = tensor_transpose(selection)
+  let shared = tensor_transpose_view(source)
+  let columns = tensor_slice(shared, 0, 0, 3, 2)
+  let reshaped_columns = tensor_reshape_view(columns, 2, 1, 2)
+  let empty = tensor_slice(index, 0, 1, 1, 1)
+  let selected_empty = tensor_gather(source, 1, empty)
+  defer tensor_free(gathered)
+  defer tensor_free(scattered)
+  defer tensor_free(masked)
+  defer tensor_free(flipped)
+  defer tensor_free(shared)
+  defer tensor_free(columns)
+  defer tensor_free(reshaped_columns)
+  defer tensor_free(empty)
+  defer tensor_free(selected_empty)
+  let g = tensor_cpu(gathered)
+  let s = tensor_cpu(scattered)
+  let m = tensor_cpu(masked)
+  let f = tensor_cpu(flipped)
+  let c = tensor_cpu(columns)
+  let rc = tensor_cpu(reshaped_columns)
+  defer tensor_free(g)
+  defer tensor_free(s)
+  defer tensor_free(m)
+  defer tensor_free(f)
+  defer tensor_free(c)
+  defer tensor_free(rc)
+  if g[0, 1] != wide || g[1, 0] != 7 || g[1, 2] != 7: ret 4
+  if s[0, 0] != 21 || s[0, 1] != 2 || s[0, 2] != 22 || s[1, 2] != 32: ret 5
+  if tensor_numel(m) != 3 || m[0] != wide || m[1] != 4 || m[2] != 6: ret 6
+  if !f[3, 0] || f[0, 1] || !f[1, 1]: ret 7
+  if tensor_numel(selected_empty) != 0 || tensor_shape(selected_empty, 1) != 0: ret 8
+  if c[0, 0] != wide || c[1, 1] != 7 || rc[1, 0, 1] != 7: ret 13
+  if !gpu:
+    reshaped_columns[0, 0, 0] = 17
+    if data[0, 0] != 17: ret 14
+
+  let no_values:Tensor<f32, [3, 0]> = tensor_new<f32>(3, 0)
+  let no_weights:Tensor<f32, [0, 2]> = tensor_new<f32>(0, 2)
+  let empty_sum = tensor_sum(no_values)
+  let zeroes = tensor_matmul(no_values, no_weights)
+  let reshaped = tensor_reshape(no_values, 0, 1, 2)
+  let flat = tensor_flatten(reshaped)
+  defer tensor_free(no_values)
+  defer tensor_free(no_weights)
+  defer tensor_free(zeroes)
+  defer tensor_free(reshaped)
+  defer tensor_free(flat)
+  if empty_sum != 0.0 || tensor_numel(flat) != 0: ret 9
+  if tensor_numel(zeroes) != 6 || zeroes[2, 1] != 0.0: ret 10
+  ret 0

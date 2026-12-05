@@ -1,0 +1,163 @@
+// Transport-independent, ordered sum collectives used by the distributed tape.
+import "math"
+import "tztensor"
+import "tzautodiff"
+import "tzcpu"
+import "tzgpu"
+
+extern fn tn_dyn_tensor_create(dtype:int,rank:int,dims:*int,values:*char) -> *char
+extern fn tn_dyn_tensor_transfer(value:*char,cuda:int,ordinal:int) -> *char
+extern fn tn_dyn_tensor_device(value:*char) -> int
+extern fn tn_dyn_tensor_read_shape(value:*char,dims:*int) -> int
+extern fn tn_dyn_tensor_tape_values(value:*char) -> *char
+extern fn tn_dyn_tensor_free(value:*char) -> int
+extern fn tn_dyn_tensor_track_buffer(value:*char) -> int
+extern fn tn_dyn_tensor_cuda_scratch_f32(count:int,ordinal:int) -> *char
+extern fn tn_tensor_storage_alloc_f32(count:int) -> *char
+extern fn tn_tensor_storage_data(storage:*char) -> *char
+extern fn tn_tensor_storage_release(storage:*char) -> int
+
+struct Reduction:
+  sum:fn(int,int,*float,int)->int
+  context:int
+  chunk_elements:int
+
+enum DistributedPhase:
+  DISTRIBUTED_READY = 10
+  DISTRIBUTED_SAMPLES = 11
+  DISTRIBUTED_NORM_ROWS = 12
+  DISTRIBUTED_NORM_MEAN = 13
+  DISTRIBUTED_NORM_VARIANCE = 14
+  DISTRIBUTED_NORM_MEAN_BACKWARD = 15
+  DISTRIBUTED_NORM_VARIANCE_BACKWARD = 16
+  DISTRIBUTED_LOSS = 17
+  DISTRIBUTED_GRADIENT = 18
+  DISTRIBUTED_COMMIT = 19
+  DISTRIBUTED_PARTITION = 20
+  DISTRIBUTED_RANDOM = 21
+
+fn sum(reduction:Reduction, phase:int, values:*float, count:int) -> int:
+  let callback = reduction.sum
+  if callback == 0 || values == 0 || count < 1: ret -1
+  if callback(reduction.context,phase,values,count) != 0: ret -1
+  unsafe:
+    for i = 0; i < count; i++:
+      if !(values[i] > 0.0-math.INF() && values[i] < math.INF()): ret -1
+  ret 0
+
+fn max_chunk_elements() -> int:
+  ret 262144
+
+fn chunk_limit(reduction:Reduction) -> int:
+  if reduction.chunk_elements == 0: ret 4096
+  if reduction.chunk_elements < 1 || reduction.chunk_elements > max_chunk_elements(): ret 0
+  ret reduction.chunk_elements
+
+// Transfer bounded chunks through FP64 host sums. Input and output can share
+// storage. The accumulation path is used by a sum's transpose in the tape.
+fn reduce_buffer(reduction:Reduction, phase:int, input:int, output:int, count:int, device:int, accumulate:bool) -> int:
+  if input == 0 || output == 0 || count < 1: ret -1
+  let chunk = chunk_limit(reduction)
+  if chunk == 0: ret -1
+  if chunk > count: chunk = count
+  let work = tn_tensor_storage_alloc_f32(chunk)
+  let wire = tn_tensor_storage_alloc_f32(chunk*2)
+  defer tn_tensor_storage_release(work)
+  defer tn_tensor_storage_release(wire)
+  if work == 0 || wire == 0: ret -1
+  let host = tn_tensor_storage_data(work) as int
+  let device_storage:*char
+  if accumulate && device >= 0:
+    device_storage = tn_dyn_tensor_cuda_scratch_f32(chunk,device)
+    if device_storage == 0: ret -1
+  defer tn_tensor_storage_release(device_storage)
+  let device_buffer = tn_tensor_storage_data(device_storage) as int
+  unsafe:
+    let floats = host as *f32
+    let doubles = tn_tensor_storage_data(wire) as *float
+    for first = 0; first < count; first = first+chunk:
+      let size = count-first
+      if size > chunk: size = chunk
+      let from = input+first*4
+      let dest = output+first*4
+      if device >= 0:
+        if tzgpu.tz_cuda_memcpy(host,from,size*4,2) != 0: ret -1
+      else if tzcpu.tz_cpu_memcpy(host,from,size*4) != 0: ret -1
+      for i = 0; i < size; i++: doubles[i] = floats[i] as float
+      if sum(reduction,phase,doubles,size) != 0: ret -1
+      for i = 0; i < size; i++:
+        if doubles[i] < -3.4028234663852886e38 || doubles[i] > 3.4028234663852886e38: ret -1
+        floats[i] = doubles[i] as f32
+      if device >= 0:
+        let target = dest
+        if accumulate: target = device_buffer
+        if tzgpu.tz_cuda_memcpy(target,host,size*4,1) != 0: ret -1
+        if accumulate && tzgpu.tz_gpu_axpy_f32(dest,target,1.0,size) != 0: ret -1
+      else if accumulate:
+        if tzcpu.tz_cpu_axpy_f32(dest,host,1.0,size) != 0: ret -1
+      else if tzcpu.tz_cpu_memcpy(dest,host,size*4) != 0: ret -1
+  ret 0
+
+struct SumDerivative:
+  reduction:Reduction
+  phase:int
+
+fn _sum_backward(context:*char, output:int, input:int) -> int:
+  unsafe:
+    let rule = context as *SumDerivative
+    let device = tztensor.tensor_device_index(output)
+    ret reduce_buffer(rule.reduction,rule.phase,tztensor.tensor_grad(output),tztensor.tensor_grad(input),tztensor.tensor_numel(output),device,true)
+
+fn _sum_release(context:*char):
+  free(context)
+
+fn tensor_sum(reduction:Reduction, phase:int, reverse_phase:int, input:*char) -> *char:
+  let none = 0 as *char
+  let dims:[int;8]
+  unsafe:
+    let rank = tn_dyn_tensor_read_shape(input,&dims[0])
+    if rank < 0 || rank > 8: ret none
+    let count = 1
+    for i = 0; i < rank; i++: count = count*dims[i]
+    let device = tn_dyn_tensor_device(input)
+    let storage = tn_dyn_tensor_tape_values(input)
+    defer tn_tensor_storage_release(storage)
+    if storage == 0: ret none
+    let host = tn_tensor_storage_alloc_f32(count)
+    defer tn_tensor_storage_release(host)
+    if host == 0: ret none
+    let address = tn_tensor_storage_data(host) as int
+    if device >= 0:
+      if tzgpu.tz_cuda_memcpy(address,tn_tensor_storage_data(storage) as int,count*4,2) != 0: ret none
+    else if tzcpu.tz_cpu_memcpy(address,tn_tensor_storage_data(storage) as int,count*4) != 0: ret none
+    if reduce_buffer(reduction,phase,address,address,count,-1,false) != 0: ret none
+    let value = tn_dyn_tensor_create(3,rank,&dims[0],address as *char)
+    if value == 0: ret none
+    let out = value
+    if device >= 0:
+      out = tn_dyn_tensor_transfer(value,1,device)
+      tn_dyn_tensor_free(value)
+    if out == 0: ret none
+    let src = tztensor._compiler_f32_wrap(input,1,none)
+    defer tztensor.tensor_free(src)
+    if src == 0:
+      tn_dyn_tensor_free(out)
+      ret none
+    if tztensor.tensor_requires_grad(src) != 0 && tzautodiff.autodiff_grad_mode() > 0:
+      if tn_dyn_tensor_track_buffer(out) != 0:
+        tn_dyn_tensor_free(out)
+        ret none
+      let dst = tztensor._compiler_f32_wrap(out,1,none)
+      defer tztensor.tensor_free(dst)
+      if dst == 0:
+        tn_dyn_tensor_free(out)
+        ret none
+      let rule = malloc(sizeof(SumDerivative)) as *SumDerivative
+      if rule == 0:
+        tn_dyn_tensor_free(out)
+        ret none
+      *rule = SumDerivative{reduction:reduction,phase:reverse_phase}
+      if tzautodiff.record_unary(dst,src,rule as *char,_sum_backward,_sum_release) != 0:
+        tn_dyn_tensor_free(out)
+        ret none
+    ret out

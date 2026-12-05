@@ -1,9 +1,10 @@
-"""Assert runtime-import features fail before emission on restricted targets."""
+"""Verify executable targets and their runtime-import boundaries."""
 import argparse
 import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tempfile
 
 
@@ -17,6 +18,7 @@ def main():
     hlsl_source = root / "tests/regression/codegen/support/hlsl_iterable_unsupported.tn"
     compiler = args.compiler.resolve()
     windows = os.name == "nt"
+    macos = sys.platform == "darwin"
     arm64_compiler = False
     if windows:
         with compiler.open("rb") as image:
@@ -26,6 +28,8 @@ def main():
     env = os.environ.copy()
     env["TEZZ_SDK_ROOT"] = str(root)
     env["TEZZ_SDK_DIR"] = str(root)
+    env.pop("TEZZ_MACOS_CC", None)
+    env.pop("TEZZ_MACOS_RUNTIME_DIR", None)
 
     for command in ([], ["--help"], ["-h"], ["help"]):
         result = subprocess.run([str(compiler), *command], env=env, capture_output=True,
@@ -40,6 +44,20 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="tezz-backend-gates-") as temporary:
         output_dir = Path(temporary)
+
+        def build_verified(target, fixture, output):
+            command = [str(compiler), "buildexe", str(fixture), str(output), "--target", target, "--verify"]
+            result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
+            if result.returncode or not output.is_file() or "VERIFY:" not in result.stdout:
+                raise AssertionError(f"{target} build/verify failed for {fixture}:\n{result.stdout}{result.stderr}")
+
+        def run_executable(output):
+            result = subprocess.run([str(output)], env=env, capture_output=True, text=True, timeout=60)
+            if result.returncode:
+                raise AssertionError(
+                    f"{output.name} exited with {result.returncode}:\n{result.stdout}{result.stderr}"
+                )
+
         hlsl_output = output_dir / "hlsl-unsupported.hlsl"
         command = [str(compiler), "buildir", str(hlsl_source), str(hlsl_output), "--target", "hlsl", "--experimental-gpu"]
         result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
@@ -52,7 +70,8 @@ def main():
             )
         print("PASS HLSL unsupported construct reports its source location and emits no artifact", flush=True)
 
-        for target in ("x86", "macos", "macos-arm64"):
+        restricted = ("x86",) if macos else ("x86", "macos", "macos-arm64")
+        for target in restricted:
             output = output_dir / (target + ".bin")
             command = [str(compiler), "buildexe", str(source), str(output), "--target", target]
             result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
@@ -65,38 +84,50 @@ def main():
                 )
             print(f"PASS target={target} rejected runtime imports before emission", flush=True)
 
-        if windows:
-            output = output_dir / "x86-unsigned64.bin"
-            command = [str(compiler), "buildexe", str(unsigned64_source), str(output), "--target", "x86"]
-            result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
-            diagnostic = result.stdout + result.stderr
-            expected = "x86 unsigned division, remainder, and right shift are not implemented"
-            if result.returncode == 0 or output.exists() or expected not in diagnostic:
-                raise AssertionError(
-                    f"x86 unsigned 64-bit arithmetic did not fail before emission:\n"
-                    f"exit={result.returncode} output_exists={output.exists()}\n{diagnostic}"
-                )
-            print("PASS target=x86 rejected unsupported unsigned 64-bit arithmetic before emission", flush=True)
+        # SDK library sources are compiled without the automatic hosted prelude.
+        bare_dir = output_dir / "lib"
+        bare_dir.mkdir()
+        smoke_targets = (
+            ("macos", 0x01000007, output_dir),
+            ("macos-arm64", 0x0100000C, bare_dir),
+        )
+        if macos:
+            import platform
+            machine = platform.machine()
+            smoke_targets = tuple(row for row in smoke_targets
+                                  if row[0] == ("macos-arm64" if machine == "arm64" else "macos"))
+        for target, cpu, source_dir in smoke_targets:
+            smoke_source = source_dir / "macho-smoke.tn"
+            smoke_source.write_text("fn main() -> int:\n  ret 0\n", encoding="utf-8")
+            output = output_dir / (target + "-smoke")
+            build_verified(target, smoke_source, output)
+            magic, machine, _, file_type = struct.unpack_from("<IIII", output.read_bytes())
+            if (magic, machine, file_type) != (0xFEEDFACF, cpu, 2):
+                raise AssertionError(f"{target} did not emit the expected Mach-O executable type")
+            print(f"PASS target={target} verified Mach-O format and architecture (cross-emission)", flush=True)
 
+        if windows:
+            output = output_dir / "x86-unsigned64.exe"
+            build_verified("x86", unsigned64_source, output)
+            image = output.read_bytes()
+            header_offset, = struct.unpack_from("<I", image, 0x3c)
+            if image[header_offset:header_offset + 6] != b"PE\0\0\x4c\x01":
+                raise AssertionError("Expected an x86 PE executable")
+            run_executable(output)
+            print("PASS target=x86 verified and executed 64-bit integer arithmetic", flush=True)
         else:
             print("SKIP x86 unsigned 64-bit emitter check; PE emitter is Windows-only", flush=True)
 
         if arm64_compiler:
             output = output_dir / "windows-arm64-async.exe"
-            command = [str(compiler), "buildexe", str(source), str(output), "--target", "arm64", "--verify"]
-            result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
-            diagnostic = result.stdout + result.stderr
-            if result.returncode != 0 or not output.is_file() or "VERIFY:" not in diagnostic:
-                raise AssertionError(
-                    f"Windows ARM64 async/runtime-import artifact did not build and verify:\n"
-                    f"exit={result.returncode} output_exists={output.exists()}\n{diagnostic}"
-                )
-            print("PASS target=windows-arm64 emitted and verified async/runtime-import executable", flush=True)
+            build_verified("arm64", source, output)
+            run_executable(output)
+            print("PASS target=windows-arm64 verified and executed async with shared runtime imports", flush=True)
         else:
             print("SKIP Windows ARM64 executable check; requires an ARM64 compiler and its matching runtime", flush=True)
 
-    passes = 5 + windows + arm64_compiler
-    print(f"BACKEND_GATE_SUMMARY pass={passes} skip={7 - passes} fail=0", flush=True)
+    passes = 2 + len(restricted) + len(smoke_targets) + windows + arm64_compiler
+    print(f"BACKEND_GATE_SUMMARY pass={passes} skip={9 - passes} fail=0", flush=True)
 
 
 if __name__ == "__main__":

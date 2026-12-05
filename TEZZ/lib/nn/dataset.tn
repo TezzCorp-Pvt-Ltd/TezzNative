@@ -1,0 +1,101 @@
+// Seekable, fixed-shape FP32 examples stored in two little-endian, row-major files.
+import "io"
+
+extern fn tn_tensor_storage_alloc_f32(count:int) -> *char
+extern fn tn_tensor_storage_data(storage:*char) -> *char
+extern fn tn_tensor_storage_release(storage:*char) -> int
+extern fn tn_dyn_tensor_share_f32(rank:int, dimensions:*int, storage:*char, gradient:*char) -> *char
+
+struct ExampleShape:
+  rank:int
+  axes:[int;7]
+
+struct DatasetFile:
+  handle:*File
+  shape:ExampleShape
+  elements:int
+  rows:int
+
+struct TrainingDataset:
+  priv input:DatasetFile
+  priv target:DatasetFile
+
+fn _elements(shape:ExampleShape) -> int:
+  if shape.rank < 0 || shape.rank > 7: ret 0
+  let count = 1
+  for axis = 0; axis < shape.rank; axis++:
+    let extent = shape.axes[axis]
+    if extent <= 0 || extent > 268435456 / count: ret 0
+    count = count * extent
+  ret count
+
+fn _open_file(path:str, shape:ExampleShape) -> DatasetFile:
+  let failed:DatasetFile
+  let elements = _elements(shape)
+  if path == 0 || elements == 0: ret failed
+  let file = io.file_open(path, "rb")
+  if file == 0: ret failed
+  let bytes = -1
+  if io.file_seek(file, 0, io.seek_end()) == 0: bytes = io.file_tell(file)
+  if bytes <= 0 || bytes % (4 * elements) != 0:
+    io.file_close(file)
+    ret failed
+  ret DatasetFile{handle:file, shape:shape, elements:elements, rows:bytes / (4 * elements)}
+
+fn close(dataset:*TrainingDataset):
+  if dataset == 0: ret
+  io.file_close(dataset.input.handle)
+  io.file_close(dataset.target.handle)
+  free(dataset as *char)
+
+fn open(input_path:str, target_path:str, input_shape:ExampleShape, target_shape:ExampleShape) -> *TrainingDataset:
+  let none = 0 as *TrainingDataset
+  let input = _open_file(input_path, input_shape)
+  if input.handle == 0: ret none
+  let target = _open_file(target_path, target_shape)
+  if target.handle == 0 || input.rows != target.rows:
+    io.file_close(input.handle)
+    if target.handle != 0: io.file_close(target.handle)
+    ret none
+  let dataset = malloc(sizeof(TrainingDataset)) as *TrainingDataset
+  if dataset == 0:
+    io.file_close(input.handle)
+    io.file_close(target.handle)
+    ret none
+  dataset.input = input
+  dataset.target = target
+  ret dataset
+
+fn rows(dataset:*TrainingDataset) -> int:
+  if dataset == 0: ret 0
+  ret dataset.input.rows
+
+fn target_rank(dataset:*TrainingDataset) -> int:
+  if dataset == 0: ret 0
+  ret dataset.target.shape.rank + 1
+
+fn _read(file:DatasetFile, first:int, count:int) -> *char:
+  let none = 0 as *char
+  if first < 0 || count < 1 || first > file.rows || count > file.rows - first: ret none
+  if count > 268435456 / file.elements: ret none
+  let elements = count * file.elements
+  let storage = tn_tensor_storage_alloc_f32(elements)
+  if storage == 0: ret none
+  defer tn_tensor_storage_release(storage)
+  let bytes = elements * 4
+  if io.file_seek(file.handle, first * file.elements * 4, io.seek_set()) != 0: ret none
+  if io.file_read(file.handle, tn_tensor_storage_data(storage), bytes) != bytes: ret none
+  let dims:[int;8]
+  dims[0] = count
+  for axis = 0; axis < file.shape.rank; axis++:
+    dims[axis + 1] = file.shape.axes[axis]
+  unsafe:
+    ret tn_dyn_tensor_share_f32(file.shape.rank + 1, &dims[0], storage, none)
+
+fn read_input(dataset:*TrainingDataset, first:int, count:int) -> *char:
+  if dataset == 0: ret 0 as *char
+  ret _read(dataset.input, first, count)
+
+fn read_target(dataset:*TrainingDataset, first:int, count:int) -> *char:
+  if dataset == 0: ret 0 as *char
+  ret _read(dataset.target, first, count)

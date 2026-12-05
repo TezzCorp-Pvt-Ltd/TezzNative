@@ -38,10 +38,25 @@ let GPU_BYTES_F64: int = 8
 // ── CUDA memory / device management ──────────────────────────────────────────
 extern fn tz_cuda_malloc(nbytes: int) -> int
 extern fn tz_cuda_free(devptr: int) -> int
+extern fn tz_cuda_free_on(devptr: int, device: int) -> int
 extern fn tz_cuda_memcpy(dst: int, src: int, nbytes: int, kind: int) -> int
+extern fn tz_cuda_memcpy_on(dst: int, src: int, nbytes: int, kind: int, device: int) -> int
+extern fn tz_cuda_copy_rows_on(dst:int, src:int, width:int, pitch:int, rows:int, device:int) -> int
 extern fn tz_cuda_sync() -> int
+extern fn tz_gpu_graph_create(commands:int, count:int) -> int
+extern fn tz_gpu_graph_run(handle:int, copies:int, count:int, source:int, destination:int, bytes:int) -> int
+extern fn tz_gpu_graph_free(handle:int) -> int
+extern fn tz_gpu_decoder_graph_words(model:int, layers:int, count:int) -> int
+extern fn tz_gpu_decoder_graph_create(model:int, layers:int, count:int, scratch:int, words:int, position:int, token:int) -> int
+extern fn tz_gpu_decoder_graph_next(handle:int) -> int
+extern fn tz_gpu_decoder_graph_free(handle:int) -> int
+extern fn tz_gpu_decoder_sample_words(model:int, layers:int, count:int, settings:int) -> int
+extern fn tz_gpu_decoder_sample_graph_create(model:int, layers:int, count:int, scratch:int, words:int, position:int, token:int, settings:int) -> int
+extern fn tz_gpu_decoder_graph_words_v2(model:int, layers:int, count:int, settings:int) -> int
+extern fn tz_gpu_decoder_graph_create_v2(model:int, layers:int, count:int, scratch:int, words:int, position:int, token:int, settings:int) -> int
 extern fn tz_cuda_device_count() -> int
 extern fn tz_cuda_set_device(idx: int) -> int
+extern fn tz_cuda_current_device() -> int
 extern fn tz_cuda_mem_free() -> int
 extern fn tz_cuda_mem_total() -> int
 
@@ -66,6 +81,11 @@ extern fn tz_gpu_tanh_bwd_f32(grad_out: int, tanh_out: int, grad_in: int, n: int
 extern fn tz_gpu_gelu_f32(a: int, c: int, n: int) -> int
 extern fn tz_gpu_gelu_bwd_f32(grad_out: int, x: int, grad_in: int, n: int) -> int
 extern fn tz_gpu_softmax_f32(x: int, rows: int, cols: int) -> int
+extern fn tz_gpu_add_scalar_f32(target:int, count:int, scalar:float) -> int
+extern fn tz_gpu_mul_accumulate_f32(dy:int, factor:int, dx:int, count:int) -> int
+extern fn tz_gpu_activation_accumulate_f32(dy:int, input:int, dx:int, count:int, gelu:int) -> int
+extern fn tz_gpu_softmax_accumulate_f32(dy:int, probabilities:int, dx:int, rows:int, cols:int) -> int
+extern fn tz_gpu_slice4d_f32(full:int, compact:int, d0:int, d1:int, d2:int, d3:int, s0:int, e0:int, s1:int, e1:int, s2:int, e2:int, s3:int, e3:int, backward:int) -> int
 extern fn tz_gpu_add_bias_f32(x: int, b: int, batch: int, dim: int) -> int
 
 // Checked time-major Conv1D: X[B,T,Cin], W[Cout,K,Cin], Y[B,ceil(T/stride),Cout].
@@ -78,9 +98,14 @@ extern fn tz_gpu_add_bias_f32(x: int, b: int, batch: int, dim: int) -> int
 // dx/dw/db may be 0 individually. Returns 0 on completion, -1 on error.
 extern fn tz_gpu_conv1d_f32(x: int, w: int, bias: int, out: int, B: int, T: int, Cin: int, Cout: int, K: int, stride: int, dilation: int) -> int
 extern fn tz_gpu_conv1d_bwd_f32(dy: int, x: int, w: int, dx: int, dw: int, db: int, B: int, T: int, Cin: int, Cout: int, K: int, stride: int, dilation: int) -> int
+extern fn tz_gpu_conv2d_f32(x:int, w:int, bias:int, out:int, batch:int, channels:int, height:int, width:int, outputs:int, kH:int, kW:int, pad:int, stride:int) -> int
+extern fn tz_gpu_conv2d_accumulate_f32(dy:int, x:int, w:int, dx:int, dw:int, db:int, batch:int, channels:int, height:int, width:int, outputs:int, kH:int, kW:int, pad:int, stride:int) -> int
+extern fn tz_gpu_maxpool2d_f32(x:int, out:int, mask:int, batch:int, channels:int, height:int, width:int, kH:int, kW:int, stride:int) -> int
+extern fn tz_gpu_maxpool2d_accumulate_f32(dy:int, mask:int, dx:int, batch:int, channels:int, height:int, width:int, out_h:int, out_w:int) -> int
 
 // ── normalization ─────────────────────────────────────────────────────────────
 extern fn tz_gpu_layernorm_f32(x: int, gamma: int, beta: int, rows: int, cols: int, eps: float) -> int
+extern fn tz_gpu_layernorm_into_f32(input:int, out:int, gamma:int, beta:int, rows:int, cols:int, eps:float) -> int
 extern fn tz_gpu_layernorm_bwd_f32(dx: int, dy: int, x: int, gamma: int, rows: int, cols: int, eps: float) -> int
 extern fn tz_gpu_batchnorm_f32(x: int, mean: int, var: int, gamma: int, beta: int, N: int, C: int, HW: int, eps: float) -> int
 
@@ -93,10 +118,17 @@ extern fn tz_gpu_embedding_bwd_f32(indices: int, grad_out: int, grad_table: int,
 
 // ── transformer ops ───────────────────────────────────────────────────────────
 extern fn tz_gpu_rope_f32(x: int, seq: int, heads: int, dim_head: int) -> int
+// Time-major KV cache. K and V for position must already be projected into the cache.
+// Rotates Q and the current K row in place. Scratch requires heads * (position + 1) floats.
+extern fn tz_gpu_gqa_rope_decode_f32(query:int, keys:int, values:int, out:int, scores:int, heads:int, kv_heads:int, width:int, position:int, base:float) -> int
+// A zero bias selects RMS normalization.
+extern fn tz_gpu_typed_norm_f32(x:int, weight:int, bias:int, out:int, rows:int, cols:int, epsilon:float) -> int
 extern fn tz_gpu_causal_mask_f32(scores: int, batch_heads: int, seq: int) -> int
 
 // ── loss functions ────────────────────────────────────────────────────────────
 extern fn tz_gpu_cross_entropy_f32(logits: int, labels: int, loss_buf: int, batch: int, classes: int) -> int
+extern fn tz_gpu_cross_entropy_cached_f32(logits:int, labels:int, loss_buf:int, probabilities:int, batch:int, classes:int) -> int
+extern fn tz_gpu_cross_entropy_accumulate_f32(dy:int, probabilities:int, labels:int, dx:int, batch:int, classes:int) -> int
 extern fn tz_gpu_cross_entropy_bwd_f32(logits: int, labels: int, grad: int, batch: int, classes: int) -> int
 extern fn tz_gpu_mse_loss_f32(pred: int, target: int, loss_buf: int, n: int) -> int
 extern fn tz_gpu_mse_bwd_f32(pred: int, target: int, grad: int, n: int) -> int
@@ -121,7 +153,19 @@ extern fn tz_gpu_reduce_sum_cols_f32(X: int, out: int, rows: int, cols: int) -> 
 extern fn tz_gpu_xavier_init_f32(W: int, n: int, fan_in: int, seed: int) -> int
 // ── GEMM via native tiled device kernels ─────────────────────────────────────
 extern fn tz_gpu_gemm_f32(a: int, b: int, c: int, M: int, K: int, N: int, alpha: float, beta: float) -> int
+extern fn tz_gpu_gemv_relu_f32(a:int, b:int, c:int, inner:int, cols:int) -> int
 extern fn tz_gpu_gemm_f64(a: int, b: int, c: int, M: int, K: int, N: int, alpha: float, beta: float) -> int
+extern fn tz_gpu_cached_attention_f32(qkv:int, keys:int, values:int, out:int, scores:int, dim:int, heads:int, position:int) -> int
+extern fn tz_gpu_prefill_attention_f32(qkv:int, keys:int, values:int, out:int, scores:int, dim:int, heads:int, position:int, rows:int) -> int
+extern fn tz_gpu_argmax_f32(input:int, output:int, count:int) -> int
+extern fn tz_gpu_argmax_rows_f32(input:int, output:int, rows:int, columns:int) -> int
+extern fn tz_gpu_sample_words(columns:int, settings:int) -> int
+extern fn tz_gpu_sample_f32(input:int, output:int, columns:int, scratch:int, words:int, settings:int, position:int) -> int
+extern fn tz_gpu_decoder_embed_f32(table:int, token:int, out:int, vocab:int, width:int) -> int
+extern fn tz_gpu_prefill_embed_f32(table:int, tokens:int, out:int, vocab:int, width:int, rows:int) -> int
+extern fn tz_gpu_decoder_next_f32(logits:int, previous:int, out:int, count:int) -> int
+extern fn tz_gpu_sdpa_f64(q:int, k:int, v:int, out:int, dy:int, dq:int, dk:int, dv:int, descriptor:int) -> int
+extern fn tz_gpu_sdpa_host_f64(q:int, k:int, v:int, out:int, dy:int, dq:int, dk:int, dv:int, descriptor:int) -> int
 extern fn tz_gpu_matmul_tiled(a: int, b: int, c: int, M: int, K: int, N: int) -> int
 
 // ── f64 legacy ────────────────────────────────────────────────────────────────

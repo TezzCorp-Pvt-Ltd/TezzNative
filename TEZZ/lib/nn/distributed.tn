@@ -1,0 +1,193 @@
+// Synchronous data-parallel training on explicit, distinct local device ordinals.
+// The first device owns the model and optimizer. Use -1 for a CPU lane.
+import "nn.model"
+import "nn.training"
+import "nn.budget"
+import "nn.hybrid"
+import "nn.recompute"
+import "../vector.tn"
+import "task"
+import "tzautodiff"
+import "tzgpu"
+
+extern fn tn_tensor_budget_begin_profile(host_bytes:int, cuda_bytes:int, cpu_threads:int) -> int
+extern fn tn_tensor_budget_current() -> *char
+extern fn tn_tensor_budget_attach(scope:*char) -> int
+extern fn tn_tensor_budget_cpu_peak() -> int
+extern fn tn_tensor_budget_end(peaks:*int) -> int
+extern fn tn_dyn_tensor_free(value:*char) -> int
+
+let _MSE:int = 150
+let _CROSS_ENTROPY:int = 151
+let _OVERFLOW:int = -2
+let _BUDGET:int = -3
+let _BATCH_DEPENDENT:int = -4
+
+struct Lane:
+  module:*Module
+  ordinal:int
+  first:int
+  end:int
+  batch:TrainingBatch
+  scope:*char
+  operation:int
+  scale:float
+  pending:*char
+  report:TrainingReport
+
+fn _worker(pointer:*char) -> int:
+  unsafe:
+    let lane = pointer as *Lane
+    if tn_tensor_budget_attach(lane.scope) != 0: ret -1
+    let peaks:[int;2]
+    defer tn_tensor_budget_end(&peaks[0])
+    defer tzautodiff.autodiff_release_thread()
+    let previous = -1
+    if lane.ordinal >= 0:
+      previous = tzgpu.tz_cuda_current_device()
+      if tzgpu.tz_cuda_set_device(lane.ordinal) != 0: ret -1
+    let status = nn.budget._accumulate_range(lane.module,lane.batch,lane.first,lane.end,lane.operation,lane.scale,&lane.report)
+    if previous >= 0 && previous != lane.ordinal && tzgpu.tz_cuda_set_device(previous) != 0: ret -1
+    ret status
+
+fn _free_lanes(lanes:*Vector<Lane>):
+  for i = 1; i < lanes.len; i++:
+    nn.model.free_module(vector.vector_get<Lane>(lanes,i).module)
+  vector.vector_free<Lane>(lanes)
+
+fn _make_lanes(lanes:*Vector<Lane>, root:*Module, devices:*int, count:int, batch:TrainingBatch, operation:int, scale:float, microbatch:int) -> int:
+  if vector.vector_reserve<Lane>(lanes,count) != 0: ret -1
+  let first = 0
+  let quotient = batch.samples / count
+  let remainder = batch.samples % count
+  let scope = tn_tensor_budget_current()
+  unsafe:
+    for i = 0; i < count; i++:
+      let ordinal = devices[i]
+      let module = root
+      if i != 0: module = nn.model.replica(root,ordinal)
+      if module == 0: ret -1
+      let end = first + quotient
+      if i < remainder: end = end + 1
+      let lane = Lane{module:module,ordinal:ordinal,first:first,end:end,batch:batch,scope:scope,operation:operation,scale:scale}
+      lane.report.microbatch = microbatch
+      if vector.vector_push<Lane>(lanes,&lane) != 0:
+        if i != 0: nn.model.free_module(module)
+        ret -1
+      first = end
+  ret 0
+
+fn _run_lanes(lanes:*Vector<Lane>, report:*TrainingReport) -> int:
+  let status = 0
+  for i = 1; i < lanes.len; i++:
+    let lane = vector.vector_get<Lane>(lanes,i)
+    lane.pending = task.spawn_ptr(_worker,lane as *char).handle
+    if lane.pending == 0:
+      status = -1
+      break
+  let root = vector.vector_get<Lane>(lanes,0)
+  unsafe:
+    if status == 0:
+      status = nn.budget._accumulate_range(root.module,root.batch,root.first,root.end,root.operation,root.scale,&root.report)
+  // Keep all lane storage and the parent budget alive until every worker has joined.
+  for i = 0; i < lanes.len; i++:
+    let lane = vector.vector_get<Lane>(lanes,i)
+    if lane.pending != 0:
+      let completed = task.join(lane.pending)
+      if completed != 0 && (status == 0 || completed == _OVERFLOW): status = completed
+    report.mean_loss = report.mean_loss + lane.report.mean_loss
+    report.microbatches = report.microbatches + lane.report.microbatches
+    report.recomputed_segments = report.recomputed_segments + lane.report.recomputed_segments
+  ret status
+
+fn _attempt(optimizer:*Optimizer, devices:*int, count:int, batch:TrainingBatch, operation:int, scale:float, coalesce:bool, report:*TrainingReport) -> int:
+  let lanes = vector.vector_new<Lane>()
+  if lanes == 0: ret -1
+  defer _free_lanes(lanes)
+  let root = optimizer.module
+  if _make_lanes(lanes,root,devices,count,batch,operation,scale,report.microbatch) != 0: ret -1
+  let snapshot = nn.model.snapshot_forward(root)
+  if snapshot.buffers == 0: ret -1
+  let committed = false
+  let completion = 0 as *bool
+  unsafe:
+    completion = &committed
+  defer nn.model.finish_forward(snapshot,completion)
+  let slots = vector.vector_new<GradientSlot>()
+  if slots == 0: ret -1
+  defer nn.budget._free_gradient_slots(slots)
+  if nn.budget._prepare_gradients(optimizer,slots) != 0: ret -1
+  defer nn.budget._finish_gradients(slots,completion)
+  let status = _run_lanes(lanes,report)
+  if status != 0: ret status
+  for i = 1; i < lanes.len; i++:
+    if nn.hybrid._merge(optimizer,vector.vector_get<Lane>(lanes,i).module,coalesce) != 0: ret -1
+  if snapshot.random.len != 0:
+    if nn.model.copy_forward_state(root,vector.vector_get<Lane>(lanes,lanes.len-1).module) != 0: ret -1
+  let updated = nn.training.update_scaled(optimizer,scale)
+  committed = updated == 0
+  ret updated
+
+fn _train(optimizer:*Optimizer, input:int, target:int, devices:*int, count:int, operation:int, settings:Profile, scaler:*LossScaler, report:*TrainingReport) -> int:
+  if report == 0: ret -1
+  nn.budget._reset_report(report)
+  if devices == 0 || count < 1 || !nn.training._update_ready(optimizer) || tzautodiff._autodiff_node_count() != 0: ret -1
+  let available = tensor_cuda_count()
+  if count > available+1: ret -1
+  unsafe:
+    if devices[0] != nn.model.device(optimizer.module): ret -1
+    for i = 0; i < count; i++:
+      if devices[i] < -1 || devices[i] >= available: ret -1
+      for j = 0; j < i; j++:
+        if devices[i] == devices[j]: ret -1
+  if count == 1:
+    if operation == _CROSS_ENTROPY: ret nn.budget.train_cross_entropy(optimizer,input,target,settings,scaler,report)
+    ret nn.budget.train_mean_squared_error(optimizer,input,target,settings,scaler,report)
+  if settings.microbatch < 1 || settings.host_bytes < -1 || settings.cuda_bytes < -1: ret -1
+  if scaler != 0 && !nn.budget._valid_scaler(scaler): ret -1
+  if !nn.model.supports_parallel_batch(optimizer.module) || settings.attention_mask.allowed != 0: ret _BATCH_DEPENDENT
+  if settings.recompute && !nn.recompute.supported(optimizer.module): ret _BATCH_DEPENDENT
+  let batch = nn.budget._to_batch(input,target,-1,operation)
+  if batch.input == 0: ret -1
+  defer tn_dyn_tensor_free(batch.input)
+  defer tn_dyn_tensor_free(batch.target)
+  if count > batch.samples: ret -1
+  batch.recompute = settings.recompute
+  batch.partitioned_rng = true
+  let scale = 1.0
+  if scaler != 0: scale = scaler.scale
+  report.effective_batch = batch.samples
+  let largest = (batch.samples - 1) / count + 1
+  let coalesce = settings.host_bytes < 0 && settings.cuda_bytes < 0
+  report.microbatch = settings.microbatch
+  if largest < report.microbatch: report.microbatch = largest
+  while true:
+    if tn_tensor_budget_begin_profile(settings.host_bytes,settings.cuda_bytes,nn.budget._cpu_limit(settings)) != 0: ret -1
+    report.attempts = report.attempts + 1
+    report.mean_loss = 0.0
+    report.microbatches = 0
+    report.recomputed_segments = 0
+    let status = _attempt(optimizer,devices,count,batch,operation,scale,coalesce,report)
+    let threads = tn_tensor_budget_cpu_peak()
+    if threads > report.peak_cpu_threads: report.peak_cpu_threads = threads
+    let peaks:[int;2]
+    let exceeded = 0
+    unsafe:
+      exceeded = tn_tensor_budget_end(&peaks[0])
+    if exceeded < 0: ret -1
+    if peaks[0] > report.max_extra_host_bytes: report.max_extra_host_bytes = peaks[0]
+    if peaks[1] > report.max_extra_cuda_bytes: report.max_extra_cuda_bytes = peaks[1]
+    report.exceeded = report.exceeded | exceeded
+    if status != 0 && exceeded != 0:
+      if !settings.shrink_to_fit || report.microbatch == 1: ret _BUDGET
+      report.microbatch = (report.microbatch+1)/2
+      continue
+    nn.budget._advance_scaler(scaler,status)
+    ret status
+  ret -1
+
+fn train_cross_entropy(optimizer:*Optimizer, input:int, target:int, devices:*int, count:int, settings:Profile, scaler:*LossScaler, report:*TrainingReport) -> int:
+  ret _train(optimizer,input,target,devices,count,_CROSS_ENTROPY,settings,scaler,report)
+
+fn train_mean_squared_error(optimizer:*Optimizer, input:int, target:int, devices:*int, count:int, settings:Profile, scaler:*LossScaler, report:*TrainingReport) -> int:
+  ret _train(optimizer,input,target,devices,count,_MSE,settings,scaler,report)

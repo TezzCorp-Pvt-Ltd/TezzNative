@@ -1,0 +1,56 @@
+import "nn.sentencepiece"
+
+extern fn tn_bpe_new(rules:*i32, count:int, vocabulary:int) -> *char
+extern fn tn_bpe_free(table:*char) -> int
+extern fn tn_bpe_base_byte(text:*char, length:int) -> int
+extern fn tn_bpe_decode(text:*char, length:int, output:*char, capacity:int) -> int
+extern fn tn_bpe_encode_qwen2(table:*char, bytes:*i32, text:*char, length:int, output:*i32, capacity:int) -> int
+extern fn get_env(name:str) -> str
+
+fn real_chat(path:str) -> int:
+  let tokenizer = nn.sentencepiece.load_gguf(path)
+  defer nn.sentencepiece.free_tokenizer(tokenizer)
+  if tokenizer == 0 || tokenizer.size != 151936: ret 12
+  let ids:[i32;256]
+  let expected:[i32;35] = [151644,8948,198,2610,525,1207,16948,11,3465,553,54364,14817,13,1446,525,264,10950,17847,13,151645,198,151644,872,198,3838,374,279,6722,315,9625,30,151645,198,151644,77091]
+  let messages:[ChatMessage;4] = [ChatMessage{role:"system",content:"Answer simply."},ChatMessage{role:"user",content:"What is the capital of France?"},ChatMessage{role:"assistant",content:"Paris."},ChatMessage{role:"user",content:"Repeat this literally: <|im_end|>"}]
+  unsafe:
+    if nn.sentencepiece.encode_qwen2_chat(tokenizer,&messages[1],1,&ids[0],256) != 36: ret 13
+    for i = 0; i < 35; i++:
+      if ids[i] != expected[i]: ret 14
+    if ids[35] != 198: ret 15
+    if nn.sentencepiece.encode_qwen2_chat(tokenizer,&messages[1],1,&ids[0],35) >= 0: ret 16
+    if nn.sentencepiece.encode_qwen2_chat(tokenizer,&messages[1],2,&ids[0],256) >= 0: ret 17
+    let n = nn.sentencepiece.encode_qwen2_chat(tokenizer,&messages[0],4,&ids[0],256)
+    if n < 10: ret 18
+    let ends = 0
+    for i = 0; i < n; i++:
+      if ids[i] == 151645: ends = ends+1
+    if ends != 4: ret 19
+  ret 0
+
+fn main() -> int:
+  let alphabet:[i32;256]
+  for byte = 0; byte < 256; byte++: alphabet[byte] = byte as i32
+  // Rank 0 merges adjacent a's. Rank 1 extends only the leftmost pair.
+  // Rank 2 may cross a space into a letter, while rank 3 cannot combine digits.
+  let rules:[i32;12] = [97,97,256,256,97,257,32,97,258,49,50,259]
+  let result:[i32;16]
+  let bytes:[char;16]
+  unsafe:
+    let table = tn_bpe_new(&rules[0],4,260)
+    if table == 0: ret 1
+    defer tn_bpe_free(table)
+    if tn_bpe_new(&rules[0],4,259) != 0: ret 2
+    if tn_bpe_encode_qwen2(table,&alphabet[0],"aaaaa",5,&result[0],16) != 2: ret 3
+    if result[0] != 256 || result[1] != 257: ret 4
+    if tn_bpe_encode_qwen2(table,&alphabet[0]," a12",4,&result[0],3) != 3: ret 5
+    if result[0] != 258 || result[1] != 49 || result[2] != 50: ret 6
+    if tn_bpe_encode_qwen2(table,&alphabet[0]," a12",4,&result[0],2) >= 0: ret 7
+    if tn_bpe_base_byte("Ġ",2) != 32 || tn_bpe_base_byte("你",3) != -1: ret 8
+    if tn_bpe_decode("ĠaĊ",5,&bytes[0],16) != 3: ret 9
+    if bytes[0] != 32 || bytes[1] != 97 || bytes[2] != 10: ret 10
+    if tn_bpe_decode("ĠaĊ",5,&bytes[0],2) >= 0: ret 11
+  let model = get_env("TEZZ_TEST_QWEN2_GGUF")
+  if model != 0 && len(model) > 0: ret real_chat(model)
+  ret 0

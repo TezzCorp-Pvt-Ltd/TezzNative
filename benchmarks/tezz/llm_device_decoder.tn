@@ -1,0 +1,120 @@
+import "llm"
+import "llm.device"
+import "time"
+import "tzgpu"
+
+fn run_request(model:*DeviceDecoder, prompt:int, output:int, timing:bool, chunked:bool, serial_prefill:bool) -> int:
+  if prompt <= 0 || prompt > 32 || output <= 0 || output > 96 || prompt > model.context - output: ret 1
+  if llm.device.reset(model) != 0: ret 1
+  let ids:[i32;32]
+  let decode_ns:[int;96]
+  let pos = 0
+  while pos < prompt:
+    ids[pos] = ((3 + pos * 7) % model.vocab) as i32
+    pos = pos + 1
+  let begin = time.monotonic_ns()
+  if begin < 0: ret 5
+  if serial_prefill:
+    pos = 0
+    while pos < prompt:
+      if llm.device.push(model, ids[pos] as int, false) != 0: ret 2
+      pos = pos + 1
+    if model.device >= 0 && tzgpu.tz_cuda_sync() != 0: ret 2
+  else:
+    unsafe:
+      if llm.device.prefill(model, &ids[0], prompt) != 0: ret 2
+  let prefilled = time.monotonic_ns()
+  let token = llm.device.predict(model)
+  if token < 0: ret 3
+  let first = time.monotonic_ns()
+  if prefilled < begin || first < prefilled: ret 5
+  let hash = token + 1
+  if chunked:
+    let tokens:[i32;96]
+    let count = output - 1
+    let start = time.monotonic_ns()
+    unsafe:
+      if count > 0 && llm.device.generate(model, token, &tokens[0], count) != 0: ret 4
+    let elapsed = time.monotonic_ns() - start
+    if start < 0 || elapsed < 0: ret 5
+    let i = 0
+    while i < count:
+      hash = (hash * 131 + tokens[i] as int + 1) & 2147483647
+      i = i + 1
+    say "decoder_f32", prompt, output, hash
+    if timing:
+      say "prefill_ns", prefilled - begin
+      say "first_token_ns", first - begin
+      say "prefill_workspace_bytes", model.prefill_workspace_bytes
+      say "chunked_decode_ns", elapsed
+    ret 0
+  let generated = 1
+  while generated < output:
+    let start = time.monotonic_ns()
+    token = llm.device.push(model, token, true)
+    if token < 0: ret 4
+    let elapsed = time.monotonic_ns() - start
+    if start < 0 || elapsed < 0: ret 5
+    decode_ns[generated - 1] = elapsed
+    hash = (hash * 131 + token + 1) & 2147483647
+    generated = generated + 1
+  say "decoder_f32", prompt, output, hash
+  if timing:
+    say "prefill_ns", prefilled - begin
+    say "first_token_ns", first - begin
+    say "prefill_workspace_bytes", model.prefill_workspace_bytes
+    let i = 0
+    while i < output - 1:
+      say "decode_ns", decode_ns[i]
+      i = i + 1
+  ret 0
+
+fn main() -> int:
+  let device = -1
+  let timing = false
+  let wide = false
+  let chunked = false
+  let serial_prefill = false
+  let i = 0
+  while i < args_count():
+    let option = arg(i)
+    if strcmp(option, "--cuda") == 0:
+      device = 0
+    else if strcmp(option, "--timing") == 0:
+      timing = true
+    else if strcmp(option, "--wide") == 0:
+      wide = true
+    else if strcmp(option, "--chunked") == 0:
+      chunked = true
+    else if strcmp(option, "--serial-prefill") == 0:
+      serial_prefill = true
+    else:
+      say "usage: llm_device_decoder [--cuda] [--timing] [--wide] [--chunked] [--serial-prefill]"
+      ret 1
+    i = i + 1
+  let dim = 24
+  let vocab = 64
+  let context = 32
+  if wide:
+    dim = 128
+    vocab = 256
+    context = 128
+  let begin = time.monotonic_ns()
+  if begin < 0: ret 5
+  let source = llm.llm_new(vocab, dim, 4, 2, context)
+  if source == 0: ret 1
+  let model = llm.device.create(source, device)
+  llm.llm_free(source)
+  if model == 0:
+    say "could not initialize decoder on device", device
+    ret 1
+  defer llm.device.release(model)
+  if timing:
+    say "decoder_device", device
+    say "model_init_ns", time.monotonic_ns() - begin
+    say "decoder_allocation_bytes", model.bytes
+  if wide:
+    ret run_request(model, 32, 96, timing, chunked, serial_prefill)
+  let status = run_request(model, 4, 8, timing, chunked, serial_prefill)
+  if status != 0: ret status
+  ret run_request(model, 16, 16, timing, chunked, serial_prefill)

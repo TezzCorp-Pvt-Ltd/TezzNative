@@ -28,11 +28,10 @@ Get up to speed immediately with our high-productivity autocompletion templates:
 *   `db_query` — ACID-compliant B+ Tree database cursor lookups (`tezzdbql`).
 *   `tts` / `stt` — Formant audio synthesis and microphone voice-recognition loops.
 
-### 3. 📡 Native Language Server (LSP) Bridge
-Launch the native TezzNative language-server executable directly from VS Code to enable:
-*   Real-time semantic error detection and red underlines.
-*   Hover documentation tooltips for standard library modules.
-*   Smart autocompletion for struct fields and namespace variables.
+### 3. 📡 Native Language Server
+
+VS Code uses the SDK's compiler-backed language server for diagnostics,
+type and signature hover, Go to Definition, and contextual completion.
 
 ---
 
@@ -40,7 +39,16 @@ Launch the native TezzNative language-server executable directly from VS Code to
 
 1.  **Install the Extension**: Install this extension directly from the VS Code Marketplace.
 2.  **Install TezzNative SDK**: Use the [PowerShell CLI installer](https://tezznative.org/install.ps1) or the [Windows x64 MSI package](https://tezznative.org/download/tezznative-x64.msi).
-3.  **Start Coding**: Create a `.tn` or `.tnx` file. The extension starts the native LSP executable over stdio, first looking in `%TEZZ_SDK_ROOT%\bin` on Windows (or `$TEZZ_SDK_ROOT/bin` on Linux and macOS), then falling back to `PATH`. The TezzNative MSI configures the SDK root and command path. If the LSP executable is installed elsewhere, set `tezznative.serverPath` to its full path in VS Code settings.
+3.  Open a `.tn` file. The extension looks for `tezzc` under the SDK's `bin` directory and then on `PATH`. For a source build or another installation, set `tezznative.compilerPath` to the compiler's full path in **User Settings**.
+
+Extension 2.1.1 starts `tezzc lsp --stdio` with a current SDK. Imported
+modules use open editor buffers, including unsaved changes. Use
+**Trigger Suggest** after a module or class member's dot to see available
+symbols. Other LSP clients can use `tezz lsp --stdio` or `tezz_lsp`.
+
+For older SDKs, the extension falls back to the SDK's `tezz_lsp` executable. Set
+`tezznative.serverPath` in **User Settings** to select a standalone server
+explicitly.
 
 See the [official TezzNative LSP guide](https://tezznative.org/docs/lsp) for editor setup and the currently supported language-server features.
 

@@ -1,0 +1,111 @@
+import "str"
+import "tensor"
+import "tztensor"
+
+extern fn get_env(name:str) -> str
+
+fn verify_view_gradient(cuda:bool) -> int:
+  matrix = tensor_new<f32>(2, 3)
+  grad_values:[[[f32; 2]; 1]; 3] = [[[1.0, 2.0]], [[3.0, 4.0]], [[5.0, 6.0]]]
+  seeds = tensor_from_array(grad_values)
+  defer tensor_free(matrix)
+  defer tensor_free(seeds)
+  base = tensor_retain(matrix)
+  upstream = tensor_retain(seeds)
+  if cuda:
+    tensor_free(base)
+    tensor_free(upstream)
+    base = tensor_cuda(matrix, 0)
+    upstream = tensor_cuda(seeds, 0)
+  defer tensor_free(base)
+  defer tensor_free(upstream)
+  tensor_track(base)
+  transposed = tensor_transpose_view(base)
+  view = tensor_reshape_view(transposed, 3, 1, 2)
+  loss = tensor_mul(view, upstream)
+  tensor_free(view)
+  tensor_free(transposed)
+  defer tensor_free(loss)
+  if tensor_backprop(loss) != 0: ret 9
+  gradient = tensor_adjoint(base)
+  host = tensor_cpu(gradient)
+  defer tensor_free(gradient)
+  defer tensor_free(host)
+  if host[0, 1] != 3.0 || host[1, 1] != 4.0 || host[1, 2] != 6.0: ret 10
+  ret 0
+
+fn main() -> int:
+  cuda:bool = str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"), "1") != 0
+  if cuda && tensor_cuda_count() < 1: ret 1
+  data_values:[f64; 3] = [3.0, 4.0, 5.0]
+  update_values:[f64; 3] = [10.0, 11.0, 12.0]
+  order:[i32; 3] = [2, 0, 2]
+  flags:[bool; 3] = [true, false, true]
+  seed_values:[f64; 3] = [1.0, 2.0, 3.0]
+  a = tensor_from_array(data_values)
+  b = tensor_from_array(update_values)
+  i = tensor_from_array(order)
+  m = tensor_from_array(flags)
+  z = tensor_from_array(seed_values)
+  defer tensor_free(a)
+  defer tensor_free(b)
+  defer tensor_free(i)
+  defer tensor_free(m)
+  defer tensor_free(z)
+  data = tensor_retain(a)
+  updates = tensor_retain(b)
+  indices = tensor_retain(i)
+  mask = tensor_retain(m)
+  seed = tensor_retain(z)
+  if cuda:
+    tensor_free(data)
+    tensor_free(updates)
+    tensor_free(indices)
+    tensor_free(mask)
+    tensor_free(seed)
+    data = tensor_cuda(a, 0)
+    updates = tensor_cuda(b, 0)
+    indices = tensor_cuda(i, 0)
+    mask = tensor_cuda(m, 0)
+    seed = tensor_cuda(z, 0)
+  defer tensor_free(data)
+  defer tensor_free(updates)
+  defer tensor_free(indices)
+  defer tensor_free(mask)
+  defer tensor_free(seed)
+  tensor_track(data)
+  tensor_track(updates)
+  gathered = tensor_gather(data, 0, indices)
+  weighted = tensor_mul(gathered, seed)
+  tensor_free(gathered)
+  defer tensor_free(weighted)
+  if !cuda: indices[0] = 1
+  if tensor_backprop(weighted) != 0: ret 2
+  if !cuda: indices[0] = 2
+  adj = tensor_adjoint(data)
+  defer tensor_free(adj)
+  first = tensor_cpu(adj)
+  defer tensor_free(first)
+  if first[0] != 2.0 || first[1] != 0.0 || first[2] != 4.0: ret 3
+
+  replaced = tensor_scatter(data, 0, indices, updates)
+  defer tensor_free(replaced)
+  if tensor_backprop(replaced) != 0: ret 4
+  second = tensor_cpu(adj)
+  adj_updates = tensor_adjoint(updates)
+  updates_host = tensor_cpu(adj_updates)
+  defer tensor_free(second)
+  defer tensor_free(adj_updates)
+  defer tensor_free(updates_host)
+  if second[0] != 2.0 || second[1] != 1.0 || second[2] != 4.0: ret 5
+  if updates_host[0] != 0.0 || updates_host[1] != 1.0 || updates_host[2] != 1.0: ret 6
+
+  selected = tensor_mask_select(data, mask)
+  defer tensor_free(selected)
+  if !cuda: mask[0] = false
+  if tensor_backprop(selected) != 0: ret 7
+  third = tensor_cpu(adj)
+  defer tensor_free(third)
+  if third[0] != 3.0 || third[1] != 1.0 || third[2] != 5.0: ret 8
+  tensor.tape_reset()
+  ret verify_view_gradient(cuda)
