@@ -1,0 +1,77 @@
+# Changelog
+
+Entries are grouped by SDK version. A release entry documents format and feature
+coverage. Experimental features and source-build measurements carry their own
+support notes.
+
+## v1.0.0
+
+**Current SDK release.** Release channel `release`, SDK API `v1`.
+
+### Language and compiler
+
+- Added the indentation-based core with functions, typed declarations and
+  inference, booleans, fixed-width numeric types, arrays, structs, enums,
+  imports, and compile-time size and alignment queries.
+- Added static name, type, and arity checks, diagnostics with source locations,
+  explicit casts, and scoped unsafe memory operations.
+- Added class inheritance and virtual dispatch, generics, traits, and scoped
+  ownership checks as beta extensions.
+- Added `async fn`, `await`, typed futures, async methods, cancellation, and
+  blocking-operation offload on supported runtime paths.
+- Added bytecode execution and native PE and ELF builds on verified targets.
+  C ABI support includes extern functions, header generation, structured ABI
+  manifests, and verification. The CPython wrapper generator covers selected
+  primitive and borrowed-buffer signatures.
+- Added the TezzNative bootstrap lexer. The production compiler is the C
+  implementation in TEZZC.
+
+### SDK and developer tools
+
+- Added the `tezz` project CLI and `tezzc` compiler workflow for checking,
+  bytecode execution, native builds, formatting, lint, diagnostics, and local
+  web serving.
+- Added installed SDK module lookup, project version pins, shared package
+  caching, first-party package checksums, dependency locks, and release manifests.
+- Added Windows x64, x86, and ARM64 MSI distribution and Linux x64 and ARM64 SDK
+  archives with SHA-256 verification. Published Linux SDKs require glibc 2.41+.
+- Added VS Code syntax, snippets, `.tn` file icons, and LSP integration.
+  The extension has separate versioning.
+
+### Standard library and networking
+
+- Added core math, text and UTF-8 operations, collections, JSON, file and
+  directory I/O, paths, subprocesses, and time utilities.
+- Added TCP, UDP, TLS, HTTP/1.1–3, and WebSocket APIs on tested targets.
+  HTTP/2 and HTTP/3 depend on the matching runtime provider.
+- Added in-process actors with mailbox matching, restart supervision, and
+  OTP-style application helpers.
+- Added platform-specific GUI and systems APIs, plus prototype native
+  speech synthesis and recognition.
+
+### Experimental AI and accelerator work
+
+- Added typed tensors, runtime shapes, strided views, mixed precision,
+  autograd, optimizers, and dense, convolutional, recurrent, and attention layers.
+- Added selected CPU, CUDA, CPU/GPU training, Direct3D 12, DirectML, and ONNX
+  inference paths. Coverage is operator-, model-, and device-specific.
+- Added selected GGUF import paths, dense decoder archives, routed-expert
+  caching, quantized weights, and checkpoint workflows. These capabilities and
+  their benchmarks are documented in [local AI verification](docs/LOCAL_AI_VERIFICATION.md).
+  Recent source-build features can require building the compiler and providers
+  from source.
+
+### Known limits
+
+- Hosted Windows x86 projects use bytecode by default. Native x86 has a
+  freestanding profile. macOS output has cross-build coverage only.
+- Distributed actor scheduling and hot module replacement remain open.
+- Token agreement varies with the model and backend. The December 6 source-build
+  benchmark excluded native Intel x64 WSL after a prompt-token mismatch.
+- NPU training and same-host multi-CUDA verification are deferred. NPU and
+  integrated GPU smoke tests cover separate inference and tensor paths.
+- Full self-hosting and production-scale LLM serving remain in development.
+
+[Install v1.0.0](https://tezznative.org/download/) ·
+[Release history](https://tezznative.org/versions/) ·
+[Platform support](docs/PLATFORM_SUPPORT.md)
