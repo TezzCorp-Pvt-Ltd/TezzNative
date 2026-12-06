@@ -176,3 +176,17 @@ match.
   and SDK mirror files from the local `tezznative.org/` directory to Hostinger
   over SSH.
 - Verify public HTTPS downloads and API redirects against local hashes.
+
+## Language version and changelog
+
+The current SDK version is **v1.0.0** with API `v1`. The root
+`version.json` supplies the version for SDK packaging. Keep `tezz.mod`
+and the current-version line in the README in sync with that metadata.
+
+For the next release, add a version section to [CHANGELOG.md](../CHANGELOG.md)
+with language, SDK, runtime, and library changes and the relevant support
+limits. Build and validate architecture-specific packages before promoting
+the version on the download page. Update the portal release notes and its
+version metadata in the Hostinger deployment. The update endpoint should
+report the same version and channel as the downloadable SDK manifest.
+The VS Code extension is versioned separately.
