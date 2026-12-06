@@ -1,0 +1,432 @@
+// Compiled class rules for the retained GUI. The sheet owns the rule data.
+import "str"
+import "tzgui"
+
+struct TzCssRule:
+    name:[char;32]
+    values:[int;32]
+
+struct TzCssSheet:
+    rules:[TzCssRule;64]
+    count:int
+
+struct TzCssCursor:
+    source:str
+    pos:int
+
+enum TzCssProperty:
+    CSS_BACKGROUND = 0
+    CSS_COLOR = 1
+    CSS_BORDER_COLOR = 2
+    CSS_BORDER_WIDTH = 3
+    CSS_RADIUS = 4
+    CSS_FONT_SIZE = 5
+    CSS_FONT_WEIGHT = 6
+    CSS_FONT_FAMILY = 7
+    CSS_TEXT_ALIGN = 8
+    CSS_HOVER_BACKGROUND = 9
+    CSS_HOVER_BORDER = 10
+    CSS_ACTIVE_BACKGROUND = 11
+    CSS_FOCUS_OUTLINE = 12
+    CSS_DISABLED_BACKGROUND = 13
+    CSS_WIDTH = 14
+    CSS_HEIGHT = 15
+    CSS_DISPLAY = 16
+    CSS_DIRECTION = 17
+    CSS_GAP = 18
+    CSS_JUSTIFY = 19
+    CSS_ALIGN = 20
+    CSS_ALIGN_SELF = 21
+    CSS_GROW = 22
+    CSS_SHRINK = 23
+    CSS_PADDING_TOP = 24
+    CSS_PADDING_RIGHT = 25
+    CSS_PADDING_BOTTOM = 26
+    CSS_PADDING_LEFT = 27
+    CSS_MARGIN_TOP = 28
+    CSS_MARGIN_RIGHT = 29
+    CSS_MARGIN_BOTTOM = 30
+    CSS_MARGIN_LEFT = 31
+
+fn _css_byte(c:*TzCssCursor) -> int:
+    ret c[0].source[c[0].pos] as int
+
+fn _css_space(ch:int) -> bool:
+    ret ch == 32 || (ch >= 9 && ch <= 13)
+
+fn _css_skip(c:*TzCssCursor) -> bool:
+    while true:
+        ch:int = _css_byte(c)
+        if _css_space(ch):
+            c[0].pos = c[0].pos + 1
+        else if ch == 47 && c[0].source[c[0].pos + 1] == '*':
+            c[0].pos = c[0].pos + 2
+            while _css_byte(c) != 0:
+                if _css_byte(c) == 42 && c[0].source[c[0].pos + 1] == '/':
+                    break
+                c[0].pos = c[0].pos + 1
+            if _css_byte(c) == 0: ret false
+            c[0].pos = c[0].pos + 2
+        else:
+            ret true
+    ret false
+
+fn _css_ident(ch:int) -> bool:
+    ret (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
+
+fn _css_digit(ch:int) -> bool:
+    ret ch >= 48 && ch <= 57
+
+fn _css_word(c:*TzCssCursor, out:*char) -> bool:
+    if !_css_ident(_css_byte(c)): ret false
+    n:int = 0
+    ch:int = _css_byte(c)
+    while _css_ident(ch) || _css_digit(ch) || ch == 45:
+        if n == 31: ret false
+        out[n] = ch as char
+        n = n + 1
+        c[0].pos = c[0].pos + 1
+        ch = _css_byte(c)
+    out[n] = 0 as char
+    ret true
+
+fn _css_hex(c:*TzCssCursor) -> int:
+    if _css_byte(c) != 35: ret -1
+    c[0].pos = c[0].pos + 1
+    value:int = 0
+    count:int = 0
+    while count < 6:
+        ch:int = _css_byte(c)
+        digit:int = -1
+        if _css_digit(ch): digit = ch - 48
+        else if ch >= 65 && ch <= 70: digit = ch - 55
+        else if ch >= 97 && ch <= 102: digit = ch - 87
+        if digit < 0: break
+        value = value * 16 + digit
+        count = count + 1
+        c[0].pos = c[0].pos + 1
+    if count == 3:
+        ret ((value >> 8) * 17 << 16) | (((value >> 4) & 15) * 17 << 8) | ((value & 15) * 17)
+    if count == 6: ret value
+    ret -1
+
+fn _css_number(c:*TzCssCursor, max_value:int, pixels:bool) -> int:
+    if !_css_digit(_css_byte(c)): ret -1
+    value:int = 0
+    while _css_digit(_css_byte(c)):
+        value = value * 10 + _css_byte(c) - 48
+        if value > max_value: ret -1
+        c[0].pos = c[0].pos + 1
+    if pixels:
+        if _css_byte(c) == 112 && c[0].source[c[0].pos + 1] == 'x':
+            c[0].pos = c[0].pos + 2
+        else if value != 0:
+            ret -1
+    ret value
+
+fn _css_property(name:str) -> int:
+    if str.str_eq(name, "background"): ret CSS_BACKGROUND
+    if str.str_eq(name, "background-color"): ret CSS_BACKGROUND
+    if str.str_eq(name, "color"): ret CSS_COLOR
+    if str.str_eq(name, "border-color"): ret CSS_BORDER_COLOR
+    if str.str_eq(name, "border-width"): ret CSS_BORDER_WIDTH
+    if str.str_eq(name, "border-radius"): ret CSS_RADIUS
+    if str.str_eq(name, "font-size"): ret CSS_FONT_SIZE
+    if str.str_eq(name, "font-weight"): ret CSS_FONT_WEIGHT
+    if str.str_eq(name, "font-family"): ret CSS_FONT_FAMILY
+    if str.str_eq(name, "text-align"): ret CSS_TEXT_ALIGN
+    if str.str_eq(name, "width"): ret CSS_WIDTH
+    if str.str_eq(name, "height"): ret CSS_HEIGHT
+    if str.str_eq(name, "display"): ret CSS_DISPLAY
+    if str.str_eq(name, "flex-direction"): ret CSS_DIRECTION
+    if str.str_eq(name, "gap"): ret CSS_GAP
+    if str.str_eq(name, "justify-content"): ret CSS_JUSTIFY
+    if str.str_eq(name, "align-items"): ret CSS_ALIGN
+    if str.str_eq(name, "align-self"): ret CSS_ALIGN_SELF
+    if str.str_eq(name, "flex-grow"): ret CSS_GROW
+    if str.str_eq(name, "flex-shrink"): ret CSS_SHRINK
+    if str.str_eq(name, "padding"): ret CSS_PADDING_TOP
+    if str.str_eq(name, "padding-top"): ret CSS_PADDING_TOP
+    if str.str_eq(name, "padding-right"): ret CSS_PADDING_RIGHT
+    if str.str_eq(name, "padding-bottom"): ret CSS_PADDING_BOTTOM
+    if str.str_eq(name, "padding-left"): ret CSS_PADDING_LEFT
+    if str.str_eq(name, "margin"): ret CSS_MARGIN_TOP
+    if str.str_eq(name, "margin-top"): ret CSS_MARGIN_TOP
+    if str.str_eq(name, "margin-right"): ret CSS_MARGIN_RIGHT
+    if str.str_eq(name, "margin-bottom"): ret CSS_MARGIN_BOTTOM
+    if str.str_eq(name, "margin-left"): ret CSS_MARGIN_LEFT
+    ret -1
+
+fn _css_state_property(name:str, state:int) -> int:
+    p:int = _css_property(name)
+    if state == 0: ret p
+    if state == 1 && p == CSS_BACKGROUND: ret CSS_HOVER_BACKGROUND
+    if state == 1 && p == CSS_BORDER_COLOR: ret CSS_HOVER_BORDER
+    if state == 2 && p == CSS_BACKGROUND: ret CSS_ACTIVE_BACKGROUND
+    if state == 3 && str.str_eq(name, "outline-color"): ret CSS_FOCUS_OUTLINE
+    if state == 4 && p == CSS_BACKGROUND: ret CSS_DISABLED_BACKGROUND
+    ret -1
+
+fn _css_keyword(c:*TzCssCursor, property:int) -> int:
+    word:[char;32]
+    if !_css_word(c, &word[0]): ret -1
+    value:str = &word[0]
+    if property == CSS_DISPLAY:
+        if str.str_eq(value, "block"): ret 0
+        if str.str_eq(value, "flex"): ret 1
+    else if property == CSS_DIRECTION:
+        if str.str_eq(value, "row"): ret 1
+        if str.str_eq(value, "column"): ret 2
+    else if property == CSS_FONT_FAMILY:
+        if str.str_eq(value, "system-ui") || str.str_eq(value, "sans-serif"): ret 0
+        if str.str_eq(value, "monospace"): ret 1
+        if str.str_eq(value, "serif"): ret 2
+    else if property == CSS_TEXT_ALIGN:
+        if str.str_eq(value, "left"): ret 0
+        if str.str_eq(value, "center"): ret 1
+        if str.str_eq(value, "right"): ret 2
+    else:
+        if str.str_eq(value, "start") || str.str_eq(value, "flex-start"): ret 0
+        if str.str_eq(value, "center"): ret 1
+        if str.str_eq(value, "end") || str.str_eq(value, "flex-end"): ret 2
+        if property == CSS_JUSTIFY && str.str_eq(value, "space-between"): ret 3
+        if property != CSS_JUSTIFY && str.str_eq(value, "stretch"): ret 3
+        if property == CSS_ALIGN_SELF && str.str_eq(value, "auto"): ret 4
+    ret -1
+
+fn _css_value(c:*TzCssCursor, p:int) -> int:
+    if p <= CSS_BORDER_COLOR || (p >= CSS_HOVER_BACKGROUND && p <= CSS_DISABLED_BACKGROUND):
+        ret _css_hex(c)
+    if p == CSS_FONT_WEIGHT:
+        if _css_digit(_css_byte(c)):
+            weight:int = _css_number(c, 900, false)
+            if weight >= 100: ret weight
+            ret -1
+        word:[char;32]
+        if !_css_word(c, &word[0]): ret -1
+        if str.str_eq(&word[0], "normal"): ret 400
+        if str.str_eq(&word[0], "bold"): ret 700
+        ret -1
+    if p == CSS_GROW || p == CSS_SHRINK: ret _css_number(c, 1024, false)
+    if p == CSS_DISPLAY || p == CSS_DIRECTION || p == CSS_TEXT_ALIGN || p == CSS_FONT_FAMILY || (p >= CSS_JUSTIFY && p <= CSS_ALIGN_SELF):
+        ret _css_keyword(c, p)
+    max_value:int = 16384
+    if p == CSS_RADIUS: max_value = 4096
+    if p == CSS_BORDER_WIDTH: max_value = 256
+    if p == CSS_FONT_SIZE: max_value = 192
+    size:int = _css_number(c, max_value, true)
+    if size == 0 && (p == CSS_WIDTH || p == CSS_HEIGHT || p == CSS_FONT_SIZE): ret -1
+    ret size
+
+fn _css_box(c:*TzCssCursor, rule:*TzCssRule, p:int) -> bool:
+    sides:[int;4]
+    n:int = 0
+    while n < 4 && _css_digit(_css_byte(c)):
+        side:int = _css_value(c, p)
+        if side < 0: ret false
+        sides[n] = side
+        n = n + 1
+        before:int = c[0].pos
+        if !_css_skip(c): ret false
+        if c[0].pos == before: break
+    if n == 0: ret false
+    if n < 2: sides[1] = sides[0]
+    if n < 3: sides[2] = sides[0]
+    if n < 4: sides[3] = sides[1]
+    i:int = 0
+    while i < 4:
+        rule[0].values[p + i] = sides[i]
+        i = i + 1
+    ret true
+
+fn _css_declaration(c:*TzCssCursor, rule:*TzCssRule, state:int) -> bool:
+    word:[char;32]
+    if !_css_word(c, &word[0]) || !_css_skip(c) || _css_byte(c) != 58: ret false
+    property:str = &word[0]
+    c[0].pos = c[0].pos + 1
+    if !_css_skip(c): ret false
+    if state == 0 && str.str_eq(property, "border"):
+        if !_css_digit(_css_byte(c)):
+            if !_css_word(c, &word[0]) || !str.str_eq(&word[0], "none"): ret false
+            rule[0].values[CSS_BORDER_WIDTH] = 0
+            ret true
+        width:int = _css_value(c, CSS_BORDER_WIDTH)
+        end_width:int = c[0].pos
+        if width < 0 || !_css_skip(c) || c[0].pos == end_width: ret false
+        if !_css_word(c, &word[0]) || !str.str_eq(&word[0], "solid") || !_css_skip(c): ret false
+        color:int = _css_hex(c)
+        if color < 0: ret false
+        rule[0].values[CSS_BORDER_WIDTH] = width
+        rule[0].values[CSS_BORDER_COLOR] = color
+        ret true
+    p:int = _css_state_property(property, state)
+    if p < 0: ret false
+    if str.str_eq(property, "padding") || str.str_eq(property, "margin"):
+        ret _css_box(c, rule, p)
+    value:int = _css_value(c, p)
+    if value < 0: ret false
+    rule[0].values[p] = value
+    ret true
+
+fn _css_rule(c:*TzCssCursor, rule:*TzCssRule) -> bool:
+    if _css_byte(c) != 46: ret false
+    c[0].pos = c[0].pos + 1
+    if !_css_word(c, &rule[0].name[0]): ret false
+    state:int = 0
+    if _css_byte(c) == 58:
+        c[0].pos = c[0].pos + 1
+        word:[char;32]
+        if !_css_word(c, &word[0]): ret false
+        if str.str_eq(&word[0], "hover"): state = 1
+        else if str.str_eq(&word[0], "active"): state = 2
+        else if str.str_eq(&word[0], "focus"): state = 3
+        else if str.str_eq(&word[0], "disabled"): state = 4
+        else: ret false
+    if !_css_skip(c) || _css_byte(c) != 123: ret false
+    c[0].pos = c[0].pos + 1
+    i:int = 0
+    while i < 32:
+        rule[0].values[i] = -1
+        i = i + 1
+    if !_css_skip(c): ret false
+    while _css_byte(c) != 125:
+        if _css_byte(c) == 59:
+            c[0].pos = c[0].pos + 1
+            if !_css_skip(c): ret false
+        else:
+            if !_css_declaration(c, rule, state) || !_css_skip(c): ret false
+            if _css_byte(c) != 59 && _css_byte(c) != 125: ret false
+    c[0].pos = c[0].pos + 1
+    ret true
+
+fn sheet_parse(sheet:*TzCssSheet, source:str, error_offset:*int) -> int:
+    if error_offset != 0: error_offset[0] = -1
+    if sheet == 0: ret -1
+    sheet[0].count = 0
+    if source == 0: ret -1
+    c:TzCssCursor = TzCssCursor{source:source, pos:0}
+    if len(source) >= 3 && (source[0] as int & 255) == 239 && (source[1] as int & 255) == 187 && (source[2] as int & 255) == 191:
+        c.pos = 3
+    while _css_skip(&c):
+        if _css_byte(&c) == 0: ret 0
+        count:int = sheet[0].count
+        if count >= 64 || !_css_rule(&c, &sheet[0].rules[count]): break
+        sheet[0].count = count + 1
+    if error_offset != 0: error_offset[0] = c.pos
+    sheet[0].count = 0
+    ret -2
+
+fn _css_has_class(classes:str, name:str) -> bool:
+    i:int = 0
+    while classes[i] != 0:
+        if _css_space(classes[i] as int):
+            i = i + 1
+        else:
+            j:int = 0
+            while name[j] != 0 && classes[i] == name[j]:
+                i = i + 1
+                j = j + 1
+            if name[j] == 0 && (classes[i] == 0 || _css_space(classes[i] as int)):
+                ret true
+            while classes[i] != 0 && !_css_space(classes[i] as int):
+                i = i + 1
+    ret false
+
+fn _css_get(values:*int, index:int, fallback:int) -> int:
+    if values[index] < 0: ret fallback
+    ret values[index]
+
+fn _css_apply_paint(tree:*TzWidgetTree, widget:*TzWidget, values:*int) -> int:
+    style:TzWidgetStyle
+    tzgui.widget_style_init(&style, _css_get(values, CSS_BACKGROUND, widget[0].bg), _css_get(values, CSS_COLOR, widget[0].fg))
+    style.border_color = _css_get(values, CSS_BORDER_COLOR, widget[0].border_color)
+    style.border_width = _css_get(values, CSS_BORDER_WIDTH, widget[0].border_width)
+    style.radius = _css_get(values, CSS_RADIUS, widget[0].radius)
+    style.gradient_color = widget[0].gradient_color
+    style.gradient_axis = widget[0].gradient_axis
+    style.shadow_color = widget[0].shadow_color
+    style.shadow_size = widget[0].shadow_size
+    style.text_align = _css_get(values, CSS_TEXT_ALIGN, widget[0].text_align)
+    if values[CSS_BACKGROUND] < 0:
+        style.hover_bg = widget[0].hover_bg
+        style.pressed_bg = widget[0].pressed_bg
+        style.disabled_bg = widget[0].disabled_bg
+    style.hover_bg = _css_get(values, CSS_HOVER_BACKGROUND, style.hover_bg)
+    style.pressed_bg = _css_get(values, CSS_ACTIVE_BACKGROUND, style.pressed_bg)
+    style.disabled_bg = _css_get(values, CSS_DISABLED_BACKGROUND, style.disabled_bg)
+    style.focus_color = _css_get(values, CSS_FOCUS_OUTLINE, widget[0].focus_color)
+    style.hover_border = _css_get(values, CSS_HOVER_BORDER, widget[0].hover_border)
+    style.text_scale = widget[0].text_scale
+    style.text_bold = widget[0].text_bold
+    style.font_size = _css_get(values, CSS_FONT_SIZE, widget[0].font_size)
+    style.font_weight = _css_get(values, CSS_FONT_WEIGHT, widget[0].font_weight)
+    style.font_family = widget[0].font_family as str
+    family:int = values[CSS_FONT_FAMILY]
+    if family == 0: style.font_family = "Segoe UI"
+    if family == 1: style.font_family = "Consolas"
+    if family == 2: style.font_family = "Georgia"
+    ret tzgui.widget_set_style(tree, widget[0].id, &style)
+
+fn _css_apply_layout(tree:*TzWidgetTree, widget:*TzWidget, values:*int) -> int:
+    mode:int = widget[0].layout_mode
+    if values[CSS_DISPLAY] == 0:
+        mode = 0
+    else if values[CSS_DIRECTION] >= 0:
+        mode = values[CSS_DIRECTION]
+    else if values[CSS_DISPLAY] == 1 && mode == 0:
+        mode = 1
+    layout:TzWidgetLayout
+    tzgui.widget_layout_init(&layout, mode)
+    layout.gap = _css_get(values, CSS_GAP, widget[0].layout_gap)
+    layout.justify = _css_get(values, CSS_JUSTIFY, widget[0].layout_justify)
+    layout.align = _css_get(values, CSS_ALIGN, widget[0].layout_align)
+    layout.pad_top = _css_get(values, CSS_PADDING_TOP, widget[0].pad_top)
+    layout.pad_right = _css_get(values, CSS_PADDING_RIGHT, widget[0].pad_right)
+    layout.pad_bottom = _css_get(values, CSS_PADDING_BOTTOM, widget[0].pad_bottom)
+    layout.pad_left = _css_get(values, CSS_PADDING_LEFT, widget[0].pad_left)
+    ret tzgui.widget_set_layout(tree, widget[0].id, &layout)
+
+fn _css_has_value(values:*int, first:int, last:int) -> bool:
+    i:int = first
+    while i <= last:
+        if values[i] >= 0: ret true
+        i = i + 1
+    ret false
+
+fn sheet_apply(sheet:*TzCssSheet, tree:*TzWidgetTree, widget_id:int, classes:str) -> int:
+    if sheet == 0 || sheet[0].count < 0 || sheet[0].count > 64 || classes == 0: ret -1
+    slot:int = tzgui._tree_widget_slot_by_id(tree, widget_id)
+    if slot < 0: ret -1
+    values:[int;32]
+    i:int = 0
+    while i < 32:
+        values[i] = -1
+        i = i + 1
+    matched:int = 0
+    r:int = 0
+    while r < sheet[0].count:
+        rule:*TzCssRule = &sheet[0].rules[r]
+        if _css_has_class(classes, &rule[0].name[0]):
+            matched = matched + 1
+            i = 0
+            while i < 32:
+                if rule[0].values[i] >= 0: values[i] = rule[0].values[i]
+                i = i + 1
+        r = r + 1
+    if matched == 0: ret 0
+    widget:*TzWidget = &tree[0].widgets[slot]
+    if _css_has_value(&values[0], CSS_BACKGROUND, CSS_DISABLED_BACKGROUND):
+        _css_apply_paint(tree, widget, &values[0])
+    if _css_has_value(&values[0], CSS_WIDTH, CSS_HEIGHT):
+        tzgui.widget_set_preferred_size(tree, widget_id, values[CSS_WIDTH], values[CSS_HEIGHT])
+    if _css_has_value(&values[0], CSS_DISPLAY, CSS_ALIGN) || _css_has_value(&values[0], CSS_PADDING_TOP, CSS_PADDING_LEFT):
+        _css_apply_layout(tree, widget, &values[0])
+    if values[CSS_ALIGN_SELF] >= 0:
+        align:int = values[CSS_ALIGN_SELF]
+        if align == 4: align = -1
+        tzgui.widget_set_align_self(tree, widget_id, align)
+    if _css_has_value(&values[0], CSS_GROW, CSS_SHRINK):
+        tzgui.widget_set_flex(tree, widget_id, _css_get(&values[0], CSS_GROW, widget[0].grow), _css_get(&values[0], CSS_SHRINK, widget[0].shrink))
+    if _css_has_value(&values[0], CSS_MARGIN_TOP, CSS_MARGIN_LEFT):
+        tzgui.widget_set_margin(tree, widget_id, _css_get(&values[0], CSS_MARGIN_TOP, widget[0].margin_top), _css_get(&values[0], CSS_MARGIN_RIGHT, widget[0].margin_right), _css_get(&values[0], CSS_MARGIN_BOTTOM, widget[0].margin_bottom), _css_get(&values[0], CSS_MARGIN_LEFT, widget[0].margin_left))
+    ret matched

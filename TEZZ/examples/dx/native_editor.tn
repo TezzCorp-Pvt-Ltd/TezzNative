@@ -1,0 +1,149 @@
+import "event"
+import "gui"
+import "gui_win"
+import "io"
+import "str"
+import "tzgui_native"
+
+enum EditorCommand:
+    EDITOR_OPEN = 101
+    EDITOR_SAVE_AS = 102
+    EDITOR_EXIT = 103
+
+static let path_buffer:[char;98305]
+
+// Reuse the runtime's exclusive-create and replace operations.
+extern fn speech_file_open(path:str, exclusive:int) -> *char
+extern fn speech_file_replace(source:str, target:str) -> int
+extern fn speech_file_remove(path:str) -> int
+
+fn editor_menu() -> int:
+    unsafe:
+        file:int = gui_win.fb_menu_group(0, "&File")
+        if file <= 0: ret -1
+        if gui_win.fb_menu_item(file, EDITOR_OPEN, "&Open…\tCtrl+O") != 0: ret -1
+        if gui_win.fb_menu_item(file, EDITOR_SAVE_AS, "Save &As…\tCtrl+Shift+S") != 0: ret -1
+        if gui_win.fb_menu_item(file, 0, 0 as str) != 0: ret -1
+        if gui_win.fb_menu_item(file, EDITOR_EXIT, "E&xit") != 0: ret -1
+        if gui_win.fb_menu_shortcut(EDITOR_OPEN, 79, 2) != 0: ret -1
+        ret gui_win.fb_menu_shortcut(EDITOR_SAVE_AS, 83, 3)
+
+fn editor_open(field:int, path:str) -> int:
+    unsafe:
+        file:*File = io.file_open(path, "rb")
+        if file == 0: ret -1
+        defer io.file_close(file)
+        if io.file_seek(file, 0, io.seek_end()) != 0: ret -1
+        size:int = io.file_tell(file)
+        if size < 0 || size > 4 * 1024 * 1024: ret -1
+        if io.file_seek(file, 0, io.seek_set()) != 0: ret -1
+        buffer:*char = malloc(size + 1)
+        if buffer == 0: ret -1
+        defer free(buffer)
+        if size != 0 && io.file_read(file, buffer, size) != size: ret -1
+        extra:char
+        if io.file_read(file, &extra, 1) != 0: ret -1
+        buffer[size] = 0 as char
+        if len(buffer as str) != size: ret -1
+        text:str = buffer as str
+        if size >= 3 && (buffer[0] as int & 255) == 239 && (buffer[1] as int & 255) == 187 && (buffer[2] as int & 255) == 191:
+            text = (buffer + 3) as str
+        ret gui_win.fb_edit_set_text(field, text)
+
+fn editor_save(field:int, path:str) -> int:
+    unsafe:
+        size:int = gui_win.fb_edit_get_text(field, 0 as *char, 0)
+        if size < 0: ret -1
+        text:*char = malloc(size + 1)
+        if text == 0: ret -1
+        defer free(text)
+        if gui_win.fb_edit_get_text(field, text, size + 1) != size: ret -1
+        nonce:str = str.int_to_str(gui_win.fb_time_us())
+        if nonce == 0: ret -1
+        defer free(nonce)
+        temporary:str = str.str_cat3(path, ".tezz-", nonce)
+        if temporary == 0: ret -1
+        defer free(temporary)
+        handle:*char = speech_file_open(temporary, 1)
+        if handle == 0: ret -1
+        written:int = 0
+        if size != 0:
+            written = fwrite(text, 1, size, handle)
+        closed:int = fclose(handle)
+        if written != size || closed != 0 || speech_file_replace(temporary, path) != 0:
+            speech_file_remove(temporary)
+            ret -1
+        ret 0
+
+fn editor_discard(dirty:int) -> int:
+    if dirty == 0: ret 1
+    ret gui_win.fb_dialog_message("Unsaved text", "Discard your unsaved changes?", TZ_MESSAGE_YES_NO) == 1
+
+fn editor_layout(window:*TzWindow, field:int, status:str) -> int:
+    unsafe:
+        width:int = window[0].width - 32
+        height:int = window[0].height - 50
+        if width < 1 || height < 1: ret 0
+        if gui_win.fb_edit_bounds(field, 16, 16, width, height) != 0: ret -1
+        tzgui_native.window_clear(window, 0x142036)
+        gui.gui_text_style(&window[0].surf, 16, window[0].height - 28, status, 0xF5F8FF, 17, 400, "Segoe UI")
+        ret tzgui_native.window_present(window)
+
+fn main() -> int:
+    unsafe:
+        window:TzWindow
+        if tzgui_native.window_init(&window, "TezzNative | Text editor", 740, 490) != 0: ret 1
+        defer tzgui_native.window_close(&window)
+        if gui_win.fb_window_limits(300, 160, 0, 0) != 0: ret 2
+        if editor_menu() != 0 || gui_win.fb_close_guard(1) != 0: ret 2
+        field:int = gui_win.fb_edit_add(16, 16, 1, 1, TZ_EDIT_MULTILINE, 1048576)
+        if field <= 0: ret 2
+        gui_win.fb_edit_focus(field)
+        dirty:int = 0
+        redraw:int = 1
+        status:str = "New document"
+        ev:GuiEvent
+        while tzgui_native.window_is_open(&window) != 0:
+            gui.gui_pump_input()
+            while gui.gui_event_next(&ev) != 0:
+                if ev.kind == TZ_EVENT_EDIT && ev.key == TZ_EDIT_CHANGED && ev.data == field:
+                    if dirty == 0:
+                        dirty = 1
+                        gui_win.fb_window_title("TezzNative | Text editor *")
+                        status = "Unsaved changes"
+                        redraw = 1
+                else if ev.kind == TZ_EVENT_WINDOW && ev.key == TZ_WINDOW_INPUT_CANCEL && ev.data != 0:
+                    dirty = 1
+                    status = "Unsaved changes"
+                    redraw = 1
+                else if ev.kind == TZ_EVENT_WINDOW && ev.key == TZ_WINDOW_CLOSE_REQUEST:
+                    gui_win.fb_close_reply(editor_discard(dirty))
+                else if ev.kind == TZ_EVENT_MENU:
+                    if ev.key == EDITOR_EXIT && editor_discard(dirty) != 0:
+                        gui_win.fb_close()
+                    else if ev.key == EDITOR_OPEN && editor_discard(dirty) != 0:
+                        picked:int = gui_win.fb_dialog_path(TZ_PATH_OPEN, "Open text", "Text files", "*.txt;*.md", 0 as str, &path_buffer[0], len(path_buffer))
+                        if picked > 0 && editor_open(field, &path_buffer[0]) == 0:
+                            dirty = 0
+                            gui_win.fb_window_title("TezzNative | Text editor")
+                            status = "Text opened"
+                            redraw = 1
+                        else if picked != 0:
+                            gui_win.fb_dialog_message("Open failed", "Choose a readable UTF-8 text file within the editor size limit.", TZ_MESSAGE_ERROR)
+                    else if ev.key == EDITOR_SAVE_AS:
+                        picked:int = gui_win.fb_dialog_path(TZ_PATH_SAVE, "Save text as", "Text files", "*.txt", "txt", &path_buffer[0], len(path_buffer))
+                        if picked > 0 && editor_save(field, &path_buffer[0]) == 0:
+                            dirty = 0
+                            gui_win.fb_window_title("TezzNative | Text editor")
+                            status = "Text saved"
+                            redraw = 1
+                        else if picked != 0:
+                            gui_win.fb_dialog_message("Save failed", "Could not write the selected file.", TZ_MESSAGE_ERROR)
+            if tzgui_native.window_is_open(&window) == 0: break
+            resized:int = tzgui_native.window_sync_resize(&window)
+            if resized < 0: ret 3
+            if resized != 0 || redraw != 0:
+                if editor_layout(&window, field, status) != 0: ret 4
+                redraw = 0
+            if gui_win.fb_wait_events() != 0: ret 5
+    ret 0

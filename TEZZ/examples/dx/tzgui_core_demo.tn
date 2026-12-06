@@ -4,6 +4,7 @@
 import "gui"
 import "gui_win"
 import "tzgui"
+import "event"
 
 static let g_demo_tree:TzWidgetTree
 
@@ -74,9 +75,12 @@ fn main() -> int:
     // Create the native host window before asking gui for its framebuffer.
     if gui_win.fb_init_ex("TezzNative | Retained GUI Core", 1000, 720) != 0:
       ret 1
+    defer gui_win.fb_close()
     if gui.gui_surface(&surface) != 0 || surface.addr == 0:
       ret 2
-    tzgui.tree_init(&g_demo_tree, surface.width, surface.height)
+    if tzgui.tree_init(&g_demo_tree, surface.width, surface.height) != 0:
+      ret 3
+    defer tzgui.tree_deinit(&g_demo_tree)
     tzgui.tree_set_clear_color(&g_demo_tree, 0x0A1020)
 
     // Header
@@ -143,16 +147,22 @@ fn main() -> int:
     demo_panel_style(&g_demo_tree, footer_id, 0x111B30, 0x263754)
     demo_add(&g_demo_tree, footer_id, 2, 22, 20, 900, 24, 0, 0xA5B4FC, "KEYBOARD + RENDER CHECK")
     g_demo_status_id = demo_add(&g_demo_tree, footer_id, 2, 22, 60, 900, 32, 0, 0xF8FAFC, "Ready. Click a button, or press Tab then Enter / Space.")
-    demo_add(&g_demo_tree, footer_id, 2, 22, 110, 900, 24, 0, 0x9FB1CC, "Escape closes the demo. The status updates are retained-tree dirty redraws.")
+    demo_add(&g_demo_tree, footer_id, 2, 22, 110, 900, 24, 0, 0x9FB1CC, "Scroll down for the clipboard demo. Use the wheel, scrollbar, or Page Down.")
+    copy_id:int = demo_add(&g_demo_tree, footer_id, 3, 22, 236, 240, 44, 0x4F46E5, 0xFFFFFF, "Copy demo text")
+    demo_button_style(&g_demo_tree, copy_id, 0x4F46E5, 0x818CF8)
+    tzgui.widget_set_viewport(&g_demo_tree, footer_id, 0, 312)
+    tzgui.widget_set_scrollbars(&g_demo_tree, footer_id, 12)
+    tzgui.widget_set_focusable(&g_demo_tree, footer_id, 1)
     tzgui.tree_layout(&g_demo_tree)
     while g_demo_running != 0:
       gui.gui_pump_input()
       while gui.gui_event_next(&ev) != 0:
-        if ev.kind == 1 && ev.key == 27:
+        if (ev.kind == TZ_EVENT_KEY && ev.key == 27) || (ev.kind == TZ_EVENT_WINDOW && ev.key == TZ_WINDOW_CLOSED):
           g_demo_running = 0
-        if ev.kind == 7:
+          break
+        if ev.kind == TZ_EVENT_SCROLL:
           tzgui.widget_set_text(&g_demo_tree, g_demo_status_id, "Mouse wheel or precision touchpad scroll was received.")
-        if ev.kind == 8 && ev.buttons == 1:
+        if ev.kind == TZ_EVENT_TOUCH && ev.buttons == 1:
           tzgui.widget_set_text(&g_demo_tree, g_demo_status_id, "Touch contact received. Tap a control to activate it.")
         g_demo_activated_id = tzgui.tree_process_event(&g_demo_tree, &ev)
         if g_demo_activated_id == g_demo_primary_id:
@@ -174,8 +184,21 @@ fn main() -> int:
             tzgui.widget_set_text(&g_demo_tree, g_demo_status_id, "Target disabled. It is skipped by hit testing and focus traversal.")
         if g_demo_activated_id == g_demo_target_id:
           tzgui.widget_set_text(&g_demo_tree, g_demo_status_id, "Target action fired successfully.")
+        if g_demo_activated_id == copy_id:
+          if gui_win.fb_clipboard_set_text("TezzNative GUI — Unicode ✓") == 0:
+            tzgui.widget_set_text(&g_demo_tree, copy_id, "Copied")
+          else:
+            tzgui.widget_set_text(&g_demo_tree, copy_id, "Clipboard unavailable")
+      if g_demo_running == 0:
+        break
+      resized:int = gui_win.fb_sync_resize()
+      if resized < 0:
+        ret 4
+      if resized > 0:
+        if gui.gui_surface(&surface) != 0 || tzgui.tree_resize(&g_demo_tree, surface.width, surface.height) < 0:
+          ret 4
+        tzgui.widget_set_viewport(&g_demo_tree, footer_id, 0, 312 * surface.height / 720)
       rendered:int = tzgui.tree_present_dirty(&g_demo_tree, &surface)
       if rendered == 0:
         gui.gui_wait_input()
-    tzgui.tree_deinit(&g_demo_tree)
     ret 0

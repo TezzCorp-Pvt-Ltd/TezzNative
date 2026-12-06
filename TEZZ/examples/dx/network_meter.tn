@@ -1,0 +1,153 @@
+import "gui"
+import "gui_win"
+import "net"
+import "str"
+
+struct Meter:
+    sample:NetInterfaceSample
+    name:[u8;800]
+    sampled_at:i64
+    has_baseline:i64
+    has_rate:i64
+    download:f64
+    upload:f64
+
+let METER_WIDTH:i64 = 218
+let METER_HEIGHT:i64 = 34
+let METER_INTERVAL_US:i64 = 1000000
+let METER_BG:i64 = 1055013
+let METER_INK:i64 = 15397625
+let METER_RX:i64 = 7005889
+let METER_TX:i64 = 11058687
+
+fn meter_sample(m:*Meter, now:i64):
+    unsafe:
+        let current:NetInterfaceSample
+        let status:i64 = net.interface_sample(&current, &m[0].name[0], len(m[0].name))
+        let elapsed:i64 = now - m[0].sampled_at
+        m[0].sampled_at = now
+        let previous_rate:i64 = m[0].has_rate
+        if status != 1:
+            m[0].has_baseline = 0
+            m[0].has_rate = 0
+            ret previous_rate
+        if m[0].has_baseline == 0 || m[0].sample.id != current.id || elapsed <= 0 || elapsed > METER_INTERVAL_US * 3 || current.rx_bytes < m[0].sample.rx_bytes || current.tx_bytes < m[0].sample.tx_bytes:
+            m[0].sample = current
+            m[0].has_baseline = 1
+            m[0].has_rate = 0
+            ret previous_rate
+        let download:f64 = (current.rx_bytes - m[0].sample.rx_bytes) as f64 * 8.0 / elapsed as f64
+        let upload:f64 = (current.tx_bytes - m[0].sample.tx_bytes) as f64 * 8.0 / elapsed as f64
+        let changed:i64 = previous_rate == 0 || m[0].upload != upload || m[0].download != download
+        m[0].sample = current
+        m[0].has_rate = 1
+        m[0].download = download
+        m[0].upload = upload
+        ret changed
+
+fn meter_text(s:*GuiSurface, x:i64, width:i64, value:*u8, color:i64):
+    unsafe:
+        let left:i64 = x * s[0].width / METER_WIDTH
+        let edge:i64 = (x + width) * s[0].width / METER_WIDTH
+        let size:i64 = 15 * s[0].height / METER_HEIGHT
+        let available:i64 = edge - left
+        if size < 1 || available < 1:
+            ret 0
+        if size > 512:
+            size = 512
+        let ink:[i64;4]
+        let advance:i64 = gui.gui_text_bounds(value, size, 600, "Segoe UI", &ink[0])
+        if advance < 0:
+            ret -1
+        if ink[2] - ink[0] > available:
+            size = size * available / (ink[2] - ink[0])
+            if size < 1:
+                size = 1
+            if gui.gui_text_bounds(value, size, 600, "Segoe UI", &ink[0]) < 0:
+                ret -1
+        let y:i64 = (s[0].height - (ink[3] - ink[1])) / 2 - ink[1]
+        gui.gui_clip_set(s, left, 0, available, s[0].height)
+        let result:i64 = gui.gui_text_style(s, left - ink[0], y, value, color, size, 600, "Segoe UI")
+        gui.gui_clip_reset()
+        ret result
+
+fn meter_rate(s:*GuiSurface, x:i64, rate:f64, ready:i64):
+    unsafe:
+        if ready == 0:
+            ret meter_text(s, x, 77, "—", METER_INK)
+        let units:*u8 = " Mbps"
+        if rate < 0.99995000000000001:
+            rate = rate * 1000.0
+            units = " kbps"
+        else:
+            if rate >= 999.95000000000005:
+                rate = rate / 1000.0
+                units = " Gbps"
+        if rate > 1000000000.0:
+            rate = 1000000000.0
+        let tenths:i64 = (rate * 10.0 + 0.5) as i64
+        let whole:*u8 = str.int_to_str(tenths / 10)
+        defer free(whole)
+        let decimal:*u8 = str.int_to_str(tenths % 10)
+        defer free(decimal)
+        let number:*u8 = str.str_cat3(whole, ".", decimal)
+        defer free(number)
+        let display:*u8 = str.str_cat(number, units)
+        defer free(display)
+        if whole == 0 || decimal == 0 || number == 0 || display == 0:
+            ret -1
+        ret meter_text(s, x, 77, display, METER_INK)
+
+fn meter_draw(s:*GuiSurface, m:*Meter):
+    unsafe:
+        if gui_win.fb_fill(METER_BG) != 0:
+            ret -1
+        if meter_text(s, 10, 15, "↑", METER_TX) != 0:
+            ret -1
+        if meter_rate(s, 29, m[0].upload, m[0].has_rate) != 0:
+            ret -1
+        if meter_text(s, 119, 15, "↓", METER_RX) != 0:
+            ret -1
+        if meter_rate(s, 138, m[0].download, m[0].has_rate) != 0:
+            ret -1
+        ret gui.gui_present_region(0, 0, s[0].width, s[0].height)
+
+fn main():
+    unsafe:
+        if gui_win.fb_init_overlay("Network Meter", METER_WIDTH, METER_HEIGHT) != 0:
+            say("Cannot open the Windows network meter on this host.")
+            ret 1
+        defer gui_win.fb_close()
+        let surface:GuiSurface
+        gui.gui_surface(&surface)
+        let meter:Meter = Meter{}
+        let next_sample:i64 = 0
+        let redraw:i64 = 1
+        while gui_win.fb_is_open() != 0:
+            gui_win.fb_pump_events()
+            if gui_win.fb_is_open() == 0:
+                break
+            let resized:i64 = gui_win.fb_sync_resize()
+            if resized < 0:
+                ret 2
+            if resized > 0:
+                gui.gui_surface(&surface)
+                redraw = 1
+            let now:i64 = gui_win.fb_time_us()
+            if now < 0:
+                ret 2
+            if now >= next_sample:
+                if meter_sample(&meter, now) != 0:
+                    redraw = 1
+                next_sample = now + METER_INTERVAL_US
+            if redraw != 0:
+                if meter_draw(&surface, &meter) != 0:
+                    ret 2
+                redraw = 0
+            now = gui_win.fb_time_us()
+            if now < 0:
+                ret 2
+            if now < next_sample && gui_win.fb_wait_events_ms((next_sample - now + 999) / 1000) < 0:
+                ret 2
+        ret 0
+

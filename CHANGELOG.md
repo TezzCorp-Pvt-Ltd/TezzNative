@@ -8,6 +8,16 @@ support notes.
 
 **Current SDK release.** Release channel `release`, SDK API `v1`.
 
+### Windows GUI SDK refresh
+
+- Added native Win32 windows and console-free GUI executables, retained
+  layout and scrollbars, reusable CSS class styling, Unicode text fields,
+  and a draggable tray-based network meter.
+- Added native menus and keyboard shortcuts, Unicode file and folder
+  pickers, guarded window closing, and DPI-aware resize limits.
+- Changed the formatter default to four spaces per block. Existing
+  two-space source remains supported.
+
 ### Language and compiler
 
 - Added the indentation-based core with functions, typed declarations and

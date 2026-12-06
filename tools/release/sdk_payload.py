@@ -237,7 +237,7 @@ def stage_sources(target):
         module.write_text(manifest_source(module), encoding="utf-8", newline="\n")
         verify_components(module)
     source_files(ROOT / "TEZZ/tools", target / "tools", {".tn", ".py", ".md"})
-    source_files(ROOT / "TEZZ/examples", target / "examples", {".tn"})
+    source_files(ROOT / "TEZZ/examples", target / "examples", {".tn", ".css"})
     for name in ("version.json", "LICENSE.txt", "README.md"):
         shutil.copyfile(ROOT / name, target / name)
     mod = (ROOT / "tezz.mod").read_text(encoding="utf-8")

@@ -1,11 +1,49 @@
 # TezzNative GUI Core
 
+## Native Windows windows
+
+The Windows framebuffer host uses Win32 and GDI from the operating system.
+It requires no GUI toolkit. Run the [native window example](../TEZZ/examples/dx/native_window.tn)
+from a checkout with a rebuilt compiler and matching runtime.
+
+```powershell
+tezzc buildexe TEZZ/examples/dx/native_window.tn native_window.exe --verify
+.\native_window.exe
+```
+
+The hosted framebuffer currently supports one window on its owning GUI thread.
+Use `tzgui_native.window_init` to open it and `window_close` to release it.
+`fb_pump_events` dispatches Win32 messages, including the title-bar close
+request. Check `window_is_open` after pumping and call `fb_wait_events` when
+the app is idle. Window creation returns an error on Linux and macOS.
+Use `gui_win.fb_wait_events_ms` when the app has periodic work. A timeout
+returns 1. The Windows message pump services the entire owning thread,
+including helper windows and thread messages.
+
+Presentation scales the existing framebuffer to the client area during resize.
+Call `window_sync_resize` to adopt the new pixel dimensions. A return of `1`
+means the framebuffer was replaced and the overlapping image was copied.
+Refresh retained layout and any copied `GuiSurface` before drawing again.
+A return of `0` means the allocation is unchanged, including while minimized.
+A return of `-1` indicates failure and leaves an existing allocation intact.
+The framebuffer pointer expires when a resize replaces it or the window closes.
+
+Regular Windows apps can call `fb_window_limits(min_w, min_h, max_w, max_h)`
+to bound interactive client resizing in 96-DPI units. Zero disables the
+corresponding application bound. The host scales the bounds for the monitor
+and accounts for the window frame and menu. `fb_window_title(title)` updates
+the UTF-8 caption. Read or change the window state with
+`fb_window_state()` and `fb_window_show(state)`. The supported values are
+`TZ_WINDOW_NORMAL`, `TZ_WINDOW_MINIMIZED`, and `TZ_WINDOW_MAXIMIZED`.
+[Microsoft window sizing documentation](https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-getminmaxinfo)
+
+
 `gui` is the low-level framebuffer layer. It provides clipped pixel, rectangle,
 rounded-rectangle, outline, and RGB gradient operations. Rectangles write rows
 directly into the framebuffer, avoiding a bounds check and function call for
 every pixel. `gui_clip_set` and `gui_clip_reset` provide a temporary
 screen-space clip for pixel and rectangle-based drawing; backend text remains
-rendered by the platform text path.
+rendered by the platform text path. Styled GDI text respects the active clip.
 
 `tzgui` is the retained UI layer. A `TzWidgetTree` stores widgets by stable ID,
 tracks damage, paints by z-order, and now supports parent-relative absolute
@@ -23,54 +61,225 @@ Retained widget text is borrowed: keep a dynamic string alive until it is
 replaced or the tree is deinitialized. Use `widget_add_text` when adding a
 widget with text, then `widget_set_text` for updates. String literals have a
 static lifetime and can be passed directly.
-State colors cover hover, press, disabled, and focus feedback. Dirty redraws
-expand around overlapping widget and text bounds before repainting, preserving
-z-order without repainting the whole framebuffer for each small update.
+State colors cover hover, press, disabled, and focus feedback. Damage includes
+the old and new drawing bounds when widgets change. Repainting those regions
+in z-order preserves overlapping widgets without repainting the whole frame.
 Use `focus_color = -1` to disable a widget's focus outline; RGB value `0` is
 available for a black state color.
 
+### Style retained widgets with CSS
+
+Use `tzcss.css_sheet_parse(&sheet, source, &error_offset)` to compile a
+stylesheet into a `TzCssSheet`. The sheet owns its rules, so a string read
+with `io.read_all` can be freed after parsing. Parsing returns `0` on
+success and `-2` for unsupported syntax or a limit violation. The optional
+error pointer receives the byte offset where parsing stopped. A failed
+parse leaves the sheet empty. The sheet holds up to 64 rules and uses
+case-sensitive ASCII class names of up to 31 bytes.
+
+```css
+.toolbar {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    padding: 12px 16px;
+}
+
+.button {
+    background: #2f485d;
+    color: #fff;
+    border: 1px solid #55738a;
+    border-radius: 8px;
+    font-size: 16px;
+    font-weight: 600;
+    text-align: center;
+}
+
+.button:hover { background: #3e5f78; }
+.button:active { background: #253e52; }
+.button:focus { outline-color: #8af2ce; }
+.button:disabled { background: #364858; }
+```
+
+After adding a widget, call
+`tzcss.css_sheet_apply(&sheet, &tree, widget_id, "button primary")`.
+The return value is the number of rules that matched, or `-1` for invalid
+arguments. Matching declarations apply in stylesheet order. Call
+`tzgui.tree_layout(&tree)` once after styling the screen. The renderer
+chooses the state colors from the current hover, press, focus, and enabled
+state as the application runs.
+
+| Area | Supported declarations |
+| --- | --- |
+| Paint | `background` and `background-color` with RGB hex colors, `color`, `border-color`, `border-width`, `border-radius`, and `border: 1px solid #abc` or `border: none` |
+| Typography | `font-size`, `font-weight` from 100 to 900 or `normal` / `bold`, generic `font-family`, and `text-align` |
+| Box | `width`, `height`, one-to-four-value `padding` and `margin`, and their individual sides |
+| Layout | `display: flex` or `block` (absolute child layout), `flex-direction`, `gap`, `justify-content`, `align-items`, `align-self`, `flex-grow`, and `flex-shrink` |
+| States | `:hover` supports background and border color, `:active` and `:disabled` support background, and `:focus` supports `outline-color` |
+
+Lengths use nonnegative whole pixels. Unitless zero is valid for spacing.
+Rules use one class with an optional state. Inheritance, complex selectors,
+percentages, and styling of separate native Windows child controls are
+beyond this stylesheet subset. The existing style API provides additional
+native painting features. [W3C selectors](https://www.w3.org/TR/selectors-4/) · [W3C flex layout](https://www.w3.org/TR/css-flexbox-1/)
+
+The [notification settings example](../TEZZ/examples/dx/native_theme.tn)
+loads its [theme](../TEZZ/examples/dx/native_theme.css) from disk. Run it
+from the repository root to try mouse, keyboard, and disabled states.
+
+```powershell
+tezzc buildexe TEZZ/examples/dx/native_theme.tn native_theme.exe --windows-gui --verify
+.\native_theme.exe
+```
+
 ## Fonts, icons, and presentation
 
-`gui_text_style` draws UTF-8 text at an explicit pixel size and weight;
-`gui_text_measure` measures it using the same face and size. On Windows the
-host uses cached GDI font handles and antialiased text, with Segoe UI as the
-default face. A family such as `Arial`, `Consolas`, or an installed custom font
-can be selected per widget with `TzWidgetStyle.font_family`; weights use the
-CSS range 100–900. Other hosts use the built-in bitmap fallback. The Windows
-host opts into per-monitor DPI awareness so Windows does not enlarge an
-already-rendered low-resolution framebuffer.
+On Windows, `gui_text_style` and `gui_text_measure` share the GDI font and
+size selection path. Both require an open window. Pass a UTF-8 string, a size
+in pixels, and a weight from 100 to 900. The default face is Segoe UI.
+Specify another installed face through `TzWidgetStyle.font_family`. The basic
+`gui_text` and `gui_text_ex` calls still use the built-in ASCII bitmap font.
+Retained widgets center styled text and system icons using their visible
+glyph bounds. Dirty redraws use the same bounds to clear and repaint text.
 
-The retained widgets have built-in line-drawn icons: `1` menu, `2` history,
-`3` mode, `4` backspace, `5` calculator, `6` close, and `7` settings. Attach one
-with `widget_set_icon` or add a widget with `widget_add_icon`. `fb_set_app_icon`
-sets the Windows titlebar/taskbar icon from a generated calculator, TezzNative
-mark, code, or play glyph (`kind` 0–3) and primary/accent RGB colors. These
-icons are generated by the host. For custom artwork, `tzsvg` loads local SVG
-files or downloaded SVG text and draws cached vector paths on a `GpuCanvas`;
-see [SVG_UI.md](SVG_UI.md). SVG assets are not yet accepted by the retained
-widget icon slot or the Windows taskbar icon setter.
+Retained widget icons use Segoe Fluent Icons on supported Windows systems.
+Fallbacks include Segoe MDL2 Assets and framebuffer line drawing.
+Attach an icon with `widget_set_icon` or add a widget with `widget_add_icon`.
+For custom artwork, see [SVG support](SVG_UI.md).
 
-On the Windows host, `tree_present_dirty` presents the union of damaged widget
-regions. GDI is flushed once per presentation, and the dirty rectangle is
-mapped to the resized client area before it is invalidated. An idle event loop
-can call `gui_wait_input` instead of drawing duplicate frames. The framebuffer
-renderer is CPU/GDI based: it can redraw at the rate the application requests,
-but does not provide GPU compositing or a v-sync guarantee.
+On the Windows host, `tree_present_dirty` presents the union of damaged
+widget regions. `fb_present_rect` clips the rectangle, maps it to the current
+client area, and redraws through Win32 paint handling. The renderer uses
+CPU drawing and GDI. Applications can opt into frame pacing.
 
-```tn
-import "gui"
-import "gui_win"
-import "tzgui"
+### Windows clipboard
 
-gui_win.fb_set_app_icon(0, 0x6B3AF2, 0x9A82FF)
-style:TzWidgetStyle
-unsafe:
-  tzgui.widget_style_init(&style, 0xFFFFFF, 0x171619)
-  style.font_family = "Segoe UI"
-  style.font_size = 24
-  style.font_weight = 600
-  tzgui.widget_set_style(&tree, title_id, &style)
-  tzgui.widget_set_icon(&tree, history_id, 2, 22, 0x242124)
+With a window open, call `gui_win.fb_clipboard_set_text(text)` on the GUI
+thread to copy NUL-terminated UTF-8 text to the Windows clipboard. Use
+CRLF line endings for Windows multiline text. The call returns `0` on success.
+
+Call `gui_win.fb_clipboard_get_text(buffer, capacity)` to paste into a
+caller-owned buffer. The result is the number of UTF-8 bytes written before
+the terminating NUL. Pass `(0 as *char, 0)` to query the current byte count,
+then allocate one extra byte for the terminator. The clipboard can change
+between calls, so handle a short buffer on the read. [Microsoft Win32 clipboard documentation](https://learn.microsoft.com/en-us/windows/win32/dataxchg/using-the-clipboard)
+
+| Result | Meaning |
+| --- | --- |
+| `-1` | Invalid argument, window closed, clipboard busy, or OS error |
+| `-2` | Read buffer too small. The buffer receives an empty string. |
+| `-3` | Clipboard backend unavailable |
+| `-4` | Clipboard contains no text |
+
+### Native text fields on Windows
+
+With a regular host window open, call
+`gui_win.fb_edit_add(x, y, width, height, flags, text_limit)` from its GUI
+thread. It returns a positive control ID. Use flags `0` for a single-line
+field, `TZ_EDIT_MULTILINE` for a word-wrapped field with a vertical
+scrollbar, `TZ_EDIT_READONLY` to allow selection without edits, and
+`TZ_EDIT_PASSWORD` to mask a single-line field. Flags can be combined
+except for multiline and password. Masking limits on-screen exposure. The
+owning application can still read the password as text.
+
+The native Windows control handles the caret, selection, undo, clipboard
+shortcuts, and IME input. Its font tracks the window DPI. These controls
+are child windows above the framebuffer. Position them with
+`fb_edit_bounds(id, x, y, width, height)` in framebuffer coordinates. When
+the app stretches its framebuffer, the fields follow that scaling.
+Recompute layout after synchronizing the framebuffer size. Use
+`fb_edit_state(id, visible, enabled, readonly)` for state changes,
+`fb_edit_focus(id)` to focus a field, and `fb_edit_focus(0)` to return
+focus to the canvas. `fb_edit_remove(id)` destroys a field. Closing
+the parent destroys all its fields and invalidates their IDs.
+[Microsoft Win32 edit controls](https://learn.microsoft.com/en-us/windows/win32/controls/about-edit-controls)
+
+Pass UTF-8 to `fb_edit_set_text`. Multiline setters normalize line
+endings to CRLF. The limit counts UTF-16 units, so supplementary
+characters use two units. `fb_edit_get_text(id, buffer, capacity)`
+returns the number of UTF-8 bytes excluding its NUL terminator. Pass a
+null buffer with zero capacity to query the size, then allocate one
+extra byte for the terminator. The functions return `-1` on invalid
+arguments, closed controls, or host errors, `-2` for a text or buffer
+limit, and `-3` on hosts without native edit support. Other operations
+return `0` on success, apart from `fb_edit_add` returning an ID.
+
+Drain `TZ_EVENT_EDIT` through the usual GUI event loop. The event's
+`data` holds the control ID. The `key` identifies `TZ_EDIT_CHANGED`,
+`TZ_EDIT_FOCUSED`, `TZ_EDIT_BLURRED`, `TZ_EDIT_LIMIT`,
+`TZ_EDIT_SUBMIT` (Enter in a single-line field), or
+`TZ_EDIT_TAB` (Tab or Shift+Tab). Handle Tab by moving focus to the
+appropriate field or canvas widget. Consecutive change notifications
+may coalesce. Read the current text when handling a change. Explicit
+`fb_edit_set_text` calls leave change notifications to the caller.
+
+The [native form example](../TEZZ/examples/dx/native_form.tn) demonstrates
+Unicode text, single-line and multiline fields, resizing, tab order,
+and submit handling.
+
+```powershell
+tezzc buildexe TEZZ/examples/dx/native_form.tn native_form.exe --windows-gui --verify
+.\native_form.exe
+```
+
+### Native menus and document dialogs on Windows
+
+Create a menu with `gui_win.fb_menu_group(0, "&File")`. The positive
+result is a group ID. Pass it as the parent of another group to create a
+submenu. Add commands with `fb_menu_item(group, command, label)` using
+unique IDs from 1 to 61439. Pass command zero and a null label for a
+separator. Ampersands select menu access keys. A tab in a label displays
+shortcut text. Register the shortcut itself with
+`fb_menu_shortcut(command, virtual_key, modifiers)`. Modifiers use
+Shift (1), Ctrl (2), and Alt (4). Pass zero for both key and modifiers
+to remove the shortcut.
+
+Use `fb_menu_state(command, enabled, checked)` to update commands as the
+app state changes. `fb_menu_clear()` removes the whole bar and its
+shortcuts. Closing the window also releases them. A menu can change the
+client area, so sync the framebuffer size before placing document
+controls. Menu commands arrive as `TZ_EVENT_MENU` with the command ID
+in `key` and `data=1` when invoked by a registered shortcut.
+[Microsoft Win32 keyboard accelerators](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-translateacceleratorw)
+
+`fb_dialog_path(mode, title, label, pattern, extension, buffer, capacity)`
+opens an owned Windows dialog for `TZ_PATH_OPEN`, `TZ_PATH_SAVE`, or
+`TZ_PATH_FOLDER`. Titles and filter strings are UTF-8. Use a null filter
+label and pattern for folder selection. For file dialogs, the optional
+pattern can list multiple extensions, such as `"*.txt;*.md"`. The save
+dialog can append a default extension such as `"txt"`, and Windows
+prompts before selecting an existing file for overwrite.
+
+The file-dialog result is the length of the selected UTF-8 path in bytes,
+excluding its trailing NUL. A result of `0` means the user cancelled.
+Use a caller-owned buffer with space for the longest path your app
+accepts. A short buffer returns `-2` and an empty string. The dialog
+selects a path. Use `io` to read or write the file. The hosted file-open,
+size, read, and write operations accept UTF-8 filenames on Windows.
+[Microsoft Common Item Dialog](https://learn.microsoft.com/en-us/windows/win32/shell/common-file-dialog)
+
+`fb_dialog_message(title, text, kind)` displays an information, error,
+OK/Cancel, or Yes/No dialog. It returns `1` for OK or Yes and `0` for
+No or Cancel. Decision dialogs default to the non-destructive answer.
+The menu and dialog APIs use `-1` for invalid arguments or host
+errors and `-3` on hosts without those features.
+[Microsoft Win32 message boxes](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-messageboxw)
+
+Call `fb_close_guard(1)` on a regular window to receive
+`TZ_WINDOW_CLOSE_REQUEST` in place of automatic close. Process queued
+edits before answering, then call `fb_close_reply(1)` to close or
+`fb_close_reply(0)` to keep the window open. Direct `fb_close()` is
+available once your app has already confirmed the operation.
+
+The [native editor](../TEZZ/examples/dx/native_editor.tn) uses these APIs
+to open and save UTF-8 text and protect unsaved changes. It writes to a
+temporary file beside the destination and replaces the destination after
+the write succeeds.
+
+```powershell
+$env:TEZZ_SDK_ROOT = (Get-Location).Path
+.\TEZZC\tezzc.exe buildexe TEZZ/examples/dx/native_editor.tn native_editor.exe --windows-gui --verify
+.\native_editor.exe
 ```
 
 The retained tree also owns common input state: hover, primary-button capture,
@@ -83,18 +292,31 @@ while `widget_set_focusable` and `widget_set_enabled` control participation.
 Hiding, disabling, or removing a subtree clears focus and pointer capture that
 would otherwise point into it.
 
-Call `gui_pump_input` once per frame before draining `gui_event_next`. The
-Windows host queues mouse packets in order, preserves button transitions during
-queue pressure, and keeps quick press/release input available as click edges for
-immediate-mode GPU widgets. Precision touchpad scrolling is delivered as `kind = 7`; the
-pointer position is in `x`/`y`, horizontal wheel delta is in `mods`, and
-vertical wheel delta is in `data` (raw Win32 wheel units, where 120 is one
-notch). Touch input is `kind = 8`: `key` is the contact ID, `buttons` is phase
-(1 down, 2 move, 3 up), and `mods` is pressure when the host reports it (the
-current Win32 touch path reports zero). Keyboard events use `kind = 1` for key
-down, `kind = 10` for key up, and `kind = 9` for translated text; text `key`
-values are Unicode code points. The `mods` bits are Shift 1, Control 2, Alt 4,
-and Windows/Super 8.
+### Windows input events
+
+Call `gui_pump_input()` and then drain `gui_event_next()` on the window's
+owning thread. `GuiEvent.kind` and the window event codes are defined in the
+`event` module. The common pointer coordinates are framebuffer pixels.
+Coordinates outside the framebuffer indicate that the pointer left it.
+
+| Event | Fields |
+| --- | --- |
+| `TZ_EVENT_KEY`, `TZ_EVENT_KEY_UP` | `key` is the Windows virtual-key code. `mods` holds Shift (1), Ctrl (2), Alt (4), and Windows key (8). `data` is 1 for a repeated key-down. |
+| `TZ_EVENT_EDIT` | `key` is a `TZ_EDIT_*` notification, `data` is the field ID, and `mods` reports key modifiers for Tab and submit. |
+| `TZ_EVENT_MENU` | `key` is the command ID. `data` is 1 for an accelerator and 0 for a menu selection. |
+| `TZ_EVENT_TEXT` | `key` is a Unicode scalar value. Text entry uses these events, including numpad digits produced by the active keyboard layout. |
+| `TZ_EVENT_POINTER`, `TZ_EVENT_BUTTON` | `buttons` is a bitmask for left (1), right (2), middle (4), and the two side buttons (8, 16). |
+| `TZ_EVENT_SCROLL` | Horizontal delta is in `mods` and vertical delta is in `data`, in signed Windows wheel units. |
+| `TZ_EVENT_TOUCH` | `key` is the contact ID. `buttons` holds down (1), move (2), or up (3). Windows reports no pressure through this event path. |
+| `TZ_EVENT_IME` | `key` is 1 while composing and 0 at the end. `mods` and `data` hold the cursor offset and composition length in UTF-16 units. Committed characters arrive as text events. |
+| `TZ_WINDOW_RESIZED` | For `TZ_EVENT_WINDOW`, `x` and `y` are the new client pixel dimensions. `data` is 1 when minimized. |
+| `TZ_WINDOW_DPI_CHANGED` | For `TZ_EVENT_WINDOW`, `x` and `y` are the new horizontal and vertical DPI. Read the current DPI through `gui_win.fb_dpi()` and choose widget and font sizes for that display. |
+| `TZ_WINDOW_INPUT_CANCEL`, `TZ_WINDOW_CLOSED` | For `TZ_EVENT_WINDOW`, cancel clears hover and pressed state without activating a widget. A cancel with `data=1` reports discarded events after input queue overflow. Close remains available after the window is destroyed. |
+| `TZ_WINDOW_CLOSE_REQUEST` | For `TZ_EVENT_WINDOW` with the close guard enabled, acknowledge the request with `fb_close_reply`. |
+
+Windows supplies a suggested window position and size on per-monitor DPI
+changes. The backend applies that rectangle. Use `fb_sync_resize` after
+processing the queued input and refresh layout for the new framebuffer.
 
 ```tn
 import "gui"
@@ -168,45 +390,84 @@ the `tzcss.css_apply_*` helpers perform that layout pass for you.
 `tree_render_dirty` paints pending regions;
 `tree_present_dirty` also presents the surface.
 
-This is the retained-layout and drawing foundation for native TezzNative
-interfaces. It does not yet claim Flutter or desktop-framework feature parity:
-rich text shaping, full scrolling and clipping, accessibility semantics,
-platform-native controls, and GPU-backed compositing remain follow-on work.
+### Scrollable viewports
 
-Immediate-mode GPU windows keep a stable logical framebuffer while a user
-drags the resize border. The Windows host stretches the last completed frame
-during the drag, then normal rendering continues at the new client size. This
-keeps the window responsive without reallocating the framebuffer for every
-`WM_SIZE`. Retained applications can call `fb_sync_resize` and recompute their
-layout once the drag completes.
+Call `tzgui.widget_set_viewport(&tree, panel_id, content_width, content_height)`
+to clip the panel's descendants to its bounds. Content dimensions and scroll
+offsets are framebuffer pixels. A zero dimension disables scrolling on that
+axis. Two zero dimensions disable the viewport. Place children in content
+coordinates through the normal absolute or flex layout.
 
-On Windows, run the interactive demo from the repository root with
-`tezzc run examples/dx/tzgui_core_demo.tn`. The runner selects bytecode for
-`gui_win` programs until native PE programs have process-safe GUI host imports;
-passing `--native` or `--fast` reports that limitation instead of starting a
-program that would fault.
+Call `widget_scroll_to` to set an offset and `widget_scroll_get` to read it.
+The offset is clamped to the space between the viewport size and the content
+size. Window wheel events move the viewport under the pointer. When an inner
+viewport cannot move in the requested direction, the event tries its parent.
+Touch dragging pans the viewport and cancels the initial button press when
+the gesture crosses its movement threshold. A tap still activates a button.
+Painting, pointer hit testing and keyboard focus all respect ancestor clips.
+Update the content dimensions if the application scales them on window resize.
 
-## High-Precision Timing, Smoothness & Animation Support
+Call `widget_set_scrollbars(&tree, panel_id, 12)` to enable scrollbars with a
+12-pixel gutter on each overflowing axis. Pass zero to hide the bars. The
+viewport reserves gutter space before clipping its content and computing its
+scroll range. Drag either thumb with the mouse or touch, or click the track
+to move one page. Canceling a pointer gesture releases the scrollbar.
 
-TezzNative includes native, core-level acceleration primitives to guarantee sub-millisecond frame pacing, tearing elimination, and fluid physics-based animations:
+Page Up, Page Down, Home, and End scroll the viewport containing keyboard
+focus. Hold Shift to scroll horizontally. Make the viewport itself a tab
+stop with `widget_set_focusable(&tree, panel_id, 1)` to scroll even when
+there are no visible focusable descendants.
 
-1. **High-Precision Monotonic Clocks**:
-   - `gui_win.fb_time_us()` / `os.fb_time_us()`: Microsecond monotonic clock backed by Windows `QueryPerformanceCounter`.
-   - `gui_win.fb_time_ms()` / `os.fb_time_ms()`: Millisecond clock for animation elapsed-time tracking.
+Open work includes Linux and macOS desktop backends, multiple top-level
+windows, retained text editing and rich text, accessibility for custom
+widgets, and GPU-backed compositing.
 
-2. **Frame Pacing & V-Sync**:
-   - `gui_win.fb_frame_sync(target_fps)`: Core frame synchronizer using 1ms timer resolution (`timeBeginPeriod(1)`) and calibrated hybrid spin-wait. Returns actual measured delta-time `dt_ms`.
-   - `gui_win.fb_vsync()`: Vertical blank synchronization leveraging native Windows Desktop Window Manager (`DwmFlush()`).
-   - `gpu_render.gpr_canvas_end()` automatically engages `fb_frame_sync` using the canvas `fps_cap` setting for rock-solid 60 FPS or 120 FPS rendering.
+Run the [retained widget example](../TEZZ/examples/dx/tzgui_core_demo.tn)
+with `tezzc run TEZZ/examples/dx/tzgui_core_demo.tn --bc` from the repository
+root, or compile it with `tezzc buildexe`. The
+[calculator](../TEZZ/examples/dx/tzcalculator.tn) uses the same input and
+painting path, with a layout sized for the monitor's DPI. Build and launch its
+native executable from a checkout with the rebuilt compiler and runtime.
 
-3. **Physics-Based Spring & Tween Animations**:
-   - `tween.TzSpring`: Damped harmonic oscillator with sub-stepped numerical integration (`fb_spring_step`).
-   - Supports natural spring physics (custom stiffness, damping, target convergence) without integer truncation stalls.
-   - Retained widgets support animated bounds transitions with easing curves via `tzgui.widget_animate_bounds(&tree, id, ...)` and `tzgui.tree_animate_tick(&tree, dt_ms)`.
+```powershell
+$env:TEZZ_SDK_ROOT = (Get-Location).Path
+.\TEZZC\tezzc.exe buildexe .\TEZZ\examples\dx\tzcalculator.tn .\calculator.exe --verify
+.\calculator.exe
+```
 
-4. **Hardware-Accelerated Framebuffer Blitting & Compositing**:
-   - 1:1 direct `BitBlt` presentation avoids GDI stretching penalties during standard presentation.
-   - `fb_composite_rect`: In-place 32-bit ARGB alpha blending (`(sr * a + dr * (255 - a)) >> 8`).
-   - `fb_gradient_v` and `fb_gradient_h`: Vectorized horizontal and vertical gradient rendering directly in the C host.
-   - `fb_fill_rounded`: Circular corner radius calculation running at native C speed.
+`gui_win.fb_init_dip` takes dimensions in 96-DPI units and fits the window
+to the monitor's work area. `fb_init_ex` takes framebuffer pixels.
+
+### Network meter
+
+The [network meter](../TEZZ/examples/dx/network_meter.tn) is a small topmost
+overlay showing live upload and download rates for the Windows adapter
+selected by the routing table, with a connected physical adapter as a
+fallback. It samples native interface counters once per second and uses
+existing traffic. Drag the overlay by its body. To exit, right-click its
+notification-area icon or the overlay itself and choose **Exit**.
+
+Build with `--windows-gui` to launch the overlay without a console window.
+Keep the generated executable and its accompanying `tnrt.dll` together.
+
+```powershell
+$env:TEZZ_SDK_ROOT = (Get-Location).Path
+.\TEZZC\tezzc.exe buildexe .\TEZZ\examples\dx\network_meter.tn .\network_meter.exe --windows-gui --verify
+.\network_meter.exe
+```
+
+## Timing and software drawing
+
+- `gui_win.fb_time_us()` and `gui_win.fb_time_ms()` read a monotonic clock.
+- `gui_win.fb_frame_sync(fps)` waits for the remaining frame budget using a
+  Windows waitable timer and returns the elapsed milliseconds. Timing depends
+  on the OS scheduler and rendering workload.
+- `gui_win.fb_vsync()` waits for the Desktop Window Manager to process
+  outstanding compositor work. Check its return code before relying on it.
+- `tween.TzSpring` integrates position and velocity in short time steps.
+  Retained widgets also support eased bounds transitions with
+  `widget_animate_bounds` and `tree_animate_tick`.
+- The software framebuffer supports clipped rectangle fills, antialiased rounded corners,
+  RGB gradients, alpha compositing, pixel readback, and overlapping blits.
+  GDI uses direct `BitBlt` presentation when framebuffer and client sizes match.
 

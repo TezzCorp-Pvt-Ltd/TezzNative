@@ -711,14 +711,15 @@ the same bytes. Formatter fixtures live under `TEZZ/tests/conformance/dx/fmt`.
 
 The compiler accepts two or four spaces per block level, and it accepts
 consistently used literal tabs. Lines in the same block align at the same
-column, and a dedent matches an enclosing block. The VS Code extension uses
-the editor's indentation settings.
+column, and a dedent matches an enclosing block. The VS Code extension
+defaults to four spaces for TezzNative files. Editor settings and
+indentation detection can override that default.
 
 Use `tezzc fmt file.tn --indent-size 2` or `--indent-size 4` to convert the
 indentation of code lines while preserving the rest of the source, including
 comments and literals. Add `--check` to report a needed change without writing
 the file. The `tezz fmt` command accepts the same flags. The default formatter
-uses two spaces and preserves source declarations with classes, methods,
+uses four spaces and preserves source declarations with classes, methods,
 traits, generics, or async functions.
 
 ## Lint Contract

@@ -91,6 +91,33 @@ def main():
             run("fmt", path, "--check")
         verify("existing_control_flow_format_contract", existing_format_contract)
 
+        def indentation_widths():
+            path = directory / "indentation.tn"
+            path.write_bytes(
+                b"class Meter:\n"
+                b"\tvalue:int\n"
+                b"\tfn read(self:*Meter) -> int:\n"
+                b"\t\tret self.value\n"
+                b"\n"
+                b"async fn ready() -> int:\n"
+                b"\tret 0\n"
+            )
+            run("fmt", path)
+            lines = path.read_text().splitlines()
+            assert lines[1] == "    value:int"
+            assert lines[3] == "        ret self.value"
+            assert lines[-1] == "    ret 0"
+            run("fmt", path, "--check")
+            run("fmt", path, "--indent-size", "2")
+            lines = path.read_text().splitlines()
+            assert lines[1] == "  value:int"
+            assert lines[3] == "    ret self.value"
+            run("fmt", path, "--check", "--indent-size", "2")
+            run("fmt", path, "--check", status=1)
+            run("fmt", path, "--indent-size", "4")
+            run("fmt", path, "--check")
+        verify("four_space_default_for_preserved_declarations_and_two_space_override", indentation_widths)
+
         def speech_module():
             path = directory / "speech_text.tn"
             path.write_bytes((ROOT / "lib/tts/text.tn").read_bytes())

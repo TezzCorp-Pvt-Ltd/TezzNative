@@ -1,5 +1,4 @@
-// gui module: minimal immediate-mode GUI for freestanding targets
-// Uses the Limine framebuffer when available (via os.fb_* accessors).
+// Immediate-mode drawing and input for hosted and freestanding framebuffers.
 
 import "os"
 import "event"
@@ -32,7 +31,6 @@ static let g_event_ready:int = 0
 static let g_mouse_x:int = 0
 static let g_mouse_y:int = 0
 static let g_mouse_buttons:int = 0
-static let g_keyboard_modifiers:int = 0
 static let g_ime_active:int = 0
 static let g_ime_cursor:int = 0
 static let g_ime_length:int = 0
@@ -201,6 +199,8 @@ fn gui_rect(s:*GuiSurface, x:int, y:int, w:int, h:int, color:int) -> int:
       y2 = g_clip_y + g_clip_h
   if x2 <= x1 || y2 <= y1:
     ret 0
+  if s[0].addr == os.fb_addr() && s[0].bpp == 32 && s[0].pitch == os.fb_pitch() && os.fb_host_windowing() != 0:
+    ret os.fb_fill_rounded_clip(x1, y1, x2 - x1, y2 - y1, color, 0, 0 as *int)
   bytes_per_pixel:int = s[0].bpp / 8
   if bytes_per_pixel < 3:
     ret 0
@@ -357,6 +357,15 @@ fn gui_round_rect(s:*GuiSurface, x:int, y:int, w:int, h:int, color:int, radius:i
     ret 0
   if radius <= 0:
     ret gui_rect(s, x, y, w, h, color)
+  if s[0].addr != 0 && s[0].addr == os.fb_addr() && s[0].bpp == 32 && s[0].pitch == os.fb_pitch() && os.fb_host_windowing() != 0:
+    bounds:[int;4] = [0, 0, s[0].width, s[0].height]
+    if g_clip_enabled != 0:
+      bounds[0] = g_clip_x
+      bounds[1] = g_clip_y
+      bounds[2] = g_clip_x + g_clip_w
+      bounds[3] = g_clip_y + g_clip_h
+    unsafe:
+      ret os.fb_fill_rounded_clip(x, y, w, h, color, radius, &bounds[0])
   max_radius:int = _gui_min(w / 2, h / 2)
   if radius > max_radius:
     radius = max_radius
@@ -418,7 +427,7 @@ fn _gui_lerp_color(a:int, b:int, t:int) -> int:
 fn gui_gradient_v(s:*GuiSurface, x:int, y:int, w:int, h:int, top:int, bottom:int) -> int:
   if s == 0 || w <= 0 || h <= 0:
     ret 0
-  if g_clip_enabled == 0 && os.fb_host_windowing() != 0 && x >= 0 && y >= 0 && (x + w) <= s[0].width && (y + h) <= s[0].height:
+  if g_clip_enabled == 0 && s[0].addr != 0 && s[0].addr == os.fb_addr() && os.fb_host_windowing() != 0:
     ret os.fb_gradient_v(x, y, w, h, top, bottom)
   row:int = 0
   row_end:int = h
@@ -440,7 +449,7 @@ fn gui_gradient_v(s:*GuiSurface, x:int, y:int, w:int, h:int, top:int, bottom:int
 fn gui_gradient_h(s:*GuiSurface, x:int, y:int, w:int, h:int, left:int, right:int) -> int:
   if s == 0 || w <= 0 || h <= 0:
     ret 0
-  if g_clip_enabled == 0 && os.fb_host_windowing() != 0 && x >= 0 && y >= 0 && (x + w) <= s[0].width && (y + h) <= s[0].height:
+  if g_clip_enabled == 0 && s[0].addr != 0 && s[0].addr == os.fb_addr() && os.fb_host_windowing() != 0:
     ret os.fb_gradient_h(x, y, w, h, left, right)
   col:int = 0
   col_end:int = w
@@ -552,12 +561,20 @@ fn gui_text_ex(s:*GuiSurface, x:int, y:int, text:str, color:int, scale:int, bold
 fn gui_text_style(s:*GuiSurface, x:int, y:int, text:str, color:int, pixel_size:int, weight:int, family:str) -> int:
   if text == 0:
     ret 0
+  if g_clip_enabled != 0 && s != 0 && s[0].addr == os.fb_addr() && os.fb_host_windowing() != 0:
+    bounds:[int;4] = [g_clip_x, g_clip_y, g_clip_x + g_clip_w, g_clip_y + g_clip_h]
+    unsafe:
+      ret os.fb_text_style_clip(x, y, text, color, pixel_size, weight, family, &bounds[0])
   ret os.fb_text_style(x, y, text, color, pixel_size, weight, family)
 
 fn gui_text_measure(text:str, pixel_size:int, weight:int, family:str) -> int:
   if text == 0:
     ret 0
   ret os.fb_text_measure(text, pixel_size, weight, family)
+
+// Bounds are left, top, right and bottom relative to the text draw position.
+fn gui_text_bounds(text:str, pixel_size:int, weight:int, family:str, bounds:*int) -> int:
+  ret os.fb_text_bounds(text, pixel_size, weight, family, bounds)
 
 fn gui_button(s:*GuiSurface, x:int, y:int, w:int, h:int, label:str) -> int:
   // Simple boxed button (no input handling yet).
@@ -609,18 +626,22 @@ fn gui_frame_sync(target_fps:int) -> int:
   ret 1000 / fps
 
 fn gui_alpha_rect(s:*GuiSurface, x:int, y:int, w:int, h:int, color:int, alpha:int) -> int:
-  if s == 0 || w <= 0 || h <= 0:
+  if s == 0 || s[0].addr == 0 || w <= 0 || h <= 0 || alpha <= 0:
     ret 0
-  if os.fb_host_windowing() != 0:
+  if g_clip_enabled == 0 && s[0].addr == os.fb_addr() && os.fb_host_windowing() != 0:
     ret os.fb_composite_rect(x, y, w, h, color, alpha)
-  ret gui_rect(s, x, y, w, h, color)
+  if alpha >= 255:
+    ret gui_rect(s, x, y, w, h, color)
+  ret gui_fill_rect_rgba(s, x, y, w, h, (color & 0xffffff) | (alpha << 24))
 
 fn gui_blit(s:*GuiSurface, sx:int, sy:int, w:int, h:int, dx:int, dy:int) -> int:
-  if s == 0 || w <= 0 || h <= 0:
+  if s == 0 || s[0].addr == 0:
+    ret -1
+  if w <= 0 || h <= 0:
     ret 0
-  if os.fb_host_windowing() != 0:
+  if s[0].addr == os.fb_addr():
     ret os.fb_blit(sx, sy, w, h, dx, dy)
-  ret 0
+  ret -1
 
 fn gui_event_push_key(key:int) -> int:
   _gui_event_ensure_ready()
@@ -632,7 +653,8 @@ fn gui_event_next(ev:*GuiEvent) -> int:
     ret 0
   tev:TzEvent
   if event.tz_event_pop(&g_event_q, &tev) == 0:
-    ret 0
+    if _gui_read_input(&tev) == 0:
+      ret 0
   ev[0].kind = tev.kind
   ev[0].key = tev.key
   ev[0].x = tev.x
@@ -642,84 +664,50 @@ fn gui_event_next(ev:*GuiEvent) -> int:
   ev[0].data = tev.data
   ret 1
 
+fn _gui_read_input(ev:*TzEvent) -> int:
+  fields:[int;7]
+  unsafe:
+    if os.fb_poll_event(&fields[0], len(fields)) != 1:
+      ret 0
+  ev[0].kind = fields[0]
+  ev[0].key = fields[1]
+  ev[0].x = fields[2]
+  ev[0].y = fields[3]
+  ev[0].buttons = fields[4]
+  ev[0].mods = fields[5]
+  ev[0].data = fields[6]
+  if fields[0] == TZ_EVENT_POINTER || fields[0] == TZ_EVENT_BUTTON || fields[0] == TZ_EVENT_SCROLL:
+    g_mouse_x = fields[2]
+    g_mouse_y = fields[3]
+    g_mouse_buttons = fields[4]
+  if fields[0] == TZ_EVENT_IME:
+    g_ime_active = fields[1]
+    g_ime_cursor = fields[5]
+    g_ime_length = fields[6]
+  if fields[0] == TZ_EVENT_WINDOW && (fields[1] == TZ_WINDOW_INPUT_CANCEL || fields[1] == TZ_WINDOW_CLOSED):
+    g_mouse_buttons = 0
+    g_ime_active = 0
+    g_ime_cursor = 0
+    g_ime_length = 0
+  ret 1
+
 fn gui_pump_input() -> int:
   _gui_event_ensure_ready()
   // Dispatch native window messages before draining the platform input queues.
   os.fb_pump_events()
-  // Drain both physical key events and translated Unicode text input.
-  while os.kbd_poll_has_event() != 0:
-    key:int = os.kbd_poll_scancode()
-    c:int = os.kbd_poll_char()
-    g_keyboard_modifiers = os.kbd_poll_modifiers()
-    if key > 0:
-      event.tz_event_push(&g_event_q, 1, key, g_mouse_x, g_mouse_y, g_mouse_buttons, g_keyboard_modifiers, 0)
-    else:
-      if key < 0:
-        event.tz_event_push(&g_event_q, 10, 0 - key, g_mouse_x, g_mouse_y, g_mouse_buttons, g_keyboard_modifiers, 0)
-    if c > 0:
-      event.tz_event_push(&g_event_q, 9, c, g_mouse_x, g_mouse_y, g_mouse_buttons, g_keyboard_modifiers, 0)
-
-  // Preserve packet ordering so a quick down/up pair cannot disappear before
-  // the UI consumes it. Windows precision touchpads report scroll via wheel.
-  while os.mouse_poll_has_packet() != 0:
-    os.mouse_poll_packet()
-    dx:int = os.mouse_poll_dx()
-    dy:int = os.mouse_poll_dy()
-    buttons:int = os.mouse_poll_buttons()
-    g_mouse_x = os.mouse_poll_packet_x()
-    g_mouse_y = os.mouse_poll_packet_y()
-    w:int = os.fb_width()
-    h:int = os.fb_height()
-    if g_mouse_x < 0:
-      g_mouse_x = 0
-    if g_mouse_y < 0:
-      g_mouse_y = 0
-    if w > 0 && g_mouse_x >= w:
-      g_mouse_x = w - 1
-    if h > 0 && g_mouse_y >= h:
-      g_mouse_y = h - 1
-    if dx != 0 || dy != 0 || buttons != g_mouse_buttons:
-      event.tz_event_push_pointer(&g_event_q, g_mouse_x, g_mouse_y, buttons, 0)
-    if buttons != g_mouse_buttons:
-      event.tz_event_push_button(&g_event_q, g_mouse_x, g_mouse_y, buttons, 0)
-      g_mouse_buttons = buttons
-    wheel_x:int = os.mouse_poll_wheel_x()
-    wheel_y:int = os.mouse_poll_wheel_y()
-    if wheel_x != 0 || wheel_y != 0:
-      event.tz_event_push(&g_event_q, 7, 0, g_mouse_x, g_mouse_y, buttons, wheel_x, wheel_y)
-
-  // WM_TOUCH provides contact IDs, phase, client position, and pressure. Apps
-  // may consume all contacts; retained widgets capture the first active one.
-  while os.touch_poll_has_event() != 0:
-    os.touch_poll_event()
-    touch_id:int = os.touch_poll_id()
-    touch_phase:int = os.touch_poll_phase()
-    touch_x:int = os.touch_poll_x()
-    touch_y:int = os.touch_poll_y()
-    pressure:int = os.touch_poll_pressure()
-    event.tz_event_push(&g_event_q, 8, touch_id, touch_x, touch_y, touch_phase, pressure, 0)
-  ime_active:int = os.kbd_poll_ime_active()
-  ime_cursor:int = os.kbd_poll_ime_cursor()
-  ime_length:int = os.kbd_poll_ime_length()
-  if ime_active < 0:
-    ime_active = 0
-  if ime_active > 0:
-    ime_active = 1
-  if ime_cursor < 0:
-    ime_cursor = 0
-  if ime_length < 0:
-    ime_length = 0
-  if ime_active != g_ime_active || ime_cursor != g_ime_cursor || ime_length != g_ime_length:
-    g_ime_active = ime_active
-    g_ime_cursor = ime_cursor
-    g_ime_length = ime_length
-    event.tz_event_push(&g_event_q, 5, g_ime_active, g_mouse_x, g_mouse_y, g_mouse_buttons, g_ime_cursor, g_ime_length)
+  ev:TzEvent
+  while event.tz_event_queue_len(&g_event_q) < len(g_event_q.records):
+    if _gui_read_input(&ev) == 0:
+      break
+    event.tz_event_push(&g_event_q, ev.kind, ev.key, ev.x, ev.y, ev.buttons, ev.mods, ev.data)
   ret 0
 
 // Sleep until the host window receives input, resize, paint, or close activity.
 // A no-op on framebuffer targets without a windowing host.
 fn gui_wait_input() -> int:
   if os.fb_host_windowing() != 0:
+    if event.tz_event_queue_len(&g_event_q) > 0:
+      ret 0
     ret os.fb_wait_events()
   ret 0
 
@@ -775,36 +763,39 @@ fn gui_blend_pixel(src:int, dst:int) -> int:
   dr:int = (dst >> 16) & 255
   dg:int = (dst >> 8) & 255
   db:int = dst & 255
-  r:int = (sr * sa + dr * (255 - sa)) / 255
-  g:int = (sg * sa + dg * (255 - sa)) / 255
-  b:int = (sb * sa + db * (255 - sa)) / 255
+  r:int = (sr * sa + dr * (255 - sa) + 127) / 255
+  g:int = (sg * sa + dg * (255 - sa) + 127) / 255
+  b:int = (sb * sa + db * (255 - sa) + 127) / 255
   ret (255 << 24) | (r << 16) | (g << 8) | b
 
 fn gui_fill_rect_rgba(s:*GuiSurface, x:int, y:int, w:int, h:int, color:int) -> int:
-  if s == 0 || w <= 0 || h <= 0: ret 0
+  if s == 0 || s[0].addr == 0 || w <= 0 || h <= 0: ret 0
+  if x >= s[0].width || y >= s[0].height || x <= -w || y <= -h: ret 0
   sa:int = (color >> 24) & 255
   if sa == 0: ret 0
+  left:int = x
+  top:int = y
+  if left < 0: left = 0
+  if top < 0: top = 0
+  right:int = s[0].width
+  bottom:int = s[0].height
+  if x <= 0 || w <= right - x: right = _gui_min(right, x + w)
+  if y <= 0 || h <= bottom - y: bottom = _gui_min(bottom, y + h)
+  if g_clip_enabled != 0:
+    if left < g_clip_x: left = g_clip_x
+    if top < g_clip_y: top = g_clip_y
+    right = _gui_min(right, g_clip_x + g_clip_w)
+    bottom = _gui_min(bottom, g_clip_y + g_clip_h)
   if sa == 255:
-    yy:int = 0
-    while yy < h:
-      xx:int = 0
-      while xx < w:
-        gui_putpixel(s, x + xx, y + yy, color)
-        xx = xx + 1
-      yy = yy + 1
-    ret 0
-  yy2:int = 0
-  while yy2 < h:
-    xx2:int = 0
-    while xx2 < w:
-      px:int = x + xx2
-      py:int = y + yy2
-      if px >= 0 && py >= 0 && px < s[0].width && py < s[0].height:
-        dst:int = gui_getpixel(s, px, py)
-        blended:int = gui_blend_pixel(color, dst)
-        gui_putpixel(s, px, py, blended)
-      xx2 = xx2 + 1
-    yy2 = yy2 + 1
+    ret gui_rect(s, left, top, right - left, bottom - top, color)
+  py:int = top
+  while py < bottom:
+    px:int = left
+    while px < right:
+      dst:int = gui_getpixel(s, px, py)
+      gui_putpixel(s, px, py, gui_blend_pixel(color, dst))
+      px = px + 1
+    py = py + 1
   ret 0
 
 fn gui_text_rgba(s:*GuiSurface, x:int, y:int, text:str, color:int, bg_color:int) -> int:
