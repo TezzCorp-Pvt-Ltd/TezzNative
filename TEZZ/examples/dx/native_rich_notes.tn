@@ -1,0 +1,102 @@
+import "event"
+import "gui"
+import "gui_win"
+import "io"
+import "tzgui_native"
+
+enum NotesCommand:
+    NOTES_EXPORT = 101
+    NOTES_BOLD = 102
+    NOTES_ITALIC = 103
+    NOTES_UNDERLINE = 104
+    NOTES_UNDO = 105
+    NOTES_REDO = 106
+
+static let export_path:[char;98305]
+
+fn menu_add_shortcut(menu:int, command:int, label:str, key:int) -> int:
+    if gui_win.fb_menu_item(menu, command, label) != 0: ret -1
+    ret gui_win.fb_menu_shortcut(command, key, 2)
+
+fn notes_menu() -> int:
+    file:int = gui_win.fb_menu_group(0, "&File")
+    edit:int = gui_win.fb_menu_group(0, "&Edit")
+    format:int = gui_win.fb_menu_group(0, "F&ormat")
+    if file <= 0 || edit <= 0 || format <= 0: ret -1
+    if menu_add_shortcut(file, NOTES_EXPORT, "&Export RTF…\tCtrl+S", 83) != 0: ret -1
+    if menu_add_shortcut(edit, NOTES_UNDO, "&Undo\tCtrl+Z", 90) != 0: ret -1
+    if menu_add_shortcut(edit, NOTES_REDO, "&Redo\tCtrl+Y", 89) != 0: ret -1
+    if menu_add_shortcut(format, NOTES_BOLD, "&Bold\tCtrl+B", 66) != 0: ret -1
+    if menu_add_shortcut(format, NOTES_ITALIC, "&Italic\tCtrl+I", 73) != 0: ret -1
+    ret menu_add_shortcut(format, NOTES_UNDERLINE, "&Underline\tCtrl+U", 85)
+
+fn notes_toggle(field:int, effect:int) -> int:
+    unsafe:
+        format:[int;4]
+        if gui_win.fb_edit_format_get(field, &format[0], len(format)) != 0: ret -1
+        ret gui_win.fb_edit_format(field, (format[0] ^ effect) & effect, effect, -1, 0)
+
+fn notes_export(field:int) -> int:
+    unsafe:
+        chosen:int = gui_win.fb_dialog_path(TZ_PATH_SAVE, "Export notes", "Rich Text Format", "*.rtf", "rtf", &export_path[0], len(export_path))
+        if chosen <= 0: ret chosen
+        size:int = gui_win.fb_edit_export_rtf(field, 0 as *char, 0)
+        if size < 1: ret -1
+        rtf:*char = malloc(size + 1)
+        if rtf == 0: ret -1
+        defer free(rtf)
+        if gui_win.fb_edit_export_rtf(field, rtf, size + 1) != size: ret -1
+        if io.write_all_bytes(&export_path[0], rtf, size) != size: ret -1
+        ret 1
+
+fn main() -> int:
+    unsafe:
+        window:TzWindow
+        if tzgui_native.window_init(&window, "TezzNative | Rich notes", 640, 430) != 0: ret 1
+        defer tzgui_native.window_close(&window)
+        if notes_menu() != 0 || gui_win.fb_window_limits(260, 170, 0, 0) != 0: ret 2
+        field:int = gui_win.fb_edit_add(0, 0, 1, 1, TZ_EDIT_MULTILINE | TZ_EDIT_RICH, 1048576)
+        if field <= 0: ret 3
+        if gui_win.fb_edit_set_text(field, "Meeting notes\nSelect text to format it, or start typing.") != 0: ret 3
+        if gui_win.fb_edit_select(field, 0, 13) != 0: ret 3
+        if gui_win.fb_edit_format(field, TZ_RICH_BOLD, TZ_RICH_BOLD, 0x1f487e, 20) != 0: ret 3
+        if gui_win.fb_edit_select(field, 14, 14) != 0: ret 3
+        gui_win.fb_edit_focus(field)
+        redraw:int = 1
+        dirty:int = 0
+        initial_style_change:int = 1
+        ev:GuiEvent
+        if gui_win.fb_close_guard(1) != 0: ret 4
+        while tzgui_native.window_is_open(&window) != 0:
+            gui.gui_pump_input()
+            while gui.gui_event_next(&ev) != 0:
+                if ev.kind == TZ_EVENT_EDIT && ev.key == TZ_EDIT_CHANGED:
+                    if initial_style_change != 0:
+                        initial_style_change = 0
+                    else:
+                        dirty = 1
+                if ev.kind == TZ_EVENT_WINDOW && ev.key == TZ_WINDOW_INPUT_CANCEL && ev.data != 0:
+                    dirty = 1
+                if ev.kind == TZ_EVENT_WINDOW && ev.key == TZ_WINDOW_CLOSE_REQUEST:
+                    allow:int = dirty == 0 || gui_win.fb_dialog_message("Unsaved notes", "Close without exporting your notes?", TZ_MESSAGE_YES_NO) == 1
+                    gui_win.fb_close_reply(allow)
+                if ev.kind == TZ_EVENT_MENU:
+                    if ev.key == NOTES_BOLD: notes_toggle(field, TZ_RICH_BOLD)
+                    if ev.key == NOTES_ITALIC: notes_toggle(field, TZ_RICH_ITALIC)
+                    if ev.key == NOTES_UNDERLINE: notes_toggle(field, TZ_RICH_UNDERLINE)
+                    if ev.key == NOTES_UNDO: gui_win.fb_edit_history(field, TZ_RICH_UNDO)
+                    if ev.key == NOTES_REDO: gui_win.fb_edit_history(field, TZ_RICH_REDO)
+                    if ev.key == NOTES_EXPORT:
+                        result:int = notes_export(field)
+                        if result == 1: dirty = 0
+                        if result < 0: gui_win.fb_dialog_message("Export failed", "The RTF file could not be written.", TZ_MESSAGE_ERROR)
+            if tzgui_native.window_is_open(&window) == 0: break
+            resized:int = tzgui_native.window_sync_resize(&window)
+            if resized < 0: ret 5
+            if resized != 0 || redraw != 0:
+                if gui_win.fb_edit_bounds(field, 12, 12, window.width - 24, window.height - 24) != 0: ret 6
+                tzgui_native.window_clear(&window, 0x172533)
+                tzgui_native.window_present(&window)
+                redraw = 0
+            if gui_win.fb_wait_events() != 0: ret 7
+    ret 0

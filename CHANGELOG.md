@@ -15,6 +15,8 @@ support notes.
   and a draggable tray-based network meter.
 - Added native menus and keyboard shortcuts, Unicode file and folder
   pickers, guarded window closing, and DPI-aware resize limits.
+- Added native Rich Edit fields with selection, character formatting,
+  undo and redo, and RTF export.
 - Changed the formatter default to four spaces per block. Existing
   two-space source remains supported.
 

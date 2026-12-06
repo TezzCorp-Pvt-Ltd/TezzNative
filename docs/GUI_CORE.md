@@ -222,6 +222,36 @@ tezzc buildexe TEZZ/examples/dx/native_form.tn native_form.exe --windows-gui --v
 .\native_form.exe
 ```
 
+### Rich text on Windows
+
+Create a multiline Rich Edit field with
+`TZ_EDIT_MULTILINE | TZ_EDIT_RICH`. Use the existing text setter and getter
+for plain UTF-8. The Windows control supports its normal text editing,
+clipboard, and formatting undo behavior.
+
+- `fb_edit_select(id, start, end)` selects a half-open range in native
+  UTF-16 units. Use `-1` for the end of the document. Rich Edit counts
+  a paragraph break as one unit. `fb_edit_selection(id, range, 2)`
+  writes the selection start and end to a caller-owned integer array.
+- `fb_edit_format(id, effects, mask, color, points)` applies bold,
+  italic, underline, or strike-through to the selection or typing format.
+  The mask selects which effects to change. Use `-1` for an unchanged
+  color and `0` for an unchanged point size.
+  `fb_edit_format_get(id, fields, 4)` returns the effects, uniform-effect
+  mask, RGB color (`-1` for mixed or automatic), and size (`0` for mixed).
+- `fb_edit_history(id, action)` queries or executes undo and redo using
+  the `TZ_RICH_*` history constants. It returns `1` for available or
+  performed and `0` otherwise. Formatting and performed history
+  operations emit a change event.
+- `fb_edit_export_rtf(id, buffer, capacity)` writes RTF without embedded
+  objects. Pass a null buffer and zero capacity to query the byte count.
+  Allocate one extra byte for the NUL. An undersized buffer returns
+  `-2` and receives an empty string. Opening RTF documents is future work.
+
+The [rich notes example](../TEZZ/examples/dx/native_rich_notes.tn) combines
+formatting shortcuts, undo and redo, RTF export, and guarded close.
+[Microsoft Rich Edit controls](https://learn.microsoft.com/en-us/windows/win32/controls/about-rich-edit-controls)
+
 ### Native menus and document dialogs on Windows
 
 Create a menu with `gui_win.fb_menu_group(0, "&File")`. The positive
@@ -419,7 +449,7 @@ stop with `widget_set_focusable(&tree, panel_id, 1)` to scroll even when
 there are no visible focusable descendants.
 
 Open work includes Linux and macOS desktop backends, multiple top-level
-windows, retained text editing and rich text, accessibility for custom
+windows, retained text editing, RTF import, accessibility for custom
 widgets, and GPU-backed compositing.
 
 Run the [retained widget example](../TEZZ/examples/dx/tzgui_core_demo.tn)
