@@ -81,7 +81,7 @@ try {
   & (Join-Path $WixBin "light.exe") -nologo -out $msi (Join-Path $objDir "TezzNative.wixobj") (Join-Path $objDir "payload.wixobj")
   if ($LASTEXITCODE -ne 0) { throw "WiX light failed." }
   $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $msi).Hash.ToLowerInvariant()
-  Set-Content -LiteralPath "$msi.sha256" -Value "$hash  $([IO.Path]::GetFileName($OutputPath))" -Encoding ASCII
+  [IO.File]::WriteAllText("$msi.sha256", "$hash  $([IO.Path]::GetFileName($OutputPath))`n", [Text.Encoding]::ASCII)
   Move-Item -LiteralPath $msi -Destination $OutputPath -Force
   Move-Item -LiteralPath "$msi.sha256" -Destination "$OutputPath.sha256" -Force
   Write-Host "Built $OutputPath ($Architecture), SHA-256 $hash"
