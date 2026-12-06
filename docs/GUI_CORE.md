@@ -246,11 +246,34 @@ clipboard, and formatting undo behavior.
 - `fb_edit_export_rtf(id, buffer, capacity)` writes RTF without embedded
   objects. Pass a null buffer and zero capacity to query the byte count.
   Allocate one extra byte for the NUL. An undersized buffer returns
-  `-2` and receives an empty string. Opening RTF documents is future work.
+  `-2` and receives an empty string.
+- `fb_edit_import_rtf(id, bytes, length)` loads RTF text and formatting
+  from up to 32 MiB of document data. It accepts RTF 1 with balanced groups.
+  Binary data, pictures, embedded objects, and embedded file tables are
+  outside this import format. The editor keeps the current text, selection,
+  and undo history if import fails. A successful load starts a fresh undo
+  history and keeps the field ID, bounds, focus, and enabled state.
+  Return codes are `0` on success, `-1` for invalid RTF or a host error,
+  `-2` for a document or text limit, and `-3` on unsupported hosts.
 
 The [rich notes example](../TEZZ/examples/dx/native_rich_notes.tn) combines
-formatting shortcuts, undo and redo, RTF export, and guarded close.
+formatting shortcuts, undo and redo, RTF open and export, and guarded close.
 [Microsoft Rich Edit controls](https://learn.microsoft.com/en-us/windows/win32/controls/about-rich-edit-controls)
+
+### File drops on Windows
+
+Call `fb_drop_enable(1)` on the GUI thread of a regular window to accept
+files dropped from Explorer. The window and its hosted edit fields receive
+the same `TZ_EVENT_DROP` notification. The `data` field reports batches
+the host discarded because its drop queue was full.
+
+On notification, call `fb_drop_read(buffer, capacity)` until it returns
+`0`. Each successful read removes a path and returns its UTF-8 byte count,
+excluding the NUL. Query the next path's length with a null buffer and zero
+capacity. A short buffer returns `-2` and leaves the path available to
+retry. The host delivers paths in drop order. Disable drops with
+`fb_drop_enable(0)` to discard queued paths.
+[Microsoft file-drop notifications](https://learn.microsoft.com/en-us/windows/win32/shell/wm-dropfiles)
 
 ### Native menus and document dialogs on Windows
 
@@ -334,6 +357,7 @@ Coordinates outside the framebuffer indicate that the pointer left it.
 | `TZ_EVENT_KEY`, `TZ_EVENT_KEY_UP` | `key` is the Windows virtual-key code. `mods` holds Shift (1), Ctrl (2), Alt (4), and Windows key (8). `data` is 1 for a repeated key-down. |
 | `TZ_EVENT_EDIT` | `key` is a `TZ_EDIT_*` notification, `data` is the field ID, and `mods` reports key modifiers for Tab and submit. |
 | `TZ_EVENT_MENU` | `key` is the command ID. `data` is 1 for an accelerator and 0 for a menu selection. |
+| `TZ_EVENT_DROP` | Drain the file paths with `fb_drop_read`. `data` is the number of dropped batches that exceeded the queue capacity. |
 | `TZ_EVENT_TEXT` | `key` is a Unicode scalar value. Text entry uses these events, including numpad digits produced by the active keyboard layout. |
 | `TZ_EVENT_POINTER`, `TZ_EVENT_BUTTON` | `buttons` is a bitmask for left (1), right (2), middle (4), and the two side buttons (8, 16). |
 | `TZ_EVENT_SCROLL` | Horizontal delta is in `mods` and vertical delta is in `data`, in signed Windows wheel units. |
@@ -449,7 +473,7 @@ stop with `widget_set_focusable(&tree, panel_id, 1)` to scroll even when
 there are no visible focusable descendants.
 
 Open work includes Linux and macOS desktop backends, multiple top-level
-windows, retained text editing, RTF import, accessibility for custom
+windows, retained text editing, accessibility for custom
 widgets, and GPU-backed compositing.
 
 Run the [retained widget example](../TEZZ/examples/dx/tzgui_core_demo.tn)

@@ -2,6 +2,7 @@ import "event"
 import "gui"
 import "gui_win"
 import "io"
+import "str"
 import "tzgui_native"
 
 enum NotesCommand:
@@ -11,8 +12,13 @@ enum NotesCommand:
     NOTES_UNDERLINE = 104
     NOTES_UNDO = 105
     NOTES_REDO = 106
+    NOTES_OPEN = 107
 
-static let export_path:[char;98305]
+static let document_path:[char;98305]
+
+extern fn speech_file_open(path:str, exclusive:int) -> *char
+extern fn speech_file_replace(source:str, target:str) -> int
+extern fn speech_file_remove(path:str) -> int
 
 fn menu_add_shortcut(menu:int, command:int, label:str, key:int) -> int:
     if gui_win.fb_menu_item(menu, command, label) != 0: ret -1
@@ -23,6 +29,7 @@ fn notes_menu() -> int:
     edit:int = gui_win.fb_menu_group(0, "&Edit")
     format:int = gui_win.fb_menu_group(0, "F&ormat")
     if file <= 0 || edit <= 0 || format <= 0: ret -1
+    if menu_add_shortcut(file, NOTES_OPEN, "&Open RTF…\tCtrl+O", 79) != 0: ret -1
     if menu_add_shortcut(file, NOTES_EXPORT, "&Export RTF…\tCtrl+S", 83) != 0: ret -1
     if menu_add_shortcut(edit, NOTES_UNDO, "&Undo\tCtrl+Z", 90) != 0: ret -1
     if menu_add_shortcut(edit, NOTES_REDO, "&Redo\tCtrl+Y", 89) != 0: ret -1
@@ -38,7 +45,7 @@ fn notes_toggle(field:int, effect:int) -> int:
 
 fn notes_export(field:int) -> int:
     unsafe:
-        chosen:int = gui_win.fb_dialog_path(TZ_PATH_SAVE, "Export notes", "Rich Text Format", "*.rtf", "rtf", &export_path[0], len(export_path))
+        chosen:int = gui_win.fb_dialog_path(TZ_PATH_SAVE, "Export notes", "Rich Text Format", "*.rtf", "rtf", &document_path[0], len(document_path))
         if chosen <= 0: ret chosen
         size:int = gui_win.fb_edit_export_rtf(field, 0 as *char, 0)
         if size < 1: ret -1
@@ -46,8 +53,47 @@ fn notes_export(field:int) -> int:
         if rtf == 0: ret -1
         defer free(rtf)
         if gui_win.fb_edit_export_rtf(field, rtf, size + 1) != size: ret -1
-        if io.write_all_bytes(&export_path[0], rtf, size) != size: ret -1
+        nonce:str = str.int_to_str(gui_win.fb_time_us())
+        if nonce == 0: ret -1
+        defer free(nonce)
+        path:str = &document_path[0]
+        temporary:str = str.str_cat3(path, ".tezz-", nonce)
+        if temporary == 0: ret -1
+        defer free(temporary)
+        handle:*char = speech_file_open(temporary, 1)
+        if handle == 0: ret -1
+        written:int = fwrite(rtf, 1, size, handle)
+        closed:int = fclose(handle)
+        if written != size || closed != 0 || speech_file_replace(temporary, path) != 0:
+            speech_file_remove(temporary)
+            ret -1
         ret 1
+
+fn notes_open(field:int, path:str, dirty:int) -> int:
+    unsafe:
+        if dirty != 0 && gui_win.fb_dialog_message("Unsaved notes", "Open another file and discard your unexported changes?", TZ_MESSAGE_YES_NO) != 1:
+            ret 0
+        file:*File = io.file_open(path, "rb")
+        if file == 0: ret -1
+        defer io.file_close(file)
+        if io.file_seek(file, 0, io.seek_end()) != 0: ret -1
+        size:int = io.file_tell(file)
+        if size <= 0 || size > 32 * 1024 * 1024: ret -1
+        if io.file_seek(file, 0, io.seek_set()) != 0: ret -1
+        bytes:*char = malloc(size)
+        if bytes == 0: ret -1
+        defer free(bytes)
+        extra:char
+        if io.file_read(file, bytes, size) != size || io.file_read(file, &extra, 1) != 0: ret -1
+        if gui_win.fb_edit_import_rtf(field, bytes, size) != 0: ret -1
+        gui_win.fb_edit_focus(field)
+        ret 1
+
+fn notes_open_result(result:int, dirty:int) -> int:
+    if result == 1: ret 0
+    if result < 0:
+        gui_win.fb_dialog_message("Open failed", "Choose a supported text-only RTF document within the editor size limit.", TZ_MESSAGE_ERROR)
+    ret dirty
 
 fn main() -> int:
     unsafe:
@@ -57,7 +103,7 @@ fn main() -> int:
         if notes_menu() != 0 || gui_win.fb_window_limits(260, 170, 0, 0) != 0: ret 2
         field:int = gui_win.fb_edit_add(0, 0, 1, 1, TZ_EDIT_MULTILINE | TZ_EDIT_RICH, 1048576)
         if field <= 0: ret 3
-        if gui_win.fb_edit_set_text(field, "Meeting notes\nSelect text to format it, or start typing.") != 0: ret 3
+        if gui_win.fb_edit_set_text(field, "Meeting notes\nSelect text to format it, or drop an RTF file to open it.") != 0: ret 3
         if gui_win.fb_edit_select(field, 0, 13) != 0: ret 3
         if gui_win.fb_edit_format(field, TZ_RICH_BOLD, TZ_RICH_BOLD, 0x1f487e, 20) != 0: ret 3
         if gui_win.fb_edit_select(field, 14, 14) != 0: ret 3
@@ -66,7 +112,7 @@ fn main() -> int:
         dirty:int = 0
         initial_style_change:int = 1
         ev:GuiEvent
-        if gui_win.fb_close_guard(1) != 0: ret 4
+        if gui_win.fb_close_guard(1) != 0 || gui_win.fb_drop_enable(1) != 0: ret 4
         while tzgui_native.window_is_open(&window) != 0:
             gui.gui_pump_input()
             while gui.gui_event_next(&ev) != 0:
@@ -80,7 +126,18 @@ fn main() -> int:
                 if ev.kind == TZ_EVENT_WINDOW && ev.key == TZ_WINDOW_CLOSE_REQUEST:
                     allow:int = dirty == 0 || gui_win.fb_dialog_message("Unsaved notes", "Close without exporting your notes?", TZ_MESSAGE_YES_NO) == 1
                     gui_win.fb_close_reply(allow)
+                if ev.kind == TZ_EVENT_DROP:
+                    picked:int = gui_win.fb_drop_read(&document_path[0], len(document_path))
+                    if picked > 0:
+                        dirty = notes_open_result(notes_open(field, &document_path[0], dirty), dirty)
+                    while picked != 0:
+                        if picked < 0: break
+                        picked = gui_win.fb_drop_read(&document_path[0], len(document_path))
                 if ev.kind == TZ_EVENT_MENU:
+                    if ev.key == NOTES_OPEN:
+                        picked:int = gui_win.fb_dialog_path(TZ_PATH_OPEN, "Open notes", "Rich Text Format", "*.rtf", 0 as str, &document_path[0], len(document_path))
+                        if picked > 0: picked = notes_open(field, &document_path[0], dirty)
+                        dirty = notes_open_result(picked, dirty)
                     if ev.key == NOTES_BOLD: notes_toggle(field, TZ_RICH_BOLD)
                     if ev.key == NOTES_ITALIC: notes_toggle(field, TZ_RICH_ITALIC)
                     if ev.key == NOTES_UNDERLINE: notes_toggle(field, TZ_RICH_UNDERLINE)

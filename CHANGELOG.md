@@ -17,6 +17,8 @@ support notes.
   pickers, guarded window closing, and DPI-aware resize limits.
 - Added native Rich Edit fields with selection, character formatting,
   undo and redo, and RTF export.
+- Added transactional RTF open and Explorer file drops for native
+  Windows windows and text controls.
 - Changed the formatter default to four spaces per block. Existing
   two-space source remains supported.
 
