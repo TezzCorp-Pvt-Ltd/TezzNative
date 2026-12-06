@@ -15,6 +15,8 @@ fn _str_len(s:str) -> int:
   ret len(s)
 
 fn _str_alloc(n:int) -> *char:
+  if n < 0 || n == 9223372036854775807:
+    ret 0 as *char
   p:*char = malloc(n + 1)
   if p == 0:
     ret 0 as *char
@@ -224,30 +226,27 @@ fn str_cat3(a:str, b:str, c:str) -> str:
 // Search & test
 // ---------------------------------------------------------------------------
 
+// Search a measured byte range for a nonempty needle. Positions are absolute.
+fn _str_find_range(s:str, sub:str, start:int, last:int, width:int) -> int:
+  if start > last:
+    ret 0 - 1
+  unsafe:
+    first:char = sub[0]
+    while start <= last:
+      if s[start] == first:
+        if width == 1 || memcmp((s as *char) + start, sub as *char, width) == 0:
+          ret start
+      start = start + 1
+  ret 0 - 1
+
 // Return index of first occurrence of sub in s, or -1
 fn str_find(s:str, sub:str) -> int:
   if s == 0 || sub == 0:
     ret 0 - 1
-  ns:int = _str_len(s)
   nsub:int = _str_len(sub)
   if nsub == 0:
     ret 0
-  if nsub > ns:
-    ret 0 - 1
-  i:int = 0
-  while i <= ns - nsub:
-    j:int = 0
-    is_match:int = 1
-    while j < nsub:
-      unsafe:
-        if s[i + j] != sub[j]:
-          is_match = 0
-          break
-      j = j + 1
-    if is_match != 0:
-      ret i
-    i = i + 1
-  ret 0 - 1
+  ret _str_find_range(s, sub, 0, _str_len(s) - nsub, nsub)
 
 // Return 1 if s contains sub
 fn str_contains(s:str, sub:str) -> int:
@@ -255,36 +254,26 @@ fn str_contains(s:str, sub:str) -> int:
 
 // Return 1 if s starts with prefix
 fn str_starts_with(s:str, prefix:str) -> int:
-  ns:int = _str_len(s)
-  np:int = _str_len(prefix)
-  if np == 0:
+  if prefix == 0:
     ret 1
-  if np > ns:
-    ret 0
-  i:int = 0
-  while i < np:
-    unsafe:
-      if s[i] != prefix[i]:
+  unsafe:
+    i:int = 0
+    while prefix[i] != 0 as char:
+      if s == 0 || s[i] != prefix[i]:
         ret 0
-    i = i + 1
+      i = i + 1
   ret 1
 
 // Return 1 if s ends with suffix
 fn str_ends_with(s:str, suffix:str) -> int:
-  ns:int = _str_len(s)
   nsuf:int = _str_len(suffix)
   if nsuf == 0:
     ret 1
+  ns:int = _str_len(s)
   if nsuf > ns:
     ret 0
-  off:int = ns - nsuf
-  i:int = 0
-  while i < nsuf:
-    unsafe:
-      if s[off + i] != suffix[i]:
-        ret 0
-    i = i + 1
-  ret 1
+  unsafe:
+    ret memcmp((s as *char) + (ns - nsuf), suffix as *char, nsuf) == 0
 
 // ---------------------------------------------------------------------------
 // Slice & extract
@@ -426,15 +415,18 @@ fn str_replace_first(s:str, from2:str, to2:str) -> str:
   replacement:str = to2
   if source == 0 || needle == 0:
     ret str_dup(source)
-  if _str_len(needle) == 0:
+  nfrom:int = _str_len(needle)
+  if nfrom == 0:
     ret str_dup(source)
-  idx:int = str_find(source, needle)
+  source_len:int = _str_len(source)
+  idx:int = _str_find_range(source, needle, 0, source_len - nfrom, nfrom)
   if idx < 0:
     ret str_dup(source)
-  nfrom:int = _str_len(needle)
-  source_len:int = _str_len(source)
   nrepl:int = _str_len(replacement)
-  out:*char = _str_alloc(source_len - nfrom + nrepl)
+  kept:int = source_len - nfrom
+  if nrepl > 9223372036854775806 - kept:
+    ret 0 as str
+  out:*char = _str_alloc(kept + nrepl)
   if out == 0:
     ret 0 as str
   pos:int = 0
@@ -467,19 +459,11 @@ fn str_replace(s:str, from2:str, to2:str) -> str:
   i:int = 0
   last_start:int = source_len - nfrom
   while i <= last_start:
-    matched:int = 1
-    j:int = 0
-    while j < nfrom:
-      unsafe:
-        if (source as *char)[i + j] != (needle as *char)[j]:
-          matched = 0
-          break
-      j = j + 1
-    if matched != 0:
-      count = count + 1
-      i = i + nfrom
-    else:
-      i = i + 1
+    idx:int = _str_find_range(source, needle, i, last_start, nfrom)
+    if idx < 0:
+      break
+    count = count + 1
+    i = idx + nfrom
   if count == 0:
     ret str_dup(source)
   diff:int = nrepl - nfrom
@@ -494,29 +478,21 @@ fn str_replace(s:str, from2:str, to2:str) -> str:
   if out == 0:
     ret 0 as str
   i = 0
-  o:int = 0
-  while i < source_len:
-    matched2:int = 0
-    if i <= last_start:
-      matched2 = 1
-      j2:int = 0
-      while j2 < nfrom:
-        unsafe:
-          if (source as *char)[i + j2] != (needle as *char)[j2]:
-            matched2 = 0
-            break
-        j2 = j2 + 1
-    if matched2 != 0:
-      unsafe:
-        if nrepl > 0:
-          memcpy(out + o, replacement as *char, nrepl)
-      o = o + nrepl
-      i = i + nfrom
-    else:
-      unsafe:
-        out[o] = (source as *char)[i]
-      o = o + 1
-      i = i + 1
+  written:int = 0
+  unsafe:
+    while count > 0:
+      idx2:int = _str_find_range(source, needle, i, last_start, nfrom)
+      span:int = idx2 - i
+      if span > 0:
+        memcpy(out + written, (source as *char) + i, span)
+        written = written + span
+      if nrepl > 0:
+        memcpy(out + written, replacement as *char, nrepl)
+        written = written + nrepl
+      i = idx2 + nfrom
+      count = count - 1
+    if i < source_len:
+      memcpy(out + written, (source as *char) + i, source_len - i)
   ret out as str
 
 // Repeat s n times — caller frees
@@ -524,15 +500,23 @@ fn str_repeat(s:str, n:int) -> str:
   if s == 0 || n <= 0:
     ret str_dup("")
   slen:int = _str_len(s)
+  if slen == 0:
+    ret str_dup("")
+  if n > 9223372036854775806 / slen:
+    ret 0 as str
   total:int = slen * n
   p:*char = _str_alloc(total)
   if p == 0:
     ret 0 as str
-  i:int = 0
-  while i < n:
-    unsafe:
-      memcpy(p + i * slen, s as *char, slen)
-    i = i + 1
+  unsafe:
+    memcpy(p, s as *char, slen)
+    written:int = slen
+    while written < total:
+      span:int = total - written
+      if span > written:
+        span = written
+      memcpy(p + written, p, span)
+      written = written + span
   ret p as str
 
 // ---------------------------------------------------------------------------
@@ -544,19 +528,11 @@ fn str_split_char(s:str, delim:int) -> str:
   if s == 0:
     ret 0 as str
   n:int = _str_len(s)
-  // Count parts to pre-allocate
-  count:int = 1
-  i:int = 0
-  while i < n:
-    unsafe:
-      if s[i] as int == delim:
-        count = count + 1
-    i = i + 1
   // Build output: replace delim with newlines
   p:*char = _str_alloc(n)
   if p == 0:
     ret 0 as str
-  i = 0
+  i:int = 0
   while i < n:
     c:int = 0
     unsafe:
@@ -577,16 +553,13 @@ fn str_count(s:str, sub:str) -> int:
     ret 0
   count:int = 0
   pos:int = 0
-  ns:int = _str_len(s)
-  while pos <= ns - nsub:
-    tail:str
-    unsafe:
-      tail = ((s as *char) + pos) as str
-    idx:int = str_find(tail, sub)
+  last:int = _str_len(s) - nsub
+  while pos <= last:
+    idx:int = _str_find_range(s, sub, pos, last, nsub)
     if idx < 0:
       break
     count = count + 1
-    pos = pos + idx + nsub
+    pos = idx + nsub
   ret count
 
 // ---------------------------------------------------------------------------

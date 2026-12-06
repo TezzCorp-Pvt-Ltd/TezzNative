@@ -45,6 +45,11 @@ struct InferenceBundle:
   model:*Module
   tokenizer:*SentencePiece
 
+struct InferenceLoadOptions:
+  cuda_vram_percent:int
+  weight_int8:bool
+  cpu_fallback:bool
+
 fn _write_layout(archive:*Archive, layer:InferenceLayout):
   nn.checkpoint._put(archive,layer.kind)
   nn.checkpoint._put(archive,layer.dtype)
@@ -374,9 +379,12 @@ fn free_bundle(bundle:InferenceBundle):
   nn.model.free_module(bundle.model)
   nn.sentencepiece.free_tokenizer(bundle.tokenizer)
 
-fn _load_bundle(path:str, device:int, int8_dot:bool) -> InferenceBundle:
+fn load_bundle_with_options(path:str, device:int, options:InferenceLoadOptions) -> InferenceBundle:
   let none:InferenceBundle
-  if path == 0 || device < -1 || (device >= 0 && device >= tensor_cuda_count()): ret none
+  if path == 0 || options.cuda_vram_percent < 0 || options.cuda_vram_percent > 95 || device < -1: ret none
+  if device >= 0 && device >= tensor_cuda_count():
+    if !options.cpu_fallback: ret none
+    device = -1
   let file = speech_file_open(path,0)
   if file == 0: ret none
   defer fclose(file)
@@ -408,19 +416,21 @@ fn _load_bundle(path:str, device:int, int8_dot:bool) -> InferenceBundle:
     if archive.failed || archive.remaining != 0 || footer.failed || checksum != archive.checksum || layout != nn.model.layout_signature(model):
       free_bundle(bundle)
       ret none
-    if int8_dot && nn.model._prepare_int8_affines(model) < 1:
+    if options.weight_int8 && nn.model._prepare_int8_affines(model,device<0) < 1:
       free_bundle(bundle)
       ret none
-    if nn.model.place(model,device,nn.model.precision(model)) != 0:
-      free_bundle(bundle)
-      ret none
+    if nn.model.place_for_inference(model,device,nn.model.precision(model),options.cuda_vram_percent) != 0:
+      // Placement is transactional. Keep the validated host tensors for auto mode.
+      if !options.cpu_fallback || device < 0 || nn.model.device(model) != -1:
+        free_bundle(bundle)
+        ret none
     ret bundle
 
 fn load_bundle(path:str, device:int) -> InferenceBundle:
-  ret _load_bundle(path,device,false)
+  ret load_bundle_with_options(path,device,InferenceLoadOptions{})
 
 fn load_bundle_int8(path:str, device:int) -> InferenceBundle:
-  ret _load_bundle(path,device,true)
+  ret load_bundle_with_options(path,device,InferenceLoadOptions{weight_int8:true})
 
 fn load(path:str, device:int) -> *Module:
   let bundle = load_bundle(path,device)

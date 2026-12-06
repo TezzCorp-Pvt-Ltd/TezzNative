@@ -67,6 +67,10 @@ its digest, and installs the CLI and language server on PATH.
 The clean-install gate uses the package's SHA-256 sidecar before extraction,
 checks its complete payload and native architecture, then exercises both CLI
 names and performs HTTP/2 and HTTP/3 exchanges from a separate project folder.
+On Windows and Linux ARM64/x64 it also checks SDK-pinned projects, shared
+package downloads, cached native builds, and release output copied out of
+the SDK. The Windows MSI adds `bin` to PATH and lets the executables find
+their SDK from the install location.
 Install the Python test clients with `python -m pip install "h2>=4,<5" "aioquic>=1,<2"`
 and run `python TEZZ/tests/conformance/check_sdk_install.py --package FILE --arch x64
 --out build/verification/sdk-install`. The Windows gate extracts an administrative

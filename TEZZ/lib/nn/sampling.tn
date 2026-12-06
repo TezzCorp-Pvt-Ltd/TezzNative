@@ -1,5 +1,6 @@
 // Seeded categorical selection over finite FP32 logits.
 import "math"
+import "tzcpu"
 
 extern fn tn_tensor_storage_alloc_f32(count:int) -> *char
 extern fn tn_tensor_storage_data(storage:*char) -> *char
@@ -113,16 +114,14 @@ fn _ranked(heap:*_Candidate, size:int, options:SamplingOptions, unit:float) -> i
 // the largest logit. Top-p uses the smallest prefix after top-k filtering.
 fn sample(logits:*f32, count:int, options:SamplingOptions, unit:float) -> int:
   if logits == 0 || count < 1 || count > 16777216 || !valid(options) || !(unit >= 0.0 && unit < 1.0): ret -1
+  if options.temperature == 0.0 || options.top_k == 1:
+    unsafe: ret tzcpu.tz_cpu_argmax_f32(logits as int,count)
   let max_logit = 0.0-math.INF()
-  let best = -1
   unsafe:
     for i = 0; i < count; i++:
       let value = logits[i] as float
       if !(value > 0.0-math.INF() && value < math.INF()): ret -1
-      if value > max_logit:
-        max_logit = value
-        best = i
-  if options.temperature == 0.0 || options.top_k == 1: ret best
+      if value > max_logit: max_logit = value
   let size = count
   if options.top_k > 0 && options.top_k < count: size = options.top_k
   if size == count && (options.top_p == 0.0 || options.top_p == 1.0):

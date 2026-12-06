@@ -3,12 +3,14 @@ import "str"
 import "math"
 import "../vector.tn"
 import "tztensor"
+import "tzgpu"
 import "nn.tensor_ops"
 import "nn.spatial"
 import "nn.recurrent"
 import "nn.nf4"
 import "nn.q8"
 import "nn.collective"
+import "nn.moe"
 
 extern fn tn_dyn_tensor_read_shape(t:*char, dims:*int) -> int
 extern fn tn_dyn_tensor_device(t:*char) -> int
@@ -19,7 +21,8 @@ extern fn tn_dyn_tensor_q8_linear(input:*char, packed:*char, bias:*char, inputs:
 extern fn tn_dyn_tensor_q8_output_rows(input:*char, packed:*char, bias:*char, inputs:int) -> *char
 extern fn tn_dyn_tensor_q8_embedding(packed:*char, indices:*char, vocabulary:int, width:int) -> *char
 extern fn tn_dyn_tensor_int8_pack(matrix:*char) -> *char
-extern fn tn_dyn_tensor_int8_pack_q8_rows(matrix:*char, inner:int, columns:int) -> *char
+extern fn tn_dyn_tensor_int8_pack_q8_profile(matrix:*char, inner:int, columns:int, cpu:int) -> *char
+extern fn tn_dyn_tensor_int8_canonical(packed:*char, inner:int, columns:int) -> *char
 extern fn tn_dyn_tensor_int8_expand(packed:*char, inner:int, columns:int) -> *char
 extern fn tn_dyn_tensor_int8_linear(input:*char, packed:*char, bias:*char, inner:int, relu:int) -> *char
 extern fn tn_dyn_tensor_affine_relu(input:*char, weight:*char, bias:*char) -> *char
@@ -47,6 +50,8 @@ extern fn tn_dyn_tensor_reduce(op:int, a:*char, b:*char, result:*float) -> int
 extern fn tn_dyn_tensor_tape_values(t:*char) -> *char
 extern fn tn_tensor_storage_data(t:*char) -> *char
 extern fn tn_tensor_storage_release(t:*char) -> int
+extern fn tn_tensor_budget_begin(host_bytes:int, cuda_bytes:int) -> int
+extern fn tn_tensor_budget_end(peaks:*int) -> int
 extern fn tn_tensor_rng_skip(seed:int, rows:int, values_per_row:int) -> int
 
 // These values match TNTensorDtype and TNTensorOp in tensor_core.h.
@@ -115,6 +120,7 @@ struct Child:
   module:*Module
 
 struct Module:
+  priv experts:*ExpertGroup
   priv parent:*Module
   priv children:*Vector<Child>
   priv slots:*Vector<Slot>
@@ -292,6 +298,7 @@ fn _new(kind:int) -> *Module:
 
 fn free_module(module:*Module):
   if module == 0 || module.parent != 0: ret
+  nn.moe.free_group(module.experts)
   for i = 0; i < module.children.len; i++:
     let child = vector.vector_get<Child>(module.children, i)
     child.module.parent = 0 as *Module
@@ -373,10 +380,7 @@ fn _replica_parameter(source:*Parameter, ordinal:int, entries:*Vector<ReplicaPar
   for index = 0; index < entries.len; index++:
     let pair = vector.vector_get<ReplicaParameter>(entries, index)
     if pair.source == source: ret pair.copy
-  let detached = tn_dyn_tensor_detach(source.value)
-  if detached == 0: ret 0 as *Parameter
-  defer tn_dyn_tensor_free(detached)
-  let copy = _own_parameter(_device(detached, parameter_target_device(source, ordinal)), source.trainable && !frozen, source.keep_fp32)
+  let copy = _own_parameter(_placed_parameter_value(source,ordinal), source.trainable && !frozen, source.keep_fp32)
   if copy == 0: ret copy
   copy.dtype = source.dtype
   copy.keep_cpu = source.keep_cpu
@@ -392,6 +396,7 @@ fn _replica_parameter(source:*Parameter, ordinal:int, entries:*Vector<ReplicaPar
   ret copy
 
 fn _copy_model(source:*Module, ordinal:int, entries:*Vector<ReplicaParameter>, frozen:bool) -> *Module:
+  if source.experts != 0: ret 0 as *Module
   if frozen && (source.kind == _LORA_LINEAR || source.kind == _QLORA_LINEAR):
     let merged = merge_lora(source)
     if merged == 0 || place(merged,ordinal,source.dtype) != 0:
@@ -595,8 +600,10 @@ fn _inference_children_valid(module:*Module) -> bool:
   if module.kind == _TRANSFORMER_DECODER:
     let query = _child(module,"query_norm")
     let key = _child(module,"key_norm")
-    if query == 0 && key == 0: ret module.children.len == 9
-    ret query != 0 && key != 0 && module.children.len == 11
+    let required = 9
+    if module.experts != 0: required = 6
+    if query == 0 && key == 0: ret module.children.len == required
+    ret query != 0 && key != 0 && module.children.len == required+2
   if module.kind == _BIDIRECTIONAL: ret module.children.len == 2 && _child(module,"forward") != 0 && _child(module,"reverse") != 0
   if module.kind == _ATTENTION: ret _child(module,"query") != 0 && _child(module,"key") != 0 && _child(module,"value") != 0
   ret module.children.len == 0
@@ -666,7 +673,7 @@ fn _expand_q8_parameter(parameter:*Parameter) -> bool:
 
 // Used on a private CPU archive graph before placement. Shared weights keep
 // their canonical representation so embedding and affine aliases agree.
-fn _prepare_int8_affines(module:*Module) -> int:
+fn _prepare_int8_affines(module:*Module, cpu:bool) -> int:
   let count = 0
   if module.kind == _LINEAR && module.dtype == FP32 && module.compute_dtype == 0:
     let weight = vector.vector_get<Slot>(module.slots,0).parameter
@@ -675,7 +682,7 @@ fn _prepare_int8_affines(module:*Module) -> int:
       if weight.q8_output_rows && weight.q8_rows%32 == 0:
         let host = _device(weight.value,-1)
         defer tn_dyn_tensor_free(host)
-        packed = tn_dyn_tensor_int8_pack_q8_rows(host,weight.q8_rows,weight.q8_columns)
+        packed = tn_dyn_tensor_int8_pack_q8_profile(host,weight.q8_rows,weight.q8_columns,cpu as int)
       else:
         let dense = _dense_parameter(weight,-1)
         defer tn_dyn_tensor_free(dense)
@@ -686,7 +693,7 @@ fn _prepare_int8_affines(module:*Module) -> int:
       weight.q8_output_rows = false
       count = 1
   for i = 0; i < module.children.len; i++:
-    let child = _prepare_int8_affines(vector.vector_get<Child>(module.children,i).module)
+    let child = _prepare_int8_affines(vector.vector_get<Child>(module.children,i).module,cpu)
     if child < 0: ret child
     count = count+child
   ret count
@@ -903,6 +910,7 @@ fn add(parent:*Module, name:str, module:*Module) -> int:
       if str.str_eq(name, "query") == 0 && str.str_eq(name, "key") == 0 && str.str_eq(name, "value") == 0 && str.str_eq(name, "output") == 0: ret -1
     else if parent.kind == _TRANSFORMER_DECODER:
       if !_decoder_slot(name,module.kind): ret -1
+      if parent.experts != 0 && _expert_slot(name): ret -1
     else if parent.kind == _BIDIRECTIONAL:
       if !_is_recurrent(module.kind): ret -1
       if str.str_eq(name, "forward") == 0 && str.str_eq(name, "reverse") == 0: ret -1
@@ -1256,6 +1264,9 @@ fn attention(causal:bool) -> *Module:
   if module != 0: module.p0 = causal as int
   ret module
 
+fn _expert_slot(name:str) -> bool:
+  ret str.str_eq(name,"gate") != 0 || str.str_eq(name,"up") != 0 || str.str_eq(name,"down") != 0
+
 fn _decoder_slot(name:str, kind:int) -> bool:
   if str.str_eq(name,"attention_norm") != 0 || str.str_eq(name,"feedforward_norm") != 0 || str.str_eq(name,"query_norm") != 0 || str.str_eq(name,"key_norm") != 0:
     ret kind == _RMS_NORM
@@ -1276,6 +1287,21 @@ fn transformer_decoder(heads:int, kv_heads:int, head_width:int, rope_base:float)
     module.p2 = head_width
     module.epsilon = rope_base
   ret module
+
+// A successful attachment transfers ownership to the decoder block.
+fn attach_decoder_experts(module:*Module, group:*ExpertGroup) -> int:
+  if module == 0 || module.kind != _TRANSFORMER_DECODER || module.training || module.dtype != FP32: ret -1
+  if group == 0 || module.experts != 0 || nn.moe.device(group) != module.ordinal: ret -1
+  if _child(module,"gate") != 0 || _child(module,"up") != 0 || _child(module,"down") != 0: ret -1
+  module.experts = group
+  ret 0
+
+fn uses_routed_experts(module:*Module) -> bool:
+  if module == 0: ret false
+  if module.experts != 0: ret true
+  for i = 0; i < module.children.len; i++:
+    if uses_routed_experts(vector.vector_get<Child>(module.children,i).module): ret true
+  ret false
 
 fn _flat_f32(count:int, fill:float, device:int) -> *char:
   let dims:[int;1] = [count]
@@ -1390,6 +1416,19 @@ fn _device(t:*char, ordinal:int) -> *char:
   if ordinal < 0: ret tn_dyn_tensor_transfer(t, 0, -1)
   ret tn_dyn_tensor_transfer(t, 1, ordinal)
 
+fn _placed_parameter_value(parameter:*Parameter, ordinal:int) -> *char:
+  let target = parameter_target_device(parameter,ordinal)
+  let plain = tn_dyn_tensor_detach(parameter.value)
+  if plain == 0: ret plain
+  defer tn_dyn_tensor_free(plain)
+  // CUDA consumes the canonical packed format. Host replicas can reuse tiles.
+  if target >= 0 && parameter.int8_dot && _rank(plain) == 2:
+    let canonical = tn_dyn_tensor_int8_canonical(plain,parameter.q8_rows,parameter.q8_columns)
+    defer tn_dyn_tensor_free(canonical)
+    if canonical == 0: ret canonical
+    ret _device(canonical,target)
+  ret _device(plain,target)
+
 fn _set_placement(module:*Module, ordinal:int, dtype:int):
   module.ordinal = ordinal
   module.dtype = dtype
@@ -1461,6 +1500,7 @@ fn replace_parameter(parameter:*Parameter, value:*char):
 fn place(module:*Module, ordinal:int, dtype:int) -> int:
   if module == 0 || module.parent != 0 || ordinal < -1 || !_precision(dtype): ret -1
   if ordinal == module.ordinal && dtype == module.dtype: ret 0
+  if uses_routed_experts(module): ret -1
   let states = state(module)
   if states == 0: ret -1
   defer free_state(states)
@@ -1472,10 +1512,7 @@ fn place(module:*Module, ordinal:int, dtype:int) -> int:
     if item.canonical != i: continue
     // A placement change must include every registered alias.
     if item.aliases != item.parameter.registrations: ret -1
-    let plain = tn_dyn_tensor_detach(item.parameter.value)
-    if plain == 0: ret -1
-    let moved = _device(plain, parameter_target_device(item.parameter, ordinal))
-    tn_dyn_tensor_free(plain)
+    let moved = _placed_parameter_value(item.parameter,ordinal)
     if moved == 0: ret -1
     let value = moved
     let target = parameter_target_precision(item.parameter, dtype)
@@ -1499,6 +1536,25 @@ fn place(module:*Module, ordinal:int, dtype:int) -> int:
 fn precision(module:*Module) -> int:
   if module == 0: ret 0
   ret module.dtype
+
+// The transfer budget includes newly allocated weights and conversion buffers.
+// Storage already resident on the device remains owned by its current scope.
+fn place_with_cuda_budget(module:*Module, ordinal:int, dtype:int, bytes:int) -> int:
+  if bytes < -1: ret -1
+  if ordinal < 0 || bytes == -1: ret place(module,ordinal,dtype)
+  if tn_tensor_budget_begin(-1,bytes) != 0: ret -1
+  let status = place(module,ordinal,dtype)
+  let peaks:[int;2]
+  unsafe: tn_tensor_budget_end(&peaks[0])
+  ret status
+
+// Apply the device-wide ceiling before uploading model weights.
+fn place_for_inference(module:*Module, ordinal:int, dtype:int, vram_percent:int) -> int:
+  if vram_percent < 0 || vram_percent > 95: ret -1
+  if ordinal < 0 || vram_percent == 0: ret place(module,ordinal,dtype)
+  let limit = tzgpu.cuda_tensor_headroom(ordinal,vram_percent)
+  if limit < 0: ret -1
+  ret place_with_cuda_budget(module,ordinal,dtype,limit)
 
 fn _custom_precision(kind:int) -> bool:
   ret kind == _LINEAR || kind == _CONV2D || kind == _MAXPOOL || kind == _LAYER_NORM || kind == _RMS_NORM || kind == RELU || kind == GELU || kind == SIGMOID || kind == SOFTMAX
@@ -2478,6 +2534,7 @@ fn _decoder_projection_shape(module:*Module, dims:*int) -> bool:
 
 fn _decoder_block_valid(module:*Module, width:int) -> bool:
   if module.kind != _TRANSFORMER_DECODER || !_inference_children_valid(module): ret false
+  if module.experts != 0 && nn.moe.width(module.experts) != width: ret false
   let query = _child(module,"query")
   let projection = _child(module,"projection")
   if query == 0 || projection == 0: ret false
@@ -2535,11 +2592,16 @@ fn _decoder_block(module:*Module, input:*char, mask:AttentionMask, first:int) ->
 
 fn _decoder_residual(module:*Module, input:*char, attention:*char) -> *char:
   let none = 0 as *char
-  if attention == 0: ret none
+  if attention == 0 || (module.training && module.experts != 0): ret none
   let residual = _decoder_op(module,_ADD,input,attention)
   defer tn_dyn_tensor_free(residual)
   let norm = _decoder_child(module,"feedforward_norm",residual)
   defer tn_dyn_tensor_free(norm)
+  if module.experts != 0:
+    let mixed = nn.moe.forward(module.experts,norm)
+    defer tn_dyn_tensor_free(mixed)
+    if mixed == 0: ret none
+    ret _decoder_op(module,_ADD,residual,mixed)
   let gate = _decoder_child(module,"gate",norm)
   let up = _decoder_child(module,"up",norm)
   defer tn_dyn_tensor_free(gate)

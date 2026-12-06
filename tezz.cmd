@@ -1,132 +1,25 @@
 @echo off
-setlocal EnableExtensions
+setlocal EnableExtensions DisableDelayedExpansion
 
 set "ROOT=%~dp0"
 if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
+if "%~1"=="--version" goto version
+if "%~1"=="-V" goto version
+if "%~1"=="version" goto version
 
+:compiler
 set "TEZZC_ENV=%TEZZC%"
 set "TEZZC="
+set "FALLBACK="
 set "PROBE=%ROOT%\TEZZ\tools\probes\tls_connect_ex_probe.tn"
 
-if defined TEZZC_ENV if exist "%TEZZC_ENV%" (
-  if exist "%PROBE%" (
-    "%TEZZC_ENV%" check "%PROBE%" >nul 2>nul
-    if not errorlevel 1 set "TEZZC=%TEZZC_ENV%"
-  ) else (
-    set "TEZZC=%TEZZC_ENV%"
-  )
-)
-if not defined TEZZC if exist "%ROOT%\TEZZC\tezzc.exe" (
-  if exist "%PROBE%" (
-    "%ROOT%\TEZZC\tezzc.exe" check "%PROBE%" >nul 2>nul
-    if not errorlevel 1 set "TEZZC=%ROOT%\TEZZC\tezzc.exe"
-  ) else (
-    set "TEZZC=%ROOT%\TEZZC\tezzc.exe"
-  )
-)
-if not defined TEZZC if exist "%ROOT%\TEZZC\tezzc.exe" (
-  if exist "%PROBE%" (
-    "%ROOT%\TEZZC\tezzc.exe" check "%PROBE%" >nul 2>nul
-    if not errorlevel 1 set "TEZZC=%ROOT%\TEZZC\tezzc.exe"
-  ) else (
-    set "TEZZC=%ROOT%\TEZZC\tezzc.exe"
-  )
-)
-if not defined TEZZC if exist "%ROOT%\TEZZC\build\tezzc.exe" (
-  if exist "%PROBE%" (
-    "%ROOT%\TEZZC\build\tezzc.exe" check "%PROBE%" >nul 2>nul
-    if not errorlevel 1 set "TEZZC=%ROOT%\TEZZC\build\tezzc.exe"
-  ) else (
-    set "TEZZC=%ROOT%\TEZZC\build\tezzc.exe"
-  )
-)
-if not defined TEZZC if exist "%ROOT%\ci\bootstrap\tezzc-windows-x64.exe" (
-  if exist "%PROBE%" (
-    "%ROOT%\ci\bootstrap\tezzc-windows-x64.exe" check "%PROBE%" >nul 2>nul
-    if not errorlevel 1 set "TEZZC=%ROOT%\ci\bootstrap\tezzc-windows-x64.exe"
-  ) else (
-    set "TEZZC=%ROOT%\ci\bootstrap\tezzc-windows-x64.exe"
-  )
-)
-if not defined TEZZC if exist "%ROOT%\bin\tezzc.exe" (
-  if exist "%PROBE%" (
-    "%ROOT%\bin\tezzc.exe" check "%PROBE%" >nul 2>nul
-    if not errorlevel 1 set "TEZZC=%ROOT%\bin\tezzc.exe"
-  ) else (
-    set "TEZZC=%ROOT%\bin\tezzc.exe"
-  )
-)
-if not defined TEZZC if exist "%ROOT%\bin\tezzc-windows-x64.exe" (
-  if exist "%PROBE%" (
-    "%ROOT%\bin\tezzc-windows-x64.exe" check "%PROBE%" >nul 2>nul
-    if not errorlevel 1 set "TEZZC=%ROOT%\bin\tezzc-windows-x64.exe"
-  ) else (
-    set "TEZZC=%ROOT%\bin\tezzc-windows-x64.exe"
-  )
-)
-if not defined TEZZC if exist "%ROOT%\build\tezzc.exe" (
-  if exist "%PROBE%" (
-    "%ROOT%\build\tezzc.exe" check "%PROBE%" >nul 2>nul
-    if not errorlevel 1 set "TEZZC=%ROOT%\build\tezzc.exe"
-  ) else (
-    set "TEZZC=%ROOT%\build\tezzc.exe"
-  )
-)
-if not defined TEZZC if exist "%ROOT%\tezzc.exe" (
-  if exist "%PROBE%" (
-    "%ROOT%\tezzc.exe" check "%PROBE%" >nul 2>nul
-    if not errorlevel 1 set "TEZZC=%ROOT%\tezzc.exe"
-  ) else (
-    set "TEZZC=%ROOT%\tezzc.exe"
-  )
-)
-if not defined TEZZC for /f "delims=" %%P in ('where tezzc.exe 2^>nul') do if not defined TEZZC (
-  if exist "%PROBE%" (
-    "%%P" check "%PROBE%" >nul 2>nul
-    if not errorlevel 1 set "TEZZC=%%P"
-  ) else (
-    set "TEZZC=%%P"
-  )
-)
-if not defined TEZZC for /f "delims=" %%P in ('where tezzc-windows-x64.exe 2^>nul') do if not defined TEZZC (
-  if exist "%PROBE%" (
-    "%%P" check "%PROBE%" >nul 2>nul
-    if not errorlevel 1 set "TEZZC=%%P"
-  ) else (
-    set "TEZZC=%%P"
-  )
-)
+call :select_compiler
 if not defined TEZZC if exist "%ROOT%\TEZZC\tools\build_core_strict.ps1" (
+  echo tezz: bootstrapping compiler from source...
   powershell -ExecutionPolicy Bypass -File "%ROOT%\TEZZC\tools\build_core_strict.ps1" >nul 2>nul
-  if not defined TEZZC if exist "%ROOT%\TEZZC\tezzc.exe" (
-    if exist "%PROBE%" (
-      "%ROOT%\TEZZC\tezzc.exe" check "%PROBE%" >nul 2>nul
-      if not errorlevel 1 set "TEZZC=%ROOT%\TEZZC\tezzc.exe"
-    ) else (
-      set "TEZZC=%ROOT%\TEZZC\tezzc.exe"
-    )
-  )
-  if not defined TEZZC if exist "%ROOT%\TEZZC\build\tezzc.exe" (
-    if exist "%PROBE%" (
-      "%ROOT%\TEZZC\build\tezzc.exe" check "%PROBE%" >nul 2>nul
-      if not errorlevel 1 set "TEZZC=%ROOT%\TEZZC\build\tezzc.exe"
-    ) else (
-      set "TEZZC=%ROOT%\TEZZC\build\tezzc.exe"
-    )
-  )
+  call :select_compiler
 )
-
-if not defined TEZZC if defined TEZZC_ENV if exist "%TEZZC_ENV%" set "TEZZC=%TEZZC_ENV%"
-if not defined TEZZC if exist "%ROOT%\TEZZC\tezzc.exe" set "TEZZC=%ROOT%\TEZZC\tezzc.exe"
-if not defined TEZZC if exist "%ROOT%\TEZZC\build\tezzc.exe" set "TEZZC=%ROOT%\TEZZC\build\tezzc.exe"
-if not defined TEZZC if exist "%ROOT%\ci\bootstrap\tezzc-windows-x64.exe" set "TEZZC=%ROOT%\ci\bootstrap\tezzc-windows-x64.exe"
-if not defined TEZZC if exist "%ROOT%\bin\tezzc.exe" set "TEZZC=%ROOT%\bin\tezzc.exe"
-if not defined TEZZC if exist "%ROOT%\bin\tezzc-windows-x64.exe" set "TEZZC=%ROOT%\bin\tezzc-windows-x64.exe"
-if not defined TEZZC if exist "%ROOT%\build\tezzc.exe" set "TEZZC=%ROOT%\build\tezzc.exe"
-if not defined TEZZC if exist "%ROOT%\tezzc.exe" set "TEZZC=%ROOT%\tezzc.exe"
-if not defined TEZZC for /f "delims=" %%P in ('where tezzc.exe 2^>nul') do if not defined TEZZC set "TEZZC=%%P"
-if not defined TEZZC for /f "delims=" %%P in ('where tezzc-windows-x64.exe 2^>nul') do if not defined TEZZC set "TEZZC=%%P"
-
+if not defined TEZZC set "TEZZC=%FALLBACK%"
 if not defined TEZZC (
   echo tezz: compiler not found ^(expected TEZZC\tezzc.exe, a source build via TEZZC\tools\build_core_strict.ps1, or PATH tezzc.exe^).
   exit /b 1
@@ -140,7 +33,6 @@ if not exist "%TOOL%" (
   echo tezz: TEZZ\tools\tezz.tn not found next to launcher.
   exit /b 1
 )
-
 set "PATH=%ROOT%\TEZZC;%ROOT%\TEZZC\bin;%ROOT%\TEZZC\build;%ROOT%\bin;%ROOT%\build;%ROOT%;%PATH%"
 "%TEZZC%" run --bc "%TOOL%" -- %* --tezzc "%TEZZC%" --sdk-root "%ROOT%"
 exit /b %ERRORLEVEL%
@@ -149,4 +41,49 @@ exit /b %ERRORLEVEL%
 "%TEZZC%" %*
 exit /b %ERRORLEVEL%
 
+:select_compiler
+for %%P in (
+  "%TEZZC_ENV%"
+  "%ROOT%\TEZZC\tezzc.exe"
+  "%ROOT%\TEZZC\bin\tezzc.exe"
+  "%ROOT%\TEZZC\bin\tezzc-windows-x64.exe"
+  "%ROOT%\TEZZC\build\tezzc.exe"
+  "%ROOT%\ci\bootstrap\tezzc-windows-x64.exe"
+  "%ROOT%\bin\tezzc.exe"
+  "%ROOT%\bin\tezzc-windows-x64.exe"
+  "%ROOT%\build\tezzc.exe"
+  "%ROOT%\tezzc.exe"
+) do if not defined TEZZC (
+  set "CANDIDATE=%%~P"
+  call :try_compiler
+)
+if not defined TEZZC for %%N in (tezzc.exe tezzc-windows-x64.exe) do if not defined TEZZC (
+  for /f "delims=" %%P in ('where %%N 2^>nul') do if not defined TEZZC (
+    set "CANDIDATE=%%P"
+    call :try_compiler
+  )
+)
+exit /b 0
 
+:version
+if exist "%ROOT%\version.json" for /f "usebackq tokens=1,2 delims=:, " %%A in ("%ROOT%\version.json") do (
+  if "%%~A"=="version" if not "%%~B"=="" (
+    echo tezz %%~B
+    exit /b 0
+  )
+)
+goto compiler
+
+:try_compiler
+if not defined CANDIDATE exit /b 0
+if not exist "%CANDIDATE%" exit /b 0
+if not defined FALLBACK set "FALLBACK=%CANDIDATE%"
+if not exist "%PROBE%" (
+  set "TEZZC=%CANDIDATE%"
+  exit /b 0
+)
+for /f "delims=" %%V in ('""%CANDIDATE%" --launcher-capabilities 2^>nul"') do if "%%V"=="tezzc-launcher-v1" set "TEZZC=%CANDIDATE%"
+if defined TEZZC exit /b 0
+"%CANDIDATE%" check "%PROBE%" >nul 2>nul
+if not errorlevel 1 set "TEZZC=%CANDIDATE%"
+exit /b 0

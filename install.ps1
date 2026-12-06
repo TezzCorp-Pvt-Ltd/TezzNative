@@ -282,10 +282,6 @@ function Normalize-SdkLayout {
     New-Item -ItemType Directory -Force -Path $binDir | Out-Null
   }
 
-  # Remove any broken tezz.exe in binDir or SdkDir
-  Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $binDir "tezz.exe")
-  Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $SdkRoot "tezz.exe")
-
   $preferred = Join-Path $binDir "tezzc-windows-x64.exe"
   $armPreferred = Join-Path $binDir "tezzc-windows-arm64.exe"
   $fromBin = Join-Path $binDir "tezzc.exe"
@@ -306,15 +302,12 @@ function Normalize-SdkLayout {
     Copy-Item -Force $fromBin $preferred
   }
 
-  # Ensure root launchers and bin launchers are synchronized
-  foreach ($launcher in @("tezz.cmd", "tezz.ps1", "tezz")) {
-    $rootLauncher = Join-Path $SdkRoot $launcher
-    $binLauncher = Join-Path $binDir $launcher
-    if (-not (Test-Path $rootLauncher) -and (Test-Path $binLauncher)) {
-      Copy-Item -Force $binLauncher $rootLauncher
-    }
-    if (-not (Test-Path $binLauncher) -and (Test-Path $rootLauncher)) {
-      Copy-Item -Force $rootLauncher $binLauncher
+  if (Test-Path -LiteralPath $fromBin) {
+    $cli = Join-Path $binDir "tezz.exe"
+    Copy-Item -LiteralPath $fromBin -Destination $cli -Force
+    $protocol = & $cli --launcher-capabilities
+    if ($LASTEXITCODE -ne 0 -or $protocol -cne "tezz-native-cli-v1") {
+      throw "The SDK compiler does not provide the native tezz entry point."
     }
   }
 }
@@ -322,8 +315,7 @@ function Normalize-SdkLayout {
 function Assert-SdkIntegrity {
   param([string]$SdkRoot = $SdkDir)
   $required = @(
-    (Join-Path $SdkRoot "tezz.cmd"),
-    (Join-Path $SdkRoot "tezz.ps1"),
+    (Join-Path (Join-Path $SdkRoot "bin") "tezz.exe"),
     (Join-Path $SdkRoot "tezz.mod"),
     (Join-Path (Join-Path $SdkRoot "tools") "tezz.tn"),
     (Join-Path (Join-Path $SdkRoot "lib") "std.tn"),
@@ -356,18 +348,13 @@ function Install-Shims {
     $tezzcExe = Join-Path (Join-Path $SdkDir "bin") "tezzc.exe"
   }
 
-  $cmdShim = "@echo off`r`nset `"TEZZ_SDK_ROOT=$SdkDir`"`r`nset `"TEZZC=$tezzcExe`"`r`n`"$SdkDir\tezz.cmd`" %*`r`n"
-  $psShim = "`$env:TEZZ_SDK_ROOT = `"$SdkDir`"`r`n`$env:TEZZC = `"$tezzcExe`"`r`n& `"$SdkDir\tezz.ps1`" @args`r`nexit `$LASTEXITCODE`r`n"
-  $tezzcShim = "@echo off`r`n`"$tezzcExe`" %*`r`n"
-  $tezzcPsShim = "& `"$tezzcExe`" @args`r`nexit `$LASTEXITCODE`r`n"
-
+  $cli = Join-Path (Join-Path $SdkDir "bin") "tezz.exe"
   foreach ($dir in @($primaryBin, $userBin)) {
-    Set-Content -Path (Join-Path $dir "tezz.cmd") -Value $cmdShim -Encoding ASCII
-    Set-Content -Path (Join-Path $dir "tezz.ps1") -Value $psShim -Encoding ASCII
-    Set-Content -Path (Join-Path $dir "tezzc.cmd") -Value $tezzcShim -Encoding ASCII
-    Set-Content -Path (Join-Path $dir "tezzc.ps1") -Value $tezzcPsShim -Encoding ASCII
-    Copy-Item -Path $tezzcExe -Destination (Join-Path $dir "tezzc.exe") -Force -ErrorAction SilentlyContinue
-    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $dir "tezz.exe")
+    Copy-Item -LiteralPath $tezzcExe -Destination (Join-Path $dir "tezzc.exe") -Force
+    Copy-Item -LiteralPath $cli -Destination (Join-Path $dir "tezz.exe") -Force
+    foreach ($legacy in @("tezz.cmd", "tezz.ps1", "tezzc.cmd", "tezzc.ps1")) {
+      Remove-Item -LiteralPath (Join-Path $dir $legacy) -Force -ErrorAction SilentlyContinue
+    }
   }
 
   Configure-Env -BinDir $primaryBin -SdkRoot $SdkDir
@@ -446,7 +433,7 @@ fn main() -> int:
     throw "Smoke test failed: tezzc buildexe"
   }
 
-  $shimCmd = Join-Path $BinDir "tezz.cmd"
+  $shimCmd = Join-Path $BinDir "tezz.exe"
   if (-not $SkipShimCheck -and (Test-Path $shimCmd)) {
     $verOut = & $shimCmd --version
     if ($LASTEXITCODE -ne 0 -or ($verOut -notmatch "tezz\s+\d+\.\d+")) {
@@ -593,7 +580,7 @@ function Install-Payload {
     Set-ItemProperty -Path $uninstallKey -Name "DisplayVersion" -Value $effectiveVer
     Set-ItemProperty -Path $uninstallKey -Name "Publisher" -Value "TezzCorp Pvt Ltd. (Created by Rohit Pathak)"
     Set-ItemProperty -Path $uninstallKey -Name "InstallLocation" -Value $InstallDir
-    Set-ItemProperty -Path $uninstallKey -Name "DisplayIcon" -Value "$binDir\tezz.cmd,0"
+    Set-ItemProperty -Path $uninstallKey -Name "DisplayIcon" -Value "$binDir\tezz.exe,0"
     Set-ItemProperty -Path $uninstallKey -Name "UninstallString" -Value "`"$InstallDir\uninstall.cmd`""
     Set-ItemProperty -Path $uninstallKey -Name "URLInfoAbout" -Value "https://tezznative.org"
     Set-ItemProperty -Path $uninstallKey -Name "HelpLink" -Value "https://tezznative.org/docs/"

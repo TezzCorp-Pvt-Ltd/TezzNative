@@ -163,6 +163,43 @@ when applicable. The output reports that workspace in
 `prefill_workspace_bytes` separately from the model slab.
 [CUDA prefill results](TENSOR_NN_IMPLEMENTATION_PLAN.md#batched-prompt-prefill) · [CPU prefill results](TENSOR_NN_IMPLEMENTATION_PLAN.md#cpu-projection-tiling-and-batched-prefill)
 
+### CUDA prefill profiling and VRAM targets
+
+Build `TEZZ/examples/generate.tn` with the matching compiler and CUDA
+runtime. Use a tokenizer-bearing `.tnmodel` and a fixed prompt. On PowerShell,
+enable the fast attention kernel and select the contiguous prefill path.
+
+```powershell
+tezzc buildexe TEZZ/examples/generate.tn build/generate.exe --verify
+$env:TEZZ_CUDA_FAST_ATTENTION = '1'
+./build/generate.exe MODEL.tnmodel cuda 32 "Your prompt" --cuda-prefill-attention 1 --prefill-rows 128 --cuda-vram-percent 95 --ids 1 --stats 1 --profile-prefill 1
+```
+
+The stage profile synchronizes CUDA at the timing boundaries. Use a separate
+run without `--profile-prefill` for first-token and decode comparisons. The
+contiguous fast path uses the paged kernel for supported FP32 and FP16 caches
+that fit in one page of up to 2,048 tokens. Unsupported caches use the existing
+attention path. `compare_offline_decoders.py` accepts `--tezz-fast-prefill` and
+`--tezz-vram-percent 95` for the candidate and requires matching token IDs.
+
+For kernel-level timing, use `--trace-prefill 1` in place of `--profile-prefill 1`.
+The CUDA capture range covers initial KV allocation through selection of the
+first generated token. It excludes model loading and subsequent decoding.
+[NVIDIA Nsight Systems capture and statistics](https://docs.nvidia.com/nsight-systems/UserGuide/index.html)
+
+```powershell
+nsys profile --trace=cuda --sample=none --capture-range=cudaProfilerApi --capture-range-end=stop -o build/prefill ./build/generate.exe MODEL.tnmodel cuda 32 "Your prompt" --cuda-prefill-attention 1 --prefill-rows 128 --cuda-vram-percent 95 --trace-prefill 1
+nsys stats --report cuda_gpu_kern_sum --format csv --output - build/prefill.nsys-rep
+```
+
+`--cuda-vram-percent 95` computes the additional tracked CUDA tensor budget
+from the selected device's free and total bytes after model load. An explicit
+`--cuda-bytes` limit can lower it. The serving harness enables the same target
+with `--cuda-vram-percent 95 --cuda-tensor-budget -1`. Allocations are demand
+driven. Driver allocations and changes in memory use by other processes can
+change device-wide usage after the snapshot. The serving report records both
+the scoped tensor peak and sampled device-wide peak.
+
 ### Trained FP32 decoder
 
 The trained comparison uses the published stories260K model, two fixed

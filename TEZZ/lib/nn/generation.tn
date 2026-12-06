@@ -79,6 +79,7 @@ struct DecoderCache:
   sealed_rows:int
   pool:*CachePool
   sampling:SamplingOptions
+  fast_prefill:bool
 
 struct GenerationOptions:
   context:int
@@ -94,6 +95,10 @@ struct GenerationOptions:
   prefill_rows:int
   sampling:SamplingOptions
   prefer_cuda_graph:bool
+  cuda_vram_percent:int
+  profile_prefill:bool
+  trace_prefill:bool
+  fast_prefill:bool
 
 struct GenerationReport:
   status:int
@@ -105,6 +110,7 @@ struct GenerationReport:
   first_token_ns:int
   elapsed_ns:int
   graph_steps:int
+  graph_recoveries:int
   graph_setup_ns:int
   graph_workspace_bytes:int
   graph_weight_bytes:int
@@ -115,6 +121,19 @@ struct GenerationReport:
   verification_ns:int
   prefill_chunks:int
   workspace_hits:int
+  cuda_tensor_limit:int
+  prefill:PrefillProfile
+
+struct PrefillProfile:
+  device:int
+  sync_failed:bool
+  cache_setup_ns:int
+  embedding_ns:int
+  qkv_ns:int
+  attention_ns:int
+  projection_ns:int
+  feedforward_ns:int
+  selection_ns:int
 
 fn _begin_workspace(model:*Module) -> *char:
   let none = 0 as *char
@@ -348,20 +367,38 @@ fn _cached_attention(block:*Module, cache:*DecoderCache, index:int, projected:De
     let first = vector.vector_get<CacheLayer>(cache.layers,index)
     ret tn_dyn_tensor_paged_attention(projected.query,first as *char,cache.layers.len/cache.layer_count,cache.layer_count,offset,cache.format)
   if cache.format == _KV_INT8: ret tn_dyn_tensor_kv8_attention(projected.query,pair.key,pair.value,offset)
+  if cache.fast_prefill && rows > 1 && nn.model.device(block) >= 0:
+    let attention = tn_dyn_tensor_paged_attention(projected.query,pair as *char,1,1,offset,cache.format)
+    if attention != 0: ret attention
   let keys = tn_dyn_tensor_slice(pair.key,2,0,offset+rows,1)
   let values = tn_dyn_tensor_slice(pair.value,2,0,offset+rows,1)
   defer tn_dyn_tensor_free(keys)
   defer tn_dyn_tensor_free(values)
   ret nn.model._decoder_cached_attention(projected,keys,values,offset)
 
-fn _cached_block(block:*Module, cache:*DecoderCache, index:int, input:*char, offset:int, rows:int) -> *char:
+fn _prefill_stamp(profile:*PrefillProfile) -> int:
+  if profile == 0: ret 0
+  if profile.device >= 0 && tzgpu.tz_cuda_sync() != 0: profile.sync_failed = true
+  ret time.monotonic_ns()
+
+fn _cached_block(block:*Module, cache:*DecoderCache, index:int, input:*char, offset:int, rows:int, profile:*PrefillProfile) -> *char:
+  let started = _prefill_stamp(profile)
   let projected = nn.model._decoder_project(block,input,offset,true)
   defer nn.model._free_decoder_projection(projected)
+  let projected_at = _prefill_stamp(profile)
   let attention = _cached_attention(block,cache,index,projected,offset,rows)
   defer tn_dyn_tensor_free(attention)
+  let attended_at = _prefill_stamp(profile)
   let combined = nn.model._decoder_attention_output(block,attention)
   defer tn_dyn_tensor_free(combined)
-  ret nn.model._decoder_residual(block,input,combined)
+  let combined_at = _prefill_stamp(profile)
+  let output = nn.model._decoder_residual(block,input,combined)
+  if profile != 0:
+    profile.qkv_ns = profile.qkv_ns+projected_at-started
+    profile.attention_ns = profile.attention_ns+attended_at-projected_at
+    profile.projection_ns = profile.projection_ns+combined_at-attended_at
+    profile.feedforward_ns = profile.feedforward_ns+_prefill_stamp(profile)-combined_at
+  ret output
 
 fn _embedding(model:*Module, spec:DecoderLayout, tokens:*i32, count:int) -> *char:
   let none = 0 as *char
@@ -392,10 +429,12 @@ fn _logits(model:*Module, spec:DecoderLayout, hidden:*char) -> *char:
   if norm == 0: ret 0 as *char
   ret nn.model._forward(nn.model.sequential_child(model,spec.layers+2),norm)
 
-fn _advance_hidden(model:*Module, spec:DecoderLayout, cache:*DecoderCache, tokens:*i32, offset:int, count:int) -> *char:
+fn _advance_hidden(model:*Module, spec:DecoderLayout, cache:*DecoderCache, tokens:*i32, offset:int, count:int, profile:*PrefillProfile) -> *char:
+  let started = _prefill_stamp(profile)
   let current = _embedding(model,spec,tokens,count)
+  if profile != 0: profile.embedding_ns = profile.embedding_ns+_prefill_stamp(profile)-started
   for i = 0; i < spec.layers && current != 0; i++:
-    let next = _cached_block(nn.model.sequential_child(model,i+1),cache,i,current,offset,count)
+    let next = _cached_block(nn.model.sequential_child(model,i+1),cache,i,current,offset,count,profile)
     tn_dyn_tensor_free(current)
     current = next
   ret current
@@ -462,8 +501,8 @@ fn _select_rows(model:*Module, spec:DecoderLayout, hidden:*char, rows:int, token
       if tokens[i] < 0: ret -1
     ret 0
 
-fn _advance(model:*Module, spec:DecoderLayout, cache:*DecoderCache, tokens:*i32, offset:int, count:int, logits:bool) -> int:
-  let current = _advance_hidden(model,spec,cache,tokens,offset,count)
+fn _advance_profiled(model:*Module, spec:DecoderLayout, cache:*DecoderCache, tokens:*i32, offset:int, count:int, logits:bool, profile:*PrefillProfile) -> int:
+  let current = _advance_hidden(model,spec,cache,tokens,offset,count,profile)
   defer tn_dyn_tensor_free(current)
   if current == 0: ret -1
   if !logits: ret 0
@@ -471,9 +510,14 @@ fn _advance(model:*Module, spec:DecoderLayout, cache:*DecoderCache, tokens:*i32,
   defer tn_dyn_tensor_free(last)
   let token:i32
   let sample_at = SamplingPosition{seed:cache.sampling.seed,position:offset+count-1}
+  let started = _prefill_stamp(profile)
   unsafe:
     if last == 0 || _select_rows(model,spec,last,1,&token,cache.sampling,&sample_at) != 0: ret -1
+  if profile != 0: profile.selection_ns = profile.selection_ns+_prefill_stamp(profile)-started
   ret token as int
+
+fn _advance(model:*Module, spec:DecoderLayout, cache:*DecoderCache, tokens:*i32, offset:int, count:int, logits:bool) -> int:
+  ret _advance_profiled(model,spec,cache,tokens,offset,count,logits,0 as *PrefillProfile)
 
 fn _replay_address(value:*char, ordinal:int, opaque:bool) -> int:
   let storage = tn_dyn_tensor_f32_storage(value,0)
@@ -542,6 +586,7 @@ fn _replay_layer(block:*Module, cache:*CacheLayer, width:int, ordinal:int, weigh
   ret result
 
 fn _capture_replay(model:*Module, spec:DecoderLayout, cache:*Vector<CacheLayer>, capacity:int, format:int, position:int, token:int, weights:*Vector<ReplayWeight>, options:SamplingOptions) -> DecodeReplay:
+  if nn.model.uses_routed_experts(model): ret DecodeReplay{}
   let ordinal = nn.model.device(model)
   let previous = tzgpu.tz_cuda_current_device()
   if previous < 0 || (previous != ordinal && tzgpu.tz_cuda_set_device(ordinal) != 0): ret DecodeReplay{}
@@ -623,6 +668,11 @@ fn _destroy_replay(replay:DecodeReplay):
   tztensor._storage_release(replay.scratch)
   _free_replay_weights(replay.weights)
 
+fn _clear_replay(replay:*DecodeReplay):
+  unsafe:
+    _destroy_replay(*replay)
+    *replay = DecodeReplay{}
+
 fn _replay_next(replay:DecodeReplay, ordinal:int) -> int:
   let previous = tzgpu.tz_cuda_current_device()
   if previous < 0 || (previous != ordinal && tzgpu.tz_cuda_set_device(ordinal) != 0): ret -1
@@ -641,14 +691,16 @@ fn _prefill_chunk_rows(cache:*DecoderCache, count:int, step:int, chunk_rows:int)
     if remaining < rows: rows = remaining
   ret rows
 
-fn _prefill_from(model:*Module, spec:DecoderLayout, cache:*DecoderCache, prompt:*i32, count:int, first:int, chunk_rows:int, report:*GenerationReport, select:bool) -> int:
+fn _prefill_from(model:*Module, spec:DecoderLayout, cache:*DecoderCache, prompt:*i32, count:int, first:int, chunk_rows:int, report:*GenerationReport, select:bool, profile:*PrefillProfile) -> int:
   let step = first
   let token = -1
   while step < count:
     let rows = _prefill_chunk_rows(cache,count,step,chunk_rows)
     unsafe:
+      let started = _prefill_stamp(profile)
       if !_ensure_cache_page(model,cache,step,report): ret GENERATE_MEMORY
-      token = _advance(model,spec,cache,prompt+step,step,rows,select && step+rows == count)
+      if profile != 0: profile.cache_setup_ns = profile.cache_setup_ns+_prefill_stamp(profile)-started
+      token = _advance_profiled(model,spec,cache,prompt+step,step,rows,select && step+rows == count,profile)
     if token < 0: ret GENERATE_BACKEND
     report.prefill_chunks = report.prefill_chunks+1
     step = step + rows
@@ -662,14 +714,39 @@ fn _reserve_cache(model:*Module, cache:*DecoderCache, capacity:int, report:*Gene
   ret true
 
 // A callback returns nonzero to cancel after consuming the supplied token.
+fn _restore_prefill_device(previous:int, device:int):
+  if previous >= 0 && previous != device: tzgpu.tz_cuda_set_device(previous)
+
+fn _initial_prefill(model:*Module, spec:DecoderLayout, cache:*DecoderCache, prompt:*i32, count:int, options:GenerationOptions, report:*GenerationReport, profile:*PrefillProfile) -> int:
+  let started = _prefill_stamp(profile)
+  if !_reserve_cache(model,cache,count+options.new_tokens-1,report): ret GENERATE_MEMORY
+  if profile != 0: profile.cache_setup_ns = _prefill_stamp(profile)-started
+  ret _prefill_from(model,spec,cache,prompt,count,0,options.prefill_rows,report,true,profile)
+
 fn _decode(model:*Module, spec:DecoderLayout, prompt:*i32, count:int, options:GenerationOptions, report:*GenerationReport, emit:fn(int,int)->int, user:int, format:int) -> int:
   let cache = _new_cache(spec,options.page_rows,format)
   cache.sampling = options.sampling
+  cache.fast_prefill = options.fast_prefill
   defer _free_cache(cache.layers)
   let token = -1
+  let profile:*PrefillProfile
+  let previous = -1
+  let device = nn.model.device(model)
+  if (options.profile_prefill || options.trace_prefill) && device >= 0:
+    previous = tzgpu.tz_cuda_current_device()
+    if previous < 0 || (previous != device && tzgpu.tz_cuda_set_device(device) != 0): ret GENERATE_BACKEND
+  defer _restore_prefill_device(previous,device)
   unsafe:
-    if !_reserve_cache(model,&cache,count+options.new_tokens-1,report): ret GENERATE_MEMORY
-    token = _prefill_from(model,spec,&cache,prompt,count,0,options.prefill_rows,report,true)
+    if options.profile_prefill:
+      report.prefill.device = device
+      profile = &report.prefill
+    if options.trace_prefill && tzgpu.tz_cuda_profiler(1) != 0: ret GENERATE_BACKEND
+    token = _initial_prefill(model,spec,&cache,prompt,count,options,report,profile)
+    if options.trace_prefill:
+      let synced = tzgpu.tz_cuda_sync()
+      let stopped = tzgpu.tz_cuda_profiler(0)
+      if synced != 0 || stopped != 0: ret GENERATE_BACKEND
+    if profile != 0 && profile.sync_failed: ret GENERATE_BACKEND
   if token < 0: ret token
   if token == options.eos: ret GENERATE_EOS
   report.first_token_ns = time.monotonic_ns()
@@ -688,12 +765,22 @@ fn _decode(model:*Module, spec:DecoderLayout, prompt:*i32, count:int, options:Ge
       report.graph_workspace_bytes = replay.bytes
       for index = 0; index < replay.weights.len; index++:
         report.graph_weight_bytes = report.graph_weight_bytes + vector.vector_get<ReplayWeight>(replay.weights,index).bytes
-  defer _destroy_replay(replay)
+  let live_replay:*DecodeReplay
+  unsafe: live_replay = &replay
+  defer _clear_replay(live_replay)
   for i = 1; i < options.new_tokens; i++:
     if replay.handle > 0:
-      token = _replay_next(replay,nn.model.device(model))
-      if token >= 0: report.graph_steps = report.graph_steps+1
-    else:
+      let selected = _replay_next(replay,nn.model.device(model))
+      if selected >= 0:
+        token = selected
+        report.graph_steps = report.graph_steps+1
+      else:
+        if options.cuda_graph: ret GENERATE_BACKEND
+        // Replay can write the current KV row before it fails. Reprocessing
+        // the last emitted token overwrites that row at the same position.
+        _clear_replay(live_replay)
+        report.graph_recoveries = report.graph_recoveries+1
+    if replay.handle == 0:
       let next = token as i32
       let position = count+i-1
       unsafe:
@@ -750,16 +837,19 @@ fn _lookup_proposals(history:*i32, length:int, tile:*i32, limit:int) -> int:
 fn _speculate(model:*Module, spec:DecoderLayout, draft:*Module, proposal:DecoderLayout, prompt:*i32, count:int, options:GenerationOptions, lookahead:int, report:*GenerationReport, emit:fn(int,int)->int, user:int, format:int) -> int:
   let target_cache = _new_cache(spec,options.page_rows,format)
   target_cache.sampling = options.sampling
+  target_cache.fast_prefill = options.fast_prefill
   let draft_cache:DecoderCache
   if draft != 0:
     draft_cache = _new_cache(proposal,options.page_rows,format)
     draft_cache.sampling = options.sampling
+    draft_cache.fast_prefill = options.fast_prefill
   defer _free_cache(target_cache.layers)
   defer _free_cache(draft_cache.layers)
   unsafe:
     let capacity = count+options.new_tokens-1
     if !_reserve_cache(model,&target_cache,capacity,report): ret GENERATE_MEMORY
-    let token = _prefill_from(model,spec,&target_cache,prompt,count,0,options.prefill_rows,report,true)
+    let token = _prefill_from(model,spec,&target_cache,prompt,count,0,options.prefill_rows,report,true,0 as *PrefillProfile)
+    target_cache.fast_prefill = false
     if token < 0: ret token
     if token == options.eos: ret GENERATE_EOS
     report.first_token_ns = time.monotonic_ns()
@@ -771,7 +861,8 @@ fn _speculate(model:*Module, spec:DecoderLayout, draft:*Module, proposal:Decoder
     let history:*i32
     if draft != 0:
       if !_reserve_cache(draft,&draft_cache,capacity,report): ret GENERATE_MEMORY
-      let prepared = _prefill_from(draft,proposal,&draft_cache,prompt,count,0,options.prefill_rows,report,false)
+      let prepared = _prefill_from(draft,proposal,&draft_cache,prompt,count,0,options.prefill_rows,report,false,0 as *PrefillProfile)
+      draft_cache.fast_prefill = false
       if prepared < 0: ret prepared
     else:
       history_storage = tn_tensor_storage_alloc_f32(capacity+1)
@@ -812,7 +903,7 @@ fn _speculate(model:*Module, spec:DecoderLayout, draft:*Module, proposal:Decoder
       report.draft_proposed = report.draft_proposed+rows-1
       let offered = rows
       let verified_at = time.monotonic_ns()
-      let hidden = _advance_hidden(model,spec,&target_cache,&tile[0],position,rows)
+      let hidden = _advance_hidden(model,spec,&target_cache,&tile[0],position,rows,0 as *PrefillProfile)
       let selected = -1
       if hidden != 0:
         if options.sampling.temperature > 0.0:
@@ -865,10 +956,13 @@ fn _generate(model:*Module, draft:*Module, lookahead:int, prompt:*i32, count:int
   if spec.layers == 0 || prompt == 0 || count < 1 || options.context < 1 || options.context > 1048576 || options.new_tokens < 1 || options.eos < -1 || options.eos >= spec.vocabulary || options.host_limit < -1 || options.cuda_limit < -1 || options.cpu_threads < 1 || options.cpu_threads > 32 || emit == 0:
     ret report
   if options.half_cache && options.int8_cache: ret report
+  if options.cuda_vram_percent < 0 || options.cuda_vram_percent > 95: ret report
   if options.page_rows < 0 || options.page_rows > 256: ret report
   if !_valid_prefill_rows(options.prefill_rows): ret report
   if !nn.sampling.valid(options.sampling): ret report
   if lookahead < 0 || lookahead > _MAX_DRAFT_TOKENS: ret report
+  if options.profile_prefill && lookahead > 0: ret report
+  if options.trace_prefill && (lookahead > 0 || options.profile_prefill || nn.model.device(model) < 0): ret report
   let proposal:DecoderLayout
   if draft != 0:
     proposal = layout(draft)
@@ -884,7 +978,13 @@ fn _generate(model:*Module, draft:*Module, lookahead:int, prompt:*i32, count:int
     report.status = GENERATE_CONTEXT
     ret report
   let limit = options.host_limit
-  if nn.model.device(model) >= 0: limit = options.cuda_limit
+  if nn.model.device(model) >= 0:
+    options.cuda_limit = tzgpu.cuda_tensor_limit(nn.model.device(model),options.cuda_limit,options.cuda_vram_percent)
+    if options.cuda_vram_percent > 0 && options.cuda_limit < 0:
+      report.status = GENERATE_MEMORY
+      ret report
+    limit = options.cuda_limit
+  report.cuda_tensor_limit = options.cuda_limit
   let format = _cache_format(options)
   let row_bytes = _cache_row_bytes(spec,format)
   if limit >= 0 && options.page_rows == 0 && draft == 0:

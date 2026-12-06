@@ -1,0 +1,343 @@
+# Local AI verification
+
+Keeping Q8 weights packed is the largest measured improvement in this run.
+It accelerates the CPU path with no GPU, and it reduces the number of bytes a
+GPU expert cache must keep and transfer. A separate cache policy uses recent
+expert reuse to decide whether a miss should replace resident weights or run
+on CPU.
+
+## Shared weights and routed experts
+
+The trained TinyMoE-100M checkpoint has ten decoder blocks, eight experts per
+block, and a top-two router. Tests use the same checkpoint, two TinyStories
+prompts of 12 and 13 input tokens, a 1,024-token context, four CPU threads,
+greedy decoding, and 32 output tokens per prompt. Each packed-versus-expanded
+trial discards one warmup pair and records five timed pairs. Both TezzNative
+profiles generated the same 64 token IDs on each listed machine. [Checkpoint revision](https://huggingface.co/FlameF0X/TinyMoE-100m-2x8-retrained/tree/0c1d097c964b949bc0092fa8e99c88c325421167)
+
+| Device and expert cache cap | Expanded Q8 decode, tokens/s | Resident Q8 decode, tokens/s | Expanded → resident peak process RAM |
+| --- | ---: | ---: | ---: |
+| Snapdragon X Elite, ARM64 WSL CPU | 55–56 | 130 | 410 → 119 MiB |
+| Intel Core i5-12400F, Windows x64 CPU | 64 | 151–154 | 409 → 118 MiB |
+| GTX 1650 4 GiB, 33.75 MiB cap, reuse policy | 34–37 | 88–90 | 556–557 → 356 MiB |
+| RTX 3060, 33.75 MiB cap, reuse policy | 82–83 | 149–157 | 570 → 372 MiB |
+| RTX 3060, 270 MiB cap, reuse policy | 177–179 | 194–210 | 570 → 371 MiB |
+
+On the RTX 3060 under the 33.75 MiB cap, resident Q8 brought first-token latency
+from 77–82 ms to 41–42 ms. With the larger cap, peak expert residency was
+67–68 MiB for resident Q8 and 253–257 MiB for expanded Q8. These residency
+counters cover cached expert matrices. They exclude shared decoder weights,
+the KV cache, CUDA driver allocations, and display memory.
+
+The GTX 1650 produced the same 64 output IDs as the ARM64 CPU and RTX 3060.
+First-token latency fell from 122–128 ms to 56–58 ms on that 4 GiB card.
+Its paired runs compare both TezzNative layouts. The llama.cpp comparison
+ran on ARM64, Intel, and the RTX 3060.
+
+On ARM64 CPU, a separate 367-token prompt matched all 24 output IDs between
+the two TezzNative profiles and llama.cpp. Resident Q8 brought first-token
+latency from 2.47 to 1.65 seconds and decode from 45 to 72 tokens/s over three
+measured pairs.
+
+The 33.75 MiB cap fits ten expanded experts. Under that cap, admitting all
+misses with LRU uploaded 2,305–2,319 MiB across prefill and decode. Reuse-based
+admission uploaded 162–196 MiB and increased decode from 40 to 72–82 tokens/s
+with the same token IDs. First-token latency increased from 52–62 ms to
+81–93 ms in that expanded-weight comparison. The policy stays opt-in.
+Resident Q8 with the reuse policy further reduced uploads to 88–107 MiB.
+[Cache implementation](../TEZZ/lib/nn/moe.tn) · [Benchmark data](../benchmarks/references/results/local-ai-verification.json)
+
+The FP32 checkpoint produced 64 out of 64 matching greedy token IDs against
+llama.cpp on ARM64 WSL. The Q8 checkpoint's reference conversations diverged
+on some prompts. Full reference and target token IDs are in the benchmark
+record. llama.cpp reached 586–679 tokens/s in the paired ARM64 resident-Q8
+tests and 1,098–1,114 on the RTX 3060 with all reference weights on GPU.
+The RTX reference used full residency, so those figures are an engine
+baseline. The equal-cache-budget comparison is between TezzNative profiles.
+[llama.cpp expert-cache controls](https://github.com/ggml-org/llama.cpp/blob/master/docs/moe-cache.md)
+
+## Shared base and trained adapters
+
+The stories260K adapter experiment trains rank four across 35 projections
+for 16 updates, with a batch of four and a learning rate of 0.001. It uses
+64 training rows and 64 separate validation rows from TinyStories. Each
+validation pass covers 4,096 target tokens. The 70 trainable tensors occupy
+92,480 bytes. The exported model merges the adapters into the inference
+graph, and a fresh process reloads it and independently scores the same split.
+[Pinned dataset](https://huggingface.co/datasets/roneneldan/TinyStories/tree/f54c09fd23315a6f9c86f9dc80f725de7d8f9c64) · [Reference trainer](../benchmarks/references/train_stories260k.tn)
+
+| Profile | Initial held-out cross-entropy | Reloaded held-out cross-entropy |
+| --- | ---: | ---: |
+| Frozen FP32 base | 1.066193 | 1.066193 |
+| FP32 base plus LoRA | 1.066193 | 1.062239 |
+| NF4 base plus QLoRA | 1.226840 | 1.193490 |
+
+This is a measured adaptation result on short stories. Coding and math
+quality, delivery of independent adapter files, and hot switching among
+domains still need their own end-to-end checks. LoRA can specialize a
+shared base. Its quality benefit and the decoder's throughput are separate
+measurements. [LoRA paper](https://arxiv.org/abs/2106.09685)
+
+## General-purpose model check
+
+Qwen2.5-0.5B-Instruct Q8_0 ran two 32-token continuations on the i5-12400F
+and RTX 3060. TezzNative reached 19.4 tokens/s on CPU and 234–236 on CUDA.
+llama.cpp reached 56 on CPU and 306–313 on CUDA. TezzNative's peak process
+working set was 787 MiB on CPU and 969 MiB with CUDA. One prompt matched all
+32 reference token IDs and the other shared a 13-token prefix on both devices.
+These figures establish local execution of a small instruction model. They
+leave code and math accuracy and low-memory support across laptop models
+open. [Model publisher](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF) · [Raw samples and token IDs](../benchmarks/references/results/local-ai-verification.json)
+
+### Qwen CPU decoder optimization
+
+CPU tensor kernels now reuse the workers for the lifetime of an execution
+budget. The x86 INT8 path uses AVX-VNNI where available and AVX2 otherwise.
+It groups four output columns and prepares 32 activation values together,
+preserving the scalar quantizer's ties-away rounding and double-precision
+accumulation. The Q8 path benefits from worker reuse even when INT8
+activation quantization is disabled. [CPU workers](../TEZZC/runtime/tensor_cpu_parallel.h) · [x86 kernels](../TEZZC/runtime/dynamic_int8_impl.h) · [Intel AVX2 VNNI specification](https://edc.intel.com/content/www/us/en/design/ipla/software-development-platforms/client/platforms/alder-lake-desktop/12th-generation-intel-core-processors-datasheet-volume-1-of-2/intel-avx2-vector-neural-network-instructions-avx2-vnni/)
+
+| Intel i5-12400F profile | Previous TezzNative | Updated TezzNative | llama.cpp |
+| --- | ---: | ---: | ---: |
+| Source Q8, four threads | 19.5–19.6 tok/s | 22.4–22.6 tok/s | 55.2–56.6 tok/s |
+| INT8 activations, six threads | 26.8–27.1 tok/s | 38.4–39.1 tok/s | 55.3–55.8 tok/s |
+
+Each range covers two prompts on the same pinned Qwen2.5-0.5B-Instruct Q8_0
+weights and identical generation settings. The packed-Q8 comparison records
+three measured pairs and the final INT8 comparison records five. Decode
+timing begins after the first token. The final INT8 profile reduced
+first-token latency from 105–146 ms to 58–74 ms. Before and after builds
+emitted identical 32-token continuations for both prompts. llama.cpp
+matched all 32 IDs on one prompt and the first 13 on the other. The raw record
+includes both continuations and every timed sample.
+
+Twelve CPU threads reached 20.9–22.3 tok/s on the same Intel host. Six was
+the faster setting for these prompts. The final runtime matched all bytes
+in 216 x64 INT8 affine cases covering signed half ties, ReLU, and incomplete
+block and column tiles. The signed-half-tie regression also passed on
+the RTX 3060.
+
+A separate RTX 3060 CUDA Graph trial batched eight token readbacks per host
+synchronization. It produced identical output IDs and measured 232–234
+tok/s compared with 234–237 for ordinary graph replay. The eight-token
+readback trial was removed after measurement. llama.cpp reached 311–312
+tok/s in that comparison. [Paired decoder timing records](../benchmarks/references/results/qwen-decoder-speed.json)
+
+To reproduce the INT8 comparison, build `generate.tn` with each native
+runtime and keep the matching runtime libraries beside each executable.
+Use a TezzNative archive imported from the same Q8_0 source checkpoint shown
+in the timing record.
+
+```text
+python benchmarks/references/compare_moe.py --generate UPDATED_GENERATOR --against-generate CONTROL_GENERATOR --llama-server LLAMA_SERVER --model QWEN.gguf --archive QWEN.tnmodel --device cpu --context 1024 --threads 6 --runs 5 --tokens 32 --weight-int8 --report-reference-divergence --prompt "The capital of France is" --prompt "The main reason the sky looks blue is"
+```
+
+### Compact INT8 weights and paired projection rows
+
+On CPUs with AVX-VNNI and F16C, the dense Q8_0-to-INT8 loader can store eight
+projection outputs together and keep their scales as FP16 when the conversion
+is exact. An incompatible weight matrix uses the canonical layout. Prompt and
+speculative verification batches reuse each weight tile and scale across two
+rows. Both kernels keep FP64 accumulation in the same block order. The Qwen
+model's tensor storage fell from 702,349,312 to 671,476,736 bytes (29.44 MiB).
+[Tiled kernels](../TEZZC/runtime/dynamic_int8_tiles.h)
+
+| Intel i5-12400F workload | Prior TezzNative decode | Compact TezzNative decode | llama.cpp decode | IDs matching llama.cpp |
+| --- | ---: | ---: | ---: | ---: |
+| Capital of France, 5 prompt tokens | 38.88 tok/s | 43.74 tok/s | 55.63 tok/s | 13 of 32 |
+| Sky color, 8 prompt tokens | 38.61 tok/s | 43.45 tok/s | 55.63 tok/s | 32 of 32 |
+| Repeated dialogue, 162 prompt tokens, lookup on | 63.05 tok/s | 86.16 tok/s | 160.59 tok/s | 24 of 24 |
+| Repeated logs, 242 prompt tokens, lookup on | 54.94 tok/s | 71.49 tok/s | 138.04 tok/s | 24 of 24 |
+
+The runs used the same Qwen2.5-0.5B-Instruct Q8_0 checkpoint, six threads, a
+1,024-token llama.cpp context, and llama.cpp `4c0ad42`. The benchmark used five measured
+pairs for ordinary decode and three per prompt with lookup. The lookup runs
+enabled speculation in both engines with a maximum draft length of 15.
+TezzNative accepted all 20 drafted tokens in each repeated workload. Both
+TezzNative builds produced identical continuations on all four prompts.
+Short-prompt first-token time fell from 54.85 to 40.86 ms and from 74.50 to
+58.26 ms. llama.cpp led decode on all four workloads.
+[Timing samples and token IDs](../benchmarks/references/results/qwen-int8-weight-layout.json)
+
+The layout fixture checked byte-exact conversion to canonical INT8 weights and
+byte-exact affine output. It exercised AVX-VNNI dispatch on Intel x64, native
+CPU-to-CUDA placement on the RTX 3060, and the portable bytecode path. The
+Windows ARM64 and ARM64 WSL NN suites each passed 24 checks. Final focused
+native and bytecode layout checks also passed on both ARM64 systems.
+[Layout regression](../TEZZ/tests/regression/sdk_ai/nn_model_inference.tn)
+
+Use the paired command above with the compact and prior INT8 builds. For the
+lookup measurements, use `--lookup 15 --runs 3 --tokens 24` and pass the exact
+prompts from the timing record.
+
+### Aligned Q8 CUDA projection
+
+The single-token CUDA projection loads two adjacent Q8_0 blocks as 17 aligned
+32-bit words. A byte permutation extracts the first block's coefficients.
+The second block is already aligned. The kernel preserves the FP32 multiply-add
+order and applies no new quantization. It uses the existing kernel for odd
+block counts, small output widths, and unaligned inputs or weights.
+[Kernel](../TEZZC/lib/tzgpu/q8.cuh)
+
+| RTX 3060 workload | Prior TezzNative | Aligned TezzNative | llama.cpp with Flash Attention | IDs matching llama.cpp |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3-0.6B, France | 203.75 tok/s | **228.38 tok/s** | 225.11 tok/s | 32 of 32 |
+| Qwen3-0.6B, sky color | 202.43 tok/s | **226.46 tok/s** | 221.48 tok/s | 32 of 32 |
+| Qwen2.5-0.5B-Instruct, France | 263.86 tok/s | 287.80 tok/s | **312.29 tok/s** | 13 of 32 |
+| Qwen2.5-0.5B-Instruct, sky color | 262.47 tok/s | 288.61 tok/s | **312.10 tok/s** | 32 of 32 |
+
+Each row is the median of five measured pairs after one warmup. Each pair used
+the same Q8_0 checkpoint and prompt tokens, greedy decoding, FP32 KV storage,
+and full GPU offload. The llama.cpp `4c0ad42` server used a 1,024-token context.
+TezzNative used CUDA Graph replay for all 31 steps after the first token, with
+`TEZZ_CUDA_FAST_ATTENTION=1` and `TEZZ_CUDA_Q8_FP16=1` for both builds. The
+decode projection uses FP32 activations. Both TezzNative builds generated
+identical continuations on all four prompts. TezzNative led in nine of ten
+Qwen3 pairs. The Qwen3 result covers decode throughput on these short prompts.
+[Timing samples and token IDs](../benchmarks/references/results/qwen-cuda-aligned-projection.json)
+
+Nine projection cases produced byte-identical FP32 results on each GPU,
+including odd widths and unaligned inputs. The RTX 3060 and GTX 1650 each
+passed 22 native and bytecode NN regression checks. The Windows ARM64 CPU
+suite passed 24 checks. The smaller Stories15M replay timings on the GTX 1650
+were roughly even between builds. Grouping Q/K/V and gate/up launches reduced
+throughput in the separate CUDA trial, so those kernels were dropped.
+
+The paired harness records whether Flash Attention is enabled in the reference
+and can require graph replay in TezzNative. Build the same generator for both
+runs and place each CUDA runtime next to its executable.
+
+```text
+python benchmarks/references/compare_moe.py --generate ALIGNED_GENERATOR --against-generate CONTROL_GENERATOR --llama-server LLAMA_SERVER --model QWEN.gguf --archive QWEN.tnmodel --device cuda --context 1024 --threads 4 --runs 5 --tokens 32 --reference-flash-attention --require-cuda-graph --report-reference-divergence --prompt "The capital of France is" --prompt "The main reason the sky looks blue is"
+```
+
+### CUDA readback and VRAM ceiling
+
+CUDA Graph replay can publish each token to a page-locked host slot. The
+runtime reads the slot after stream synchronization. Contexts without host
+mapping use the stream-copy path. The opt-in Q8 INT8 activation profile uses
+paired aligned weight loads and preserves the existing DP4A accumulation order.
+[Replay implementation](../TEZZC/lib/tzgpu/decoder_graph.cuh) · [Integer kernel](../TEZZC/lib/tzgpu/int8_affine.cuh)
+
+The generation CLI defaults to a 95% CUDA memory ceiling. It applies the
+available headroom to model placement and checks it again for KV storage and
+generation workspaces. An explicit `--cuda-vram-percent 0` disables the ceiling.
+On a 12 GiB RTX 3060, 95% is about 11.4 GiB before subtracting memory already
+in use. The ceiling is a budget for needed allocations. A smaller model leaves
+the rest of the VRAM free. Dense `auto` mode can keep a loaded model in RAM
+when CUDA placement fails, or retry on CPU when a generation allocation fails
+before the first token. MoE inference can keep shared weights on CUDA and run
+uncached experts from RAM. [Model placement](../TEZZ/lib/nn/model.tn) · [CLI](../TEZZ/examples/generate.tn)
+
+The CUDA sources for llama.cpp use integer dot products for quantized decoding
+and offer managed allocation as an explicit mode. TezzNative retains FP32
+activations by default. A separate experiment that kept a repacked output
+matrix in spare VRAM slowed both measured Qwen2.5 prompts and was dropped.
+[llama.cpp quantized dot products](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-cuda/vecdotq.cuh) · [llama.cpp allocation](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-cuda/ggml-cuda.cu)
+
+| RTX 3060 Q8_0 decode | Previous TezzNative | Updated TezzNative | llama.cpp with Flash Attention | IDs matching llama.cpp |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3-0.6B, France | 226.05 tok/s | 230.58 tok/s | 225.11 tok/s | 32 of 32 |
+| Qwen3-0.6B, sky color | 228.25 tok/s | 228.75 tok/s | 228.53 tok/s | 32 of 32 |
+| Qwen2.5-0.5B-Instruct, France | 287.68 tok/s | 290.11 tok/s | 318.64 tok/s | 13 of 32 |
+| Qwen2.5-0.5B-Instruct, sky color | 288.18 tok/s | 292.26 tok/s | 315.59 tok/s | 32 of 32 |
+
+Five measured pairs per prompt used `llama.cpp` revision `4c0ad42`, FP32
+KV caches, and the same Q8_0 checkpoint and prompt IDs. Both TezzNative
+builds produced identical continuations throughout. On the GTX 1650,
+Stories15M improved from 917–944 to 948–975 tok/s in two TezzNative-only
+comparisons. In the separate opt-in integer profile on the RTX 3060, the
+paired weight loads raised Qwen2.5 from 274–276 to 287–288 tok/s and Qwen3
+from 216 to 225–226 tok/s. Their continuations matched the previous
+TezzNative integer profile. [Raw timings, token IDs and allocator checks](../benchmarks/references/results/cuda-readback-vram-policy.json)
+
+The CLI now selects batched CUDA attention for dense prompts of 128 tokens
+or more. `--cuda-prefill-attention 0` restores the previous selection. On the
+766-token Qwen2.5 prompt, median time to first token fell from 1,602 to
+1,446 ms with the default environment. With the existing fast CUDA attention
+and Tensor Core prefill settings enabled on both sides, median time fell from
+1,539 to 328 ms. Both comparisons matched every generated token with
+llama.cpp. The latter reference reported 39 ms of prompt processing and
+282 tokens/s in decode, compared with 203 tokens/s for TezzNative.
+[Long-prompt samples](../benchmarks/references/results/cuda-readback-vram-policy.json)
+
+On both NVIDIA cards, the CLI rejected CUDA placement under the 1% ceiling
+used for the pressure test. Dense `auto` generated the same 32 IDs as a CPU
+run both when placement was rejected and when a one-byte CUDA request budget
+forced a retry before the first token. The RTX 3060 reported 12,288 MiB of
+dedicated capacity and NVML sampled up to 1,464 MiB during the Qwen2.5 test.
+The 95% ceiling left enough headroom for the model and its working storage.
+Each of Windows ARM64, Linux ARM64 WSL, Linux x64 WSL, Windows x64 with the
+RTX 3060, and Windows x64 with the GTX 1650 passed 24 NN checks in native and
+bytecode modes. [Allocator and platform checks](../benchmarks/references/results/cuda-readback-vram-policy.json)
+
+### Parallel token selection and replay recovery
+
+CPU greedy selection uses AVX2 or NEON when available. The scalar and SIMD
+paths reject nonfinite logits and choose the lowest ID when scores tie. For a
+151,936-entry vocabulary, selection fell from 78.83 to 12.69 microseconds on
+Windows x64, from 140.05 to 20.29 microseconds on Linux x64 WSL, and from
+46.15 to 25.45 microseconds on Linux ARM64 WSL. These are operator timings.
+Each platform also passed 131 direct correctness cases.
+[CPU implementation](../TEZZC/lib/tzcpu/transformer.h)
+
+CUDA Graph greedy selection reduces vocabulary tiles independently and reuses
+the attention workspace for the tile winners. The last kernel writes the
+token and advances the cache position. For compatible long-context heads,
+the default FP64 attention path reads keys in tiles and combines compensated
+value sums across several threads. Explicit fast-attention profiles continue
+to select their existing kernels. Adjacent lanes read contiguous keys from
+device memory, and the padded on-chip tile avoids bank conflicts in the
+subsequent score calculation. [CUDA decoder](../TEZZC/lib/tzgpu/decoder_graph.cuh) · [CUDA memory access guidance](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/#shared-memory-in-matrix-multiplication-c-ab)
+
+The GTX 1650 fault-injection test returned a failure after a graph replay had
+written its KV row. Preferred replay recomputed the row and produced all 32
+control tokens. Explicit graph mode returned the backend error after the two
+tokens it had already emitted. The test provider also passed 40 token-selection
+cases and matched all 36 FP32 and FP16 cache attention outputs byte for byte.
+[Recovery implementation](../TEZZ/lib/nn/generation.tn)
+
+| RTX 3060, default FP64 attention | Previous TezzNative | Updated TezzNative | llama.cpp with Flash Attention |
+| --- | ---: | ---: | ---: |
+| Qwen2.5-0.5B-Instruct, 766 prompt tokens | 67.59 tok/s | 113.51 tok/s | 280.55 tok/s |
+| Qwen2.5-0.5B-Instruct, two short prompts | 256.22–256.79 tok/s | 258.83–261.75 tok/s | 314.24–319.70 tok/s |
+| Qwen3-0.6B, two short prompts | 194.91–197.14 tok/s | 196.36–199.05 tok/s | 224.27–225.97 tok/s |
+| TinyLlama-1.1B, short prompt | 154.18 tok/s | 156.58 tok/s | 216.43 tok/s |
+
+The paired Q8_0 runs used four measured rounds after warmup. Both TezzNative
+builds emitted the same IDs in every measured request. The long Qwen2.5 run,
+both Qwen3 runs, and the TinyLlama run also matched all output IDs from the
+llama.cpp reference. The short-prompt rates are separate from the opt-in
+fast CUDA attention measurements above.
+
+With the same 33.75 MiB expert cache on both TezzNative builds, TinyMoE-100M
+changed from 137 to 138 tok/s on one prompt and from 164 to 161 tok/s on the
+other. Stories15M on the GTX 1650 stayed within 1% of its control on both
+prompts. Token IDs matched between the TezzNative builds in these runs too.
+
+The native and bytecode NN suites passed 24 checks each on the RTX 3060 and
+GTX 1650 under Windows x64, Windows ARM64, and Linux x64 and ARM64 under WSL.
+[Paired timings, token IDs, and regression results](../benchmarks/references/results/parallel-token-selection.json)
+
+## Reproduce the paired comparison
+
+Convert the pinned TinyMoE-100M safetensors through llama.cpp revision
+`0c8a972` using `convert_hf_to_gguf.py MODEL_DIR --outtype q8_0`. The tested
+Q8_0 file is 106,894,432 bytes with SHA-256
+`3d0545317e385c7e83a3e3afacf38bf9574cb1c61fcfb958ac25d01aeba81fbf`.
+
+```text
+tezzc buildexe TEZZ/examples/generate.tn generate.exe --verify
+python benchmarks/references/compare_moe.py --generate generate.exe --llama-server LLAMA_SERVER --model MODEL.gguf --device cpu --context 1024 --threads 4 --runs 5 --tokens 32 --moe-source-q8 --against-expanded-q8 --report-reference-divergence --prompt "Once upon a time a little rabbit found a golden key" --prompt "Lily looked out of the window and saw a little bird"
+```
+
+The comparison fails if the TezzNative profiles produce different token IDs
+or a cache exceeds its cap. In-engine decode excludes the first token and
+model loading. Recorded process wall time includes model loading, and peak
+process RAM comes from the operating system. Scope and version differences
+between the two engines are retained in the report.
+
+`nn_model` regressions passed in native and bytecode on Windows ARM64 and
+ARM64 WSL. The packed expert correctness fixture also passed on both CUDA
+cards, including a cache miss routed to the CPU. [Regression fixture](../TEZZ/tests/regression/sdk_ai/nn_model_moe.tn)

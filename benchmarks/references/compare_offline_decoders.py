@@ -26,10 +26,17 @@ def field(lines, name):
 
 def tezz_measure(args, prompt, executable=None):
     prefill = getattr(args, "prefill_rows", None)
+    tuning = []
+    if executable is None:
+        if getattr(args, "tezz_fast_prefill", False):
+            tuning.extend(("--cuda-prefill-attention", 1))
+        if getattr(args, "tezz_vram_percent", 0):
+            tuning.extend(("--cuda-vram-percent", args.tezz_vram_percent))
     lines = run(
         executable or args.tezz, args.archive, args.device, args.tokens, prompt,
         "--cpu-threads", 1, "--ids", 1, "--stats", 1, "--cuda-graph", int(args.tezz_cuda_graph),
         *(("--prefill-rows", prefill) if prefill is not None else ()),
+        *tuning,
     )
     tokens = [int(line) for line in lines if line.isdecimal()]
     first = field(lines, "first_token_ns")
@@ -116,6 +123,8 @@ def main():
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--context", type=int, default=128, help="Context capacity in the llama.cpp reference")
     parser.add_argument("--prefill-rows", type=int, help="Use the same prompt chunk size in both engines")
+    parser.add_argument("--tezz-fast-prefill", action="store_true", help="Use contiguous CUDA prompt attention in the candidate")
+    parser.add_argument("--tezz-vram-percent", type=int, choices=range(0, 96), metavar="0..95", default=0)
     args = parser.parse_args()
     if not 3 <= args.context <= 32768 or not 2 <= args.tokens < args.context or args.rounds < 1:
         parser.error("choose a context up to 32768, at least two output tokens within it, and at least one timed round")

@@ -5,6 +5,7 @@ import "nn.sampling"
 import "nn.serving_cache"
 import "nn.tensor_ops"
 import "time"
+import "tzgpu"
 
 extern fn tn_dyn_tensor_slice(value:*char, axis:int, first:int, end:int, step:int) -> *char
 extern fn tn_dyn_tensor_free(value:*char) -> int
@@ -50,6 +51,9 @@ struct ServingReport:
   graph_steps:int
   graph_setup_ns:int
   workspace_hits:int
+  cuda_tensor_limit:int
+  prefill_ns:int
+  decode_ns:int
 
 struct _Sequence:
   id:int
@@ -121,6 +125,7 @@ fn _admit(model:*Module, spec:DecoderLayout, one:*_Sequence, request:GenerationR
         ret false
     one.cache = nn.generation._new_cache(spec,options.page_rows,format)
     one.cache.sampling = options.sampling
+    one.cache.fast_prefill = options.fast_prefill
     one.cache.sampling.seed = options.sampling.seed ^ request.sampling_stream
     one.cache.pool = &shared.pool
     let cache_report:GenerationReport
@@ -142,9 +147,11 @@ fn _admit(model:*Module, spec:DecoderLayout, one:*_Sequence, request:GenerationR
         let copy = tn_tensor_storage_data(one.prompt_storage) as *i32
         for i = 0; i < request.length; i++: copy[i] = request.prompt[i]
         ret true
-      one.token = nn.generation._prefill_from(model,spec,&one.cache,request.prompt,request.length,prefix.rows,options.prefill_rows,&cache_report,true)
+      let started = time.monotonic_ns()
+      one.token = nn.generation._prefill_from(model,spec,&one.cache,request.prompt,request.length,prefix.rows,options.prefill_rows,&cache_report,true,0 as *PrefillProfile)
       if one.token < 0 && nn.serving_cache._clear(shared):
-        one.token = nn.generation._prefill_from(model,spec,&one.cache,request.prompt,request.length,prefix.rows,options.prefill_rows,&cache_report,true)
+        one.token = nn.generation._prefill_from(model,spec,&one.cache,request.prompt,request.length,prefix.rows,options.prefill_rows,&cache_report,true,0 as *PrefillProfile)
+      report.prefill_ns = report.prefill_ns+time.monotonic_ns()-started
       report.prefill_chunks = report.prefill_chunks+cache_report.prefill_chunks
   ret _first_token(one,request.prompt,options,callbacks,report,shared)
 
@@ -155,10 +162,12 @@ fn _prefill_step(model:*Module, spec:DecoderLayout, one:*_Sequence, options:Gene
   let final_chunk = end == one.prompt_length
   let prompt = tn_tensor_storage_data(one.prompt_storage) as *i32
   let cache_report:GenerationReport
+  let started = time.monotonic_ns()
   unsafe:
-    one.token = nn.generation._prefill_from(model,spec,&one.cache,prompt,end,offset,chunk,&cache_report,final_chunk)
+    one.token = nn.generation._prefill_from(model,spec,&one.cache,prompt,end,offset,chunk,&cache_report,final_chunk,0 as *PrefillProfile)
     if one.token < 0 && nn.serving_cache._clear(shared):
-      one.token = nn.generation._prefill_from(model,spec,&one.cache,prompt,end,offset,chunk,&cache_report,final_chunk)
+      one.token = nn.generation._prefill_from(model,spec,&one.cache,prompt,end,offset,chunk,&cache_report,final_chunk,0 as *PrefillProfile)
+  report.prefill_ns = report.prefill_ns+time.monotonic_ns()-started
   report.prefill_chunks = report.prefill_chunks+cache_report.prefill_chunks
   if decoding: report.interleaved_prefill_chunks = report.interleaved_prefill_chunks+cache_report.prefill_chunks
   if one.token < 0 || final_chunk: ret _first_token(one,prompt,options,callbacks,report,shared)
@@ -277,7 +286,8 @@ fn _wave(model:*Module, spec:DecoderLayout, sequences:*_Sequence, count:int, opt
             _finish(one,GENERATE_LIMIT,callbacks)
       offset = offset+rows
 
-fn _serve(model:*Module, spec:DecoderLayout, limit:int, options:GenerationOptions, format:int, callbacks:ServingCallbacks, report:*ServingReport, shared:*ServingCacheState, quanta:int) -> int:
+fn _serve(model:*Module, spec:DecoderLayout, limit:int, options:GenerationOptions, format:int, callbacks:ServingCallbacks, report:*ServingReport, shared:*ServingCacheState, storage:ServingCacheOptions) -> int:
+  let quanta = storage.prefill_chunks_per_wave
   let sequences:[_Sequence;32]
   let prefills:[_Sequence;32]
   let active = 0
@@ -327,7 +337,10 @@ fn _serve(model:*Module, spec:DecoderLayout, limit:int, options:GenerationOption
           sequences[ready] = sequences[i]
           sequences[i] = _Sequence{}
         ready = ready+1
-      _wave(model,spec,&sequences[0],ready,options,callbacks,report,shared)
+      if ready > 0:
+        let started = time.monotonic_ns()
+        _wave(model,spec,&sequences[0],ready,options,callbacks,report,shared)
+        report.decode_ns = report.decode_ns+time.monotonic_ns()-started
       active = 0
       for i = 0; i < ready; i++:
         if sequences[i].cache.layers == 0: continue
@@ -335,9 +348,13 @@ fn _serve(model:*Module, spec:DecoderLayout, limit:int, options:GenerationOption
           sequences[active] = sequences[i]
           sequences[i] = _Sequence{}
         active = active+1
-      // Round-robin prompt chunks follow a decode wave. Completed prompts join
-      // the next wave without delaying tokens from already active requests.
+      // Give waiting prompts one chunk per wave even under sustained decode.
+      // A time budget limits subsequent chunks while decoded requests remain.
+      let bound = active > 0 && storage.prefill_wave_ns > 0
+      let prefill_start = 0
+      if bound && prefilling > 0: prefill_start = time.monotonic_ns()
       for chunk = 0; chunk < quanta && prefilling > 0; chunk++:
+        if chunk > 0 && bound && time.monotonic_ns()-prefill_start >= storage.prefill_wave_ns: break
         while prefills[cursor].prompt_storage == 0: cursor = (cursor+1)%limit
         let one = &prefills[cursor]
         let accepted = _prefill_step(model,spec,one,options,callbacks,report,shared,ready>0)
@@ -365,8 +382,16 @@ fn serve_cached(model:*Module, limit:int, options:GenerationOptions, storage:Ser
   if !nn.sampling.valid(options.sampling): ret result
   if storage.prefix_bytes < 0 || storage.idle_pages < 0 || storage.idle_pages > 4096: ret result
   if storage.prefill_chunks_per_wave < 0 || storage.prefill_chunks_per_wave > 32: ret result
+  if storage.prefill_wave_ns < 0 || (storage.prefill_wave_ns > 0 && storage.prefill_chunks_per_wave == 0): ret result
+  if options.cuda_vram_percent < 0 || options.cuda_vram_percent > 95 || options.cuda_limit < -1 || options.profile_prefill || options.trace_prefill: ret result
   if options.page_rows == 0 && !options.cuda_graph: options.page_rows = 16
   let format = nn.generation._cache_format(options)
+  let device = nn.model.device(model)
+  options.cuda_limit = tzgpu.cuda_tensor_limit(device,options.cuda_limit,options.cuda_vram_percent)
+  result.cuda_tensor_limit = options.cuda_limit
+  if device >= 0 && options.cuda_vram_percent > 0 && options.cuda_limit < 0:
+    result.status = GENERATE_MEMORY
+    ret result
   if tn_tensor_budget_begin_profile(options.host_limit,options.cuda_limit,options.cpu_threads) != 0:
     result.status = GENERATE_MEMORY
     ret result
@@ -377,7 +402,7 @@ fn serve_cached(model:*Module, limit:int, options:GenerationOptions, storage:Ser
   shared.byte_limit = storage.prefix_bytes
   shared.pool = nn.generation._new_cache_pool(storage.idle_pages)
   unsafe:
-    result.status = _serve(model,spec,limit,options,format,callbacks,&result,&shared,storage.prefill_chunks_per_wave)
+    result.status = _serve(model,spec,limit,options,format,callbacks,&result,&shared,storage)
     result.prefix_evictions = shared.evictions
     result.prefix_peak_bytes = shared.peak
     result.recycled_pages = shared.pool.reused

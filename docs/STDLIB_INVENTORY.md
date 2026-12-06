@@ -4,6 +4,26 @@ This inventory gives each public module an explicit maturity label. The goal is
 to keep the standard library useful without letting experimental APIs weaken
 trust in the stable core.
 
+## Importing a library
+
+`tezz init` records the selected SDK in `tezz.mod` as `sdk_version`.
+Import a bundled module by name, such as `str` or `str.utf8`. The compiler
+reads it and its transitive imports from the installed SDK's `lib` directory.
+Only third-party packages need individual dependency entries in new projects.
+See [Package Trust](PACKAGE_TRUST.md) for lockfile and migration details.
+
+```tezz
+import "str"
+
+fn main() -> int:
+  say str.str_count("one two one", "one")
+  ret 0
+```
+
+All 244 hosted library sources pass isolated import checks on Windows ARM64
+and Linux ARM64. This checks module resolution and type checking. Runtime
+support for individual APIs depends on the backend and target.
+
 ## Labels
 
 | Label | Meaning |
@@ -19,7 +39,7 @@ trust in the stable core.
 | --- | --- | --- |
 | `std` | Common prelude and helpers | Import smoke is gated; keep imports predictable and consider separating experimental imports later. |
 | `io` | Files, paths, streams, basic OS IO | Raw file read/write, File wrapper open/write/read-line/write-line/flush/seek/tell/close, BigFile chunk reads, StreamWriter flush/close behavior, portable `file_size_bytes`, file exists/delete/rename, directory exists/make/remove, failed-open/null guards, EOF behavior, portable path helpers, direct `dir_list`, raw/public recursive listing and glob, and process run/output capture are native-smoke gated on Windows/Linux x64. VM/runtime gates cover sorted recursive listing and raw glob filters. |
-| `str` | String helpers | Native search/prefix/suffix plus trim/case/slice/replace/repeat/pad/parse smoke is gated; empty `str_replace_first` behavior is edge-gated. |
+| `str` | String helpers | Native search, prefix/suffix, trim, case, slice, replace, repeat, pad and parse are gated. Search and replacement reuse measured ranges, and count and replacement consume matches without overlap. |
 | `json` | UTF-8 JSON parsing, serialization, document mutation, Pointer, Patch, and Merge Patch | See [JSON API](JSON.md) for ownership, errors, numeric rules, and limits. |
 | `math` | Numeric helpers | Native integer, float, divmod, aggregate, dot-product, divide-by-zero/null-output, `smoothstep`, and quadrant `atan2` smoke is gated. |
 | `time` | Time and sleep helpers | Import smoke plus native clock/sleep/UTC/local-date smoke are gated on Windows/Linux x64; ownership of `date_now` backend output remains backend-defined. |
@@ -39,10 +59,11 @@ trust in the stable core.
 | `actor` | Local actors, mailboxes, supervision, node metadata, and OTP-like app helpers | Local in-process spawn/send/receive, mailbox matching, restart supervision, hot version tags, and fail-closed remote node sends are native-smoke gated; add real scheduler, network distribution, and hot module replacement before promotion. |
 | `llm_core` | Dtype-explicit CPU transformer primitives, quantized matmul, KV/decode helpers, and fail-closed backend gates | f32 API shape, f16/bf16 storage lanes, int8/uint8/q4 matmul, tensor/KV descriptors, tokenizer byte fixtures, tiny decoder rules, and benchmark source are gated; add true packed/accelerated backends, mmap model format, real tokenizer compatibility, and published performance data before claiming production LLM support. |
 | `mind`, `trainer` | TezzMind tiny on-device transformer and training prototype | Forward/generation/training/save-load, frozen checkpoint compatibility, and trained checkpoint evaluation are native gated on Windows/Linux x64. Add held-out quality metrics, tokenizer integration, and performance reports before promotion. |
-| `gui`, `gui_win` | Host GUI APIs | Add Windows-only examples and platform notes. |
+| `gui`, `gui_win` | Host GUI APIs | Capability detection and event polling run in native and bytecode modes. Windows supplies the hosted window backend. The native GUI scaffold still needs `fb_present_rect` and further hosted GUI coverage. |
 | `tzgui`, `tzui`, `tnui`, `tezzui`, `wm` | UI stacks | Retained `tzgui` now has absolute/row/column flex layout, reusable box styles, z-ordering, pointer capture, hover and focus state, keyboard activation, and inherited disabled/hidden state; `tzcss` applies box/flex and hover styles. Add scrolling/clipping, accessibility, and platform input coverage. |
 | `task` | Worker-backed tasks and async functions | Lifecycle, cancellation, timeouts, shutdown, callback results, pointer borrowing, and VM/native behavior are specified in `TEZZC/docs/LANGUAGE_CONCURRENCY.md`; conformance covers Windows x86-64 and Linux ARM64. macOS and Windows x86 runtime imports are rejected. |
-| `mmap`, `sys`, `event`, `frame` | Systems/runtime helpers | Add per-module ownership, failure behavior, and platform matrices before promoting these APIs. |
+| `event` | Independent fixed-capacity FIFO queues | Initialize each queue with `tz_event_queue_init`. Storage is inline. Clear preserves the dropped count, and a full queue rejects new entries. Synchronize concurrent access externally. Rebuild precompiled code that embeds the previous `TzEventQueue` layout. |
+| `mmap`, `sys`, `frame` | Systems/runtime helpers | Add per-module ownership, failure behavior, and platform matrices before promoting these APIs. |
 
 ## Experimental Modules
 

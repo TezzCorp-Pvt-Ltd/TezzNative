@@ -1,0 +1,244 @@
+"""Compare matched greedy inference on a GGUF or its TezzNative archive."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import platform
+import socket
+import statistics
+import subprocess
+import tempfile
+import time
+from urllib.error import URLError
+from urllib.request import Request, urlopen
+
+from compare_stories260k import run_process
+
+
+def request(port, endpoint, data=None):
+    body = None if data is None else json.dumps(data).encode()
+    with urlopen(Request(f"http://127.0.0.1:{port}/{endpoint}", body,
+                         {"Content-Type": "application/json"}), timeout=60) as response:
+        return json.load(response)
+
+
+def tezz(args, prompt, policy, rss_path, source_q8, executable=None):
+    flags = ["--stats", "1", "--ids", "1", "--cpu-threads", str(args.threads)]
+    if args.device == "cuda" and args.archive is None:
+        flags += ["--expert-cache-bytes", str(args.expert_cache_bytes),
+                  "--expert-cache-policy", policy]
+    vram_percent = getattr(args, "cuda_vram_percent", 95)
+    if args.device == "cuda":
+        flags += ["--cuda-vram-percent", str(vram_percent)]
+    if args.weight_int8:
+        flags += ["--weight-int8", "1"]
+    lookup = getattr(args, "lookup", 0)
+    if lookup:
+        flags += ["--lookup-tokens", str(lookup)]
+    if source_q8:
+        flags += ["--moe-source-q8", "1"]
+    command = [str(executable or args.generate), str(args.archive or args.model), args.device,
+               str(args.tokens), prompt, *flags]
+    stdout, wall_ns, rss = run_process(command, rss_path)
+    lines = stdout.splitlines()
+    tokens = [int(line) for line in lines if line.isdigit()]
+    stats = {}
+    used_int8 = False
+    for line in lines:
+        fields = line.split()
+        if fields and not line.isdigit():
+            if fields == ["weight_profile", "int8"]:
+                used_int8 = True
+                continue
+            stats.update((key, int(value)) for key, value in zip(fields[::2], fields[1::2]))
+    if stats["status"] != 0 or stats["generated"] != len(tokens):
+        raise RuntimeError(f"invalid TezzNative counters: {stats}")
+    if stats["device"] != (-1 if args.device == "cpu" else 0) or used_int8 != args.weight_int8:
+        raise RuntimeError("TezzNative reported a different execution profile")
+    if getattr(args, "require_cuda_graph", False) and stats.get("graph_steps") != len(tokens) - 1:
+        raise RuntimeError(f"expected every decode step to use a CUDA Graph: {stats}")
+    if args.device == "cuda" and vram_percent:
+        if not 0 <= stats["cuda_tensor_peak"] <= stats.get("cuda_tensor_limit", -1):
+            raise RuntimeError(f"generation exceeded the profiled CUDA limit: {stats}")
+    if args.device == "cuda" and args.archive is None:
+        if not 0 <= stats["expert_cuda_peak_bytes"] <= args.expert_cache_bytes:
+            raise RuntimeError(f"CUDA expert cache exceeded its configured budget: {stats}")
+    stats.update(wall_ns=wall_ns, peak_process_rss_bytes=rss)
+    return tokens, stats
+
+
+def wait_for_server(server, port, log):
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline and server.poll() is None:
+        try:
+            if request(port, "health").get("status") == "ok":
+                return
+        except (URLError, TimeoutError):
+            time.sleep(.1)
+    log.seek(0)
+    raise RuntimeError(log.read().decode(errors="replace"))
+
+
+def summarize_native(samples, token_count):
+    result = {key: statistics.median(row[key] for row in samples) for key in samples[0]}
+    decode_rates = [(token_count - 1) * 1e9 / (row["elapsed_ns"] - row["first_token_ns"])
+                    for row in samples if row["elapsed_ns"] > row["first_token_ns"]]
+    if token_count > 1 and len(decode_rates) == len(samples):
+        result["decode_tokens_per_second"] = statistics.median(decode_rates)
+    return result
+
+
+def compare(args, port, prompt, rss_path):
+    command = [str(args.generate), "--tokenize", str(args.archive or args.model), prompt]
+    ids = [int(line) for line in subprocess.check_output(command, encoding="utf-8").splitlines()]
+    reference_ids = request(port, "tokenize", {"content": prompt, "add_special": True})["tokens"]
+    if ids != reference_ids:
+        raise RuntimeError(f"prompt token mismatch: {ids} != {reference_ids}")
+    body = {"prompt": ids, "n_predict": args.tokens, "temperature": 0,
+            "cache_prompt": False, "return_tokens": True, "repeat_penalty": 1.0}
+    profiles = [(args.expert_cache_policy, args.expert_cache_policy, args.moe_source_q8,
+                 args.generate)]
+    if args.against_expert_cache_policy:
+        profiles.append((args.against_expert_cache_policy, args.against_expert_cache_policy,
+                         args.moe_source_q8, args.generate))
+    if args.against_expanded_q8:
+        profiles.append(("expanded-q8", args.expert_cache_policy, False, args.generate))
+    if args.against_generate:
+        profiles.append(("control", args.expert_cache_policy, args.moe_source_q8,
+                         args.against_generate))
+    native = {name: [] for name, *_ in profiles}
+    reference = []
+    generated = None
+    reference_tokens = None
+    for sample in range(args.runs + 1):
+        # Reverse the order of the profiles and the reference on paired rounds.
+        if sample % 2:
+            rows = [(name, *tezz(args, prompt, policy, rss_path, packed, executable))
+                    for name, policy, packed, executable in reversed(profiles)]
+            reply = request(port, "completion", body)
+        else:
+            reply = request(port, "completion", body)
+            rows = [(name, *tezz(args, prompt, policy, rss_path, packed, executable))
+                    for name, policy, packed, executable in profiles]
+        if reference_tokens is None:
+            reference_tokens = reply["tokens"]
+        if reference_tokens != reply["tokens"] or len(reference_tokens) != args.tokens:
+            raise RuntimeError(f"reference generation changed or stopped before {args.tokens} tokens")
+        for policy, target, stats in rows:
+            if generated is None:
+                generated = target
+            if target != generated or len(target) != args.tokens:
+                raise RuntimeError(f"{policy} changed TezzNative's output or stopped early: {target}")
+            if target != reference_tokens and not args.report_reference_divergence:
+                raise RuntimeError(f"{policy} generated token mismatch: {target} != {reference_tokens}")
+            if sample:
+                native[policy].append(stats)
+        if sample:
+            reference.append(reply["timings"])
+    matching = next((i for i, (a, b) in enumerate(zip(generated, reference_tokens)) if a != b), len(generated))
+    result = {"prompt": prompt, "prompt_ids": ids, "generated_ids": generated,
+              "reference_generated_ids": reference_tokens, "reference_matching_prefix": matching,
+              "tezznative": summarize_native(native[profiles[0][0]], len(generated)),
+              "llama_cpp": {}, "samples": {"tezznative": native, "llama_cpp": reference}}
+    if len(profiles) == 2:
+        result["tezznative_alternate"] = summarize_native(native[profiles[1][0]], len(generated))
+    for key in ("prompt_ms", "predicted_ms", "predicted_per_second"):
+        result["llama_cpp"][key] = statistics.median(row[key] for row in reference)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--generate", type=lambda p: Path(p).resolve(), required=True)
+    parser.add_argument("--llama-server", type=lambda p: Path(p).resolve(), required=True)
+    parser.add_argument("--model", type=lambda p: Path(p).resolve(), required=True)
+    parser.add_argument("--archive", type=lambda p: Path(p).resolve(),
+                        help="dense TezzNative archive imported from the GGUF")
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--expert-cache-bytes", type=int, default=268435456)
+    parser.add_argument("--expert-cache-policy", choices=("lru", "reuse"), default="lru")
+    parser.add_argument("--moe-source-q8", action="store_true")
+    alternate = parser.add_mutually_exclusive_group()
+    alternate.add_argument("--against-expert-cache-policy", choices=("lru", "reuse"))
+    alternate.add_argument("--against-expanded-q8", action="store_true")
+    alternate.add_argument("--against-generate", type=lambda p: Path(p).resolve(),
+                           help="check and time a control executable with the same options")
+    parser.add_argument("--reference-cpu-experts", action="store_true")
+    parser.add_argument("--reference-flash-attention", action="store_true",
+                        help="turn on Flash Attention in the llama.cpp reference")
+    parser.add_argument("--require-cuda-graph", action="store_true",
+                        help="verify TezzNative used CUDA Graph replay for every decode step")
+    parser.add_argument("--cuda-vram-percent", type=int, choices=range(96), metavar="0..95", default=95,
+                        help="TezzNative device memory ceiling for CUDA runs (default: 95)")
+    parser.add_argument("--report-reference-divergence", action="store_true",
+                        help="record differences from llama.cpp while requiring TezzNative profiles to agree")
+    parser.add_argument("--weight-int8", action="store_true")
+    parser.add_argument("--lookup", type=int, choices=range(1, 16), metavar="1..15",
+                        help="enable prompt lookup in both engines with this maximum draft length")
+    parser.add_argument("--context", type=int)
+    parser.add_argument("--prompt", action="append", required=True)
+    parser.add_argument("--tokens", type=int, default=32)
+    parser.add_argument("--threads", type=int, default=1)
+    parser.add_argument("--runs", type=int, default=3)
+    args = parser.parse_args()
+    if args.runs < 1 or args.tokens < 1 or not 1 <= args.threads <= 32 or args.expert_cache_bytes < 0:
+        parser.error("expected positive runs, tokens and threads, and a nonnegative expert cache")
+    if args.against_expert_cache_policy and (args.archive or args.device != "cuda" or
+                                            args.against_expert_cache_policy == args.expert_cache_policy):
+        parser.error("compare two distinct expert policies on a CUDA GGUF run")
+    if args.weight_int8 and args.archive is None:
+        parser.error("integer dot products require a packed dense archive")
+    if args.require_cuda_graph and (args.device != "cuda" or args.archive is None or args.lookup):
+        parser.error("CUDA Graph verification requires a dense CUDA archive without prompt lookup")
+    if (args.moe_source_q8 and args.archive is not None) or (args.against_expanded_q8 and not args.moe_source_q8):
+        parser.error("compare resident and expanded Q8 using --moe-source-q8 and its GGUF")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    gpu_layers = "999" if args.device == "cuda" else "0"
+    flash_attention = "on" if args.reference_flash_attention else "off"
+    command = [str(args.llama_server), "-m", str(args.model), "-ngl", gpu_layers,
+               "-t", str(args.threads), "-ctk", "f32", "-ctv", "f32", "-fa", flash_attention,
+               "--host", "127.0.0.1", "--port", str(port), "-np", "1"]
+    if args.context:
+        command += ["-c", str(args.context)]
+    if args.reference_cpu_experts:
+        command += ["-cmoe"]
+    if args.lookup:
+        command += ["--spec-type", "ngram-simple", "--spec-ngram-simple-size-n", "3",
+                    "--spec-ngram-simple-size-m", str(args.lookup)]
+    with tempfile.TemporaryDirectory() as workdir, tempfile.TemporaryFile() as log:
+        with subprocess.Popen(command, stdout=log, stderr=log) as server:
+            try:
+                wait_for_server(server, port, log)
+                results = [compare(args, port, prompt, Path(workdir) / "rss.txt") for prompt in args.prompt]
+            finally:
+                server.terminate()
+                try:
+                    server.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+    version = subprocess.check_output([str(args.llama_server), "--version"], encoding="utf-8",
+                                      stderr=subprocess.STDOUT, timeout=15).strip()
+    with args.model.open("rb") as model:
+        checksum = hashlib.file_digest(model, "sha256").hexdigest()
+    print(json.dumps({"device": args.device, "platform": platform.platform(),
+                      "threads": args.threads, "runs": args.runs,
+                      "model_sha256": checksum, "context": args.context,
+                      "expert_cache_bytes": args.expert_cache_bytes if args.archive is None else None,
+                      "expert_cache_policy": args.expert_cache_policy if args.archive is None else None,
+                      "moe_source_q8": args.moe_source_q8,
+                      "alternate_profile": ("control" if args.against_generate else
+                                            "expanded-q8" if args.against_expanded_q8 else
+                                            args.against_expert_cache_policy),
+                      "reference_cpu_experts": args.reference_cpu_experts,
+                      "reference_flash_attention": args.reference_flash_attention,
+                      "require_cuda_graph": args.require_cuda_graph,
+                      "tezznative_cuda_vram_percent": args.cuda_vram_percent if args.device == "cuda" else None,
+                      "lookup_tokens": args.lookup,
+                      "llama_cpp_version": version, "results": results}, indent=2))
+
+
+if __name__ == "__main__":
+    main()

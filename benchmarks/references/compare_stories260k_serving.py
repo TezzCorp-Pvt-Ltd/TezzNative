@@ -251,7 +251,11 @@ async def run_batched(args, fixtures):
         write_trace(trace, rows, schedule, args.context)
         tuning = []
         profile = (args.prefix_bytes, args.prefill_rows, args.cuda_tensor_budget, args.prefill_chunks, args.page_rows)
-        if args.cuda_graph:
+        if args.cuda_vram_percent or args.prefill_wave_ms:
+            page_rows = 0 if args.cuda_graph else args.page_rows
+            tuning = list(map(str, (*profile[:4], page_rows, int(args.cuda_graph),
+                                    args.cuda_vram_percent, args.prefill_wave_ms)))
+        elif args.cuda_graph:
             tuning = ["0", str(args.prefill_rows), str(args.cuda_tensor_budget), str(args.prefill_chunks), "0", "1"]
         elif profile != (0, 0, 2 * 1024**2, 0, 16):
             tuning = list(map(str, profile[:4]))
@@ -278,6 +282,7 @@ async def run_batched(args, fixtures):
     interleaved = None
     graph = None
     workspace = None
+    phases = None
     for line in stdout.decode("ascii").splitlines():
         kind, *fields = line.split()
         index, *values = map(int, fields)
@@ -291,6 +296,8 @@ async def run_batched(args, fixtures):
             graph = [index, values[0]]
         elif kind == "workspace" and workspace is None and not values and index >= 0:
             workspace = index
+        elif kind == "phases" and phases is None and len(values) == 2:
+            phases = [index, *values]
         elif kind == "admit" and 0 <= index < len(rows) and index not in admitted:
             admitted[index] = values[0]
             active.add(index)
@@ -320,12 +327,15 @@ async def run_batched(args, fixtures):
             "prefill_rows": args.prefill_rows, "prefill_chunks": args.prefill_chunks,
             "page_rows": 0 if args.cuda_graph else args.page_rows, "cuda_graph": args.cuda_graph,
             "prefix_bytes": args.prefix_bytes, "cuda_tensor_budget": args.cuda_tensor_budget,
+            "cuda_vram_percent": args.cuda_vram_percent, "prefill_wave_ms": args.prefill_wave_ms,
         },
         "widest_decode_batch": summary[2], "scoped_host_peak_bytes": summary[3],
         "scoped_cuda_peak_bytes": summary[4],
         "prefix_hits": cache[0] if cache else 0, "prefix_rows": cache[1] if cache else 0,
         "interleaved_prefill_chunks": interleaved,
         "workspace_hits": workspace,
+        "prefill_ns": phases[0] if phases else None, "decode_ns": phases[1] if phases else None,
+        "effective_cuda_tensor_budget": phases[2] if phases else None,
         "graph_steps": graph[0] if graph else 0, "graph_setup_ns": graph[1] if graph else 0,
     }
 
@@ -416,6 +426,8 @@ def main():
     parser.add_argument("--cuda-graph", action="store_true")
     parser.add_argument("--prefix-bytes", type=int, default=0)
     parser.add_argument("--cuda-tensor-budget", type=int, default=2 * 1024**2)
+    parser.add_argument("--cuda-vram-percent", type=int, default=0)
+    parser.add_argument("--prefill-wave-ms", type=int, default=0)
     args = parser.parse_args()
     if args.engine in ("tezz", "tezz-batched") and not args.tezz:
         parser.error("--tezz is required for TezzNative")
@@ -429,8 +441,13 @@ def main():
     if not 4 <= args.context <= 32768 or (args.engine in ("tezz", "vllm") and args.context != 128):
         parser.error("invalid context for the selected engine")
     if (not 0 <= args.prefill_rows <= 256 or not 0 <= args.prefill_chunks <= 32
-            or not 1 <= args.page_rows <= 256 or args.prefix_bytes < 0 or args.cuda_tensor_budget < 1):
+            or not 1 <= args.page_rows <= 256 or args.prefix_bytes < 0
+            or not 0 <= args.cuda_vram_percent <= 95 or not 0 <= args.prefill_wave_ms <= 1000
+            or (args.cuda_tensor_budget < 1 and not (args.cuda_tensor_budget == -1 and args.cuda_vram_percent))
+            or (args.prefill_wave_ms and not args.prefill_chunks)):
         parser.error("invalid TezzNative prefill or memory setting")
+    if (args.cuda_vram_percent or args.prefill_wave_ms) and args.engine != "tezz-batched":
+        parser.error("VRAM target and prefill wave settings require tezz-batched")
     fixture = args.tokens.read_bytes()
     args.fixture_sha256 = hashlib.sha256(fixture).hexdigest()
     record = json.loads(fixture)

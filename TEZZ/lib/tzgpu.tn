@@ -43,6 +43,7 @@ extern fn tz_cuda_memcpy(dst: int, src: int, nbytes: int, kind: int) -> int
 extern fn tz_cuda_memcpy_on(dst: int, src: int, nbytes: int, kind: int, device: int) -> int
 extern fn tz_cuda_copy_rows_on(dst:int, src:int, width:int, pitch:int, rows:int, device:int) -> int
 extern fn tz_cuda_sync() -> int
+extern fn tz_cuda_profiler(start:int) -> int
 extern fn tz_gpu_graph_create(commands:int, count:int) -> int
 extern fn tz_gpu_graph_run(handle:int, copies:int, count:int, source:int, destination:int, bytes:int) -> int
 extern fn tz_gpu_graph_free(handle:int) -> int
@@ -226,6 +227,31 @@ fn gpu_vram_total_mb() -> int:
   total:int = tz_cuda_mem_total()
   if total < 0: ret 0 - 1
   ret total / 1048576
+
+fn _vram_headroom(total:int, available:int, percent:int) -> int:
+  if percent < 1 || percent > 95 || total <= 0 || available < 0 || available > total: ret -1
+  let ceiling = (total/100)*percent + ((total%100)*percent)/100
+  let used = total-available
+  if used >= ceiling: ret 0
+  ret ceiling-used
+
+// Additional tensor bytes available below a device-wide usage target.
+fn cuda_tensor_headroom(device:int, percent:int) -> int:
+  if device < 0 || percent < 1 || percent > 95: ret -1
+  let previous = tz_cuda_current_device()
+  if previous < 0 || (previous != device && tz_cuda_set_device(device) != 0): ret -1
+  let total = tz_cuda_mem_total()
+  let available = tz_cuda_mem_free()
+  if previous != device && tz_cuda_set_device(previous) != 0: ret -1
+  ret _vram_headroom(total,available,percent)
+
+// Zero preserves the caller's fixed budget. A negative result with a nonzero
+// percentage indicates that CUDA memory information could not be obtained.
+fn cuda_tensor_limit(device:int, limit:int, percent:int) -> int:
+  if percent == 0 || device < 0: ret limit
+  let headroom = cuda_tensor_headroom(device,percent)
+  if headroom < 0 || limit < 0 || headroom < limit: ret headroom
+  ret limit
 
 // ── Host ↔ Device transfer (f32) ─────────────────────────────────────────────
 

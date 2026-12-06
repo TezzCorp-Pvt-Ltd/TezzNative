@@ -1,6 +1,7 @@
 import "nn.model"
 import "nn.inference"
 import "nn.q8"
+import "nn.tensor_ops"
 import "nn.checkpoint"
 import "nn.sentencepiece"
 import "nn.training"
@@ -13,6 +14,8 @@ extern fn get_env(name:str) -> str
 extern fn tn_dyn_tensor_q8_linear(input:*char, packed:*char, bias:*char, inner:int) -> *char
 extern fn tn_dyn_tensor_int8_pack(matrix:*char) -> *char
 extern fn tn_dyn_tensor_int8_pack_q8_rows(matrix:*char, inner:int, columns:int) -> *char
+extern fn tn_dyn_tensor_int8_pack_q8_profile(matrix:*char, inner:int, columns:int, cpu:int) -> *char
+extern fn tn_dyn_tensor_int8_canonical(packed:*char, inner:int, columns:int) -> *char
 extern fn tn_dyn_tensor_int8_linear(input:*char, packed:*char, bias:*char, inner:int, relu:int) -> *char
 extern fn tn_dyn_tensor_free(value:*char) -> int
 extern fn tn_dyn_tensor_tape_values(value:*char) -> *char
@@ -377,6 +380,75 @@ fn test_q8_prefill(device:int) -> int:
         if data[row*64+col] != expected: ret 63
   ret 0
 
+fn test_int8_weight_layout(device:int) -> int:
+  let packed_bytes:[char;1088]
+  for block = 0; block < 32; block++:
+    let first = block*34
+    packed_bytes[first+1] = (56-4*(block%3)) as char
+    packed_bytes[first+2] = (127-254*(block%2)) as char
+    for i = 1; i < 32; i++: packed_bytes[first+i+2] = ((block*7+i*11)%255-127) as char
+  let raw:*char
+  unsafe: raw = nn.q8.create(&packed_bytes[0],16,64)
+  defer tn_dyn_tensor_free(raw)
+  let source = tn_dyn_tensor_int8_pack_q8_rows(raw,64,16)
+  let host = tn_dyn_tensor_int8_pack_q8_profile(raw,64,16,1)
+  defer tn_dyn_tensor_free(source)
+  defer tn_dyn_tensor_free(host)
+  if source == 0 || host == 0: ret 160
+  if str.str_eq(get_env("TEZZ_TEST_REQUIRE_VNNI"),"1") != 0 && nn.model._rank(host) != 2: ret 169
+  let restored = tn_dyn_tensor_int8_canonical(host,64,16)
+  defer tn_dyn_tensor_free(restored)
+  let a = tn_dyn_tensor_tape_values(source)
+  let b = tn_dyn_tensor_tape_values(restored)
+  defer tn_tensor_storage_release(a)
+  defer tn_tensor_storage_release(b)
+  if a == 0 || b == 0: ret 161
+  unsafe:
+    let original = tn_tensor_storage_data(a)
+    let canonical = tn_tensor_storage_data(b)
+    for i = 0; i < 32*36; i++:
+      if original[i] != canonical[i]: ret 162
+    let samples:[f32;128]
+    for i = 0; i < 128; i++: samples[i] = ((i%31-16) as f32)/16.0
+    let dims:[int;2] = [2,64]
+    let offsets:[int;1] = [16]
+    let ops = nn.tensor_ops.on(false,-1)
+    let input = nn.tensor_ops.from_host(ops,3,2,&dims[0],(&samples[0]) as *char)
+    let bias = nn.tensor_ops.zeros(ops,1,&offsets[0])
+    defer tn_dyn_tensor_free(input)
+    defer tn_dyn_tensor_free(bias)
+    let expected = tn_dyn_tensor_int8_linear(input,source,bias,64,0)
+    let actual = tn_dyn_tensor_int8_linear(input,host,bias,64,0)
+    defer tn_dyn_tensor_free(expected)
+    defer tn_dyn_tensor_free(actual)
+    let left = tn_dyn_tensor_tape_values(expected)
+    let right = tn_dyn_tensor_tape_values(actual)
+    defer tn_tensor_storage_release(left)
+    defer tn_tensor_storage_release(right)
+    if left == 0 || right == 0: ret 163
+    let control = tn_tensor_storage_data(left)
+    let candidate = tn_tensor_storage_data(right)
+    for i = 0; i < 2*16*4; i++:
+      if control[i] != candidate[i]: ret 164
+    if device >= 0:
+      let table = nn.model._inference_parameter_q8_output_rows(nn.model._device(raw,-1),64,16,false)
+      let offset = nn.model._inference_parameter(nn.model._device(bias,-1),nn.model.fp32(),false)
+      defer nn.model.parameter_release(table)
+      defer nn.model.parameter_release(offset)
+      let layer = nn.model.linear(table,offset)
+      defer nn.model.free_module(layer)
+      if layer == 0 || nn.model._prepare_int8_affines(layer,true) != 1: ret 165
+      if nn.model.place(layer,device,nn.model.fp32()) != 0: ret 166
+      let canonical_weight = nn.model._device(nn.model.parameter_value(table),-1)
+      defer tn_dyn_tensor_free(canonical_weight)
+      let canonical_storage = tn_dyn_tensor_tape_values(canonical_weight)
+      defer tn_tensor_storage_release(canonical_storage)
+      let relocated = tn_tensor_storage_data(canonical_storage)
+      if relocated == 0 || nn.model._rank(canonical_weight) != 1: ret 167
+      for i = 0; i < 32*36; i++:
+        if relocated[i] != original[i]: ret 168
+  ret 0
+
 fn test_integer_dot(device:int) -> int:
   let matrix = tensor_new<f32>(37,5)
   let tokens = tensor_new<f32>(5,37)
@@ -391,6 +463,8 @@ fn test_integer_dot(device:int) -> int:
     for row = 0; row < 5; row++:
       tokens[row,k] = ((k*5+row)%15-7) as f32
       if k%32 == 0: tokens[row,k] = (-127+254*(row%2)) as f32
+      if k == 1 || k == 2:
+        tokens[row,k] = ((k as f32)-0.5)*((2*(row%2)-1) as f32)
   let weight_sdk = tensor_export_f32(matrix)
   let input_sdk = tensor_export_f32(tokens)
   let bias_sdk = tensor_export_f32(offsets)
@@ -420,7 +494,10 @@ fn test_integer_dot(device:int) -> int:
     for row = 0; row < 5; row++:
       for col = 0; col < 5; col++:
         let expected:f32 = 0.0
-        for k = 0; k < 37; k++: expected = expected+tokens[row,k]*matrix[k,col]
+        for k = 0; k < 37; k++:
+          let code = tokens[row,k]
+          if k == 1 || k == 2: code = (k*(2*(row%2)-1)) as f32
+          expected = expected+code*matrix[k,col]
         if expected < 0.0: expected = 0.0
         if data[row*5+col] != expected: ret 44
   ret 0
@@ -497,8 +574,15 @@ fn main() -> int:
   let file = "model_graph.tnmodel"
   defer io.file_delete(file)
   if nn.inference.export(file,model) != 0 || !nn.inference.is_archive(file): ret 3
-  let loaded = nn.inference.load(file,device)
-  defer nn.model.free_module(loaded)
+  if device >= 0:
+    if nn.model.place_with_cuda_budget(model,device,nn.model.fp32(),0) == 0: ret 13
+    if nn.model.device(model) != -1: ret 14
+  let invalid_limit = nn.inference.load_bundle_with_options(file,device,InferenceLoadOptions{cuda_vram_percent:96})
+  defer nn.inference.free_bundle(invalid_limit)
+  if invalid_limit.model != 0: ret 15
+  let bundle = nn.inference.load_bundle_with_options(file,device,InferenceLoadOptions{cuda_vram_percent:95})
+  defer nn.inference.free_bundle(bundle)
+  let loaded = bundle.model
   if loaded == 0 || nn.model.is_training(loaded) || nn.model.device(loaded) != device: ret 4
   let states = nn.model.state(loaded)
   defer nn.model.free_state(states)
@@ -539,4 +623,6 @@ fn main() -> int:
   if prefill != 0: ret prefill
   let integer = test_integer_dot(device)
   if integer != 0: ret integer
+  let layout = test_int8_weight_layout(device)
+  if layout != 0: ret layout
   ret test_affine_relu(device)

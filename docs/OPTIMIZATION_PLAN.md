@@ -85,7 +85,7 @@ Delivered:
 
 Exit gate:
 
-- GitHub README describes the real 1.1.0 state.
+- GitHub README describes the real 1.0.0 state.
 - Website has public stability and roadmap pages.
 - Stable, beta, and experimental labels are visible to new users.
 - Public replacement claims are bounded by `docs/TRUST_BASELINE.md`.
@@ -744,6 +744,349 @@ Delivered:
   so compile time, runtime, and binary size are not mixed.
 - Documented the public workload matrix, skipped-tool behavior, result schema,
   and publishing rules in `docs/BENCHMARKS.md`.
+
+### Compiler startup and loops
+
+The workspace launcher uses a versioned compiler probe. Help, version, and
+status load a small TezzNative tool. The compiler handles common formatter,
+lint, executable build, and LSP invocations directly. The REPL defers reading
+and hashing the compiler binary until the first native evaluation.
+
+Bytecode fuses adjacent integer comparisons and conditional branches. Both
+interpreters reuse the most recent allocation lookup and check newer local
+allocations first on a cache miss. Native Windows builds use the comparison
+flags directly and address eligible scalar locals in their stack slots.
+Executable optimization visits functions reachable from the entry point.
+Full module checking still runs before execution.
+
+Native `run` rebuilds from the current imports, stages its executable and
+runtime libraries in a private directory, and preserves the program's arguments
+and exit code. Concurrent launches use separate directories.
+
+Measured process wall times with Release builds. The bytecode timings include
+compilation and execution of the existing `benchmarks/tezz` fixtures. The
+50-million-iteration native test times the already-built executable.
+
+| Host and workload | Before | After |
+|---|---:|---:|
+| Windows ARM64, CLI version | 181 ms | 89 ms |
+| Windows ARM64, CLI run of the startup fixture | 570 ms | 418 ms |
+| Windows ARM64, REPL startup and exit with the same compiler | 338 ms | 165 ms |
+| Windows ARM64, bytecode numeric loop | 1,930 ms | 285 ms |
+| Windows ARM64, bytecode string scan | 4,423 ms | 416 ms |
+| Windows x64, Core i5-12400F, bytecode numeric loop | 1,553 ms | 258 ms |
+| Windows x64, Core i5-12400F, bytecode string scan | 3,188 ms | 367 ms |
+| Windows x64, Core i5-12400F, compiled native numeric loop | 108 ms | 79 ms |
+| Windows ARM64, compiled native numeric loop | 391 ms | 391 ms |
+
+The next pass added live-range based register allocation for Windows ARM64
+and x64. It keeps eligible scalar locals in registers, rotates counted
+loops, uses comparison flags directly for branches, and emits indexed loads
+for adjacent address calculations. The ARM64 integer emitter also uses
+immediate arithmetic and bit masks, and lowers remainder with a divide and
+multiply-subtract.
+The Windows loader skips the extra DLLs when the entry point and global
+initializer use only local data and instructions. The workspace and staged SDK
+launchers read `version.json` directly for `tezz --version`.
+
+For counted reductions of `index & (2^k - 1)`, the native optimizer can
+compute the sum from the start and stop indices in constant time. It keeps
+the initial loop guard and the final index value and applies the transform
+only when it can prove that the loop body has no observable intermediate
+state. The optional accumulator mask is delayed only when every observation
+of the accumulator is outside the recurrence.
+
+The following are median Windows process wall times in milliseconds. The
+prebuilt executables were sampled in rotation with the earlier TezzNative
+build and matching optimized C++ and Rust builds. Numeric workloads verify
+checksums of `667776` for 2.4 million iterations, `174016` for 50 million
+iterations, and `785664` for the 60,000-pass byte scan. The CLI rows include
+process launch and source processing where applicable.
+
+| Host and workload | TezzNative before | TezzNative after | C++ | Rust |
+|---|---:|---:|---:|---:|
+| Snapdragon X Elite ARM64, `tezz --version` | 93.28 | 15.38 | 26.49 | 37.47 |
+| Snapdragon X Elite ARM64, lint | 201.39 | 186.00 | 32.68 | 36.70 |
+| Snapdragon X Elite ARM64, `tezz run` | 424.20 | 416.77 | 142.66 | 181.17 |
+| Snapdragon X Elite ARM64, `tezzc run --native` | 202.85 | 195.82 | 142.66 | 181.17 |
+| Snapdragon X Elite ARM64, REPL open and exit | 254.86 | 248.12 | 42.70 | — |
+| Snapdragon X Elite ARM64, prebuilt startup | 6.77 | 4.22 | 4.80 | 5.20 |
+| Snapdragon X Elite ARM64, 2.4M numeric iterations | 27.58 | 9.02 | 7.40 | 7.48 |
+| Snapdragon X Elite ARM64, 60K string scan passes | 35.98 | 11.31 | 7.52 | 7.81 |
+| Snapdragon X Elite ARM64, 50M numeric iterations | 394.93 | 10.25 | 36.36 | 36.72 |
+| Core i5-12400F x64, prebuilt startup | 6.29 | 3.76 | 4.22 | 4.86 |
+| Core i5-12400F x64, 2.4M numeric iterations | 12.51 | 9.41 | 5.68 | 5.88 |
+| Core i5-12400F x64, 60K string scan passes | 18.05 | 11.07 | 6.08 | 6.41 |
+| Core i5-12400F x64, 50M numeric iterations | 85.77 | 9.80 | 28.37 | 22.84 |
+
+The prebuilt measurements use 11 samples after warm-up. The older CLI
+baseline comes from the prior tool comparison. Short numeric loops and
+string scans still trail Rust in these process timings. Lint, source-to-run
+and REPL startup remain compiler and front-end targets. These fixtures
+measure scalar code and tool startup. Tensor and inference comparisons use
+their own benchmark workloads.
+
+### Native CLI and bytecode startup
+
+The build emits `tezz.exe` on Windows and `tezz` on Linux. The SDK packages
+the CLI beside `tezzc` so the executable can find its libraries and tools
+from any working directory. Common commands dispatch in the same process.
+The REPL opens with native input handling and loads the TezzNative evaluator
+on the first source line. Package commands and advanced run options still
+use the existing CLI implementation.
+
+Module loading reuses normalized project paths and indexes structure names
+by name. Bytecode generation lowers functions reached from the entry point,
+global initializers, and generated task thunks after semantic checking. The
+VM keeps non-escaping integer locals in registers and combines adjacent
+address arithmetic and loads. The x64 emitter uses zero-extension for byte
+and word masks and compares spilled operands directly from their frame slots.
+
+| Windows ARM64 workload | Previous | Native CLI build |
+|---|---:|---:|
+| Tool version | 15.38 ms | 11.97 ms |
+| Minimal source via `tezz run` | 417.04 ms | 81.31 ms |
+| Minimal source via `tezz lint` | 186.00 ms | 79.99 ms |
+| Native source build and run | 195.82 ms | 160.78 ms |
+| REPL open and exit | 248.12 ms | 10.76 ms |
+| 2.4M numeric iterations from bytecode source | 269.48 ms | 155.81 ms |
+| 60K string scan passes from bytecode source | 407.13 ms | 254.68 ms |
+
+The new ARM64 timings are medians over nine samples after warm-up. Set
+`TEZZ_PROFILE_BYTECODE=1` to record import and parsing time, type checking,
+lowering, VM initialization, and execution separately on stderr. The minimal
+run spent about 38 ms parsing and resolving imports and 34 ms type checking.
+Bytecode lowering took 0.26 ms. The scan still spent about 172 ms executing
+inside the VM. On Windows x64, the prebuilt native scan took 10.84 ms
+against 6.18 ms for Rust and 6.23 ms for C++, with identical checksums.
+
+### Executable lowering and scalar loops
+
+The parser allocates expression and statement nodes in blocks owned by the
+type environment. Semantic checking indexes function names in larger modules
+and registers generic instances as they are created. Windows executable builds
+lower reachable functions, global initializers, task thunks, and the function
+addresses used by callbacks after checking the complete import graph. Reproducible
+builds keep the full lowering path. Windows programs that need only arguments
+and allocation from the general runtime can load `tnargs.dll`. SDKs without the
+matching sidecar continue to build those programs with `tnrt.dll`.
+Package installation checks the SDK's `lib` and a checkout's `TEZZ/lib` for
+verified source components before downloading them.
+
+Bytecode now converts integer-only locals on assignment and removes redundant
+loads and copies from their loops. A counted, side-effect-free recurrence of
+the form `state = (a * state + b) & mask` can compose powers of the affine map
+in logarithmic time when the constants and mask meet the compiler's checks.
+Native ARM64 can also use `madd` when the product feeds only the adjacent add.
+
+| Windows ARM64 workload | Previous TezzNative | Current TezzNative | C++ | Rust | Python |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Minimal diagnostics | 78.79 ms | 65.24 ms | 32.72 ms | 37.97 ms | 47.51 ms syntax only |
+| Minimal source to native build and run | 155.89 ms | 98.15 ms | 143.50 ms | 180.62 ms | 19.03 ms interpreted |
+| Bytecode string scan, 60K passes | 250.76 ms | 155.59 ms | 7.99 ms | 8.38 ms | 193.16 ms |
+| Prebuilt native string scan, 60K passes | 11.48 ms | 10.12 ms | 7.99 ms | 8.38 ms | 193.16 ms interpreted |
+| Prebuilt native affine recurrence, 2.4M iterations | 13.51 ms | 9.30 ms | 9.73 ms | 9.88 ms | 146.64 ms interpreted |
+| Prebuilt native masked sum, 50M iterations | 9.58 ms | 8.80 ms | 35.71 ms | 35.77 ms | 2,262.71 ms interpreted |
+
+The loop fixtures use matching checksums and report median process wall time.
+The ARM64 bytecode string scan measured 90.20 ms in the VM, down from
+171.05 ms. On the Windows x64 Core i5-12400F the prebuilt string scan measured
+9.63 ms, compared with 7.30 ms for C++ and 7.40 ms for Rust. The 50M masked
+sum measured 8.21 ms, compared with 28.68 ms and 22.66 ms. Those masked sum
+and affine results measure specific loop transformations. The remaining gaps
+include cold import and type-check time, arbitrary bytecode loop dispatch, and
+native string scanning.
+
+### Import resolution, bytecode dispatch, and Windows startup
+
+The lexer advances over identifiers and numeric spans without rescanning their
+bytes. Syntax and type objects share the compilation arena. Named imports
+reuse the same resolution across directories after enforcing each caller's
+manifest and lock rules. Duplicate function checks use the module's name
+index. The file ownership pass runs when semantic checking finds a typed
+`file_close` call that can produce a diagnostic.
+
+The bytecode VM uses specialized arithmetic instructions and can combine an
+arithmetic operation with its mask or its loop branch. Scalar lowering reuses
+an increment when the previous index and the temporary result have no uses
+that would change meaning. Windows console programs skip unused User32 and
+Winsock imports. Executable lowering can discard global data when reachable
+code takes no addresses and startup would only write literals to that data.
+Calls, loads, traps, and other observable initialization retain their order.
+
+| Workload | Previous TezzNative | Current TezzNative | C++ | Rust | Python |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ARM64 minimal diagnostics | 65.24 ms | 57.98 ms | 32.72 ms | 38.54 ms | 50.78 ms syntax only |
+| ARM64 minimal native build and run | 98.15 ms | 94.52 ms | 134.62 ms | 172.88 ms | 17.97 ms interpreted |
+| ARM64 prebuilt startup | 4.50 ms | 3.63 ms | 4.30 ms | 4.55 ms | — |
+| ARM64 native string scan, 60K passes | 10.12 ms | 7.44 ms | 7.60 ms | 7.93 ms | 183.75 ms interpreted |
+| ARM64 bytecode string scan, 60K passes | 155.59 ms | 117.79 ms | 7.60 ms | 7.93 ms | 183.75 ms |
+| Windows x64 native string scan, 60K passes | 9.63 ms | 6.80 ms | 6.33 ms | 7.10 ms | 125.35 ms interpreted |
+
+The ARM64 comparison used Snapdragon X Elite. The Windows x64 comparison used
+Core i5-12400F. In a separate paired run on ARM64, import resolution and parsing
+took 27.43 ms, down from 33.99 ms, and type checking took 15.28 ms, down from
+16.45 ms. The bytecode scan spent 62.82 ms in VM execution, down from 89.71 ms.
+`TEZZ_PROFILE_NATIVE=1` reports reservation, compilation, child execution, and
+cleanup time for `run --native`. Cold diagnostics and the VM scan still trail
+the compiled references. The current bytecode scan is faster than the measured
+Python interpreter on this fixture.
+
+The local SDK metadata now pins `tzgpu` 0.1.1 to the updated source. Both
+Windows and Linux package-trust gates verify the new checksum and complete
+the package installation workflow.
+
+### Cold diagnostics and bytecode follow-up
+
+The Windows compiler defers loading GUI and networking libraries until they
+are used. Named imports reuse the opened source stream when path normalization
+preserves the selected path. Module search order, project lock checks, and
+editor overlays still apply. The parser grows argument and statement lists
+geometrically, and semantic analysis reuses scope storage within each function.
+
+Bytecode instructions occupy 32 bytes. Call metadata lives alongside the
+instruction stream in a table. Register analysis selects integer-only opcode
+handlers when every possible value has an integer tag. Adjacent arithmetic,
+indexed loads, and comparisons can skip writing temporary results when the
+next instruction is their sole use.
+
+Paired Windows ARM64 medians on Snapdragon X Elite used identical inputs and
+alternated compiler versions. Each sample started a fresh process with the
+normal OS file cache.
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| Minimal `lint` | 60.19 ms | 54.07 ms |
+| Minimal `check` | 59.49 ms | 52.24 ms |
+| Minimal source to bytecode execution | 55.84 ms | 51.04 ms |
+| Import loading and parsing during bytecode startup | 26.39 ms | 23.73 ms |
+| Minimal source to native execution | 98.77 ms | 90.79 ms |
+| Bytecode string scan, 60,000 passes, end to end | 121.34 ms | 102.95 ms |
+| Bytecode string scan, VM execution only | 62.88 ms | 50.05 ms |
+
+In the separate four-language run, minimal diagnostics took 51.49 ms in
+TezzNative, 31.36 ms in C++, and 35.97 ms in Rust. Python syntax checking took
+51.99 ms. The string scan took 99.41 ms end to end in bytecode and 183.63 ms in
+Python. The native executables took 7.51 ms in TezzNative, 7.22 ms in C++, and
+7.54 ms in Rust. The same Windows x64 native scan on the Core i5-12400F took
+7.06 ms in TezzNative, 6.79 ms in C++, and 7.00 ms in Rust. The cost of cold
+prelude loading and checking and the remaining VM dispatch overhead are open.
+
+The full regression and conformance suites passed on Windows ARM64 (903 cases,
+8 skips) and Linux ARM64 under WSL (905 cases, 6 skips). Native and control-flow
+suites also passed on Windows x64 and Linux x64 under WSL on the Intel host.
+The Windows ARM64 SDK payload verified with the rebuilt native launcher.
+
+### Register promotion for pointers and floats
+
+The bytecode compiler also promotes non-escaping, consistently typed pointer
+and float slots to registers. It preserves zero initialization and the exact
+bits stored in a slot. Address-taken slots and mixed-type loads continue to use
+memory. The VM combines pointer casts with indexed byte loads, integer steps
+with masked accumulation, and integer addition with ordered branches when the
+intermediate values have no other uses.
+
+Semantic analysis now looks up builtin names and signatures in one table and
+reuses each resolved signature within the compilation. The source reader uses
+the open file handle to obtain file length, and the lexer checks integer
+literal overflow against fixed radix limits.
+
+Paired medians on Windows ARM64 used fresh processes with the normal OS file
+cache and compared against the previous optimized compiler.
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| Minimal `check` | 51.43 ms | 50.79 ms |
+| Minimal source to bytecode execution | 52.28 ms | 51.54 ms |
+| Bytecode string scan, 60,000 passes, end to end | 101.66 ms | 84.75 ms |
+| Bytecode string scan, VM execution only | 50.17 ms | 33.80 ms |
+| Bytecode float accumulation, 2.5 million iterations, VM execution only | 39.49 ms | 24.18 ms |
+
+In a separate cross-language run before the final dispatch changes, the
+Python scan took 191.74 ms. The prebuilt native results were 8.08 ms for
+TezzNative, 8.20 ms for C++, and 8.22 ms for Rust. Minimal diagnostics took
+51.18 ms in TezzNative, 32.40 ms in C++, and 36.42 ms in Rust. Prelude loading
+and checking still dominate short commands, and bytecode still trails native
+execution on the scan.
+
+Final verification passed 903 Windows ARM64 and 905 Linux ARM64 cases, with
+zero failures. Native and control-flow suites also passed on Windows x64 and
+Linux x64. The sanitizer control-flow checks, native launcher and LSP checks,
+package-trust checks, and Windows ARM64 SDK payload verification passed.
+
+### Self-contained diagnostics and counted byte scans
+
+`check` and `lint` can validate a file directly when its declarations, types,
+and references resolve locally. Files that may refer to the prelude continue
+through normal import resolution. An explicit `import "std"` requests the
+standard library even for a self-contained file. Editor queries and executable
+builds use the full import path.
+
+The VM recognizes a counted, weighted byte scan when it can prove the base,
+stride, mask, and limit stay constant during the loop. It accumulates in native
+C scalars with TezzNative's wrapping integer arithmetic and writes back the
+final index, loaded byte, and accumulator. Other loop shapes keep their usual
+bytecode handlers.
+
+Paired Windows ARM64 medians on Snapdragon X Elite:
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| Minimal `check` | 54.71 ms | 7.33 ms |
+| Minimal `lint` | 55.34 ms | 7.87 ms |
+| Bytecode weighted string scan, 60,000 passes, VM execution | 33.73 ms | 2.37 ms |
+| Bytecode weighted string scan, end to end | 86.74 ms | 54.43 ms |
+
+The separate four-language comparison measured minimal diagnostics at 7.05 ms
+in TezzNative, 30.83 ms in C++, and 35.75 ms in Rust. Python syntax checking
+took 48.52 ms. The weighted scan took 52.83 ms end to end in bytecode, 184.83 ms
+in Python, and about 7.5 ms in each of the three native executables. Import
+loading and checking still dominate bytecode startup and dependency-heavy
+diagnostics.
+
+The loop matched 184 reference cases on Windows and Linux ARM64, covering
+strides, signed indices, wrapping accumulators, and masks that vary during a
+loop. The CLI checks cover diagnostics without a usable prelude, explicit
+import errors, and fallback for implicit enum constants and type names.
+The final full suites passed 903 cases on Windows ARM64 and 905 on Linux ARM64.
+Native and control-flow suites passed on Windows and Linux x64. The first
+Windows x64 sweep encountered one async HTTP loopback timeout, which passed
+when the sweep was repeated.
+
+### Dependency-aware startup
+
+Hosted runs can start from the program's own code when the selected SDK prelude
+opts into on-demand loading and the compiler proves all source references and
+types resolve locally. Explicit imports and references to implicit names use
+the full resolver. Unmarked project replacements of `std` retain eager loading
+and execute their startup initializers.
+
+Projects without a `dep.std` pin load their explicit dependency graph. New
+templates use explicit imports. The compiler reads each selected manifest and
+lockfile once and finds the correct project from nested working directories.
+Running a source by bare filename also uses owned directory storage in both
+interpreters.
+
+Windows ARM64 paired medians on Snapdragon X Elite:
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| Minimal source to bytecode execution | 52.54 ms | 7.53 ms |
+| Minimal source to native execution | 95.22 ms | 49.08 ms |
+| `check` with an explicit `str` import | 38.56 ms | 7.39 ms |
+| Weighted bytecode scan with an explicit `str` import | 43.47 ms | 10.16 ms |
+
+The `str` comparison used identical source and the same SDK in a project that
+pinned the umbrella prelude and a project that pinned `str` directly. The scan
+produced the same checksum in both cases. Programs that request the full `std`
+graph still pay to parse and check its dependencies.
+
+The final full suites passed 903 Windows ARM64 and 905 Linux ARM64 cases with
+zero failures. Native and control-flow suites passed on Windows and Linux x64.
+The package-trust suites, sanitizer control-flow checks, and staged Windows
+ARM64 SDK verification passed. All six generated templates type-checked. The
+GUI template reproduced the existing Windows ARM64 native link failure for
+`fb_host_windowing` on both compiler versions.
 
 Still intentionally unclaimed:
 

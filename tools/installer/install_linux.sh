@@ -34,9 +34,16 @@ if [[ "$scope" == system && $EUID -ne 0 && "$mode" != check ]]; then
 fi
 
 installed() { [[ -f "$sdk/tezz.mod" && -f "$sdk/tools/tezz.tn" && -x "$sdk/bin/tezzc" ]]; }
+native_cli() {
+  [[ -x "$1" ]] && [[ $(od -An -tx1 -N4 -- "$1" | tr -d '[:space:]') == 7f454c46 ]] &&
+    [[ $("$1" --launcher-capabilities) == tezz-native-cli-v1 ]]
+}
 
 if [[ "$mode" == check ]]; then
-  if installed; then printf 'Linux %s SDK installed at %s\n' "$arch" "$sdk"; "$sdk/bin/tezz" --version
+  if installed; then
+    printf 'Linux %s SDK installed at %s\n' "$arch" "$sdk"
+    if native_cli "$sdk/bin/tezz"; then "$sdk/bin/tezz" --version
+    else printf 'A native CLI upgrade is available.\n'; fi
   else printf 'Linux %s SDK is available.\n' "$arch"; fi
   exit 0
 fi
@@ -96,7 +103,7 @@ trap cleanup EXIT
 download "$archive.sha256" "$work/checksum"
 read -r expected _ < "$work/checksum"
 [[ "$expected" =~ ^[[:xdigit:]]{64}$ ]] || fail 'Invalid SDK SHA-256 checksum.'
-if [[ "$mode" == update && -f "$sdk/.tezz-archive-sha256" && $(cat "$sdk/.tezz-archive-sha256") == "${expected,,}" ]]; then
+if [[ "$mode" == update && -f "$sdk/.tezz-archive-sha256" && $(cat "$sdk/.tezz-archive-sha256") == "${expected,,}" ]] && native_cli "$sdk/bin/tezz"; then
   printf 'TezzNative Linux %s SDK is up to date.\n' "$arch"
   exit 0
 fi
@@ -109,6 +116,7 @@ candidate="$work/sdk"
 grep -Eq '"platform"[[:space:]]*:[[:space:]]*"linux"' "$candidate/sdk-manifest.json" || fail 'SDK platform mismatch.'
 grep -Eq "\"architecture\"[[:space:]]*:[[:space:]]*\"$arch\"" "$candidate/sdk-manifest.json" || fail 'SDK architecture mismatch.'
 [[ -x "$candidate/bin/tezz" && -x "$candidate/bin/tezzc" && -x "$candidate/bin/tezz_lsp" ]] || fail 'SDK is missing a CLI or language server.'
+native_cli "$candidate/bin/tezz" || fail 'SDK does not contain the native CLI.'
 "$candidate/bin/tezz" --version
 "$candidate/bin/tezzc" --help >/dev/null
 printf '%s\n' "${expected,,}" > "$candidate/.tezz-archive-sha256"

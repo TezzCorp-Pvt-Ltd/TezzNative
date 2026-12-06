@@ -11,6 +11,17 @@ if command -v readlink >/dev/null 2>&1; then
 fi
 
 ROOT="$(cd "$(dirname "$SCRIPT")" && pwd)"
+case "${1:-}" in
+  --version|-V|version)
+    if [ -r "$ROOT/version.json" ]; then
+      version=$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([0-9A-Za-z.+-][0-9A-Za-z.+-]*\)".*$/\1/p' "$ROOT/version.json")
+      if [ -n "$version" ]; then
+        printf 'tezz %s\n' "$version"
+        exit 0
+      fi
+    fi
+    ;;
+esac
 PROBE="$ROOT/TEZZ/tools/probes/tls_connect_ex_probe.tn"
 TEZZC_ENV="${TEZZC:-}"
 TEZZC=""
@@ -21,6 +32,9 @@ is_compiler_compatible() {
     return 1
   fi
   if [ ! -f "$PROBE" ]; then
+    return 0
+  fi
+  if [ "$("$candidate" --launcher-capabilities 2>/dev/null)" = "tezzc-launcher-v1" ]; then
     return 0
   fi
   "$candidate" check "$PROBE" >/dev/null 2>&1
@@ -51,7 +65,7 @@ if [ -n "${TEZZC_ENV:-}" ] && [ -x "$TEZZC_ENV" ]; then
   fi
 fi
 if [ -z "$TEZZC" ]; then
-  pick_first_compatible "$ROOT/TEZZC/tezzc-linux-x64" "$ROOT/TEZZC/bin/tezzc" "$ROOT/TEZZC/bin/tezzc-linux-x64" "$ROOT/TEZZC/build/tezzc" "$ROOT/ci/bootstrap/tezzc-linux-x64" "$ROOT/bin/tezzc" "$ROOT/bin/tezzc-linux-x64" "$ROOT/build/tezzc" "$ROOT/tezzc" || true
+  pick_first_compatible "$ROOT/TEZZC/tezzc" "$ROOT/TEZZC/tezzc-linux-x64" "$ROOT/TEZZC/bin/tezzc" "$ROOT/TEZZC/bin/tezzc-linux-x64" "$ROOT/TEZZC/build/tezzc" "$ROOT/ci/bootstrap/tezzc-linux-x64" "$ROOT/bin/tezzc" "$ROOT/bin/tezzc-linux-x64" "$ROOT/build/tezzc" "$ROOT/tezzc" || true
 fi
 if [ -z "$TEZZC" ] && command -v tezzc >/dev/null 2>&1; then
   c="$(command -v tezzc)"
@@ -68,14 +82,14 @@ fi
 
 if [ -z "$TEZZC" ]; then
   bootstrap_compiler >/dev/null 2>&1 || true
-  pick_first_compatible "$ROOT/TEZZC/tezzc-linux-x64" "$ROOT/TEZZC/bin/tezzc" "$ROOT/TEZZC/bin/tezzc-linux-x64" "$ROOT/TEZZC/build/tezzc" "$ROOT/bin/tezzc" "$ROOT/bin/tezzc-linux-x64" "$ROOT/build/tezzc" "$ROOT/tezzc" || true
+  pick_first_compatible "$ROOT/TEZZC/tezzc" "$ROOT/TEZZC/tezzc-linux-x64" "$ROOT/TEZZC/bin/tezzc" "$ROOT/TEZZC/bin/tezzc-linux-x64" "$ROOT/TEZZC/build/tezzc" "$ROOT/bin/tezzc" "$ROOT/bin/tezzc-linux-x64" "$ROOT/build/tezzc" "$ROOT/tezzc" || true
 fi
 
 if [ -z "$TEZZC" ] && [ -n "${TEZZC_ENV:-}" ] && [ -x "$TEZZC_ENV" ]; then
   TEZZC="$TEZZC_ENV"
 fi
 if [ -z "$TEZZC" ]; then
-  for candidate in "$ROOT/TEZZC/tezzc-linux-x64" "$ROOT/TEZZC/bin/tezzc" "$ROOT/TEZZC/bin/tezzc-linux-x64" "$ROOT/TEZZC/build/tezzc" "$ROOT/ci/bootstrap/tezzc-linux-x64" "$ROOT/bin/tezzc" "$ROOT/bin/tezzc-linux-x64" "$ROOT/build/tezzc" "$ROOT/tezzc"; do
+  for candidate in "$ROOT/TEZZC/tezzc" "$ROOT/TEZZC/tezzc-linux-x64" "$ROOT/TEZZC/bin/tezzc" "$ROOT/TEZZC/bin/tezzc-linux-x64" "$ROOT/TEZZC/build/tezzc" "$ROOT/ci/bootstrap/tezzc-linux-x64" "$ROOT/bin/tezzc" "$ROOT/bin/tezzc-linux-x64" "$ROOT/build/tezzc" "$ROOT/tezzc"; do
     if [ -x "$candidate" ]; then
       TEZZC="$candidate"
       break

@@ -247,6 +247,10 @@ struct LlamaGGUFSpec:
   blocks:int
   heads:int
   kv_heads:int
+  experts:int
+  active_experts:int
+  expert_scale:float
+  expert_variant:bool
   context:int
   rope_width:int
   key_width:int
@@ -326,6 +330,9 @@ fn _metadata(archive:*Archive, entries:int, info:*GGUFTokenizer) -> bool:
       else if str.str_eq(field,"embedding_length") != 0: info.decoder.width = value
       else if str.str_eq(field,"feed_forward_length") != 0: info.decoder.hidden = value
       else if str.str_eq(field,"block_count") != 0: info.decoder.blocks = value
+      else if str.str_eq(field,"expert_count") != 0: info.decoder.experts = value
+      else if str.str_eq(field,"expert_used_count") != 0: info.decoder.active_experts = value
+      else if (str.str_eq(field,"expert_gating_func") != 0 && value > 1) || (str.str_eq(field,"expert_group_count") != 0 && value > 1): info.decoder.expert_variant = true
       else if str.str_eq(field,"attention.head_count") != 0: info.decoder.heads = value
       else if str.str_eq(field,"attention.head_count_kv") != 0: info.decoder.kv_heads = value
       else if str.str_eq(field,"rope.dimension_count") != 0: info.decoder.rope_width = value
@@ -339,6 +346,8 @@ fn _metadata(archive:*Archive, entries:int, info:*GGUFTokenizer) -> bool:
         let value = (*((&bits) as *f32)) as float
         if str.str_eq(field,"attention.layer_norm_rms_epsilon") != 0: info.decoder.norm_epsilon = value
         else if str.str_eq(field,"rope.freq_base") != 0: info.decoder.rope_base = value
+        else if str.str_eq(field,"expert_weights_scale") != 0: info.decoder.expert_scale = value
+        else if str.str_eq(field,"expert_weights_norm_eps") != 0 && value != 0.0: info.decoder.expert_variant = true
         else if (str.str_eq(field,"rope.scale_linear") != 0 || str.str_eq(field,"rope.scaling.factor") != 0) && value != 1.0: info.scaled_rope = true
       continue
     if kind == 7:
@@ -368,7 +377,10 @@ fn _metadata(archive:*Archive, entries:int, info:*GGUFTokenizer) -> bool:
       if !_skip_value(archive,item,count,info.length_width): ret false
     else if !_skip_value(archive,kind,1,info.length_width): ret false
   if archive.failed || info.fields[0] <= 0 || info.fields[2] <= 0 || (info.llama_fields && info.qwen_fields): ret false
-  if info.llama: ret info.fields[1] > 0
+  if info.llama:
+    // Llama GGUF can omit the default unknown token ID.
+    if info.unknown == -1: info.unknown = 0
+    ret info.fields[1] > 0
   if !info.byte_bpe || !info.qwen_pre || info.fields[3] <= 0: ret false
   if !info.bos_flag: info.add_bos = false
   if !info.prefix_flag: info.space_prefix = false

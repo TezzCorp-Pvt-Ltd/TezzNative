@@ -1,0 +1,151 @@
+import "math"
+import "nn.moe"
+import "nn.tensor_ops"
+import "tzgpu"
+
+extern fn tn_dyn_tensor_check_shape(value:*char, dtype:int, rank:int, shape:*int) -> int
+extern fn tn_dyn_tensor_free(value:*char) -> int
+extern fn tn_dyn_tensor_tape_values(value:*char) -> *char
+extern fn tn_tensor_storage_data(storage:*char) -> *char
+extern fn tn_tensor_storage_release(storage:*char) -> int
+
+fn expected(input:float, top:int) -> float:
+  let weight = 20.0
+  if input < 0.0: weight = 2.0
+  if top == 2:
+    if input >= 0.0: weight = 110.0
+    else:
+      let minor = math.exp(input*2.0)
+      weight = (2.0+20.0*minor)/(1.0+minor)
+  ret input*input*weight/(1.0+math.exp(-input))
+
+fn verify(output:*char, dims:*int, rank:int, data:*f32, count:int, top:int) -> bool:
+  if tn_dyn_tensor_check_shape(output,3,rank,dims) != 0: ret false
+  let host = nn.tensor_ops.copy_to(output,-1)
+  defer tn_dyn_tensor_free(host)
+  let storage = tn_dyn_tensor_tape_values(host)
+  defer tn_tensor_storage_release(storage)
+  unsafe:
+    let values = tn_tensor_storage_data(storage) as *f32
+    if values == 0: ret false
+    for i = 0; i < count; i++:
+      let difference = (values[i] as float)-expected(data[i] as float,top)
+      if !(difference > -0.0001 && difference < 0.0001): ret false
+  ret true
+
+fn check(ordinal:int, capacity:int, top:int, reuse:bool) -> int:
+  let host = nn.tensor_ops.on(false,-1)
+  let device = nn.tensor_ops.on(false,ordinal)
+  let cache = nn.moe.new_cache_profile(ordinal,capacity,reuse)
+  if cache == 0: ret 1
+  defer nn.moe.free_cache(cache)
+  unsafe:
+    let rd:[int;2] = [1,3]
+    let wd:[int;3] = [3,1,1]
+    let router_values:[f32;3] = [-1.0,1.0,1.0]
+    let shared_values:[f32;3] = [1.0,1.0,1.0]
+    let output_values:[f32;3] = [2.0,20.0,200.0]
+    let router = nn.tensor_ops.from_host(host,3,2,&rd[0],(&router_values[0]) as *char)
+    defer tn_dyn_tensor_free(router)
+    let shared = nn.tensor_ops.from_host(host,3,3,&wd[0],(&shared_values[0]) as *char)
+    defer tn_dyn_tensor_free(shared)
+    let down = nn.tensor_ops.from_host(host,3,3,&wd[0],(&output_values[0]) as *char)
+    defer tn_dyn_tensor_free(down)
+    if nn.moe.create(router,shared,shared,down,4,cache) != 0: ret 2
+    let group = nn.moe.create(router,shared,shared,down,top,cache)
+    defer nn.moe.free_group(group)
+    if group == 0 || nn.moe.host_bytes(group) != 36: ret 3
+    let data:[f32;4] = [1.0,-1.0,2.0,-2.0]
+    let batch_shape:[int;3] = [1,4,1]
+    let batch = nn.tensor_ops.from_host(device,3,3,&batch_shape[0],(&data[0]) as *char)
+    defer tn_dyn_tensor_free(batch)
+    let output = nn.moe.forward(group,batch)
+    defer tn_dyn_tensor_free(output)
+    if !verify(output,&batch_shape[0],3,&data[0],4,top): ret 4
+    let single_shape:[int;2] = [1,1]
+    let single = nn.tensor_ops.from_host(device,3,2,&single_shape[0],(&data[0]) as *char)
+    defer tn_dyn_tensor_free(single)
+    let next = nn.moe.forward(group,single)
+    defer tn_dyn_tensor_free(next)
+    if !verify(next,&single_shape[0],2,&data[0],1,top): ret 5
+    let wrong_shape:[int;2] = [1,4]
+    let wrong = nn.tensor_ops.from_host(device,3,2,&wrong_shape[0],(&data[0]) as *char)
+    defer tn_dyn_tensor_free(wrong)
+    if nn.moe.forward(group,wrong) != 0: ret 6
+  let stats = nn.moe.stats(cache)
+  if stats.peak_bytes > capacity: ret 7
+  if ordinal < 0: ret 0
+  if capacity == 0 && (stats.cpu_fallbacks == 0 || stats.uploaded_bytes != 0): ret 8
+  if capacity == 12 && stats.peak_bytes != 12: ret 9
+  if capacity == 12 && !reuse && (stats.evictions == 0 || stats.cpu_fallbacks != 0): ret 9
+  if capacity == 12 && reuse && (stats.bypasses == 0 || stats.cpu_fallbacks != stats.bypasses || stats.uploaded_bytes >= 60): ret 9
+  if capacity == 36 && (stats.peak_bytes != 36 || stats.hits == 0 || stats.evictions != 0): ret 10
+  ret 0
+
+fn check_packed(ordinal:int) -> bool:
+  let capacity = 3264
+  let cache = nn.moe.new_cache_profile(ordinal,capacity,true)
+  defer nn.moe.free_cache(cache)
+  let host = nn.tensor_ops.on(false,-1)
+  let device = nn.tensor_ops.on(false,ordinal)
+  unsafe:
+    let data:[u8;2176]
+    for row = 0; row < 64; row++:
+      let base = row*34
+      data[base+1] = 60 as u8  // FP16 scale 1.0.
+      data[base+2+row%32] = (1+row/32) as u8
+    let packed_shape:[int;2] = [2,544]
+    let packed = nn.tensor_ops.from_host(host,1,2,&packed_shape[0],(&data[0]) as *char)
+    defer tn_dyn_tensor_free(packed)
+    let router_values:[f32;64]
+    router_values[0] = 1.0
+    router_values[1] = -1.0
+    let router_shape:[int;2] = [32,2]
+    let router = nn.tensor_ops.from_host(host,3,2,&router_shape[0],(&router_values[0]) as *char)
+    defer tn_dyn_tensor_free(router)
+    let weights = ExpertMatrices{gate:packed,up:packed,down:packed}
+    let group = nn.moe.create_q8(router,weights,32,1,cache)
+    defer nn.moe.free_group(group)
+    if group == 0 || nn.moe.host_bytes(group) != 2*capacity: ret false
+    let input_values:[f32;128]
+    input_values[0] = 1.0
+    input_values[32] = -1.0
+    input_values[64] = 1.0
+    input_values[96] = -1.0
+    let shape:[int;2] = [4,32]
+    let input = nn.tensor_ops.from_host(device,3,2,&shape[0],(&input_values[0]) as *char)
+    defer tn_dyn_tensor_free(input)
+    let output = nn.moe.forward(group,input)
+    defer tn_dyn_tensor_free(output)
+    let result = nn.tensor_ops.copy_to(output,-1)
+    defer tn_dyn_tensor_free(result)
+    let storage = tn_dyn_tensor_tape_values(result)
+    defer tn_tensor_storage_release(storage)
+    let values = tn_tensor_storage_data(storage) as *f32
+    if values == 0: ret false
+    for i = 0; i < 128; i++:
+      let expected = 0.0
+      if i%64 == 0: expected = 1.0/(1.0+math.exp(-1.0))
+      if i%64 == 32: expected = 8.0/(1.0+math.exp(2.0))
+      let error = (values[i] as float)-expected
+      if !(error > -0.0001 && error < 0.0001): ret false
+  let stats = nn.moe.stats(cache)
+  ret ordinal < 0 || (stats.peak_bytes == capacity && stats.bypasses == 1 && stats.cpu_fallbacks == 1)
+
+fn main() -> int:
+  let status = check(-1,0,1,false)
+  if status != 0: ret status
+  status = check(-1,0,2,false)
+  if status != 0: ret 10+status
+  if !check_packed(-1): ret 61
+  if tzgpu.tz_cuda_device_count() > 0:
+    status = check(0,0,2,false)
+    if status != 0: ret 20+status
+    status = check(0,12,2,false)
+    if status != 0: ret 30+status
+    status = check(0,36,2,false)
+    if status != 0: ret 40+status
+    status = check(0,12,2,true)
+    if status != 0: ret 50+status
+    if !check_packed(0): ret 62
+  ret 0

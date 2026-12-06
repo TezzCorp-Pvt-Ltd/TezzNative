@@ -1,5 +1,5 @@
 name = tezznative
-version = 1.1.0
+version = 1.0.0
 module_root = TEZZ/lib
 registry = https://tezznative.org/registry.tnx
 registry_lib = https://tezznative.org/download/sdk/lib/
@@ -44,7 +44,7 @@ dep.tensor = 0.1.0
 dep.tensor_bridge = 0.1.0
 dep.tztensor = 0.1.0
 dep.tzcpu = 0.1.0
-dep.tzgpu = 0.1.0
+dep.tzgpu = 0.1.1
 dep.tzautodiff = 0.1.0
 dep.gpu = 0.1.0
 dep.npu = 0.1.0

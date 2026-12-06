@@ -2,6 +2,7 @@
 import "io"
 import "net"
 import "time"
+import "./lib/tezz_cli_info.tn"
 
 // Unique suffix counter for Windows builds (avoid locked object collisions).
 static let g_obj_uid:int = 1
@@ -772,8 +773,7 @@ fn release_write_manifest(out_path:str, require_sign:int, quiet:int, sign_key_ov
   line_n:int = 0
 
   release_append_artifact(&payload, &line_n, "tezz")
-  release_append_artifact(&payload, &line_n, "tezz.cmd")
-  release_append_artifact(&payload, &line_n, "tezz.ps1")
+  release_append_artifact(&payload, &line_n, "tezz.exe")
   release_append_artifact(&payload, &line_n, "tools/tezz.tn")
   release_append_artifact(&payload, &line_n, "CMakeLists.txt")
   release_append_artifact(&payload, &line_n, "tezz.mod")
@@ -832,8 +832,7 @@ fn release_write_manifest(out_path:str, require_sign:int, quiet:int, sign_key_ov
   release_append_artifact(&payload, &line_n, "tools/deploy_tezzcorp.sh")
   release_append_artifact(&payload, &line_n, "tools/deploy_tezzcorp_rollback.sh")
   release_append_artifact(&payload, &line_n, "bin/tezz")
-  release_append_artifact(&payload, &line_n, "bin/tezz.cmd")
-  release_append_artifact(&payload, &line_n, "bin/tezz.ps1")
+  release_append_artifact(&payload, &line_n, "bin/tezz.exe")
   release_append_artifact(&payload, &line_n, "bin/tezzc")
   release_append_artifact(&payload, &line_n, "bin/tezzc.exe")
   release_append_artifact(&payload, &line_n, "build/tezzc")
@@ -1135,44 +1134,6 @@ fn crc32_source_file(path:str) -> int:
   free(data)
   ret h
 
-fn print_usage() -> int:
-  say "tezz <cmd> [args]"
-  say "  --version | -V | version"
-  say "  init [name] [--name <project_name>] [--template cli|api|lib|script|gui]"
-  say "  <file.tn>            (run)"
-  say "  run <file.tn> [--mode simple|systems] [--platform linux|windows|macos|android|native] [--vectorize|--no-vectorize] [--startup-profile]"
-  say "  build <file.tn> [--platform linux|windows|macos|android] [--vectorize|--no-vectorize] [--dxil] [--dxil-entry <name>] [--dxc <path>]"
-  say "  repl [--mode simple|systems] (interactive REPL)"
-  say "  install <name@ver> [url] [checksum]   (alias: get)"
-  say "  add <name@ver> [url] [checksum]       (dependency install)"
-  say "  remove <name>                         (remove dependency)"
-  say "  sync                                  (auto-resolve & install missing imports)"
-  say "  resolve-meta                          (resolve all SHAs, keys, and release manifests)"
-  say "  update [--check|--install|--reinstall|--uninstall]"
-  say "  get <name@ver> [url] [checksum]"
-  say "  lock"
-  say "  publish [out_path]                    (validate + write registry metadata)"
-  say "  registry [out_path]"
-  say "  manifest"
-  say "  verify [--strict]"
-  say "  release-artifacts [--out <path>] [--verify-repro] [--require-sign] [--sign-key <key>|--sign-key-file <path>]"
-  say "  reprocheck"
-  say "  release-policy-check"
-  say "  test [--smoke] [--conformance] [--conformance-strict] [--stdlib-v1] [--tooling] [--gui] [--parity] [--accel] [--accel-onnx] [--cross] [--runtime-hardening] [--runtime-fuzz --fuzz-rounds N --fuzz-iters N] [--runtime-soak --soak-hours N|--soak-minutes N|--soak-fast] [--io-smoke] [--simple-smoke] [--legacy-unstable] [--kernel-perf]"
-  say "  bench [--all|--bc|--native] [--profile [N]] [--gate --baseline <path> --perf-max-pct <n>]"
-  say "  benchext"
-  say "  doctor"
-  say "  lsp"
-  say "  serve [port]         Serve a web project (alias: server, default: 8000)"
-  say "  status               Show runtime & server status"
-  say "  buildexe <in> <out>  Build a standalone executable"
-  say "  ai|tsm|boot            (not available in tezz core CLI)"
-  say "  clean"
-  say "  fmt <path> [--check] [--indent-size 2|4]"
-  say "  lint <path>"
-  say "  release"
-  ret 0
-
 fn print_usage_ai() -> int:
   say "tezz ai is not available in tezz core CLI"
   ret 0
@@ -1184,7 +1145,7 @@ fn print_usage_tsm() -> int:
 fn print_usage_init() -> int:
   say "tezz init [name|.] [--name <project_name>] [--template minimal|cli|api|lib|script|gui]"
   say "  templates:"
-  say "    minimal -> creates tezz.mod + tezz.lock + .tezz/cache (default)"
+  say "    minimal -> creates main.tn, tezz.mod, and tezz.lock (default)"
   say "    cli  -> command line app scaffold"
   say "    api  -> TezzServe/TezzApi backend scaffold"
   say "    lib  -> reusable library scaffold"
@@ -1261,17 +1222,6 @@ fn print_usage_reprocheck() -> int:
 fn print_usage_release_policy_check() -> int:
   say "tezz release-policy-check"
   say "  validates required M6 policy docs and benchmark matrix files"
-  ret 0
-
-fn cmd_version() -> int:
-  say "tezz 1.0.0"
-  ret 0
-
-fn cmd_status() -> int:
-  say "TezzNative runtime status: healthy"
-  say "Version: 1.0.0"
-  say "Compiler: OK"
-  say "Bytecode VM: OK"
   ret 0
 
 fn cmd_serve() -> int:
@@ -1458,28 +1408,36 @@ fn version_cmp(a:str, b:str) -> int:
 
 fn update_tezz_mod(dep_name:str, dep_ver:str) -> int:
   mod:str = io.read_all("tezz.mod")
-  if mod == 0:
-    ret 0 - 1
-
+  if mod == 0: ret -1
   key:str = str_join3("dep.", dep_name, " = ")
-  if str_contains(mod, key):
-    free(mod)
-    free(key)
-    ret 0
-
-  line:str = str_join3("dep.", dep_name, " = ")
-  line2:str = str_join2(line, dep_ver)
-  line3:str = str_join2(line2, "\n")
-  newmod:str = str_join2(mod, line3)
-
-  io.write_all("tezz.mod", newmod)
-
-  free(mod)
+  replacement:str = str_join3(key, dep_ver, "\n")
   free(key)
-  free(line)
-  free(line2)
-  free(line3)
-  free(newmod)
+  capacity:int = len(mod) + len(replacement) + 2
+  out:*char = (*char)malloc(capacity)
+  if out == 0:
+    free(replacement)
+    free(mod)
+    ret -1
+  used:int = 0
+  start:int = 0
+  while mod[start] != 0:
+    end:int = start
+    while mod[end] != 0 && mod[end] != 10: end = end + 1
+    line:str = substr_dup(mod, start, end)
+    if mod_line_is_dep_name(line, dep_name) == 0:
+      used = append_buf_str(out, used, line)
+      out[used] = 10 as char
+      used = used + 1
+    free(line)
+    start = end
+    if mod[start] == 10: start = start + 1
+  used = append_buf_str(out, used, replacement)
+  out[used] = 0 as char
+  saved:int = io.write_all("tezz.mod", out)
+  free(out)
+  free(replacement)
+  free(mod)
+  if saved < 0: ret -1
   ret 0
 
 fn line_is_dep(line:str, name:str, ver:str) -> int:
@@ -1515,7 +1473,7 @@ fn update_tezz_lock(dep_name:str, dep_ver:str, url:str, checksum:str) -> int:
     out:str = str_join2(newline, "\n")
     meta0:str = provenance_meta_line("lock-meta", out, 1)
     full0:str = str_join3(meta0, "\n", out)
-    io.write_all("tezz.lock", full0)
+    initial:int = io.write_all("tezz.lock", full0)
     free(full0)
     free(meta0)
     free(out)
@@ -1524,9 +1482,13 @@ fn update_tezz_lock(dep_name:str, dep_ver:str, url:str, checksum:str) -> int:
     free(line2)
     free(line3)
     free(newline)
+    if initial < 0: ret -1
     ret 0
 
-  lines:[str;128]
+  lines:*str = (*str)malloc((len(lock) / 2 + 2) * sizeof(str))
+  if lines == 0:
+    free(lock); free(nv); free(line1); free(line2); free(line3); free(newline)
+    ret -1
   n:int = 0
 
   i:int = 0
@@ -1536,7 +1498,7 @@ fn update_tezz_lock(dep_name:str, dep_ver:str, url:str, checksum:str) -> int:
     if c == 0 || c == 10:
       lock[i] = 0 as char
       if start[0] != 0 && (start[0] as int) != 35:
-        if line_is_dep(start, dep_name, dep_ver) == 0:
+        if lock_line_is_dep_name(start, dep_name) == 0:
           lines[n] = start
           n = n + 1
       if c == 0:
@@ -1581,7 +1543,8 @@ fn update_tezz_lock(dep_name:str, dep_ver:str, url:str, checksum:str) -> int:
 
   meta:str = provenance_meta_line("lock-meta", out, n)
   full:str = str_join3(meta, "\n", out)
-  io.write_all("tezz.lock", full)
+  saved:int = io.write_all("tezz.lock", full)
+  free(lines)
   free(full)
   free(meta)
   free(out)
@@ -1591,6 +1554,7 @@ fn update_tezz_lock(dep_name:str, dep_ver:str, url:str, checksum:str) -> int:
   free(line2)
   free(line3)
   free(newline)
+  if saved < 0: ret -1
   ret 0
 
 fn mod_line_is_dep_name(line:str, dep_name:str) -> int:
@@ -1731,6 +1695,33 @@ fn cmd_add() -> int:
     ret 0 - 1
   ret cmd_get()
 
+fn project_sdk_pin() -> str:
+  manifest:str = io.read_all("tezz.mod")
+  pin:str = mod_get_value(manifest, "sdk_version")
+  free(manifest)
+  ret pin
+
+fn project_sdk_matches(pin:str) -> int:
+  if pin == 0: ret 1
+  active:str = env_value("TEZZ_SELECTED_SDK_VERSION")
+  matched:int = active != 0 && streq(pin, active) != 0
+  if matched == 0:
+    say "project requires TezzNative SDK", pin
+    if active != 0: say "selected SDK version", active
+  free(active)
+  ret matched
+
+fn sdk_package_present(name:str) -> int:
+  library:str = env_value("TEZZ_SELECTED_SDK_LIB")
+  if library == 0: ret 0
+  stem:str = path_join(library, name)
+  facade:str = str_join2(stem, ".tn")
+  present:int = path_exists(facade)
+  free(library)
+  free(stem)
+  free(facade)
+  ret present
+
 struct PackageParts:
   count:int
   paths:[str;512]
@@ -1825,6 +1816,20 @@ fn package_parent_dirs(root:str, relative:str) -> int:
     i = i + 1
   ret 0
 
+fn download_package_source(url:str, destination:str) -> int:
+  if net.is_http_url(url) == 0 && net.is_https_url(url) == 0: ret -1
+  response:str = net.http_get_url(url, 30000, 16777216)
+  if response == 0: ret -1
+  body:str = 0 as str
+  if net.http_status_code(response) == 200:
+    body = net.http_response_body_decoded(response)
+  free(response)
+  if body == 0: ret -1
+  written:int = io.write_all(destination, body)
+  free(body)
+  if written < 0: ret -1
+  ret 0
+
 fn package_stage_part(root:str, relative:str, want:int, sdk:str, url:str) -> int:
   if package_parent_dirs(root, relative) != 0: ret -1
   stage:str = path_join(root, relative)
@@ -1835,12 +1840,16 @@ fn package_stage_part(root:str, relative:str, want:int, sdk:str, url:str) -> int
   if path_exists(temporary) != 0: remove(temporary)
   copied:int = 0
   if sdk != 0 && sdk[0] != 0:
-    library:str = path_join(sdk, "lib")
-    source:str = path_join(library, relative)
-    free(library)
-    if path_exists(source) != 0 && crc32_source_file(source) == want:
-      if io.copy_file(source, temporary) >= 0: copied = 1
-    free(source)
+    library_paths:[str;2] = ["lib", "TEZZ/lib"]
+    i:int = 0
+    while copied == 0 && i < len(library_paths):
+      library:str = path_join(sdk, library_paths[i])
+      source:str = path_join(library, relative)
+      free(library)
+      if path_exists(source) != 0 && crc32_source_file(source) == want:
+        if io.copy_file(source, temporary) >= 0: copied = 1
+      free(source)
+      i = i + 1
   if copied == 0 && url != 0:
     end:int = len(url) - 1
     while end >= 0 && url[end] != 47: end = end - 1
@@ -1848,7 +1857,7 @@ fn package_stage_part(root:str, relative:str, want:int, sdk:str, url:str) -> int
       base:str = substr_dup(url, 0, end + 1)
       source_url:str = str_join2(base, relative)
       free(base)
-      if net.download(source_url, temporary) == 0: copied = 1
+      if download_package_source(source_url, temporary) == 0: copied = 1
       free(source_url)
   result:int = -1
   if copied != 0 && path_exists(temporary) != 0 && crc32_source_file(temporary) == want:
@@ -1911,6 +1920,151 @@ fn package_parts_remove(facade:str, name:str, destination:str) -> int:
   package_parts_free(parts)
   ret result
 
+fn cache_dir_tree(path:str) -> int:
+  if path_is_dir(path) != 0: ret 0
+  end:int = len(path) - 1
+  while end > 0 && path[end] != 47 && path[end] != 92: end = end - 1
+  if end <= 0: ret -1
+  parent:str = substr_dup(path, 0, end)
+  status:int = cache_dir_tree(parent)
+  free(parent)
+  if status != 0: ret status
+  if ensure_dir(path) == 0 || path_is_dir(path) != 0: ret 0
+  ret -1
+
+fn shared_package_version_dir(name:str, version:str) -> str:
+  cache:str = env_value("TEZZ_PACKAGE_CACHE")
+  if cache == 0: ret 0 as str
+  packages:str = path_join(cache, "packages")
+  package:str = path_join(packages, name)
+  result:str = path_join(package, version)
+  free(cache)
+  free(packages)
+  free(package)
+  ret result
+
+fn shared_package_facade(directory:str, name:str) -> str:
+  stem:str = path_join(directory, name)
+  path:str = str_join2(stem, ".tn")
+  free(stem)
+  ret path
+
+fn shared_package_valid(directory:str, name:str, want:int) -> int:
+  library:str = path_join(directory, "lib")
+  facade:str = shared_package_facade(library, name)
+  if path_exists(facade) == 0 || crc32_source_file(facade) != want:
+    free(facade)
+    free(library)
+    ret 0
+  parts:*PackageParts = package_parts_read(facade, name)
+  free(facade)
+  if parts == 0:
+    free(library)
+    ret 0
+  valid:int = 1
+  i:int = 0
+  while i < (*parts).count && valid != 0:
+    path:str = path_join(library, (*parts).paths[i])
+    valid = path_exists(path) != 0 && crc32_source_file(path) == (*parts).hashes[i]
+    free(path)
+    i = i + 1
+  package_parts_free(parts)
+  free(library)
+  ret valid
+
+fn package_cache_clean_stage(stage:str, facade:str, parts:*PackageParts) -> int:
+  if parts != 0:
+    i:int = 0
+    while i < (*parts).count:
+      file_path:str = path_join(stage, (*parts).paths[i])
+      if path_exists(file_path) != 0: remove(file_path)
+      free(file_path)
+      i = i + 1
+    i = 0
+    while i < (*parts).count:
+      relative:str = (*parts).paths[i]
+      last:int = len(relative) - 1
+      while last > 0:
+        if relative[last] == 47:
+          prefix:str = substr_dup(relative, 0, last)
+          path:str = path_join(stage, prefix)
+          if path_is_dir(path) != 0: io.dir_remove(path)
+          free(path)
+          free(prefix)
+        last = last - 1
+      i = i + 1
+  if path_exists(facade) != 0: remove(facade)
+  io.dir_remove(stage)
+  ret 0
+
+// The checksum travels in tezz.lock. A finished directory is published by
+// rename so another project can never see half of the package.
+fn cache_shared_package(name:str, version:str, url:str, checksum:str) -> str:
+  base:str = shared_package_version_dir(name, version)
+  if base == 0 || cache_dir_tree(base) != 0:
+    say "package cache is unavailable"
+    free(base)
+    ret 0 as str
+  if checksum != 0:
+    known:int = parse_hex(checksum)
+    digest:str = hex8(known)
+    ready:str = path_join(base, digest)
+    valid:int = shared_package_valid(ready, name, known)
+    free(ready)
+    if valid != 0:
+      free(base)
+      ret digest
+    free(digest)
+
+  stage:str = 0 as str
+  attempt:int = 0
+  while attempt < 16 && stage == 0:
+    number:str = int_to_str(time.now_ns() + attempt)
+    leaf:str = str_join2(".stage-", number)
+    candidate:str = path_join(base, leaf)
+    free(leaf)
+    free(number)
+    if mkdir(candidate) == 0:
+      stage = candidate
+    else:
+      free(candidate)
+    attempt = attempt + 1
+  if stage == 0:
+    free(base)
+    ret 0 as str
+  library:str = path_join(stage, "lib")
+  facade:str = shared_package_facade(library, name)
+  parts:*PackageParts = 0 as *PackageParts
+  digest2:str = 0 as str
+  if ensure_dir(library) == 0 && download_package_source(url, facade) == 0 && path_exists(facade) != 0:
+    have:int = crc32_source_file(facade)
+    if checksum == 0 || parse_hex(checksum) == have:
+      parts = package_parts_read(facade, name)
+      if parts != 0:
+        good:int = 1
+        index:int = 0
+        while index < (*parts).count && good != 0:
+          good = package_stage_part(library, (*parts).paths[index], (*parts).hashes[index], 0 as str, url) == 0
+          index = index + 1
+        if good != 0:
+          actual:str = hex8(have)
+          destination:str = path_join(base, actual)
+          if rename(stage, destination) == 0 || shared_package_valid(destination, name, have) != 0:
+            digest2 = actual
+          else:
+            free(actual)
+          free(destination)
+  if path_is_dir(stage) != 0:
+    package_cache_clean_stage(library, facade, parts)
+    io.dir_remove(stage)
+  package_parts_free(parts)
+  free(base)
+  free(stage)
+  free(library)
+  free(facade)
+  if digest2 == 0: say "package download, checksum, or cache publication failed"
+  ret digest2
+
 fn cmd_remove() -> int:
   if user_args_count() < 2:
     say "tezz remove <name>"
@@ -1933,6 +2087,13 @@ fn cmd_remove() -> int:
   if dep_name == 0 || dep_name[0] == 0:
     say "remove: empty package name"
     ret 0 - 1
+  pin:str = project_sdk_pin()
+  if pin != 0:
+    free(pin)
+    if rewrite_tezz_mod_without_dep(dep_name) != 0 || rewrite_tezz_lock_without_dep(dep_name) != 0:
+      ret -1
+    say "ok"
+    ret 0
   lib0:str = str_join3("lib/", dep_name, "")
   libp:str = str_join2(lib0, ".tn")
   if package_parts_remove(libp, dep_name, "lib") != 0:
@@ -1982,6 +2143,17 @@ fn cmd_get() -> int:
   project_mode:int = 0
   if path_exists("tezz.mod") != 0:
     project_mode = 1
+  project_pin:str = project_sdk_pin()
+  managed:int = project_pin != 0
+  sdk_ok:int = project_sdk_matches(project_pin)
+  free(project_pin)
+  if sdk_ok == 0: ret -1
+  if managed != 0 && sdk_package_present(namebuf) != 0:
+    if url != 0:
+      say "package name belongs to the selected SDK"
+      ret -1
+    say "available from the selected SDK"
+    ret 0
 
   mod_path:str = "tezz.mod"
   mod_path_owned:int = 0
@@ -1992,9 +2164,6 @@ fn cmd_get() -> int:
       mod_path_owned = 1
     else:
       free(mod_path2)
-
-  ensure_dir(".tezz")
-  ensure_dir(".tezz/cache")
 
   if url == 0:
     mod:str = io.read_all(mod_path)
@@ -2010,11 +2179,13 @@ fn cmd_get() -> int:
       if mod_path_owned != 0:
         free(mod_path)
       ret 0 - 1
-    reg_path:str = ".tezz/cache/registry.tnx"
+    registry_key:str = hex8(crc32_str(reg_url))
+    reg_path:str = str_join3(".tezz/cache/registry-", registry_key, ".tnx")
+    free(registry_key)
     reg_ok:int = 0
     reg:str = 0 as str
     // prefer SDK-bundled registry first for stable installs.
-    if sdk_root != 0 && sdk_root[0] != 0:
+    if sdk_root != 0 && sdk_root[0] != 0 && streq(reg_url, "https://tezznative.org/registry.tnx") != 0:
       sdk_reg1:str = path_join(sdk_root, "registry.tnx")
       reg = io.read_all(sdk_reg1)
       if reg == 0:
@@ -2025,9 +2196,12 @@ fn cmd_get() -> int:
       else:
         free(sdk_reg1)
     if reg == 0:
-      if net.download(reg_url, reg_path) == 0:
+      ensure_dir(".tezz")
+      ensure_dir(".tezz/cache")
+      if download_package_source(reg_url, reg_path) == 0:
         reg_ok = 1
       reg = io.read_all(reg_path)
+    free(reg_path)
     if reg == 0:
       if reg_ok == 0:
         say "registry download failed"
@@ -2160,6 +2334,24 @@ fn cmd_get() -> int:
       free(mod_path)
     ret 0 - 1
 
+  if managed != 0:
+    resolved:str = cache_shared_package(namebuf, verbuf, url, checksum)
+    if resolved == 0: ret -1
+    previous:str = io.read_all("tezz.lock")
+    status:int = update_tezz_lock(namebuf, verbuf, url, resolved)
+    if status == 0:
+      status = update_tezz_mod(namebuf, verbuf)
+      if status != 0:
+        if previous != 0: io.write_all("tezz.lock", previous)
+        else: remove("tezz.lock")
+    free(previous)
+    free(resolved)
+    if status != 0: ret status
+    say "ok"
+    ret 0
+
+  ensure_dir(".tezz")
+  ensure_dir(".tezz/cache")
   base1:str = str_join3(".tezz/cache/", namebuf, "-")
   base2:str = str_join2(base1, verbuf)
   cache:str = str_join2(base2, ".tn")
@@ -2177,7 +2369,7 @@ fn cmd_get() -> int:
 
   if use_cache == 0:
     dl_ok:int = 0
-    if net.download(url, tmp) == 0:
+    if download_package_source(url, tmp) == 0:
       dl_ok = 1
     else:
       // fallback: for SDK-core modules, source directly from SDK lib.
@@ -2274,207 +2466,6 @@ fn cmd_get() -> int:
   say "ok"
   ret 0
 
-fn copy_module_file(src_root:str, dst_root:str, name:str) -> int:
-  if src_root == 0 || dst_root == 0 || name == 0:
-    ret 0
-  s0:str = path_join(src_root, name)
-  src:str = str_join2(s0, ".tn")
-  d0:str = path_join(dst_root, name)
-  dst:str = str_join2(d0, ".tn")
-  ok:int = 0
-  if path_exists(src) != 0 && path_exists(dst) == 0:
-    io.copy_file(src, dst)
-    ok = 1
-  free(s0)
-  free(src)
-  free(d0)
-  free(dst)
-  ret ok
-
-fn copy_core_modules_from_sdk(sdk_lib:str, dst_lib:str) -> int:
-  if sdk_lib == 0 || dst_lib == 0:
-    ret 0
-  copied:int = 0
-  copied = copied + copy_module_file(sdk_lib, dst_lib, "std")
-  copied = copied + copy_module_file(sdk_lib, dst_lib, "io")
-  copied = copied + copy_module_file(sdk_lib, dst_lib, "time")
-  copied = copied + copy_module_file(sdk_lib, dst_lib, "net")
-  copied = copied + copy_module_file(sdk_lib, dst_lib, "tls")
-  copied = copied + copy_module_file(sdk_lib, dst_lib, "event")
-  copied = copied + copy_module_file(sdk_lib, dst_lib, "frame")
-  copied = copied + copy_module_file(sdk_lib, dst_lib, "tzgui")
-  copied = copied + copy_module_file(sdk_lib, dst_lib, "tzui")
-  copied = copied + copy_module_file(sdk_lib, dst_lib, "tnui")
-  copied = copied + copy_module_file(sdk_lib, dst_lib, "tezzsetup")
-  copied = copied + copy_module_file(sdk_lib, dst_lib, "math")
-  copied = copied + copy_module_file(sdk_lib, dst_lib, "tzimage")
-  copied = copied + copy_module_file(sdk_lib, dst_lib, "tnauto")
-  copied = copied + copy_module_file(sdk_lib, dst_lib, "simd")
-  copied = copied + copy_module_file(sdk_lib, dst_lib, "intrin")
-  copied = copied + copy_module_file(sdk_lib, dst_lib, "data")
-  copied = copied + copy_module_file(sdk_lib, dst_lib, "task")
-  copied = copied + copy_module_file(sdk_lib, dst_lib, "tezzapi")
-  copied = copied + copy_module_file(sdk_lib, dst_lib, "tezzserve")
-  copied = copied + copy_module_file(sdk_lib, dst_lib, "tnx")
-  copied = copied + copy_module_file(sdk_lib, dst_lib, "sys")
-  ret copied
-
-fn refresh_compat_intrin_from_sdk(sdk_lib:str) -> int:
-  if sdk_lib == 0:
-    ret 0
-  if path_exists("lib/intrin.tn") == 0:
-    ret 0
-
-  s0:str = path_join(sdk_lib, "intrin")
-  src:str = str_join2(s0, ".tn")
-  ok:int = 0
-  if path_exists(src) != 0:
-    io.copy_file(src, "lib/intrin.tn")
-    ok = 1
-  free(s0)
-  free(src)
-  ret ok
-
-fn sync_local_lib_from_sdk() -> int:
-  // Compatibility lane: if local lib/std.tn is missing, seed lib/ from SDK.
-  // Works for both project mode (with tezz.mod) and single-file script mode.
-  if path_exists("lib/std.tn") != 0:
-    ret 0
-
-  sdk_root_raw:str = sdk_root_arg()
-  sdk_root:str = sdk_root_raw
-  sdk_root_owned:int = 0
-  if sdk_root != 0 && sdk_root[0] != 0:
-    sdk_norm0:str = strip_outer_quotes(sdk_root)
-    if sdk_norm0 != 0 && sdk_norm0[0] != 0:
-      sdk_root = sdk_norm0
-      sdk_root_owned = 1
-    else if sdk_norm0 != 0:
-      free(sdk_norm0)
-  if sdk_root == 0 || sdk_root[0] == 0:
-    s0:str = env_value("TEZZ_SDK_ROOT")
-    if s0 != 0 && s0[0] != 0:
-      sdk_root = s0
-      sdk_root_owned = 1
-    else:
-      if s0 != 0:
-        free(s0)
-      s1:str = env_value("TEZZ_SDK_DIR")
-      if s1 != 0 && s1[0] != 0:
-        sdk_root = s1
-        sdk_root_owned = 1
-      else:
-        if s1 != 0:
-          free(s1)
-        tzc:str = tezzc_path()
-        if tzc != 0:
-          s2:str = infer_sdk_root_from_tezzc(tzc)
-          if s2 != 0 && s2[0] != 0:
-            sdk_root = s2
-            sdk_root_owned = 1
-          else:
-            if s2 != 0:
-              free(s2)
-
-  if sdk_root == 0 || sdk_root[0] == 0:
-    ret 0
-
-  sdk_lib:str = path_join(sdk_root, "TEZZ/lib")
-  if path_exists(sdk_lib) == 0:
-    free(sdk_lib)
-    sdk_lib = path_join(sdk_root, "lib")
-  copied:int = 0
-  if path_exists(sdk_lib) != 0:
-    ensure_dir("lib")
-    deps_added:int = 0
-    if path_exists("tezz.mod") != 0:
-      deps_added = sync_project_deps_from_sdk_lib(sdk_lib)
-    copied = copy_core_modules_from_sdk(sdk_lib, "lib")
-    copied = copied + copy_all_modules_from_sdk(sdk_lib, "lib")
-    // If we changed dependency coverage, stale lockfiles become invalid.
-    // Remove tezz.lock so compiler lock enforcement does not block run/build.
-    if deps_added > 0 && path_exists("tezz.lock") != 0:
-      remove("tezz.lock")
-  free(sdk_lib)
-  if sdk_root_owned != 0:
-    free(sdk_root)
-  ret copied
-
-fn ensure_std_from_cache() -> int:
-  if path_exists("lib/std.tn") != 0:
-    ret 1
-  ensure_dir(".tezz")
-  ensure_dir(".tezz/cache")
-  c0:str = ".tezz/cache/std-0.1.0.tn"
-  c1:str = ".tezz/cache/std.tn"
-  src:str = 0 as str
-  if path_exists(c0) != 0:
-    src = c0
-  else if path_exists(c1) != 0:
-    src = c1
-  if src == 0:
-    ret 0
-  ensure_dir("lib")
-  if io.copy_file(src, "lib/std.tn") < 0:
-    ret 0
-  ret 1
-
-fn ensure_std_from_registry_lib() -> int:
-  if path_exists("lib/std.tn") != 0:
-    ret 1
-  if path_exists("tezz.mod") == 0:
-    ret 0
-  mod:str = io.read_all("tezz.mod")
-  if mod == 0:
-    ret 0
-  reg_lib:str = mod_get_value(mod, "registry_lib")
-  if reg_lib == 0 || reg_lib[0] == 0:
-    free(mod)
-    if reg_lib != 0:
-      free(reg_lib)
-    ret 0
-  base_url:str = reg_lib
-  ulen:int = len(base_url)
-  if ulen > 0:
-    last:int = base_url[ulen - 1] as int
-    if last != 47 && last != 92:
-      tmpu:str = str_join2(base_url, "/")
-      free(base_url)
-      base_url = tmpu
-  std_url:str = str_join2(base_url, "std.tn")
-  ensure_dir(".tezz")
-  ensure_dir(".tezz/cache")
-  tmp_path:str = ".tezz/cache/std-0.1.0.tn.tmp"
-  cache_path:str = ".tezz/cache/std-0.1.0.tn"
-  ok:int = 0
-  if net.download(std_url, tmp_path) == 0:
-    if path_exists(cache_path) != 0:
-      remove(cache_path)
-    io.move_file(tmp_path, cache_path)
-    ensure_dir("lib")
-    if io.copy_file(cache_path, "lib/std.tn") >= 0:
-      ok = 1
-  remove(tmp_path)
-  free(std_url)
-  free(base_url)
-  free(reg_lib)
-  free(mod)
-  ret ok
-
-fn ensure_std_module_available() -> int:
-  if path_exists("tezz.mod") == 0:
-    ret 1
-  if path_exists("lib/std.tn") != 0:
-    ret 1
-  sync_local_lib_from_sdk()
-  if path_exists("lib/std.tn") != 0:
-    ret 1
-  if ensure_std_from_cache() != 0:
-    ret 1
-  if ensure_std_from_registry_lib() != 0:
-    ret 1
-  ret 0
-
 fn is_blank_text(s:str) -> int:
   if s == 0:
     ret 1
@@ -2485,107 +2476,6 @@ fn is_blank_text(s:str) -> int:
       ret 0
     i = i + 1
   ret 1
-
-fn unlock_empty_lock_file() -> int:
-  if path_exists("tezz.lock") == 0:
-    ret 0
-  body:str = io.read_all("tezz.lock")
-  if is_blank_text(body) != 0:
-    remove("tezz.lock")
-    if body != 0:
-      free(body)
-    ret 1
-  if body != 0:
-    free(body)
-  ret 0
-
-fn relax_stale_std_lock() -> int:
-  mod:str = io.read_all("tezz.mod")
-  if mod == 0:
-    ret 0
-  stdv:str = mod_get_value(mod, "dep.std")
-  if stdv == 0:
-    free(mod)
-    ret 0
-  if stdv[0] == 0:
-    free(stdv)
-    free(mod)
-    ret 0
-  lock_body:str = io.read_all("tezz.lock")
-  if lock_body == 0:
-    free(stdv)
-    free(mod)
-    ret 0
-  want0:str = str_join3("std@", stdv, " ")
-  has_std:int = str_contains(lock_body, want0)
-  free(want0)
-  if has_std == 0:
-    remove("tezz.lock")
-  free(lock_body)
-  free(stdv)
-  free(mod)
-  ret 0
-
-fn sync_project_deps_from_sdk_lib(sdk_lib:str) -> int:
-  if sdk_lib == 0 || path_exists("tezz.mod") == 0:
-    ret 0
-  list:str = io.dir_list_rec(sdk_lib)
-  if list == 0:
-    ret 0
-  n:int = len(list)
-  i:int = 0
-  start:*char = list
-  added:int = 0
-  while 1:
-    c:int = list[i] as int
-    if c == 0 || c == 10:
-      list[i] = 0 as char
-      if start[0] != 0:
-        if path_is_dir(start) == 0 && ends_with_tn(start) != 0:
-          base:str = path_basename_no_ext(start)
-          if base != 0 && base[0] != 0:
-            if update_tezz_mod(base, "0.1.0") == 0:
-              added = added + 1
-          if base != 0:
-            free(base)
-      if c == 0:
-        break
-      start = list + i + 1
-    i = i + 1
-    if i > n:
-      break
-  free(list)
-  ret added
-
-fn copy_all_modules_from_sdk(sdk_lib:str, dst_lib:str) -> int:
-  if sdk_lib == 0 || dst_lib == 0:
-    ret 0
-  list:str = io.dir_list_rec(sdk_lib)
-  if list == 0:
-    ret 0
-  n:int = len(list)
-  i:int = 0
-  start:*char = list
-  copied:int = 0
-  while 1:
-    c:int = list[i] as int
-    if c == 0 || c == 10:
-      list[i] = 0 as char
-      if start[0] != 0:
-        if path_is_dir(start) == 0 && ends_with_tn(start) != 0:
-          base:str = path_basename_no_ext(start)
-          if base != 0 && base[0] != 0:
-            copied = copied + copy_module_file(sdk_lib, dst_lib, base)
-          if base != 0:
-            free(base)
-      if c == 0:
-        break
-      start = list + i + 1
-    i = i + 1
-    if i > n:
-      break
-  free(list)
-  ret copied
 
 fn project_module_root(mod:str) -> str:
   if mod != 0:
@@ -2598,12 +2488,38 @@ fn project_module_root(mod:str) -> str:
   // Local "lib/" remains supported, with SDK lib fallback via dep_module_path.
   ret str_join2("", "lib")
 
-fn dep_module_path(root:str, name:str) -> str:
+fn dep_module_path(root:str, name:str, version:str) -> str:
   if root == 0 || name == 0:
     ret 0 as str
   d0:str = path_join(root, name)
   out:str = str_join2(d0, ".tn")
   free(d0)
+  pin:str = project_sdk_pin()
+  if pin != 0:
+    free(pin)
+    lock:str = io.read_all("tezz.lock")
+    checksum:str = lock_find_crc(lock, name, version)
+    free(lock)
+    if checksum != 0 && is_hex8(checksum) != 0 && sdk_package_present(name) == 0:
+      base:str = shared_package_version_dir(name, version)
+      digest:str = hex8(parse_hex(checksum))
+      directory:str = path_join(base, digest)
+      package_lib:str = path_join(directory, "lib")
+      cached:str = shared_package_facade(package_lib, name)
+      free(base)
+      free(digest)
+      free(directory)
+      free(package_lib)
+      free(checksum)
+      free(out)
+      ret cached
+    free(checksum)
+    if sdk_package_present(name) != 0:
+      library:str = env_value("TEZZ_SELECTED_SDK_LIB")
+      builtin_path:str = shared_package_facade(library, name)
+      free(library)
+      free(out)
+      ret builtin_path
   if path_exists(out) != 0:
     ret out
 
@@ -2728,8 +2644,6 @@ fn cmd_init() -> int:
     if proj_name == 0 || proj_name[0] == 0:
       proj_name = "tezz_app"
 
-  tezz_dir:str = path_join(target, ".tezz")
-  cache_dir:str = path_join(tezz_dir, "cache")
   src_dir:str = 0 as str
   main_path:str = 0 as str
   readme_path:str = 0 as str
@@ -2737,113 +2651,69 @@ fn cmd_init() -> int:
     src_dir = path_join(target, "src")
     if ensure_dir(src_dir) != 0:
       say "init: failed to create src directory"
-      free(src_dir); free(tezz_dir); free(cache_dir)
-      ret 0 - 1
-  if ensure_dir(tezz_dir) != 0:
-    say "init: failed to create .tezz directory"
-    free(src_dir); free(tezz_dir); free(cache_dir)
-    ret 0 - 1
-  if ensure_dir(cache_dir) != 0:
-    say "init: failed to create .tezz/cache directory"
-    free(src_dir); free(tezz_dir); free(cache_dir)
-    ret 0 - 1
+      free(src_dir)
+      ret -1
 
   mod_path:str = path_join(target, "tezz.mod")
   if path_exists(mod_path) == 0:
-    m0:str = str_join3("name = ", proj_name, "\n")
-    m1:str = str_join2(m0, "version = 0.1.0\n")
-    m2:str = str_join2(m1, "registry = https://tezznative.org/registry.tnx\n")
-    m3:str = str_join2(m2, "registry_lib = https://tezznative.org/download/sdk/lib/\n")
-    m4:str = str_join2(m3, "dep.std = 0.1.0\n")
-    m6:str = 0 as str
-    if streq(template, "minimal"):
-      d0:str = str_join2(m4, "dep.gui = 0.1.0\n")
-      d1:str = str_join2(d0, "dep.io = 0.1.0\n")
-      d2:str = str_join2(d1, "dep.time = 0.1.0\n")
-      d3:str = str_join2(d2, "dep.net = 0.1.0\n")
-      d4:str = str_join2(d3, "dep.tls = 0.1.0\n")
-      d5:str = str_join2(d4, "dep.event = 0.1.0\n")
-      d6:str = str_join2(d5, "dep.frame = 0.1.0\n")
-      d7:str = str_join2(d6, "dep.tzgui = 0.1.0\n")
-      d8:str = str_join2(d7, "dep.tzui = 0.1.0\n")
-      d9:str = str_join2(d8, "dep.tnui = 0.1.0\n")
-      d10:str = str_join2(d9, "dep.tezzsetup = 0.1.0\n")
-      d11:str = str_join2(d10, "dep.math = 0.1.0\n")
-      d12:str = str_join2(d11, "dep.tzimage = 0.1.0\n")
-      d13:str = str_join2(d12, "dep.tnauto = 0.1.0\n")
-      d14:str = str_join2(d13, "dep.simd = 0.1.0\n")
-      d15:str = str_join2(d14, "dep.intrin = 0.1.0\n")
-      d16:str = str_join2(d15, "dep.data = 0.1.0\n")
-      d17:str = str_join2(d16, "dep.task = 0.1.0\n")
-      d18:str = str_join2(d17, "dep.tezzapi = 0.1.0\n")
-      d19:str = str_join2(d18, "dep.tezzserve = 0.1.0\n")
-      d20:str = str_join2(d19, "dep.tnx = 0.1.0\n")
-      d21:str = str_join2(d20, "dep.sys = 0.1.0\n")
-      d22:str = str_join2(d21, "dep.os = 0.1.0\ndep.str = 0.1.0\ndep.tensor = 0.1.0\ndep.gpu = 0.1.0\ndep.npu = 0.1.0\ndep.cyber = 0.1.0\ndep.actor = 0.1.0\n")
-      io.write_all(mod_path, d22)
-      free(d0); free(d1); free(d2); free(d3); free(d4); free(d5); free(d6); free(d7); free(d8); free(d9); free(d10)
-      free(d11); free(d12); free(d13); free(d14); free(d15); free(d16); free(d17); free(d18); free(d19); free(d20); free(d21); free(d22)
-    else if streq(template, "cli"):
-      c1:str = str_join2(m4, "dep.io = 0.1.0\n")
-      c2:str = str_join2(c1, "dep.time = 0.1.0\n")
-      c3:str = str_join2(c2, "dep.task = 0.1.0\n")
-      io.write_all(mod_path, c3)
-      free(c1); free(c2); free(c3)
-    else if streq(template, "script"):
-      s1:str = str_join2(m4, "dep.io = 0.1.0\n")
-      s2:str = str_join2(s1, "dep.time = 0.1.0\n")
-      io.write_all(mod_path, s2)
-      free(s1); free(s2)
-    else if streq(template, "gui"):
-      g1:str = str_join2(m4, "dep.gui = 0.1.0\n")
-      g2:str = str_join2(g1, "dep.tzgui = 0.1.0\n")
-      g3:str = str_join2(g2, "dep.tzui = 0.1.0\n")
-      g4:str = str_join2(g3, "dep.tnui = 0.1.0\n")
-      g5:str = str_join2(g4, "dep.event = 0.1.0\n")
-      g6:str = str_join2(g5, "dep.frame = 0.1.0\n")
-      io.write_all(mod_path, g6)
-      free(g1); free(g2); free(g3); free(g4); free(g5); free(g6)
-    else if streq(template, "api"):
-      a1:str = str_join2(m4, "dep.net = 0.1.0\n")
-      a2:str = str_join2(a1, "dep.tls = 0.1.0\n")
-      a3:str = str_join2(a2, "dep.tnx = 0.1.0\n")
-      a4:str = str_join2(a3, "dep.task = 0.1.0\n")
-      a5:str = str_join2(a4, "dep.tezzapi = 0.1.0\n")
-      a6:str = str_join2(a5, "dep.tezzserve = 0.1.0\n")
-      io.write_all(mod_path, a6)
-      free(a1); free(a2); free(a3); free(a4); free(a5); free(a6)
-    else:
-      l1:str = str_join2(m4, "dep.io = 0.1.0\n")
-      io.write_all(mod_path, l1)
-      free(l1)
-    if m6 != 0:
-      free(m6)
-    free(m0); free(m1); free(m2); free(m3); free(m4)
+    sdk_version:str = env_value("TEZZ_SELECTED_SDK_VERSION")
+    if sdk_version == 0 || sdk_version[0] == 0:
+      say "init: the selected SDK has no version metadata"
+      free(sdk_version)
+      free(mod_path)
+      free(src_dir)
+      ret -1
+    m0:str = str_join3("name = ", proj_name, "\nversion = 0.1.0\nsdk_version = ")
+    manifest:str = str_join3(m0, sdk_version, "\nregistry = https://tezznative.org/registry.tnx\nregistry_lib = https://tezznative.org/download/sdk/lib/\n")
+    saved:int = io.write_all(mod_path, manifest)
+    free(sdk_version)
+    free(m0)
+    free(manifest)
+    if saved < 0:
+      say "init: failed to write tezz.mod"
+      free(mod_path)
+      free(src_dir)
+      ret -1
 
   lock_path:str = path_join(target, "tezz.lock")
+  if path_exists(lock_path) == 0:
+    lock_data:str = provenance_meta_line("lock-meta", "", 0)
+    lock_line:str = str_join2(lock_data, "\n")
+    saved_lock:int = io.write_all(lock_path, lock_line)
+    free(lock_data)
+    free(lock_line)
+    if saved_lock < 0:
+      say "init: failed to write tezz.lock"
+      free(lock_path)
+      free(mod_path)
+      free(src_dir)
+      ret -1
 
   if streq(template, "minimal") == 0:
     main_path = path_join(src_dir, "main.tn")
     if path_exists(main_path) == 0:
       main_tpl:str = 0 as str
       if streq(template, "api"):
-        main_tpl = "import \"std\"\nimport \"net\"\nimport \"tezzapi\"\nimport \"tezzserve\"\n\nfn main() -> int:\n  say \"Tezz API template ready.\"\n  say \"Use examples/reference_v1/api_server.tn for full server loop.\"\n  say tezzapi.tnxb_op_read()\n  say net.af_inet()\n  ret 0\n"
+        main_tpl = "import \"net\"\nimport \"tezzapi\"\nimport \"tezzserve\"\n\nfn main() -> int:\n  say \"Tezz API template ready.\"\n  say \"Use examples/reference_v1/api_server.tn for full server loop.\"\n  say tezzapi.tnxb_op_read()\n  say net.af_inet()\n  ret 0\n"
       else if streq(template, "script"):
-        main_tpl = "import \"std\"\n\nsay(\"TezzNative script mode\")\na:float = input(\"A = \")\nb:float = input(\"B = \")\nsay(a + b)\n"
+        main_tpl = "fn main() -> int:\n  say \"TezzNative script mode\"\n  a:float = input(\"A = \")\n  b:float = input(\"B = \")\n  say(a + b)\n  ret 0\n"
       else if streq(template, "gui"):
-        main_tpl = "import \"std\"\nimport \"tnui\"\nimport \"tzgui\"\n\nfn main() -> int:\n  caps:TzGuiCaps\n  app:TnUiApp\n  active:int = 0\n  unsafe:\n    if tzgui.detect_caps(&caps) != 0:\n      say \"gui detect_caps failed\"\n      ret 1\n  if caps.windowing == 0:\n    say \"GUI host-window backend unavailable\"\n    ret 0\n  unsafe:\n    if tnui.init(&app, \"TezzNative First GUI App\", 860, 520) != 0:\n      say \"tnui init failed\"\n      ret 1\n    tnui.request_full_redraw(&app, 4)\n  while 1:\n    keep_running:int = 0\n    unsafe:\n      keep_running = tnui.running(&app)\n    if keep_running == 0:\n      break\n    unsafe:\n      if tnui.begin(&app) != 0:\n        say \"tnui begin failed\"\n        ret 1\n      tnui.frame(&app, 1, 24, 24, 812, 462, \"TezzNative First GUI App\")\n      tnui.label(&app, 2, 48, 70, \"Hello from TezzNative production GUI\")\n      if active == 0:\n        tnui.label(&app, 3, 48, 94, \"Status: waiting for button click\")\n      else:\n        tnui.label(&app, 3, 48, 94, \"Status: primary button clicked\")\n      tnui.button(&app, 4, 48, 136, 220, 36, \"Primary Action\")\n      tnui.button(&app, 5, 278, 136, 140, 36, \"Quit\")\n      if tnui.button_clicked(&app, 4) != 0:\n        active = 1 - active\n      if tnui.button_clicked(&app, 5) != 0:\n        tnui.close(&app)\n      k:int = tnui.last_key(&app)\n      if k == 27 || k == 113 || k == 81:\n        tnui.close(&app)\n      tnui.end(&app)\n  unsafe:\n    tnui.close(&app)\n  ret 0\n"
+        main_tpl = "import \"tnui\"\nimport \"tzgui\"\n\nfn main() -> int:\n  caps:TzGuiCaps\n  app:TnUiApp\n  active:int = 0\n  unsafe:\n    if tzgui.detect_caps(&caps) != 0:\n      say \"gui detect_caps failed\"\n      ret 1\n  if caps.windowing == 0:\n    say \"GUI host-window backend unavailable\"\n    ret 0\n  unsafe:\n    if tnui.init(&app, \"TezzNative First GUI App\", 860, 520) != 0:\n      say \"tnui init failed\"\n      ret 1\n    tnui.request_full_redraw(&app, 4)\n  while 1:\n    keep_running:int = 0\n    unsafe:\n      keep_running = tnui.running(&app)\n    if keep_running == 0:\n      break\n    unsafe:\n      if tnui.begin(&app) != 0:\n        say \"tnui begin failed\"\n        ret 1\n      tnui.frame(&app, 1, 24, 24, 812, 462, \"TezzNative First GUI App\")\n      tnui.label(&app, 2, 48, 70, \"Hello from TezzNative production GUI\")\n      if active == 0:\n        tnui.label(&app, 3, 48, 94, \"Status: waiting for button click\")\n      else:\n        tnui.label(&app, 3, 48, 94, \"Status: primary button clicked\")\n      tnui.button(&app, 4, 48, 136, 220, 36, \"Primary Action\")\n      tnui.button(&app, 5, 278, 136, 140, 36, \"Quit\")\n      if tnui.button_clicked(&app, 4) != 0:\n        active = 1 - active\n      if tnui.button_clicked(&app, 5) != 0:\n        tnui.close(&app)\n      k:int = tnui.last_key(&app)\n      if k == 27 || k == 113 || k == 81:\n        tnui.close(&app)\n      tnui.end(&app)\n  unsafe:\n    tnui.close(&app)\n  ret 0\n"
       else if streq(template, "lib"):
-        main_tpl = "import \"std\"\nimport \"./lib.tn\"\n\nfn main() -> int:\n  say \"Library template demo\"\n  say lib.add(2, 3)\n  ret 0\n"
+        main_tpl = "import \"../lib/lib.tn\"\n\nfn main() -> int:\n  say \"Library template demo\"\n  say lib.add(2, 3)\n  ret 0\n"
       else:
-        main_tpl = "import \"std\"\nimport \"time\"\n\nfn main() -> int:\n  say \"Hello from TezzNative CLI template.\"\n  say time.date_local()\n  ret 0\n"
+        main_tpl = "import \"time\"\n\nfn main() -> int:\n  say \"Hello from TezzNative CLI template.\"\n  say time.date_local()\n  ret 0\n"
       io.write_all(main_path, main_tpl)
 
     if streq(template, "lib"):
-      lib_path:str = path_join(src_dir, "lib.tn")
+      lib_dir:str = path_join(target, "lib")
+      ensure_dir(lib_dir)
+      lib_path:str = path_join(lib_dir, "lib.tn")
       if path_exists(lib_path) == 0:
         lib_tpl:str = "fn add(a:int, b:int) -> int:\n  ret a + b\n\nfn sub(a:int, b:int) -> int:\n  ret a - b\n"
         io.write_all(lib_path, lib_tpl)
       free(lib_path)
+      free(lib_dir)
 
     readme_path = path_join(target, "README.tn.md")
     if path_exists(readme_path) == 0:
@@ -2858,13 +2728,13 @@ fn cmd_init() -> int:
       r3:str = str_join2(r2, "- Run: `tezz run src/main.tn`\n")
       r4:str = str_join2(r3, "- Build Linux: `tezz build src/main.tn --platform linux`\n")
       r5:str = str_join2(r4, "- Build Windows: `tezz build src/main.tn --platform windows`\n")
-      r6:str = str_join2(r5, "- Install module: `tezz install std@0.1.0`\n")
+      r6:str = str_join2(r5, "- Standard library modules are available from the selected SDK.\n")
       r7:str = str_join2(r6, "- Environment check: `tezz doctor`\n")
       r8:str = r7
       if streq(template, "api"):
         r8 = str_join2(r7, "- API reference sample: `examples/reference_v1/api_server.tn`\n")
       else if streq(template, "lib"):
-        r8 = str_join2(r7, "- Library entry: `src/lib.tn`\n")
+        r8 = str_join2(r7, "- Library entry: `lib/lib.tn`\n")
       else if streq(template, "gui"):
         r8 = str_join2(r7, "- GUI sample app: `examples/gui_first_app.tn` (run with `tezz run examples/gui_first_app.tn`)\n")
       io.write_all(readme_path, r8)
@@ -2874,12 +2744,10 @@ fn cmd_init() -> int:
   else:
     main_path = path_join(target, "main.tn")
     if path_exists(main_path) == 0:
-      root_tpl:str = "import \"std\"\n\nfn main() -> int:\n  say \"Hello from TezzNative.\"\n  ret 0\n"
+      root_tpl:str = "fn main() -> int:\n  say \"Hello from TezzNative.\"\n  ret 0\n"
       io.write_all(main_path, root_tpl)
 
   free(src_dir)
-  free(tezz_dir)
-  free(cache_dir)
   free(mod_path)
   free(lock_path)
   free(main_path)
@@ -3589,6 +3457,27 @@ fn tool_exists(name:str) -> int:
     ret 0
   free(p)
   ret 1
+
+fn tezz_launcher_path() -> str:
+  name:str = "tezz"
+  if streq(os_name(), "windows"):
+    name = "tezz.exe"
+  root:str = sdk_root_arg()
+  if root != 0:
+    bin:str = path_join(root, "bin")
+    candidate:str = path_join(bin, name)
+    free(bin)
+    if path_exists(candidate) == 0:
+      free(candidate)
+      bin = path_join(root, "TEZZC/bin")
+      candidate = path_join(bin, name)
+      free(bin)
+    if path_exists(candidate) != 0:
+      quoted:str = quote_cmd_path(candidate)
+      free(candidate)
+      ret quoted
+    free(candidate)
+  ret str_join2(name, "")
 
 fn tezzc_path() -> str:
   over:str = tezzc_override_arg()
@@ -4356,17 +4245,9 @@ fn run_simple_mode_smoke() -> int:
   if io.write_all(script_path, script_src) < 0:
     say "simple mode smoke: failed to write generated script"
     ret 0 - 1
-  osn:str = os_name()
-  runner:str = "tezz"
-  if streq(osn, "windows"):
-    if path_exists(".\\tezz.cmd") != 0:
-      runner = ".\\tezz.cmd"
-    else:
-      runner = "tezz.cmd"
-  else:
-    if path_exists("./tezz") != 0:
-      runner = "./tezz"
+  runner:str = tezz_launcher_path()
   c0:str = str_join3(runner, " run ", script_path)
+  free(runner)
   c1:str = str_join2(c0, " --mode simple")
   rc:int = proc_run(c1)
   free(c0)
@@ -7085,6 +6966,43 @@ fn rerun_doctor_strict(tezzc:str, sdk_root:str) -> int:
   free(c4)
   ret rr
 
+fn doctor_report_library_shadows() -> int:
+  manifest:str = io.read_all("tezz.mod")
+  if manifest == 0: ret 0
+  root:str = project_module_root(manifest)
+  pin:str = mod_get_value(manifest, "sdk_version")
+  free(manifest)
+  sdk_lib:str = env_value("TEZZ_SELECTED_SDK_LIB")
+  if sdk_lib != 0 && path_is_dir(root) != 0:
+    names:str = io.dir_list_rec(root)
+    if names != 0:
+      prefix_len:int = len(root)
+      if prefix_len > 0 && root[prefix_len - 1] != 47 && root[prefix_len - 1] != 92:
+        prefix_len = prefix_len + 1
+      size:int = len(names)
+      start:int = 0
+      while start < size:
+        end:int = start
+        while end < size && names[end] != 10: end = end + 1
+        local:str = substr_dup(names, start, end)
+        if end - start > prefix_len && ends_with_tn(local) != 0:
+          relative:str = substr_dup(local, prefix_len, len(local))
+          installed:str = path_join(sdk_lib, relative)
+          if path_exists(installed) != 0:
+            if pin == 0:
+              say "doctor: local library shadows installed SDK module", local
+            else:
+              say "doctor: local library also exists in the selected SDK", local
+          free(installed)
+          free(relative)
+        free(local)
+        start = end + 1
+      free(names)
+  free(root)
+  free(pin)
+  free(sdk_lib)
+  ret 0
+
 fn cmd_doctor() -> int:
   strict:int = 0
   fix:int = 0
@@ -7111,6 +7029,8 @@ fn cmd_doctor() -> int:
       ret 0 - 1
     ai = ai + 1
 
+  doctor_report_library_shadows()
+
   say "TezzNative doctor v1"
   failed:int = 0
   warned:int = 0
@@ -7125,9 +7045,8 @@ fn cmd_doctor() -> int:
   free(arch)
 
   has_tezz:int = tool_exists("tezz")
-  if has_tezz == 0 && streq(osn, "windows"):
-    if tool_exists("tezz.cmd") != 0:
-      has_tezz = 1
+  if streq(osn, "windows"):
+    has_tezz = tool_exists("tezz.exe")
   if has_tezz != 0:
     doctor_ok("PATH tezz", "found")
   else:
@@ -7198,24 +7117,15 @@ fn cmd_doctor() -> int:
     else:
       doctor_warn("sdk bin", "bin directory missing in sdk root")
       warned = warned + 1
-    if streq(osn, "windows"):
-      sdk_cmd:str = path_join(sdk_root, "tezz.cmd")
-      sdk_ps1:str = path_join(sdk_root, "tezz.ps1")
-      if path_exists(sdk_cmd) != 0 && path_exists(sdk_ps1) != 0:
-        doctor_ok("launcher", "tezz.cmd + tezz.ps1 present")
-      else:
-        doctor_warn("launcher", "missing tezz.cmd/tezz.ps1 under sdk root")
-        warned = warned + 1
-      free(sdk_cmd)
-      free(sdk_ps1)
+    sdk_launcher:str = tezz_launcher_path()
+    sdk_launcher_file:str = strip_outer_quotes(sdk_launcher)
+    if path_exists(sdk_launcher_file) != 0:
+      doctor_ok("launcher", "native tezz executable present")
     else:
-      sdk_sh:str = path_join(sdk_root, "tezz")
-      if path_exists(sdk_sh) != 0:
-        doctor_ok("launcher", "tezz launcher present")
-      else:
-        doctor_warn("launcher", "missing tezz launcher under sdk root")
-        warned = warned + 1
-      free(sdk_sh)
+      doctor_warn("launcher", "missing native tezz executable under sdk root")
+      warned = warned + 1
+    free(sdk_launcher_file)
+    free(sdk_launcher)
     free(sdk_tool)
     free(sdk_lib_std)
     free(sdk_lib_io)
@@ -7450,18 +7360,9 @@ fn cmd_release_artifacts() -> int:
     if release_write_manifest(out_path, require_sign, 0, sign_key_local) != 0:
       ret 0 - 1
   else:
-    osn_r:str = os_name()
-    runner_r:str = "tezz"
-    if streq(osn_r, "windows"):
-      if path_exists(".\\tezz.cmd") != 0:
-        runner_r = ".\\tezz.cmd"
-      else:
-        runner_r = "tezz.cmd"
-    else:
-      if path_exists("./tezz") != 0:
-        runner_r = "./tezz"
-
+    runner_r:str = tezz_launcher_path()
     c0:str = str_join3(runner_r, " ", "release-artifacts --out ")
+    free(runner_r)
     c1:str = str_join2(c0, "build/release_artifacts.reprocheck.tnx")
     cmd2:str = c1
     if require_sign != 0:
@@ -7919,14 +7820,8 @@ fn cmd_release_policy_check() -> int:
   if policy_path_exists("tools/package_sdk.ps1") == 0:
     say "release-policy-check: missing tools/package_sdk.ps1"
     bad = 1
-  if policy_path_exists("bin/tezz") == 0:
-    say "release-policy-check: missing bin/tezz launcher"
-    bad = 1
-  if policy_path_exists("bin/tezz.cmd") == 0:
-    say "release-policy-check: missing bin/tezz.cmd launcher"
-    bad = 1
-  if policy_path_exists("bin/tezz.ps1") == 0:
-    say "release-policy-check: missing bin/tezz.ps1 launcher"
+  if policy_path_exists("bin/tezz") == 0 && policy_path_exists("bin/tezz.exe") == 0:
+    say "release-policy-check: missing native tezz executable"
     bad = 1
   if policy_file_has("src/tnrt.c", "tn_fb_host_windowing") == 0:
     say "release-policy-check: missing host window runtime export in src/tnrt.c"
@@ -8038,16 +7933,7 @@ fn cmd_release() -> int:
   // V1 gate: strict conformance + stdlib/tooling + lint + runtime lanes + verify
   // M6 gate: signed release artifacts + reproducible compiler build check.
   // TZNUM gate: native parity + matmul/rmsnorm benchmark blockers.
-  osn:str = os_name()
-  runner:str = "tezz"
-  if streq(osn, "windows"):
-    if path_exists(".\\tezz.cmd") != 0:
-      runner = ".\\tezz.cmd"
-    else:
-      runner = "tezz.cmd"
-  else:
-    if path_exists("./tezz") != 0:
-      runner = "./tezz"
+  runner:str = tezz_launcher_path()
 
   failed:int = 0
   cmd_tc:str = str_join3(runner, " ", "test --conformance --conformance-strict")
@@ -8276,7 +8162,7 @@ fn cmd_manifest() -> int:
 
   i = 0
   while i < dep_n:
-    dep_path:str = dep_module_path(root, names[i])
+    dep_path:str = dep_module_path(root, names[i], vers[i])
     data:str = io.read_all(dep_path)
     if data == 0:
       say "missing lib file: "
@@ -8458,7 +8344,7 @@ fn write_lock(out_path:str) -> int:
 
   i = 0
   while i < dep_n:
-    dep_path:str = dep_module_path(root, names[i])
+    dep_path:str = dep_module_path(root, names[i], vers[i])
     data:str = io.read_all(dep_path)
     if data == 0:
       say "missing lib file: "
@@ -8561,6 +8447,10 @@ fn write_lock(out_path:str) -> int:
   ret 0
 
 fn cmd_lock() -> int:
+  pin:str = project_sdk_pin()
+  if pin != 0:
+    free(pin)
+    ret verify_project_lock(0)
   ret write_lock("tezz.lock")
 
 // lock_find_crc: look up the checksum for dep name@ver in tezz.lock content.
@@ -8848,7 +8738,70 @@ fn cmd_resolve_meta() -> int:
   say "resolve-meta: all SHAs, keys, and release manifests verified."
   ret 0
 
+fn restore_locked_package(manifest:str, row:str) -> int:
+  word_end:int = 0
+  while row[word_end] != 0 && is_space(row[word_end] as int) == 0: word_end = word_end + 1
+  token:str = substr_dup(row, 0, word_end)
+  name:[char;128]
+  version:[char;64]
+  valid:int = parse_namever_token(token, name, version)
+  free(token)
+  if valid == 0: ret -1
+  key:str = str_join2("dep.", name)
+  pinned:str = mod_get_value(manifest, key)
+  free(key)
+  matching:int = pinned != 0 && streq(pinned, version) != 0
+  free(pinned)
+  if matching == 0: ret -1
+  if sdk_package_present(name) != 0: ret 0
+  while is_space(row[word_end] as int) != 0: word_end = word_end + 1
+  checksum_start:int = word_end
+  while row[word_end] != 0 && is_space(row[word_end] as int) == 0: word_end = word_end + 1
+  checksum:str = substr_dup(row, checksum_start, word_end)
+  while is_space(row[word_end] as int) != 0: word_end = word_end + 1
+  status:int = -1
+  if row[word_end] != 0 && is_hex8(checksum) != 0:
+    digest:str = cache_shared_package(name, version, row + word_end, checksum)
+    if digest != 0: status = 0
+    free(digest)
+  free(checksum)
+  ret status
+
+fn sync_shared_packages() -> int:
+  manifest:str = io.read_all("tezz.mod")
+  lock:str = io.read_all("tezz.lock")
+  if lock == 0:
+    free(manifest)
+    say "sync: missing tezz.lock"
+    ret -1
+  start:int = 0
+  size:int = len(lock)
+  status:int = 0
+  while start < size && status == 0:
+    end:int = start
+    while end < size && lock[end] != 10: end = end + 1
+    left:int = start
+    while left < end && is_space(lock[left] as int) != 0: left = left + 1
+    right:int = end
+    while right > left && is_space(lock[right - 1] as int) != 0: right = right - 1
+    if right > left && lock[left] != 35:
+      line:str = substr_dup(lock, left, right)
+      status = restore_locked_package(manifest, line)
+      if status != 0: say "sync: could not restore lock entry", line
+      free(line)
+    start = end + 1
+  free(lock)
+  free(manifest)
+  if status != 0: ret status
+  ret verify_project_lock(0)
+
 fn cmd_sync() -> int:
+  pin:str = project_sdk_pin()
+  if pin != 0:
+    matches:int = project_sdk_matches(pin)
+    free(pin)
+    if matches == 0: ret -1
+    ret sync_shared_packages()
   sdk:str = sdk_root_arg()
   script:str = "tools/tezz_lib.py"
   script_owned:int = 0
@@ -8894,6 +8847,13 @@ fn cmd_verify() -> int:
       ret 0 - 1
     ai = ai + 1
 
+  ret verify_project_lock(strict)
+
+fn verify_project_lock(strict:int) -> int:
+  pin:str = project_sdk_pin()
+  matches:int = project_sdk_matches(pin)
+  free(pin)
+  if matches == 0: ret -1
   lock:str = io.read_all("tezz.lock")
   if lock == 0:
     say "missing tezz.lock"
@@ -9163,7 +9123,7 @@ fn cmd_verify() -> int:
                     say namever
                     bad = bad + 1
                   else:
-                    lib_path:str = dep_module_path(root, namebuf)
+                    lib_path:str = dep_module_path(root, namebuf, verbuf)
                     legacy_path:str = str_join3("lib/", namebuf, ".tn")
                     cache1:str = str_join3(".tezz/cache/", namebuf, "-")
                     cache2:str = str_join2(cache1, verbuf)
@@ -9606,9 +9566,11 @@ fn repl_read_prompt(prompt:str, in_h:*char, out_h:*char) -> str:
     ret 0 as str
   ret line
 
-fn cmd_repl() -> int:
+fn cmd_repl(first_line:str, resume_mode:str) -> int:
   lang_mode:str = "systems"
-  if user_args_count() >= 2:
+  if resume_mode != 0:
+    lang_mode = resume_mode
+  if first_line == 0 && user_args_count() >= 2:
     ai_mode:int = 1
     while ai_mode < user_args_count():
       a0:str = arg(ai_mode)
@@ -9636,34 +9598,21 @@ fn cmd_repl() -> int:
   if tezzc == 0:
     say "repl: compiler not found"
     ret 0 - 1
-  unlock_empty_lock_file()
-  relax_stale_std_lock()
-  if ensure_std_module_available() == 0:
-    say "tezz: failed to resolve std module (sdk/cache/registry fallback)"
-    say "hint: run `tezz get std@0.1.0` or `tezz doctor --fix`"
-    ret 0 - 1
   ensure_dir("build")
   tmp_path:str = "build/tezz_repl_eval.tn"
   qtmp:str = quote_cmd_path(tmp_path)
-  ensure_dir(".tezz")
-  ensure_dir(".tezz/cache")
-  ensure_dir(".tezz/cache/repl")
   repl_platform:str = default_platform()
   repl_os:str = os_name()
   repl_exe_suffix:str = ""
   if streq(repl_os, "windows"):
     repl_exe_suffix = ".exe"
-  tezzc_fs_path:str = strip_outer_quotes(tezzc)
-  repl_tool_crc:int = crc32_file(tezzc_fs_path)
-  repl_tool_hex:str = hex8(repl_tool_crc)
-  if tezzc_fs_path != 0:
-    free(tezzc_fs_path)
+  repl_tool_hex:str = 0 as str
   in_h:*char = stdin()
   out_h:*char = stdout()
   own_in:int = 0
   own_out:int = 0
   osn:str = os_name()
-  if streq(osn, "windows") == 0:
+  if first_line == 0 && streq(osn, "windows") == 0:
     tty_in:*char = fopen("/dev/tty", "r")
     if tty_in != 0:
       in_h = tty_in
@@ -9674,14 +9623,21 @@ fn cmd_repl() -> int:
       own_out = 1
 
   state:str = str_join2("", "")
-  say "TezzNative REPL"
-  mode_msg0:str = str_join3("mode: ", lang_mode, "")
-  say mode_msg0
-  free(mode_msg0)
-  say "type .help for commands"
+  pending:str = 0 as str
+  if first_line == 0:
+    say "TezzNative REPL"
+    mode_msg0:str = str_join3("mode: ", lang_mode, "")
+    say mode_msg0
+    free(mode_msg0)
+    say "type .help for commands"
+  else:
+    pending = str_join2(first_line, "")
 
   while 1:
-    line:str = repl_read_prompt("tezz> ", in_h, out_h)
+    line:str = pending
+    pending = 0 as str
+    if line == 0:
+      line = repl_read_prompt("tezz> ", in_h, out_h)
     if line == 0:
       break
     trim:str = repl_trim(line)
@@ -9792,6 +9748,14 @@ fn cmd_repl() -> int:
 
     rc:int = 0
     if use_bc_repl == 0:
+      if repl_tool_hex == 0:
+        ensure_dir(".tezz")
+        ensure_dir(".tezz/cache")
+        ensure_dir(".tezz/cache/repl")
+        tezzc_fs_path:str = strip_outer_quotes(tezzc)
+        repl_tool_hex = hex8(crc32_file(tezzc_fs_path))
+        if tezzc_fs_path != 0:
+          free(tezzc_fs_path)
       repl_src_hex:str = hex8(crc32_str(candidate))
       rk0:str = str_join3("repl-", lang_mode, "-")
       rk1:str = str_join3(rk0, repl_platform, "-")
@@ -9813,7 +9777,12 @@ fn cmd_repl() -> int:
         free(rb2)
         free(rb3)
       if run_native_repl != 0:
-        rc = proc_run(q_repl_cache_exe)
+        if streq(repl_os, "windows"):
+          windows_command:str = win_fix_cmd_slash(q_repl_cache_exe)
+          rc = proc_run(windows_command)
+          free(windows_command)
+        else:
+          rc = proc_run(q_repl_cache_exe)
       else:
         cmd0:str = str_join3(tezzc, " run --bc ", qtmp)
         rc = proc_run(cmd0)
@@ -9853,7 +9822,8 @@ fn cmd_repl() -> int:
   if own_out != 0 && out_h != 0:
     fclose(out_h)
   free(state)
-  free(repl_tool_hex)
+  if repl_tool_hex != 0:
+    free(repl_tool_hex)
   free(qtmp)
   ret 0
 
@@ -9865,12 +9835,6 @@ fn cmd_run_path(path:str) -> int:
     ret 0 - 1
   ensure_dir("build")
   run_start_ms:int = time.now_ms()
-  unlock_empty_lock_file()
-  relax_stale_std_lock()
-  if ensure_std_module_available() == 0:
-    say "tezz: failed to resolve std module (sdk/cache/registry fallback)"
-    say "hint: run `tezz get std@0.1.0` or `tezz doctor --fix`"
-    ret 0 - 1
   // Parse run options + passthrough app args.
   vectorize:int = 1
   platform:str = 0 as str
@@ -9879,10 +9843,11 @@ fn cmd_run_path(path:str) -> int:
   lang_mode:str = "systems"
   passthrough:str = 0 as str
   pass_all:int = 0
+  run_arg_count:int = user_args_count()
   ai:int = 1
-  if args_count() > 0 && streq(arg(0), "run"):
+  if run_arg_count > 0 && streq(arg(0), "run"):
     ai = 2
-  while ai < args_count():
+  while ai < run_arg_count:
     a:str = arg(ai)
     if pass_all != 0:
       qarg_pa:str = quote_cmd_path(a)
@@ -9901,7 +9866,7 @@ fn cmd_run_path(path:str) -> int:
       pass_all = 1
       ai = ai + 1
       continue
-    if streq(a, "--target") && (ai + 1) < args_count():
+    if streq(a, "--target") && (ai + 1) < run_arg_count:
       platform = arg(ai + 1)
       ai = ai + 2
       continue
@@ -9909,7 +9874,7 @@ fn cmd_run_path(path:str) -> int:
       platform = a + 9
       ai = ai + 1
       continue
-    if streq(a, "--platform") && (ai + 1) < args_count():
+    if streq(a, "--platform") && (ai + 1) < run_arg_count:
       platform = arg(ai + 1)
       ai = ai + 2
       continue
@@ -9921,7 +9886,7 @@ fn cmd_run_path(path:str) -> int:
       startup_profile = 1
       ai = ai + 1
       continue
-    if streq(a, "--mode") && (ai + 1) < args_count():
+    if streq(a, "--mode") && (ai + 1) < run_arg_count:
       lang_mode = arg(ai + 1)
       ai = ai + 2
       continue
@@ -9930,7 +9895,7 @@ fn cmd_run_path(path:str) -> int:
       ai = ai + 1
       continue
     if streq(a, "--startup-profile-out"):
-      if (ai + 1) >= args_count():
+      if (ai + 1) >= run_arg_count:
         say "tezz run: --startup-profile-out requires <path>"
         if passthrough != 0:
           free(passthrough)
@@ -10095,7 +10060,9 @@ fn cmd_run_path(path:str) -> int:
       need_bc = 1
     if need_bc != 0:
       free(src_in)
-      cmd_bc0:str = str_join3(tezzc, " run --bc ", run_path)
+      q_bc_path:str = quote_cmd_path(run_path)
+      cmd_bc0:str = str_join3(tezzc, " run --bc ", q_bc_path)
+      free(q_bc_path)
       cmd_bc_run:str = cmd_bc0
       cmd_bc1:str = 0 as str
       cmd_bc2:str = 0 as str
@@ -10151,111 +10118,26 @@ fn cmd_run_path(path:str) -> int:
       remove(simple_path)
       free(simple_path)
     ret 0 - 1
-  // Native cache key: source + toolchain + mode + target + vectorize.
-  osn_native:str = os_name()
-  exe_suffix_native:str = ""
-  if streq(osn_native, "windows"):
-    exe_suffix_native = ".exe"
-  ensure_dir(".tezz")
-  ensure_dir(".tezz/cache")
-  ensure_dir(".tezz/cache/run")
-  src_crc:int = crc32_file(run_path)
-  tezzc_fs_path2:str = strip_outer_quotes(tezzc)
-  tool_crc:int = crc32_file(tezzc_fs_path2)
-  if tezzc_fs_path2 != 0:
-    free(tezzc_fs_path2)
-  src_hex:str = hex8(src_crc)
-  tool_hex:str = hex8(tool_crc)
-  vec_s:str = int_to_str(vectorize)
-  base_name:str = path_basename_no_ext(run_path)
-  if base_name == 0 || base_name[0] == 0:
-    if base_name != 0:
-      free(base_name)
-    base_name = str_join2("script", "")
-  ck0:str = str_join3(base_name, "-", lang_mode)
-  ck1:str = str_join3(ck0, "-", platform)
-  ck2:str = str_join3(ck1, "-v", vec_s)
-  ck3:str = str_join3(ck2, "-", src_hex)
-  ck4:str = str_join3(ck3, "-", tool_hex)
-  cache_file:str = str_join2(ck4, exe_suffix_native)
-  cache_exe:str = path_join(".tezz/cache/run", cache_file)
-  q_cache_exe:str = quote_cmd_path(cache_exe)
-  cache_hit:int = 0
-  use_fallback_native:int = 0
-  if path_exists(cache_exe) != 0:
-    cache_hit = 1
-  else:
-    q_run_path:str = quote_cmd_path(run_path)
-    b0:str = str_join3(tezzc, " buildexe ", q_run_path)
-    b1:str = str_join3(b0, " ", q_cache_exe)
-    b2:str = str_join3(b1, " --target ", platform)
-    b3:str = 0 as str
-    if vectorize != 0:
-      b3 = str_join2(b2, " --vectorize")
-    else:
-      b3 = str_join2(b2, " --no-vectorize")
-    if run_to_file(b3, "build/native_cache_build.log") != 0 || path_exists(cache_exe) == 0:
-      use_fallback_native = 1
-    free(q_run_path)
-    free(b0)
-    free(b1)
-    free(b2)
-    free(b3)
-  lane_native:str = "native-cache-hit"
-  if cache_hit == 0:
-    lane_native = "native-cache-miss"
+  q_run_path:str = quote_cmd_path(run_path)
+  native_prefix:str = str_join3(tezzc, " run --native --fallback-bc --target ", platform)
+  vectorize_flag:str = " --no-vectorize "
+  if vectorize != 0:
+    vectorize_flag = " --vectorize "
+  native_cmd:str = str_join3(native_prefix, vectorize_flag, q_run_path)
+  cmd_run:str = native_cmd
+  cmd_with_args:str = 0 as str
+  if passthrough != 0 && len(passthrough) > 0:
+    cmd_with_args = str_join3(native_cmd, " --", passthrough)
+    cmd_run = cmd_with_args
   exec_start_ms_native:int = time.now_ms()
-  r:int = 0
-  if use_fallback_native == 0 && path_exists(cache_exe) != 0:
-    cmd_run_native:str = q_cache_exe
-    cmd_cache_args:str = 0 as str
-    if passthrough != 0 && len(passthrough) > 0:
-      cmd_cache_args = str_join2(q_cache_exe, passthrough)
-      cmd_run_native = cmd_cache_args
-    if streq(osn_native, "windows"):
-      fixed_cmd:str = win_fix_cmd_slash(cmd_run_native)
-      r = proc_run(fixed_cmd)
-      free(fixed_cmd)
-    else:
-      r = proc_run(cmd_run_native)
-    if cmd_cache_args != 0:
-      free(cmd_cache_args)
-  else:
-    lane_native = "native"
-    cmd0:str = str_join3(tezzc, " run --native --target ", platform)
-    cmd0b:str = 0 as str
-    cmd1:str = 0 as str
-    if vectorize != 0:
-      cmd0b = str_join2(cmd0, " --vectorize ")
-    else:
-      cmd0b = str_join2(cmd0, " --no-vectorize ")
-    cmd1 = str_join2(cmd0b, run_path)
-    cmd_run:str = cmd1
-    cmd2:str = 0 as str
-    cmd3:str = 0 as str
-    if passthrough != 0 && len(passthrough) > 0:
-      cmd2 = str_join2(cmd1, " --")
-      cmd3 = str_join2(cmd2, passthrough)
-      cmd_run = cmd3
-    r = proc_run(cmd_run)
-    free(cmd0)
-    free(cmd0b)
-    free(cmd1)
-    if cmd2 != 0:
-      free(cmd2)
-    if cmd3 != 0:
-      free(cmd3)
-    if r != 0:
-      cmd_bc_fb:str = str_join3(tezzc, " run --bc ", run_path)
-      r = proc_run(cmd_bc_fb)
-      free(cmd_bc_fb)
+  r:int = proc_run(cmd_run)
   done_ms_native:int = time.now_ms()
   pre_ms_native:int = exec_start_ms_native - run_start_ms
   exec_ms_native:int = done_ms_native - exec_start_ms_native
   total_ms_native:int = done_ms_native - run_start_ms
   if startup_profile != 0:
     g_startup_profile_path = startup_profile_out
-    g_startup_profile_lane = lane_native
+    g_startup_profile_lane = "native"
     g_startup_profile_source = run_path
     g_startup_profile_platform = platform
     g_startup_profile_vectorize = vectorize
@@ -10264,18 +10146,11 @@ fn cmd_run_path(path:str) -> int:
     g_startup_profile_total_ms = total_ms_native
     g_startup_profile_rc = r
     startup_profile_emit()
-  free(src_hex)
-  free(tool_hex)
-  free(vec_s)
-  free(base_name)
-  free(ck0)
-  free(ck1)
-  free(ck2)
-  free(ck3)
-  free(ck4)
-  free(cache_file)
-  free(cache_exe)
-  free(q_cache_exe)
+  if cmd_with_args != 0:
+    free(cmd_with_args)
+  free(native_cmd)
+  free(native_prefix)
+  free(q_run_path)
   if passthrough != 0:
     free(passthrough)
   if compat_path != 0:
@@ -10290,12 +10165,6 @@ fn cmd_build_path(path:str) -> int:
   if path == 0:
     ret 0 - 1
   ensure_dir("build")
-  unlock_empty_lock_file()
-  relax_stale_std_lock()
-  if ensure_std_module_available() == 0:
-    say "tezz: failed to resolve std module (sdk/cache/registry fallback)"
-    say "hint: run `tezz get std@0.1.0` or `tezz doctor --fix`"
-    ret 0 - 1
   build_path:str = path
   compat_path:str = compat_rewrite_input_mode(path)
   if compat_path != 0:
@@ -10533,7 +10402,8 @@ fn cmd_build_path(path:str) -> int:
   if compat_path != 0:
     remove(compat_path)
     free(compat_path)
-  ret r
+  if r != 0: ret 1
+  ret 0
 
 fn boot_iso_path(mode:str) -> str:
   if mode != 0:
@@ -10620,14 +10490,14 @@ fn resolve_build_path_arg() -> str:
 fn main() -> int:
   ucnt:int = user_args_count()
   if ucnt == 0:
-    print_usage()
+    tezz_cli_info.print_usage()
     ret 0
 
   cmd:str = arg(0)
   if streq(cmd, "--version") || streq(cmd, "-V") || streq(cmd, "version"):
-    ret cmd_version()
+    ret tezz_cli_info.cmd_version()
   if streq(cmd, "--help") || streq(cmd, "-h") || streq(cmd, "help"):
-    print_usage()
+    tezz_cli_info.print_usage()
     ret 0
   if ucnt >= 2:
     a1:str = arg(1)
@@ -10687,7 +10557,9 @@ fn main() -> int:
       ret 0 - 1
     ret cmd_run_path(run_path_arg)
   if streq(cmd, "repl"):
-    ret cmd_repl()
+    ret cmd_repl(0 as str, 0 as str)
+  if streq(cmd, "__repl_continue") && ucnt == 3:
+    ret cmd_repl(arg(1), arg(2))
   if streq(cmd, "build"):
     build_path_arg:str = resolve_build_path_arg()
     if build_path_arg == 0:
@@ -10760,9 +10632,9 @@ fn main() -> int:
   if streq(cmd, "serve") || streq(cmd, "server"):
     ret cmd_serve()
   if streq(cmd, "status"):
-    ret cmd_status()
+    ret tezz_cli_info.cmd_status()
   if streq(cmd, "buildexe"):
     ret cmd_buildexe()
 
-  print_usage()
+  tezz_cli_info.print_usage()
   ret 0

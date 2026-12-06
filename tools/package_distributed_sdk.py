@@ -11,6 +11,7 @@ sdk_src = site_dl / "sdk"
 def refresh_linux_archive(archive, libraries, sdk, repository):
     """Refresh code and its matching native ABI together, preserving the old tar on failure."""
     binaries = {"tezzc": sdk / "bin/tezzc-linux-x64",
+                "tezz": sdk / "bin/tezzc-linux-x64",
                 "tezzc-linux-x64": sdk / "bin/tezzc-linux-x64",
                 "libtnrt-native.so": sdk / "bin/libtnrt-native.so",
                 "libtzcpu-native.so": sdk / "bin/libtzcpu-native.so"}
@@ -55,12 +56,11 @@ def refresh_linux_archive(archive, libraries, sdk, repository):
                 target = destination / "tools" / source.relative_to(repository / "tools")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, target)
-        for name in ("version.json", "tezz.mod", "tezz.lock", "registry.tnx", "tezz", "hello.tn"):
+        shutil.copy2(destination / "bin/tezz", destination / "tezz")
+        for name in ("version.json", "tezz.mod", "tezz.lock", "registry.tnx", "hello.tn"):
             source = repository / name
             if source.is_file():
                 shutil.copy2(source, destination / name)
-                if name == "tezz":
-                    (destination / name).chmod(0o755)
         updated = staging / "updated.tar.gz"
         def executable_modes(member):
             # Windows chmod cannot represent POSIX execute bits in a staging tree.
@@ -96,6 +96,7 @@ def main():
     libraries = verified_library_sources(root)
     print("Copying all runtime DLLs from sdk/bin to download/ ...")
     dll_names = [
+        "tnargs.dll",
         "tnrt.dll",
         "tzcheckpoint.dll",
         "tzcpu.dll",
@@ -133,10 +134,10 @@ def main():
 
         # Add bin/ executables and ALL DLLs
         bin_files = [
-            "tezz.cmd", "tezz.ps1", "tezzc.exe", "tezzc-windows-x64.exe", "tezzc-windows-arm64.exe", "tezz_lsp.exe"
+            "tezz.exe", "tezzc.exe", "tezzc-windows-x64.exe", "tezzc-windows-arm64.exe", "tezz_lsp.exe"
         ] + dll_names
         for b in bin_files:
-            p = sdk_src / "bin" / b
+            p = sdk_src / "bin" / ("tezzc.exe" if b == "tezz.exe" else b)
             if p.exists():
                 zf.write(p, f"bin/{b}")
                 print(f"  [ZIP] bin/{b}")
@@ -181,7 +182,7 @@ def main():
         print(f"  [ZIP] Added {tool_count} tool files from tools/")
 
         # Add root metadata & launchers
-        for meta in ["version.json", "tezz.mod", "tezz.lock", "registry.tnx", "tezz", "tezz.cmd", "tezz.ps1", "hello.tn"]:
+        for meta in ["version.json", "tezz.mod", "tezz.lock", "registry.tnx", "hello.tn"]:
             p = root / meta
             if p.exists():
                 zf.write(p, meta)

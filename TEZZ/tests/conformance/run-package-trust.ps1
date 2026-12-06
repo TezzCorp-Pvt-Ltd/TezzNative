@@ -216,7 +216,7 @@ $lockEntries = @()
 $registryEntries = @()
 
 Check "surface-files" {
-  foreach ($rel in @("tezz.sh", "tezz.cmd", "tezz.ps1", "tezz.mod", "tezz.lock", "registry.tnx", "TEZZ\tools\tezz.tn", "docs\PACKAGE_TRUST.md")) {
+  foreach ($rel in @("TEZZC\src\cli.c", "tezz.mod", "tezz.lock", "registry.tnx", "TEZZ\tools\tezz.tn", "docs\PACKAGE_TRUST.md")) {
     [void](Required-Path $rel)
   }
 }
@@ -362,15 +362,10 @@ Check "tool-command-surface" {
 }
 
 Check "launcher-contract" {
-  $posix = Get-Content -LiteralPath (Join-Path $RepoRoot "tezz.sh") -Raw
-  $ps = Get-Content -LiteralPath (Join-Path $RepoRoot "tezz.ps1") -Raw
-  $cmd = Get-Content -LiteralPath (Join-Path $RepoRoot "tezz.cmd") -Raw
-  foreach ($content in @($posix, $ps, $cmd)) {
-    if (-not $content.Contains("TEZZ/tools/tezz.tn") -and -not $content.Contains("TEZZ\tools\tezz.tn")) {
-      throw "launcher missing TEZZ/tools/tezz.tn"
-    }
-    if (-not $content.Contains("--sdk-root")) {
-      throw "launcher missing --sdk-root handoff"
+  $source = Get-Content -LiteralPath (Join-Path $RepoRoot "TEZZC\src\cli.c") -Raw
+  foreach ($required in @("tezz-native-cli-v1", "TEZZ/tools/tezz.tn", "--sdk-root")) {
+    if (-not $source.Contains($required)) {
+      throw "native launcher missing $required"
     }
   }
 }
@@ -413,10 +408,9 @@ if (-not [string]::IsNullOrWhiteSpace($Tezzc)) {
     New-Item -ItemType Directory -Force -Path $tmp | Out-Null
     try {
       Push-Location $tmp
-      & $compiler run --bc $tool -- init . --name package_probe --template cli --tezzc $compiler --sdk-root $sdkRoot
-      if ($LASTEXITCODE -ne 0) {
-        throw "tezz init failed with exit $LASTEXITCODE"
-      }
+      # Keep this fixture on the legacy vendored workflow. The installed-SDK
+      # gate covers the native launcher and generated version-pinned projects.
+      [IO.File]::WriteAllText((Join-Path $tmp "tezz.mod"), "name = package_probe`nversion = 0.1.0`ndep.io = 0.1.0`ndep.time = 0.1.0`ndep.task = 0.1.0`n")
       New-Item -ItemType Directory -Force -Path "lib" | Out-Null
       foreach ($name in @("std", "time", "task", "io")) {
         Copy-Item -Force (Join-Path $RepoRoot ("TEZZ\lib\" + $name + ".tn")) (Join-Path "lib" ($name + ".tn"))
@@ -449,7 +443,10 @@ if (-not [string]::IsNullOrWhiteSpace($Tezzc)) {
         throw "tezz publish did not write registry output"
       }
       $published = Get-Content -LiteralPath "build\registry_probe.tnx" -Raw
-      foreach ($token in @("std@0.1.0", "io@0.1.0", "time@0.1.0", "task@0.1.0")) {
+      if ($published.Contains("std@0.1.0")) {
+        throw "published registry contains undeclared std dependency"
+      }
+      foreach ($token in @("io@0.1.0", "time@0.1.0", "task@0.1.0")) {
         if (-not $published.Contains($token)) {
           throw "published registry missing $token"
         }

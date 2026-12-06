@@ -251,7 +251,7 @@ assert_sdk_integrity() {
   local sdk_root="${1:-$SDK_DIR}"
   local missing=0
   local required=(
-    "$sdk_root/tezz"
+    "$sdk_root/bin/tezz"
     "$sdk_root/tezz.mod"
     "$sdk_root/tools/tezz.tn"
     "$sdk_root/tools/probes/tls_connect_ex_probe.tn"
@@ -266,6 +266,11 @@ assert_sdk_integrity() {
   done
   if ! find_tezzc_binary "$sdk_root" >/dev/null 2>&1; then
     echo "missing SDK file: compiler binary (tezzc-linux-x64 / tezzc-linux-arm64 / tezzc)"
+    missing=1
+  fi
+  if [[ ! -x "$sdk_root/bin/tezz" || $(od -An -tx1 -N4 -- "$sdk_root/bin/tezz" | tr -d '[:space:]') != 7f454c46 ||
+        $("$sdk_root/bin/tezz" --launcher-capabilities) != tezz-native-cli-v1 ]]; then
+    echo "missing SDK executable: native bin/tezz"
     missing=1
   fi
   if [[ $missing -ne 0 ]]; then
@@ -334,7 +339,7 @@ install_shims() {
 
   if [[ -w "$BIN_DIR" ]]; then
     mkdir -p "$BIN_DIR"
-    ln -sf "$SDK_DIR/tezz" "$BIN_DIR/tezz"
+    ln -sf "$SDK_DIR/bin/tezz" "$BIN_DIR/tezz"
     if [[ -n "$tezzc_bin" && -x "$tezzc_bin" ]]; then
       ln -sf "$tezzc_bin" "$BIN_DIR/tezzc"
     fi
@@ -344,7 +349,7 @@ install_shims() {
       return 1
     fi
     sudo install -d "$BIN_DIR"
-    sudo ln -sf "$SDK_DIR/tezz" "$BIN_DIR/tezz"
+    sudo ln -sf "$SDK_DIR/bin/tezz" "$BIN_DIR/tezz"
     if [[ -n "$tezzc_bin" && -x "$tezzc_bin" ]]; then
       sudo ln -sf "$tezzc_bin" "$BIN_DIR/tezzc"
     fi

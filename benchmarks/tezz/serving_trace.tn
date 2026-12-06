@@ -103,7 +103,7 @@ fn _finish(user:int, id:int, status:int, count:int) -> int:
   ret 0
 
 fn main() -> int:
-  if args_count() != 3 && (args_count() < 6 || args_count() > 9): ret 1
+  if args_count() != 3 && (args_count() < 6 || args_count() > 11): ret 1
   let limit = str.str_to_int(arg(2))
   if limit < 1 || limit > 32: ret 1
   let prefix_bytes = 0
@@ -112,14 +112,23 @@ fn main() -> int:
   let prefill_chunks = 0
   let page_rows = 16
   let graph = false
-  if args_count() == 9:
-    if str.str_eq(arg(8),"1") == 0: ret 1
-    graph = true
+  let vram_percent = 0
+  let prefill_wave_ns = 0
+  if args_count() >= 9:
+    if str.str_eq(arg(8),"1") != 0: graph = true
+    else if str.str_eq(arg(8),"0") == 0: ret 1
+  if args_count() >= 10:
+    vram_percent = str.str_to_int(arg(9))
+    if vram_percent < 0 || vram_percent > 95: ret 1
+  if args_count() == 11:
+    let milliseconds = str.str_to_int(arg(10))
+    if milliseconds < 0 || milliseconds > 1000: ret 1
+    prefill_wave_ns = milliseconds*1000000
   if args_count() >= 6:
     prefix_bytes = str.str_to_int(arg(3))
     prefill_rows = str.str_to_int(arg(4))
     cuda_bytes = str.str_to_int(arg(5))
-    if prefix_bytes < 0 || prefill_rows < 0 || prefill_rows > 256 || cuda_bytes < 1: ret 1
+    if prefix_bytes < 0 || prefill_rows < 0 || prefill_rows > 256 || (cuda_bytes < 1 && !(cuda_bytes == -1 && vram_percent > 0)): ret 1
   if args_count() >= 7:
     prefill_chunks = str.str_to_int(arg(6))
     if prefill_chunks < 0 || prefill_chunks > 32: ret 1
@@ -134,8 +143,8 @@ fn main() -> int:
     let status = _read_schedule(arg(1),&state)
     defer _free_schedule(&state)
     if status != 0 || (bundle.tokenizer != 0 && state.context > bundle.tokenizer.context): ret 3
-    let options = GenerationOptions{context:state.context,eos:-1,host_limit:67108864,cuda_limit:cuda_bytes,cpu_threads:1,page_rows:page_rows,prefill_rows:prefill_rows,cuda_graph:graph}
-    let cache = ServingCacheOptions{prefix_bytes:prefix_bytes,prefill_chunks_per_wave:prefill_chunks}
+    let options = GenerationOptions{context:state.context,eos:-1,host_limit:67108864,cuda_limit:cuda_bytes,cpu_threads:1,page_rows:page_rows,prefill_rows:prefill_rows,cuda_graph:graph,cuda_vram_percent:vram_percent}
+    let cache = ServingCacheOptions{prefix_bytes:prefix_bytes,prefill_chunks_per_wave:prefill_chunks,prefill_wave_ns:prefill_wave_ns}
     let callbacks = ServingCallbacks{receive:_receive,emit:_emit,complete:_finish,user:(&state) as int}
     let total = state.count
     state.warmup = true
@@ -151,6 +160,7 @@ fn main() -> int:
     let result = nn.serving.serve_cached(bundle.model,limit,options,cache,callbacks)
     say "summary",result.requests,result.generated,result.widest_batch,result.host_peak,result.cuda_peak
     say "workspace",result.workspace_hits
+    say "phases",result.prefill_ns,result.decode_ns,result.cuda_tensor_limit
     if args_count() >= 6:
       say "prefix",result.prefix_hits,result.prefix_rows,result.prefix_full_hits,result.prefill_chunks
     if args_count() >= 7: say "interleaved_prefill_chunks",result.interleaved_prefill_chunks

@@ -139,7 +139,7 @@ locks = []
 registry = []
 
 def surface_files():
-    for rel in ["tezz.sh", "tezz.cmd", "tezz.ps1", "tezz.mod", "tezz.lock", "registry.tnx", "TEZZ/tools/tezz.tn", "docs/PACKAGE_TRUST.md"]:
+    for rel in ["TEZZC/src/cli.c", "tezz.mod", "tezz.lock", "registry.tnx", "TEZZ/tools/tezz.tn", "docs/PACKAGE_TRUST.md"]:
         required(rel)
 
 def tezz_mod_semver():
@@ -245,12 +245,10 @@ def tool_command_surface():
             raise AssertionError(f"missing command help/literal: {literal}")
 
 def launcher_contract():
-    for rel in ["tezz.sh", "tezz.ps1", "tezz.cmd"]:
-        content = read_text(rel)
-        if "TEZZ/tools/tezz.tn" not in content and "TEZZ\\tools\\tezz.tn" not in content:
-            raise AssertionError(f"{rel} missing TEZZ/tools/tezz.tn")
-        if "--sdk-root" not in content:
-            raise AssertionError(f"{rel} missing --sdk-root handoff")
+    content = read_text("TEZZC/src/cli.c")
+    for required in ["tezz-native-cli-v1", "TEZZ/tools/tezz.tn", "--sdk-root"]:
+        if required not in content:
+            raise AssertionError(f"native launcher missing {required}")
 
 def generated_package_docs():
     out = os.path.join(repo, "build", "package_docs.generated.md")
@@ -295,7 +293,11 @@ def tool_command_workflow():
     try:
         def run_tool(*args):
             subprocess.run([compiler, "run", "--bc", tool, "--", *args, "--tezzc", compiler, "--sdk-root", repo], cwd=tmp, check=True)
-        run_tool("init", ".", "--name", "package_probe", "--template", "cli")
+        # Exercise legacy vendoring and registry publication separately from
+        # the installed-SDK gate for native launcher and version-pinned init.
+        with open(os.path.join(tmp, "tezz.mod"), "w", encoding="ascii") as f:
+            f.write("name = package_probe\nversion = 0.1.0\n"
+                    "dep.io = 0.1.0\ndep.time = 0.1.0\ndep.task = 0.1.0\n")
         os.makedirs(os.path.join(tmp, "lib"), exist_ok=True)
         for name in ["std", "time", "task", "io"]:
             shutil.copyfile(os.path.join(repo, "TEZZ", "lib", name + ".tn"), os.path.join(tmp, "lib", name + ".tn"))
@@ -318,7 +320,9 @@ def tool_command_workflow():
             raise AssertionError("tezz publish did not write registry output")
         with open(out, "r", encoding="ascii") as f:
             published = f.read()
-        for token in ["std@0.1.0", "io@0.1.0", "time@0.1.0", "task@0.1.0"]:
+        if "std@0.1.0" in published:
+            raise AssertionError("published registry contains undeclared std dependency")
+        for token in ["io@0.1.0", "time@0.1.0", "task@0.1.0"]:
             if token not in published:
                 raise AssertionError(f"published registry missing {token}")
     finally:

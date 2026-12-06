@@ -1,0 +1,222 @@
+// Load a Llama GGUF with a softmax top-k SwiGLU feed-forward block.
+import "nn.model"
+import "nn.moe"
+import "nn.q8"
+import "nn.sentencepiece"
+import "nn.tensor_ops"
+import "str"
+import "tzcpu"
+
+extern fn tn_dyn_tensor_free(t:*char) -> int
+
+struct MoeBundle:
+  model:*Module
+  tokenizer:*SentencePiece
+  cache:*ExpertCache
+  host_expert_bytes:int
+
+struct MoeOptions:
+  cache_bytes:int
+  reuse:bool
+  source_q8:bool
+  cuda_vram_percent:int
+
+fn free_bundle(bundle:MoeBundle):
+  nn.model.free_module(bundle.model)
+  nn.sentencepiece.free_tokenizer(bundle.tokenizer)
+  nn.moe.free_cache(bundle.cache)
+
+fn _find(file:int, name:str) -> int:
+  if name == 0: ret -1
+  for i = 0; i < tzcpu.gguf_num_tensors(file); i++:
+    if str.str_eq(name,tzcpu.gguf_tensor_name(file,i)) != 0: ret i
+  ret -1
+
+// GGUF's fastest dimension is the input. The affine kernels expect the output
+// dimension last, so transpose each matrix once while loading.
+fn _read(file:int, index:int, inputs:int, outputs:int, experts:int, rank:int, transpose:bool) -> *char:
+  let none = 0 as *char
+  if index < 0 || inputs < 1 || outputs < 1 || experts < 1: ret none
+  // The dynamic tensor runtime accepts at most 1 GiB of FP32 storage.
+  if inputs > 268435456/outputs/experts: ret none
+  if tzcpu.gguf_tensor_shape(file,index,0) != inputs || tzcpu.gguf_tensor_shape(file,index,1) != outputs: ret none
+  if tzcpu.gguf_tensor_shape(file,index,2) != experts: ret none
+  let count = inputs*outputs*experts
+  if tzcpu.gguf_tensor_numel(file,index) != count: ret none
+  let data = malloc(count*4)
+  if data == 0: ret none
+  defer free(data)
+  if tzcpu.gguf_read_tensor_f32(file,index,data as int) != 0: ret none
+  let ops = nn.tensor_ops.on(false,-1)
+  unsafe:
+    if !transpose:
+      let shape:[int;2] = [outputs,inputs]
+      if rank == 1: shape[0] = inputs
+      ret nn.tensor_ops.from_host(ops,nn.model.fp32(),rank,&shape[0],data)
+    let packed = malloc(count*4)
+    if packed == 0: ret none
+    defer free(packed)
+    let source = data as *f32
+    let target = packed as *f32
+    let plane = inputs*outputs
+    for expert = 0; expert < experts; expert++:
+      let base = expert*plane
+      for i = 0; i < inputs; i++:
+        for j = 0; j < outputs; j++:
+          target[base+i*outputs+j] = source[base+j*inputs+i]
+    if rank == 2:
+      let shape:[int;2] = [inputs,outputs]
+      ret nn.tensor_ops.from_host(ops,nn.model.fp32(),2,&shape[0],packed)
+    let shape:[int;3] = [experts,inputs,outputs]
+    ret nn.tensor_ops.from_host(ops,nn.model.fp32(),3,&shape[0],packed)
+
+fn _index(file:int, prefix:str, suffix:str) -> int:
+  let name = str.str_cat(prefix,suffix)
+  defer free(name as *char)
+  ret _find(file,name)
+
+fn _q8(file:int, index:int, inputs:int, outputs:int, experts:int) -> *char:
+  let none = 0 as *char
+  let plane = nn.q8.payload_bytes(inputs,outputs)
+  if index < 0 || inputs%32 != 0 || plane == 0 || experts < 1 || plane > 1073741824/experts: ret none
+  if tzcpu.gguf_tensor_shape(file,index,0) != inputs || tzcpu.gguf_tensor_shape(file,index,1) != outputs: ret none
+  if tzcpu.gguf_tensor_shape(file,index,2) != experts || tzcpu.gguf_tensor_numel(file,index) != inputs*outputs*experts: ret none
+  let bytes = plane*experts
+  let data = malloc(bytes)
+  defer free(data)
+  if data == 0 || tzcpu.tz_gguf_read_q8_0(file,index,data as int,bytes) != 0 || !nn.q8.valid_scales(data,bytes): ret none
+  let ops = nn.tensor_ops.on(false,-1)
+  unsafe:
+    if experts == 1:
+      let dims:[int;1] = [plane/2]
+      ret nn.tensor_ops.from_host(ops,1,1,&dims[0],data)
+    let dims:[int;2] = [experts,plane/2]
+    ret nn.tensor_ops.from_host(ops,1,2,&dims[0],data)
+
+fn _append(parent:*Module, name:str, child:*Module) -> bool:
+  if child == 0: ret false
+  if nn.model.add(parent,name,child) == 0: ret true
+  nn.model.free_module(child)
+  ret false
+
+fn _norm(file:int, index:int, width:int, epsilon:float) -> *Module:
+  let weight = nn.model._inference_parameter(_read(file,index,width,1,1,1,false),nn.model.fp32(),true)
+  defer nn.model.parameter_release(weight)
+  ret nn.model.rms_norm(weight,epsilon)
+
+fn _linear(file:int, index:int, inputs:int, outputs:int, source_q8:bool) -> *Module:
+  let weight:*Parameter
+  if source_q8 && tzcpu.gguf_tensor_type(file,index) == 8:
+    weight = nn.model._inference_parameter_q8_output_rows(_q8(file,index,inputs,outputs,1),inputs,outputs,false)
+  else:
+    weight = nn.model._inference_parameter(_read(file,index,inputs,outputs,1,2,true),nn.model.fp32(),false)
+  defer nn.model.parameter_release(weight)
+  if weight == 0: ret 0 as *Module
+  let bias = nn.model._inference_parameter(nn.model._flat_f32(outputs,0.0,-1),nn.model.fp32(),false)
+  defer nn.model.parameter_release(bias)
+  ret nn.model.linear(weight,bias)
+
+fn _prefix(layer:int) -> str:
+  let number = str.int_to_str(layer)
+  defer free(number as *char)
+  if number == 0: ret 0 as str
+  ret str.str_cat3("blk.",number,".")
+
+fn _shared_layer(block:*Module, file:int, prefix:str, spec:LlamaGGUFSpec, source_q8:bool) -> bool:
+  let kv_width = spec.kv_heads*spec.rope_width
+  if !_append(block,"attention_norm",_norm(file,_index(file,prefix,"attn_norm.weight"),spec.width,spec.norm_epsilon)): ret false
+  if !_append(block,"query",_linear(file,_index(file,prefix,"attn_q.weight"),spec.width,spec.width,source_q8)): ret false
+  if !_append(block,"key",_linear(file,_index(file,prefix,"attn_k.weight"),spec.width,kv_width,source_q8)): ret false
+  if !_append(block,"value",_linear(file,_index(file,prefix,"attn_v.weight"),spec.width,kv_width,source_q8)): ret false
+  if !_append(block,"projection",_linear(file,_index(file,prefix,"attn_output.weight"),spec.width,spec.width,source_q8)): ret false
+  ret _append(block,"feedforward_norm",_norm(file,_index(file,prefix,"ffn_norm.weight"),spec.width,spec.norm_epsilon))
+
+fn _shared_model(model:*Module, file:int, spec:LlamaGGUFSpec, embedding:int, output:int, source_q8:bool) -> bool:
+  let table:*Parameter
+  if source_q8 && tzcpu.gguf_tensor_type(file,embedding) == 8:
+    table = nn.model._inference_parameter_q8(_q8(file,embedding,spec.width,spec.vocabulary,1),spec.vocabulary,spec.width,false)
+  else:
+    table = nn.model._inference_parameter(_read(file,embedding,spec.width,spec.vocabulary,1,2,false),nn.model.fp32(),false)
+  defer nn.model.parameter_release(table)
+  if !_append(model,"embedding",nn.model.token_embedding(table)): ret false
+  for i = 0; i < spec.blocks; i++:
+    let prefix = _prefix(i)
+    if prefix == 0: ret false
+    defer free(prefix as *char)
+    let name = str.int_to_str(i)
+    defer free(name as *char)
+    if name == 0: ret false
+    let block = nn.model.transformer_decoder(spec.heads,spec.kv_heads,spec.rope_width,spec.rope_base)
+    if !_append(model,name,block): ret false
+    if !_shared_layer(block,file,prefix,spec,source_q8): ret false
+  let norm = _find(file,"output_norm.weight")
+  if !_append(model,"norm",_norm(file,norm,spec.width,spec.norm_epsilon)): ret false
+  ret _append(model,"logits",_linear(file,output,spec.width,spec.vocabulary,source_q8))
+
+fn _experts(file:int, prefix:str, spec:LlamaGGUFSpec, cache:*ExpertCache, source_q8:bool) -> *ExpertGroup:
+  let router = _read(file,_index(file,prefix,"ffn_gate_inp.weight"),spec.width,spec.experts,1,2,true)
+  defer tn_dyn_tensor_free(router)
+  let gate_index = _index(file,prefix,"ffn_gate_exps.weight")
+  let up_index = _index(file,prefix,"ffn_up_exps.weight")
+  let down_index = _index(file,prefix,"ffn_down_exps.weight")
+  if source_q8 && spec.width%32 == 0 && spec.hidden%32 == 0:
+    if tzcpu.gguf_tensor_type(file,gate_index) == 8 && tzcpu.gguf_tensor_type(file,up_index) == 8 && tzcpu.gguf_tensor_type(file,down_index) == 8:
+      let gate_q8 = _q8(file,gate_index,spec.width,spec.hidden,spec.experts)
+      defer tn_dyn_tensor_free(gate_q8)
+      let up_q8 = _q8(file,up_index,spec.width,spec.hidden,spec.experts)
+      defer tn_dyn_tensor_free(up_q8)
+      let down_q8 = _q8(file,down_index,spec.hidden,spec.width,spec.experts)
+      defer tn_dyn_tensor_free(down_q8)
+      let weights = ExpertMatrices{gate:gate_q8,up:up_q8,down:down_q8}
+      ret nn.moe.create_q8(router,weights,spec.hidden,spec.active_experts,cache)
+  let gate = _read(file,gate_index,spec.width,spec.hidden,spec.experts,3,true)
+  defer tn_dyn_tensor_free(gate)
+  let up = _read(file,up_index,spec.width,spec.hidden,spec.experts,3,true)
+  defer tn_dyn_tensor_free(up)
+  let down = _read(file,down_index,spec.hidden,spec.width,spec.experts,3,true)
+  defer tn_dyn_tensor_free(down)
+  ret nn.moe.create(router,gate,up,down,spec.active_experts,cache)
+
+fn _load_weights(bundle:*MoeBundle, file:int, spec:LlamaGGUFSpec, ordinal:int, options:MoeOptions) -> bool:
+  let embedding = _find(file,"token_embd.weight")
+  let output = _find(file,"output.weight")
+  let expected = 2+spec.blocks*10
+  if output >= 0: expected = expected+1
+  else: output = embedding
+  // Extra tensors can change the graph, such as biases or custom RoPE weights.
+  if tzcpu.gguf_num_tensors(file) != expected: ret false
+  if !_shared_model(bundle.model,file,spec,embedding,output,options.source_q8): ret false
+  if nn.model.place_for_inference(bundle.model,ordinal,nn.model.fp32(),options.cuda_vram_percent) != 0: ret false
+  nn.model.train(bundle.model,false)
+  for i = 0; i < spec.blocks; i++:
+    let prefix = _prefix(i)
+    if prefix == 0: ret false
+    defer free(prefix as *char)
+    let group = _experts(file,prefix,spec,bundle.cache,options.source_q8)
+    let bytes = nn.moe.host_bytes(group)
+    if bytes > 9223372036854775807-bundle.host_expert_bytes || nn.model.attach_decoder_experts(nn.model.sequential_child(bundle.model,i+1),group) != 0:
+      nn.moe.free_group(group)
+      ret false
+    bundle.host_expert_bytes = bundle.host_expert_bytes+bytes
+  ret true
+
+// Device -1 is CPU. With a CUDA device and a zero expert budget, every
+// selected expert runs on CPU while the shared decoder stays on CUDA.
+fn load(path:str, ordinal:int, expert_cache_bytes:int) -> MoeBundle:
+  ret load_options(path,ordinal,MoeOptions{cache_bytes:expert_cache_bytes})
+
+fn load_options(path:str, ordinal:int, options:MoeOptions) -> MoeBundle:
+  let none:MoeBundle
+  if path == 0 || ordinal < -1 || options.cache_bytes < 0 || options.cuda_vram_percent < 0 || options.cuda_vram_percent > 95: ret none
+  let spec = nn.sentencepiece.llama_gguf_spec(path)
+  if !spec.valid || spec.experts < 2 || spec.experts > 4096 || spec.active_experts < 1 || spec.active_experts > 64 || spec.active_experts > spec.experts: ret none
+  if spec.expert_variant || (spec.expert_scale != 0.0 && spec.expert_scale != 1.0): ret none
+  let file = tzcpu.gguf_open(path as int)
+  if file == 0: ret none
+  defer tzcpu.gguf_close(file)
+  let bundle = MoeBundle{tokenizer:nn.sentencepiece.load_gguf(path),model:nn.model.sequential(),cache:nn.moe.new_cache_profile(ordinal,options.cache_bytes,options.reuse)}
+  if bundle.tokenizer != 0 && bundle.model != 0 && bundle.cache != 0:
+    unsafe:
+      if _load_weights(&bundle,file,spec,ordinal,options): ret bundle
+  free_bundle(bundle)
+  ret none

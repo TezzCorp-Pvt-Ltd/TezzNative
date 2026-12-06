@@ -460,6 +460,16 @@ fn main() -> int:
   let no_scaler:*LossScaler
   let cpu_calibration = nn.hybrid.calibrate_cross_entropy(reference.optimizer, x, y, nn.hybrid.plan(3, -1, settings), no_scaler)
   if !cpu_calibration.cpu.completed || reference.optimizer.step != 1: ret 29
+  let preferred = make(-1,nn.model.fp32())
+  defer release(preferred)
+  if preferred.optimizer == 0: ret 90
+  let fallback:HybridReport
+  let capped = nn.budget.profile(-1,0,2,false)
+  let ordinal = -1
+  if cuda: ordinal = 0
+  unsafe:
+    if nn.hybrid.train_cross_entropy_cuda_first(preferred.optimizer,x,y,ordinal,capped,no_scaler,&fallback) != 0: ret 91
+  if !fallback.completed || fallback.cpu_samples != 7 || preferred.optimizer.step != 1 || !compare(reference,preferred): ret 92
   if !cuda: ret 0
   let split = make(0, nn.model.fp32())
   let cpu_primary = make(-1, nn.model.fp32())
@@ -474,7 +484,7 @@ fn main() -> int:
     if status != 0:
       say "combined step failed ", status, " cpu_ns ", timings.combined.cpu_ns, " cuda_ns ", timings.combined.cuda_ns, " microbatches ", timings.combined.training.microbatches
       ret 15
-    if nn.hybrid.train_cross_entropy(gpu_only.optimizer, x, y, nn.hybrid.plan(0, 0, settings), 0 as *LossScaler, &timings.cuda) != 0: ret 17
+    if nn.hybrid.train_cross_entropy_cuda_first(gpu_only.optimizer,x,y,0,settings,no_scaler,&timings.cuda) != 0 || timings.cuda.cpu_samples != 0: ret 17
   let xd = tensor_cuda(xh,0)
   let yd = tensor_cuda(yh,0)
   defer tensor_free(xd)

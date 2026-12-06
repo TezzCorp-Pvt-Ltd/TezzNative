@@ -27,14 +27,46 @@ release gate checks entries beyond the previous 16-entry registry limit.
 
 | Command | Status | Contract |
 | --- | --- | --- |
-| `tezz init` | Gated | Creates `tezz.mod`, `.tezz/cache`, and a template project using SemVer dependency pins. |
-| `tezz add <name@version>` | Gated | Installs a package through the registry or explicit URL, verifies the 8-hex package checksum, updates `tezz.mod`, and updates `tezz.lock`. |
-| `tezz remove <name>` | Gated | Removes the dependency from `tezz.mod`, rewrites `tezz.lock` with fresh metadata, and deletes the local `lib/<name>.tn` copy when present. |
+| `tezz init` | Gated | Creates a template, a manifest pinned to the selected SDK version, and an empty dependency lock. |
+| `tezz add <name@version>` | Gated | Resolves a third-party package through the registry or an explicit URL, verifies its contents in the shared cache, and records the version and checksum in project metadata. |
+| `tezz remove <name>` | Gated | Removes the project dependency pin and lock entry. Shared cached packages remain available to other projects. Legacy vendored projects retain their local removal behavior. |
+| `tezz sync` | Gated | Restores the exact packages listed in the lockfile. Matching packages already cached can be reused offline. |
 | `tezz update` | Gated | Keeps the SDK updater path explicit: `--check`, `--install`, `--reinstall`, and `--uninstall`. Package version updates should be expressed through `tezz add <name@version>` followed by `tezz lock`. |
-| `tezz lock` | Gated | Rebuilds `tezz.lock` from `tezz.mod` and local package sources in deterministic sorted order. |
+| `tezz lock` | Gated | Verifies the recorded lock in SDK-pinned projects. Updates the lock from local sources in legacy vendored projects. |
 | `tezz publish [out_path]` | Gated | Requires an existing `tezz.lock`, writes registry metadata from `tezz.mod` and local package sources, and reports `publish: registry metadata ready`. Run `tezz lock` first when dependencies change. Uploading the registry is a release-site operation, not an implicit network side effect. |
 | `tezz test` | Gated | Keeps existing conformance, stdlib, tooling, runtime, and native lanes available from the tool. |
-| `tezz build --release` | Gated | Builds with release defaults and refreshes the dependency lock when `tezz.mod` exists. |
+| `tezz build --release` | Gated | Builds with release defaults and checks the project lock. Native releases include the runtime libraries required by the selected target. |
+
+## Installed SDKs
+
+The CLI, compiler and language server resolve the standard library relative
+to the installed SDK. `TEZZ_SDK_ROOT` selects a different SDK explicitly.
+A project's `sdk_version` must match the selected SDK's `version.json`.
+The compiler reports a mismatch before compiling. Each build loads the
+modules it imports and their dependencies.
+
+An SDK-pinned project can keep its own modules in `lib/` or the directory
+specified by `module_root`. Bundled names resolve to the SDK. Use a manifest
+entry such as `override.str = local` for an intentional local replacement.
+`tezz doctor` reports local files that also appear in the SDK.
+Existing projects without `sdk_version` keep their legacy import precedence.
+Adding the SDK version opts an existing project into the new rules. Review
+local replacements before making the change.
+
+Third-party package contents are shared under the user's cache directory,
+by name, version, and lockfile checksum. Windows defaults to
+`%LOCALAPPDATA%/TezzNative/cache`, and Linux defaults to
+`$XDG_CACHE_HOME/tezznative` or `~/.cache/tezznative`.
+Set `TEZZ_PACKAGE_CACHE` to an absolute path to choose a different location.
+The compiler checks the cached facade and its declared components against
+the lockfile and package inventory.
+
+Repeated native PE and ELF builds in SDK-pinned projects reuse matching
+executables for the same output path. The cache checks the compiler binary,
+target, command options, imported sources and executable contents. It
+restages native runtime files on a hit. Linux builds require the compiler's
+OpenSSL support for the cache. `TEZZ_BUILD_CACHE=0` disables it and
+`TEZZ_BUILD_CACHE_TRACE=1` reports hits.
 
 ## Metadata Rules
 
@@ -46,6 +78,11 @@ release gate checks entries beyond the previous 16-entry registry limit.
 - `registry` points to `https://tezznative.org/registry.tnx`.
 - `registry_lib` points to `https://tezznative.org/download/sdk/lib/`.
 - `dep.*` and `optdep.*` versions use the same `x.y.z` form.
+
+Import `std` explicitly for the umbrella library in an SDK-pinned project.
+In a legacy project, a `dep.std` pin continues to enable the compatibility
+prelude. The compiler finds the nearest manifest from the source directory,
+including when a command starts in a nested directory.
 
 `tezz.lock` is the reproducibility declaration:
 

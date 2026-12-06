@@ -1,5 +1,6 @@
 // event module: deterministic UI/input event queue primitives.
-// Hosted runtime lanes implement these via builtins for stability.
+// Initialize each queue before use. Its storage is inline and needs no free.
+// Synchronize externally if more than one thread accesses the same queue.
 
 struct TzEvent:
   kind:int
@@ -15,27 +16,87 @@ struct TzEventQueue:
   tail:int
   len:int
   dropped:int
+  records:[TzEvent;256]
 
-let TZ_EVENT_NONE:int = 0
-let TZ_EVENT_KEY:int = 1
-let TZ_EVENT_POINTER:int = 2
-let TZ_EVENT_BUTTON:int = 3
-let TZ_EVENT_CUSTOM:int = 4
-let TZ_EVENT_IME:int = 5
-let TZ_EVENT_WINDOW:int = 6
-let TZ_EVENT_SCROLL:int = 7
-let TZ_EVENT_TOUCH:int = 8
-let TZ_EVENT_TEXT:int = 9
-let TZ_EVENT_KEY_UP:int = 10
-let TZ_EVENT_QUEUE_CAP:int = 256
+enum TzEventKind:
+  TZ_EVENT_NONE = 0
+  TZ_EVENT_KEY = 1
+  TZ_EVENT_POINTER = 2
+  TZ_EVENT_BUTTON = 3
+  TZ_EVENT_CUSTOM = 4
+  TZ_EVENT_IME = 5
+  TZ_EVENT_WINDOW = 6
+  TZ_EVENT_SCROLL = 7
+  TZ_EVENT_TOUCH = 8
+  TZ_EVENT_TEXT = 9
+  TZ_EVENT_KEY_UP = 10
 
-extern fn tz_event_queue_init(q:*TzEventQueue) -> int
-extern fn tz_event_queue_clear(q:*TzEventQueue) -> int
-extern fn tz_event_queue_len(q:*TzEventQueue) -> int
-extern fn tz_event_queue_dropped(q:*TzEventQueue) -> int
-extern fn tz_event_push(q:*TzEventQueue, kind:int, key:int, x:int, y:int, buttons:int, mods:int, data:int) -> int
-extern fn tz_event_push_key(q:*TzEventQueue, key:int) -> int
-extern fn tz_event_push_pointer(q:*TzEventQueue, x:int, y:int, buttons:int, mods:int) -> int
-extern fn tz_event_push_button(q:*TzEventQueue, x:int, y:int, buttons:int, mods:int) -> int
-extern fn tz_event_pop(q:*TzEventQueue, out:*TzEvent) -> int
-extern fn tz_event_peek(q:*TzEventQueue, out:*TzEvent) -> int
+enum TzEventLimits:
+  TZ_EVENT_QUEUE_CAP = 256
+
+fn tz_event_queue_clear(q:*TzEventQueue) -> int:
+  if q == 0:
+    ret -1
+  q[0].head = 0
+  q[0].tail = 0
+  q[0].len = 0
+  ret 0
+
+fn tz_event_queue_init(q:*TzEventQueue) -> int:
+  if tz_event_queue_clear(q) != 0:
+    ret -1
+  q[0].dropped = 0
+  ret 0
+
+fn tz_event_queue_len(q:*TzEventQueue) -> int:
+  if q == 0:
+    ret 0
+  ret q[0].len
+
+fn tz_event_queue_dropped(q:*TzEventQueue) -> int:
+  if q == 0:
+    ret 0
+  ret q[0].dropped
+
+fn tz_event_push(q:*TzEventQueue, kind:int, key:int, x:int, y:int, buttons:int, mods:int, data:int) -> int:
+  if q == 0:
+    ret -1
+  capacity:int = len(q[0].records)
+  if q[0].len == capacity:
+    if q[0].dropped < 9223372036854775807:
+      q[0].dropped = q[0].dropped + 1
+    ret -1
+  slot:int = q[0].tail
+  q[0].records[slot].kind = kind
+  q[0].records[slot].key = key
+  q[0].records[slot].x = x
+  q[0].records[slot].y = y
+  q[0].records[slot].buttons = buttons
+  q[0].records[slot].mods = mods
+  q[0].records[slot].data = data
+  q[0].tail = (slot + 1) % capacity
+  q[0].len = q[0].len + 1
+  ret 1
+
+fn tz_event_push_key(q:*TzEventQueue, key:int) -> int:
+  ret tz_event_push(q, TZ_EVENT_KEY, key, 0, 0, 0, 0, 0)
+
+fn tz_event_push_pointer(q:*TzEventQueue, x:int, y:int, buttons:int, mods:int) -> int:
+  ret tz_event_push(q, TZ_EVENT_POINTER, 0, x, y, buttons, mods, 0)
+
+fn tz_event_push_button(q:*TzEventQueue, x:int, y:int, buttons:int, mods:int) -> int:
+  ret tz_event_push(q, TZ_EVENT_BUTTON, 0, x, y, buttons, mods, 0)
+
+fn tz_event_peek(q:*TzEventQueue, out:*TzEvent) -> int:
+  if q == 0 || q[0].len == 0:
+    ret 0
+  if out != 0:
+    out[0] = q[0].records[q[0].head]
+  ret 1
+
+fn tz_event_pop(q:*TzEventQueue, out:*TzEvent) -> int:
+  if tz_event_peek(q, out) == 0:
+    ret 0
+  q[0].head = (q[0].head + 1) % len(q[0].records)
+  q[0].len = q[0].len - 1
+  ret 1

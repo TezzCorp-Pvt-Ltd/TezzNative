@@ -1,6 +1,7 @@
-// Native offline text generation with a tokenizer-bearing .tnmodel archive.
+// Native offline text generation from TezzNative archives and Llama MoE GGUF.
 import "nn.generation"
 import "nn.inference"
+import "nn.moe_gguf"
 import "nn.sampling"
 import "nn.sentencepiece"
 import "io"
@@ -80,7 +81,9 @@ fn _prompt(tokenizer:*SentencePiece, text:str, ids:*i32, context:int, chat:bool)
     ret nn.sentencepiece.encode_qwen2_chat(tokenizer,&user,1,ids,context)
 
 fn _tokenize(chat:bool) -> int:
-  let bundle = nn.inference.load_bundle(arg(1),-1)
+  let bundle:InferenceBundle
+  if str.str_ends_with(arg(1),".gguf") != 0: bundle.tokenizer = nn.sentencepiece.load_gguf(arg(1))
+  else: bundle = nn.inference.load_bundle(arg(1),-1)
   defer nn.inference.free_bundle(bundle)
   if bundle.tokenizer == 0: ret 2
   unsafe:
@@ -139,10 +142,6 @@ fn _tokenize_text() -> int:
     for i = 0; i < count; i++: say output[i]
   ret 0
 
-fn _load_decoder(path:str, device:int, weight_int8:bool) -> InferenceBundle:
-  if weight_int8: ret nn.inference.load_bundle_int8(path,device)
-  ret nn.inference.load_bundle(path,device)
-
 fn _run() -> int:
   let device = -1
   let auto = str.str_eq(arg(1),"auto") != 0
@@ -152,7 +151,7 @@ fn _run() -> int:
       io.file_write_line(io.stderr_file(),"No CUDA device is available.")
       ret 2
   else if str.str_eq(arg(1),"cpu") == 0: ret 1
-  let options = GenerationOptions{new_tokens:_number(arg(2)),host_limit:-1,cuda_limit:-1,cpu_threads:1,prefer_cuda_graph:true}
+  let options = GenerationOptions{new_tokens:_number(arg(2)),host_limit:-1,cuda_limit:-1,cpu_threads:1,prefer_cuda_graph:true,cuda_vram_percent:95}
   let output:Output
   let stats = false
   let chat = false
@@ -162,10 +161,19 @@ fn _run() -> int:
   let draft_cpu = false
   let lookup_tokens = 0
   let prefill_explicit = false
+  let prefill_attention_explicit = false
+  let routed = str.str_ends_with(arg(0),".gguf") != 0
+  let cache_budget = -1
+  let cache_policy = ""
+  let source_q8 = false
   for i = 4; i < args_count(); i = i+2:
     if str.str_eq(arg(i),"--draft") != 0:
       if len(draft_path) > 0 || len(arg(i+1)) == 0: ret 1
       draft_path = arg(i+1)
+      continue
+    if str.str_eq(arg(i),"--expert-cache-policy") != 0:
+      if len(cache_policy) != 0 || (str.str_eq(arg(i+1),"lru") == 0 && str.str_eq(arg(i+1),"reuse") == 0): ret 1
+      cache_policy = arg(i+1)
       continue
     if str.str_eq(arg(i),"--temperature") != 0:
       options.sampling.temperature = _decimal(arg(i+1))
@@ -176,7 +184,18 @@ fn _run() -> int:
     let value = _number(arg(i+1))
     if value < 0: ret 1
     if str.str_eq(arg(i),"--host-bytes") != 0: options.host_limit = value
+    else if str.str_eq(arg(i),"--expert-cache-bytes") != 0: cache_budget = value
+    else if str.str_eq(arg(i),"--moe-source-q8") != 0:
+      if value > 1: ret 1
+      source_q8 = value != 0
     else if str.str_eq(arg(i),"--cuda-bytes") != 0: options.cuda_limit = value
+    else if str.str_eq(arg(i),"--cuda-vram-percent") != 0: options.cuda_vram_percent = value
+    else if str.str_eq(arg(i),"--profile-prefill") != 0: options.profile_prefill = value != 0
+    else if str.str_eq(arg(i),"--trace-prefill") != 0: options.trace_prefill = value != 0
+    else if str.str_eq(arg(i),"--cuda-prefill-attention") != 0:
+      if value > 1: ret 1
+      options.fast_prefill = value != 0
+      prefill_attention_explicit = true
     else if str.str_eq(arg(i),"--cpu-threads") != 0: options.cpu_threads = value
     else if str.str_eq(arg(i),"--stats") != 0: stats = value != 0
     else if str.str_eq(arg(i),"--ids") != 0: output.ids = value != 0
@@ -207,19 +226,39 @@ fn _run() -> int:
       lookup_tokens = value
     else: ret 1
   if options.new_tokens < 1 || options.cpu_threads < 1 || options.cpu_threads > 32 || (options.int8_cache && options.half_cache): ret 1
+  if options.cuda_vram_percent > 95 || ((options.profile_prefill || options.trace_prefill) && (len(draft_path) > 0 || lookup_tokens > 0)): ret 1
+  if options.trace_prefill && (options.profile_prefill || device < 0): ret 1
   if options.page_rows > 256 || ((options.page_rows > 0 || len(draft_path) > 0 || lookup_tokens > 0) && options.cuda_graph): ret 1
   if !nn.generation._valid_prefill_rows(options.prefill_rows): ret 1
   if !nn.sampling.valid(options.sampling): ret 1
   if len(draft_path) == 0 && (draft_tokens != 0 || draft_cpu): ret 1
   if len(draft_path) > 0 && lookup_tokens > 0: ret 1
-  let bundle = _load_decoder(arg(0),device,weight_int8)
-  if bundle.model == 0 && auto && device >= 0:
-    device = -1
-    bundle = _load_decoder(arg(0),device,weight_int8)
+  let bundle:InferenceBundle
+  let experts:MoeBundle
+  if routed:
+    if weight_int8 || chat || options.cuda_graph || len(draft_path) > 0:
+      io.file_write_line(io.stderr_file(),"Llama MoE GGUF supports FP32 inference, plain prompts and eager decoding.")
+      ret 1
+    options.prefer_cuda_graph = false
+    if cache_budget < 0: cache_budget = 268435456
+    let moe_options = MoeOptions{cache_bytes:cache_budget,reuse:str.str_eq(cache_policy,"reuse") != 0,source_q8:source_q8,cuda_vram_percent:options.cuda_vram_percent}
+    experts = nn.moe_gguf.load_options(arg(0),device,moe_options)
+    if experts.model == 0 && auto && device >= 0:
+      device = -1
+      moe_options.cache_bytes = 0
+      experts = nn.moe_gguf.load_options(arg(0),device,moe_options)
+    bundle = InferenceBundle{model:experts.model,tokenizer:experts.tokenizer}
+  else:
+    if cache_budget >= 0 || len(cache_policy) != 0 || source_q8: ret 1
+    let placement = InferenceLoadOptions{cuda_vram_percent:options.cuda_vram_percent,weight_int8:weight_int8,cpu_fallback:auto && !options.cuda_graph && !options.trace_prefill}
+    bundle = nn.inference.load_bundle_with_options(arg(0),device,placement)
+    if bundle.model != 0: device = nn.model.device(bundle.model)
+  defer nn.moe.free_cache(experts.cache)
   defer nn.inference.free_bundle(bundle)
   if !prefill_explicit && device >= 0 && options.cuda_limit < 0: options.prefill_rows = 128
   if bundle.model == 0 || bundle.tokenizer == 0:
-    if weight_int8: io.file_write_line(io.stderr_file(),"Integer weight execution requires a Q8 decoder archive with eligible affine weights on the selected device.")
+    if routed: io.file_write_line(io.stderr_file(),"Could not load a supported Llama MoE GGUF checkpoint on the selected device.")
+    else if weight_int8: io.file_write_line(io.stderr_file(),"Integer weight execution requires a Q8 decoder archive with eligible affine weights on the selected device.")
     else: io.file_write_line(io.stderr_file(),"Could not load a tokenizer-bearing archive on the selected device.")
     ret 2
   let spec = nn.generation.layout(bundle.model)
@@ -233,7 +272,8 @@ fn _run() -> int:
   let draft_device = device
   if draft_cpu: draft_device = -1
   if len(draft_path) > 0:
-    draft = _load_decoder(draft_path,draft_device,weight_int8)
+    let placement = InferenceLoadOptions{cuda_vram_percent:options.cuda_vram_percent,weight_int8:weight_int8}
+    draft = nn.inference.load_bundle_with_options(draft_path,draft_device,placement)
   defer nn.inference.free_bundle(draft)
   if len(draft_path) > 0:
     if draft.model == 0 || !nn.sentencepiece.same_token_ids(bundle.tokenizer,draft.tokenizer):
@@ -249,10 +289,18 @@ fn _run() -> int:
     if count < 1:
       io.file_write_line(io.stderr_file(),"The prompt is empty, exceeds the tokenizer or model limit, or is incompatible with the chat format.")
       ret 3
+    if !prefill_attention_explicit && device >= 0 && !routed && count >= 128:
+      options.fast_prefill = true
     let result:GenerationReport
-    if draft.model != 0: result = nn.generation.generate_speculative(bundle.model,draft.model,draft_tokens,ids,count,options,_emit,(&output) as int)
-    else if lookup_tokens > 0: result = nn.generation.generate_lookup(bundle.model,lookup_tokens,ids,count,options,_emit,(&output) as int)
-    else: result = nn.generation.generate(bundle.model,ids,count,options,_emit,(&output) as int)
+    while true:
+      if draft.model != 0: result = nn.generation.generate_speculative(bundle.model,draft.model,draft_tokens,ids,count,options,_emit,(&output) as int)
+      else if lookup_tokens > 0: result = nn.generation.generate_lookup(bundle.model,lookup_tokens,ids,count,options,_emit,(&output) as int)
+      else: result = nn.generation.generate(bundle.model,ids,count,options,_emit,(&output) as int)
+      if !auto || device < 0 || routed || draft.model != 0 || options.cuda_graph || options.trace_prefill: break
+      if result.status != GENERATE_MEMORY || result.generated != 0: break
+      if nn.model.place(bundle.model,-1,nn.model.precision(bundle.model)) != 0: break
+      device = -1
+      if !prefill_explicit: options.prefill_rows = 0
     if !output.ids && result.generated != 0:
       io.file_write(io.stdout_file(),"\n" as *char,1)
       io.file_flush(io.stdout_file())
@@ -261,9 +309,20 @@ fn _run() -> int:
       say "model_tensor_bytes",nn.model.storage_bytes(bundle.model)
       say "prefill_chunks",result.prefill_chunks
       say "workspace_hits",result.workspace_hits
+      if device >= 0 && options.cuda_vram_percent > 0: say "cuda_tensor_limit",result.cuda_tensor_limit
+    if stats && routed:
+      let cache = nn.moe.stats(experts.cache)
+      say "expert_host_bytes",experts.host_expert_bytes,"expert_cuda_peak_bytes",cache.peak_bytes,"expert_cuda_uploaded_bytes",cache.uploaded_bytes
+      say "expert_cache_hits",cache.hits,"expert_cache_misses",cache.misses,"expert_cache_evictions",cache.evictions,"expert_cpu_fallbacks",cache.cpu_fallbacks
+      say "expert_cache_bypasses",cache.bypasses
+    if options.profile_prefill:
+      let prefill = result.prefill
+      say "prefill_cache_setup_ns",prefill.cache_setup_ns,"prefill_embedding_ns",prefill.embedding_ns
+      say "prefill_qkv_ns",prefill.qkv_ns,"prefill_attention_ns",prefill.attention_ns,"prefill_projection_ns",prefill.projection_ns
+      say "prefill_feedforward_ns",prefill.feedforward_ns,"prefill_selection_ns",prefill.selection_ns
     if stats && weight_int8: say "weight_profile", "int8"
     if stats && (options.cuda_graph || result.graph_workspace_bytes > 0):
-      say "graph_steps",result.graph_steps,"graph_setup_ns",result.graph_setup_ns,"graph_workspace_bytes",result.graph_workspace_bytes,"graph_weight_bytes",result.graph_weight_bytes
+      say "graph_steps",result.graph_steps,"graph_recoveries",result.graph_recoveries,"graph_setup_ns",result.graph_setup_ns,"graph_workspace_bytes",result.graph_workspace_bytes,"graph_weight_bytes",result.graph_weight_bytes
     if stats && draft.model != 0:
       say "draft_device",draft_device,"draft_model_tensor_bytes",nn.model.storage_bytes(draft.model)
     if stats && (draft.model != 0 || lookup_tokens > 0):
@@ -280,8 +339,9 @@ fn main() -> int:
   if args_count() == 4 && str.str_eq(arg(0),"--pack-nf4") != 0: ret _pack(1)
   if args_count() == 4 && str.str_eq(arg(0),"--pack-q8") != 0: ret _pack(2)
   if args_count() >= 4 && args_count()%2 == 0: ret _run()
-  say "generate MODEL.tnmodel cpu|cuda|auto NEW_TOKENS PROMPT [--temperature T --top-k K --top-p P --seed N] [--host-bytes N] [--cuda-bytes N] [--cpu-threads N] [--weight-int8 1] [--kv-fp16 1 | --kv-int8 1] [--kv-page-rows 0..256] [--prefill-rows 0..256] [--cuda-graph 0|1] [--draft MODEL.tnmodel] [--draft-tokens 1..15] [--draft-cpu 1] [--stats 1] [--ids 1] [--stop-after N]"
+  say "generate MODEL.tnmodel cpu|cuda|auto NEW_TOKENS PROMPT [--temperature T --top-k K --top-p P --seed N] [--host-bytes N] [--cuda-bytes N] [--cuda-vram-percent 0..95] [--cpu-threads N] [--weight-int8 1] [--kv-fp16 1 | --kv-int8 1] [--kv-page-rows 0..256] [--prefill-rows 0..256] [--cuda-prefill-attention 0|1] [--profile-prefill 1 | --trace-prefill 1] [--cuda-graph 0|1] [--draft MODEL.tnmodel] [--draft-tokens 1..15] [--draft-cpu 1] [--stats 1] [--ids 1] [--stop-after N]"
   say "Use --lookup-tokens 1..15 for prompt lookup instead of a draft archive."
+  say "generate MODEL.gguf cpu|cuda|auto NEW_TOKENS PROMPT [--moe-source-q8 1] [--expert-cache-bytes N] [--expert-cache-policy lru|reuse] [--stats 1] [--ids 1]"
   say "generate --pack|--pack-nf4|--pack-q8 TOKENIZER.gguf GRAPH.tnmodel OUTPUT.tnmodel"
   say "generate --tokenize MODEL.tnmodel PROMPT"
   say "generate --tokenize-qwen-chat MODEL.tnmodel PROMPT"

@@ -1,4 +1,18 @@
 $root = (Split-Path -Parent $MyInvocation.MyCommand.Path).TrimEnd('\','/')
+if ($args.Count -and $args[0] -cin @('--version', '-V', 'version')) {
+  $manifest = Join-Path $root 'version.json'
+  try {
+    if (Test-Path -LiteralPath $manifest -PathType Leaf) {
+      $version = (Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json).version
+      if ($version) {
+        Write-Output "tezz $version"
+        exit 0
+      }
+    }
+  } catch {
+    # The compiler can fall back to the SDK's information command.
+  }
+}
 $probe = Join-Path $root "TEZZ\tools\probes\tls_connect_ex_probe.tn"
 $tezzcEnv = $env:TEZZC
 $candidates = @()
@@ -18,6 +32,7 @@ $tezzc = $null
 function Test-TezzCompiler([string]$candidate, [string]$probePath) {
   if (-not (Test-Path $candidate)) { return $false }
   if (-not (Test-Path $probePath)) { return $true }
+  if ((& $candidate --launcher-capabilities 2>$null) -ceq 'tezzc-launcher-v1') { return $true }
   & $candidate check $probePath *> $null
   return ($LASTEXITCODE -eq 0)
 }

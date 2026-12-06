@@ -1,0 +1,582 @@
+// Inference-only top-k SwiGLU experts with a shared, byte-bounded CUDA cache.
+import "../vector.tn"
+import "math"
+import "nn.q8"
+import "nn.tensor_ops"
+import "tzcpu"
+import "tzgpu"
+
+extern fn tn_dyn_tensor_read_shape(t:*char, dims:*int) -> int
+extern fn tn_dyn_tensor_check_shape(t:*char, dtype:int, rank:int, dims:*int) -> int
+extern fn tn_dyn_tensor_device(t:*char) -> int
+extern fn tn_dyn_tensor_transfer(t:*char, cuda:int, ordinal:int) -> *char
+extern fn tn_dyn_tensor_retain(t:*char) -> *char
+extern fn tn_dyn_tensor_free(t:*char) -> int
+extern fn tn_dyn_tensor_tape_values(t:*char) -> *char
+extern fn tn_dyn_tensor_q8_output_rows(t:*char, weights:*char, bias:*char, inputs:int) -> *char
+extern fn tn_tensor_storage_data(t:*char) -> *char
+extern fn tn_tensor_storage_release(t:*char) -> int
+
+struct ExpertMatrices:
+  gate:*char
+  up:*char
+  down:*char
+
+struct CachedExpert:
+  owner:*ExpertGroup
+  expert:int
+  matrices:ExpertMatrices
+  stamp:u64
+
+struct ExpertUse:
+  epoch:u64
+  count:int
+
+struct ExpertBias:
+  hidden:*char
+  output:*char
+
+struct ExpertStats:
+  hits:int
+  misses:int
+  evictions:int
+  uploaded_bytes:int
+  cpu_fallbacks:int
+  bypasses:int
+  resident_bytes:int
+  peak_bytes:int
+
+struct ExpertCache:
+  priv entries:*Vector<CachedExpert>
+  priv ordinal:int
+  priv capacity:int
+  priv reuse:bool
+  priv clock:u64
+  priv references:int
+  priv stats:ExpertStats
+
+struct ExpertGroup:
+  priv router:*char
+  priv host:ExpertMatrices
+  priv cache:*ExpertCache
+  priv use:*ExpertUse
+  priv packed:bool
+  priv packed_host:*ExpertMatrices
+  priv host_bias:ExpertBias
+  priv gpu_bias:ExpertBias
+  priv width:int
+  priv hidden:int
+  priv experts:int
+  priv active:int
+  priv bytes:int
+
+// Share one cache across layers in a decoder. Access it from one inference
+// driver at a time. The byte cap counts resident expert matrices.
+fn new_cache(ordinal:int, capacity:int) -> *ExpertCache:
+  ret new_cache_profile(ordinal,capacity,false)
+
+fn new_cache_profile(ordinal:int, capacity:int, reuse:bool) -> *ExpertCache:
+  if ordinal < -1 || capacity < 0: ret 0 as *ExpertCache
+  let cache = malloc(sizeof(ExpertCache)) as *ExpertCache
+  if cache == 0: ret cache
+  cache[0] = ExpertCache{ordinal:ordinal,capacity:capacity,reuse:reuse,references:1}
+  cache.entries = vector.vector_new<CachedExpert>()
+  if cache.entries == 0:
+    free(cache as *char)
+    ret 0 as *ExpertCache
+  ret cache
+
+fn stats(cache:*ExpertCache) -> ExpertStats:
+  if cache == 0: ret ExpertStats{}
+  ret cache.stats
+
+fn _drop(weights:ExpertMatrices):
+  tn_dyn_tensor_free(weights.gate)
+  tn_dyn_tensor_free(weights.up)
+  tn_dyn_tensor_free(weights.down)
+
+fn _valid(weights:ExpertMatrices) -> bool:
+  ret weights.gate != 0 && weights.up != 0 && weights.down != 0
+
+fn _evict(cache:*ExpertCache, entry:*CachedExpert):
+  if entry.owner == 0: ret
+  cache.stats.resident_bytes = cache.stats.resident_bytes-entry.owner.bytes
+  _drop(entry.matrices)
+  entry[0] = CachedExpert{}
+
+fn free_cache(cache:*ExpertCache):
+  if cache == 0: ret
+  cache.references = cache.references-1
+  if cache.references != 0: ret
+  for i = 0; i < cache.entries.len; i++:
+    _evict(cache,vector.vector_get<CachedExpert>(cache.entries,i))
+  vector.vector_free<CachedExpert>(cache.entries)
+  free(cache as *char)
+
+fn free_group(group:*ExpertGroup):
+  if group == 0: ret
+  let cache = group.cache
+  for i = 0; i < cache.entries.len; i++:
+    let entry = vector.vector_get<CachedExpert>(cache.entries,i)
+    if entry.owner == group: _evict(cache,entry)
+  tn_dyn_tensor_free(group.router)
+  _drop(group.host)
+  if group.packed_host != 0:
+    unsafe:
+      for i = 0; i < group.experts; i++: _drop(group.packed_host[i])
+    free(group.packed_host as *char)
+  tn_dyn_tensor_free(group.host_bias.hidden)
+  tn_dyn_tensor_free(group.host_bias.output)
+  tn_dyn_tensor_free(group.gpu_bias.hidden)
+  tn_dyn_tensor_free(group.gpu_bias.output)
+  free(group.use as *char)
+  free(group as *char)
+  free_cache(cache)
+
+fn width(group:*ExpertGroup) -> int:
+  if group == 0: ret 0
+  ret group.width
+
+fn device(group:*ExpertGroup) -> int:
+  if group == 0: ret -2
+  ret group.cache.ordinal
+
+fn host_bytes(group:*ExpertGroup) -> int:
+  if group == 0: ret 0
+  ret group.bytes*group.experts
+
+fn _float_shape(value:*char, dims:*int, rank:int) -> bool:
+  ret tn_dyn_tensor_read_shape(value,dims) == rank && tn_dyn_tensor_check_shape(value,3,rank,dims) == 0
+
+// The router is [width, experts]. Host matrices are rank 3 with the expert
+// axis first and the same input/output order as a normal affine projection.
+// The group retains the supplied host matrices.
+fn create(router:*char, gate:*char, up:*char, down:*char, active:int, cache:*ExpertCache) -> *ExpertGroup:
+  let none = 0 as *ExpertGroup
+  if cache == 0 || active < 1 || active > 64: ret none
+  let r:[int;8]
+  let g:[int;8]
+  let u:[int;8]
+  let d:[int;8]
+  unsafe:
+    if !_float_shape(router,&r[0],2) || !_float_shape(gate,&g[0],3): ret none
+    if !_float_shape(up,&u[0],3) || !_float_shape(down,&d[0],3): ret none
+  if tn_dyn_tensor_device(gate) != -1 || tn_dyn_tensor_device(up) != -1 || tn_dyn_tensor_device(down) != -1: ret none
+  if r[1] < active || r[1] > 4096 || r[0] < 1 || g[2] < 1: ret none
+  if g[0] != r[1] || g[1] != r[0] || u[0] != g[0] || u[1] != g[1] || u[2] != g[2]: ret none
+  if d[0] != g[0] || d[1] != g[2] || d[2] != g[1]: ret none
+  if g[1] > 9223372036854775807/12/g[2]/g[0]: ret none
+  let weights = ExpertMatrices{gate:gate,up:up,down:down}
+  ret _create(router,weights,r[1],r[0],g[2],active,12*g[1]*g[2],false,cache)
+
+// Each packed bank is [experts, storage words], using the original GGUF
+// output-row block layout and one pair of zero biases per device.
+fn create_q8(router:*char, weights:ExpertMatrices, hidden:int, active:int, cache:*ExpertCache) -> *ExpertGroup:
+  let none = 0 as *ExpertGroup
+  if cache == 0 || active < 1 || active > 64 || !_valid(weights): ret none
+  let shape:[int;8]
+  unsafe:
+    if !_float_shape(router,&shape[0],2): ret none
+  let width = shape[0]
+  let experts = shape[1]
+  let bytes = nn.q8.payload_bytes(width,hidden)
+  if width%32 != 0 || hidden%32 != 0 || bytes == 0 || experts < active || experts > 4096: ret none
+  let dims:[int;2] = [experts,bytes/2]
+  unsafe:
+    if !_packed_shape(weights.gate,&dims[0]) || !_packed_shape(weights.up,&dims[0]) || !_packed_shape(weights.down,&dims[0]): ret none
+  ret _create(router,weights,experts,width,hidden,active,3*bytes,true,cache)
+
+fn _packed_shape(value:*char, dims:*int) -> bool:
+  ret tn_dyn_tensor_device(value) == -1 && tn_dyn_tensor_check_shape(value,1,2,dims) == 0
+
+fn _bias(width:int, hidden:int, ordinal:int) -> ExpertBias:
+  let ops = nn.tensor_ops.on(false,ordinal)
+  let hidden_shape:[int;1] = [hidden]
+  let output_shape:[int;1] = [width]
+  unsafe:
+    ret ExpertBias{hidden:nn.tensor_ops.zeros(ops,1,&hidden_shape[0]),output:nn.tensor_ops.zeros(ops,1,&output_shape[0])}
+
+fn _create(router:*char, weights:ExpertMatrices, experts:int, width:int, hidden:int, active:int, bytes:int, packed:bool, cache:*ExpertCache) -> *ExpertGroup:
+  let none = 0 as *ExpertGroup
+  let moved = _transfer(router,cache.ordinal)
+  if moved == 0: ret none
+  let group = malloc(sizeof(ExpertGroup)) as *ExpertGroup
+  if group == 0:
+    tn_dyn_tensor_free(moved)
+    ret none
+  cache.references = cache.references+1
+  group[0] = ExpertGroup{router:moved,cache:cache,width:width,hidden:hidden,experts:experts,active:active,bytes:bytes,packed:packed}
+  if packed:
+    if !_pack_bank(group,weights):
+      free_group(group)
+      ret none
+    group.host_bias = _bias(width,hidden,-1)
+    if group.host_bias.hidden == 0 || group.host_bias.output == 0:
+      free_group(group)
+      ret none
+    if cache.ordinal >= 0:
+      group.gpu_bias = _bias(width,hidden,cache.ordinal)
+      if group.gpu_bias.hidden == 0 || group.gpu_bias.output == 0:
+        free_group(group)
+        ret none
+  else:
+    group.host = ExpertMatrices{gate:tn_dyn_tensor_retain(weights.gate),up:tn_dyn_tensor_retain(weights.up),down:tn_dyn_tensor_retain(weights.down)}
+    if !_valid(group.host):
+      free_group(group)
+      ret none
+  if cache.reuse && cache.ordinal >= 0 && group.bytes <= cache.capacity:
+    group.use = malloc(group.experts*sizeof(ExpertUse)) as *ExpertUse
+    if group.use == 0:
+      free_group(group)
+      ret none
+    unsafe:
+      for i = 0; i < group.experts; i++: group.use[i] = ExpertUse{}
+  ret group
+
+fn _transfer(value:*char, ordinal:int) -> *char:
+  if value == 0 || tn_dyn_tensor_device(value) == ordinal: ret tn_dyn_tensor_retain(value)
+  ret tn_dyn_tensor_transfer(value,(ordinal >= 0) as int,ordinal)
+
+fn _matrix(values:*char, expert:int, inputs:int, outputs:int, device:int) -> *char:
+  let ops = nn.tensor_ops.on(false,-1)
+  let view = nn.tensor_ops.slice(ops,values,0,expert,expert+1,1)
+  defer tn_dyn_tensor_free(view)
+  let shape:[int;2] = [inputs,outputs]
+  unsafe:
+    let matrix = nn.tensor_ops.reshape(ops,view,2,&shape[0])
+    defer tn_dyn_tensor_free(matrix)
+    ret _transfer(matrix,device)
+
+fn _packed_matrix(source:*u16, expert:int, words:int) -> *char:
+  let dims:[int;1] = [words]
+  unsafe:
+    let start = source+expert*words
+    ret nn.tensor_ops.from_host(nn.tensor_ops.on(false,-1),1,1,&dims[0],start as *char)
+
+fn _pack_bank(group:*ExpertGroup, weights:ExpertMatrices) -> bool:
+  let gate = tn_dyn_tensor_tape_values(weights.gate)
+  let up = tn_dyn_tensor_tape_values(weights.up)
+  let down = tn_dyn_tensor_tape_values(weights.down)
+  defer tn_tensor_storage_release(gate)
+  defer tn_tensor_storage_release(up)
+  defer tn_tensor_storage_release(down)
+  let words = group.bytes/6
+  unsafe:
+    let g = tn_tensor_storage_data(gate) as *u16
+    let u = tn_tensor_storage_data(up) as *u16
+    let d = tn_tensor_storage_data(down) as *u16
+    if g == 0 || u == 0 || d == 0: ret false
+    let bank = malloc(group.experts*sizeof(ExpertMatrices)) as *ExpertMatrices
+    if bank == 0: ret false
+    group.packed_host = bank
+    for i = 0; i < group.experts; i++: bank[i] = ExpertMatrices{}
+    for i = 0; i < group.experts; i++:
+      bank[i] = ExpertMatrices{gate:_packed_matrix(g,i,words),up:_packed_matrix(u,i,words),down:_packed_matrix(d,i,words)}
+      if !_valid(bank[i]): ret false
+  ret true
+
+fn _read_expert(group:*ExpertGroup, expert:int, ordinal:int) -> ExpertMatrices:
+  if group.packed:
+    unsafe:
+      let weights = group.packed_host[expert]
+      ret ExpertMatrices{gate:_transfer(weights.gate,ordinal),up:_transfer(weights.up,ordinal),down:_transfer(weights.down,ordinal)}
+  let gate = _matrix(group.host.gate,expert,group.width,group.hidden,ordinal)
+  let up = _matrix(group.host.up,expert,group.width,group.hidden,ordinal)
+  let down = _matrix(group.host.down,expert,group.hidden,group.width,ordinal)
+  ret ExpertMatrices{gate:gate,up:up,down:down}
+
+// Age observations every 128 requests so the cache can follow a changing
+// prompt. Counts decay even when a previously popular expert goes unused.
+fn _score(use:ExpertUse, epoch:u64) -> int:
+  let age = epoch-use.epoch
+  if age >= 16: ret 0
+  ret use.count >> (age as int)
+
+fn _victim(cache:*ExpertCache) -> *CachedExpert:
+  let choice:*CachedExpert
+  let score = 0
+  let epoch = cache.clock/128
+  for i = 0; i < cache.entries.len; i++:
+    let entry = vector.vector_get<CachedExpert>(cache.entries,i)
+    if entry.owner == 0: continue
+    let uses = 0
+    if cache.reuse:
+      unsafe: uses = _score(entry.owner.use[entry.expert],epoch)
+    if choice == 0 || uses < score || (uses == score && entry.stamp < choice.stamp):
+      choice = entry
+      score = uses
+  ret choice
+
+fn _can_admit(cache:*ExpertCache, score:int, bytes:int) -> bool:
+  let need = bytes-(cache.capacity-cache.stats.resident_bytes)
+  if need <= 0: ret true
+  let epoch = cache.clock/128
+  unsafe:
+    for i = 0; i < cache.entries.len; i++:
+      let entry = vector.vector_get<CachedExpert>(cache.entries,i)
+      if entry.owner != 0 && _score(entry.owner.use[entry.expert],epoch) < score:
+        need = need-entry.owner.bytes
+        if need <= 0: ret true
+  ret false
+
+// On success these borrowed handles remain valid until the next cache lookup.
+fn _cached(group:*ExpertGroup, expert:int) -> ExpertMatrices:
+  let cache = group.cache
+  cache.clock = cache.clock+1
+  let score = 0
+  if group.use != 0:
+    let epoch = cache.clock/128
+    unsafe:
+      score = _score(group.use[expert],epoch)+1
+      group.use[expert] = ExpertUse{epoch:epoch,count:score}
+  for i = 0; i < cache.entries.len; i++:
+    let entry = vector.vector_get<CachedExpert>(cache.entries,i)
+    if entry.owner == group && entry.expert == expert:
+      entry.stamp = cache.clock
+      cache.stats.hits = cache.stats.hits+1
+      ret entry.matrices
+  cache.stats.misses = cache.stats.misses+1
+  if group.bytes > cache.capacity: ret ExpertMatrices{}
+  if cache.reuse && !_can_admit(cache,score,group.bytes):
+    cache.stats.bypasses = cache.stats.bypasses+1
+    ret ExpertMatrices{}
+  while cache.stats.resident_bytes > cache.capacity-group.bytes:
+    let victim = _victim(cache)
+    if victim == 0: ret ExpertMatrices{}
+    _evict(cache,victim)
+    cache.stats.evictions = cache.stats.evictions+1
+  let weights = _read_expert(group,expert,cache.ordinal)
+  if !_valid(weights):
+    _drop(weights)
+    ret ExpertMatrices{}
+  let new_entry = CachedExpert{owner:group,expert:expert,matrices:weights,stamp:cache.clock}
+  let slot:*CachedExpert
+  for i = 0; i < cache.entries.len; i++:
+    let entry = vector.vector_get<CachedExpert>(cache.entries,i)
+    if entry.owner == 0:
+      slot = entry
+      break
+  if slot == 0:
+    unsafe:
+      if vector.vector_push<CachedExpert>(cache.entries,&new_entry) != 0:
+        _drop(weights)
+        ret ExpertMatrices{}
+  else: slot[0] = new_entry
+  cache.stats.uploaded_bytes = cache.stats.uploaded_bytes+group.bytes
+  cache.stats.resident_bytes = cache.stats.resident_bytes+group.bytes
+  if cache.stats.peak_bytes < cache.stats.resident_bytes: cache.stats.peak_bytes = cache.stats.resident_bytes
+  ret weights
+
+fn _product(ops:TensorOps, input:*char, weight:*char, bias:*char, width:int) -> *char:
+  if bias != 0: ret tn_dyn_tensor_q8_output_rows(input,weight,bias,width)
+  ret nn.tensor_ops.matmul(ops,input,weight)
+
+fn _evaluate(group:*ExpertGroup, rows:*char, weights:ExpertMatrices, ordinal:int) -> *char:
+  if !_valid(weights): ret 0 as *char
+  let ops = nn.tensor_ops.on(false,ordinal)
+  let bias = group.host_bias
+  if ordinal >= 0: bias = group.gpu_bias
+  let gate = _product(ops,rows,weights.gate,bias.hidden,group.width)
+  let up = _product(ops,rows,weights.up,bias.hidden,group.width)
+  defer tn_dyn_tensor_free(gate)
+  defer tn_dyn_tensor_free(up)
+  let activated = nn.tensor_ops.sigmoid(ops,gate)
+  defer tn_dyn_tensor_free(activated)
+  let silu = nn.tensor_ops.mul(ops,gate,activated)
+  defer tn_dyn_tensor_free(silu)
+  let hidden = nn.tensor_ops.mul(ops,silu,up)
+  defer tn_dyn_tensor_free(hidden)
+  ret _product(ops,hidden,weights.down,bias.output,group.hidden)
+
+// Return expert output on its execution device. A failed cache admission can
+// use the host copy and leaves the cache usable by subsequent experts.
+fn _expert(group:*ExpertGroup, rows:*char, expert:int) -> *char:
+  let ordinal = group.cache.ordinal
+  if ordinal >= 0:
+    let weights = _cached(group,expert)
+    if _valid(weights):
+      let moved = _transfer(rows,ordinal)
+      defer tn_dyn_tensor_free(moved)
+      let output = _evaluate(group,moved,weights,ordinal)
+      if output != 0: ret output
+    group.cache.stats.cpu_fallbacks = group.cache.stats.cpu_fallbacks+1
+  let weights = _read_expert(group,expert,-1)
+  defer _drop(weights)
+  let host = _transfer(rows,-1)
+  defer tn_dyn_tensor_free(host)
+  ret _evaluate(group,host,weights,-1)
+
+fn _routes(scores:*f32, count:int, active:int, ids:*int, factors:*float) -> bool:
+  unsafe:
+    for expert = 0; expert < count; expert++:
+      let logit = scores[expert] as float
+      if !(logit >= -3.4028234663852886e38 && logit <= 3.4028234663852886e38): ret false
+      let at = expert
+      if at >= active: at = active-1
+      if expert >= active && logit <= factors[at]: continue
+      while at > 0 && logit > factors[at-1]:
+        factors[at] = factors[at-1]
+        ids[at] = ids[at-1]
+        at = at-1
+      factors[at] = logit
+      ids[at] = expert
+    let maximum = factors[0]
+    let total = 0.0
+    for i = 0; i < active; i++:
+      factors[i] = math.exp(factors[i]-maximum)
+      total = total+factors[i]
+    for i = 0; i < active; i++: factors[i] = factors[i]/total
+  ret true
+
+fn _row(group:*ExpertGroup, row:*char, scores:*f32) -> *char:
+  let ids:[int;64]
+  let factors:[float;64]
+  let ordinal = group.cache.ordinal
+  let ops = nn.tensor_ops.on(false,ordinal)
+  let result:*char
+  unsafe:
+    if !_routes(scores,group.experts,group.active,&ids[0],&factors[0]): ret result
+  for i = 0; i < group.active; i++:
+    let raw = _expert(group,row,ids[i])
+    defer tn_dyn_tensor_free(raw)
+    let moved = _transfer(raw,ordinal)
+    defer tn_dyn_tensor_free(moved)
+    let factor = nn.tensor_ops.scalar(ops,factors[i] as f32)
+    defer tn_dyn_tensor_free(factor)
+    let value = nn.tensor_ops.mul(ops,moved,factor)
+    if value == 0:
+      tn_dyn_tensor_free(result)
+      ret value
+    if i == 0: result = value
+    else:
+      let sum = nn.tensor_ops.add(ops,result,value)
+      tn_dyn_tensor_free(result)
+      tn_dyn_tensor_free(value)
+      if sum == 0: ret sum
+      result = sum
+  ret result
+
+struct ExpertRoute:
+  row:int
+  next:int
+  factor:f32
+
+fn _batch_expert(group:*ExpertGroup, index:int, input:*f32, output:*f32, routes:*ExpertRoute, first:int, count:int) -> bool:
+  let ops = nn.tensor_ops.on(false,-1)
+  let width = group.width
+  let shape:[int;2] = [count,width]
+  unsafe:
+    let batch = nn.tensor_ops.zeros(ops,2,&shape[0])
+    defer tn_dyn_tensor_free(batch)
+    let staged = tn_dyn_tensor_tape_values(batch)
+    defer tn_tensor_storage_release(staged)
+    let data = tn_tensor_storage_data(staged) as *f32
+    if data == 0: ret false
+    let at = first
+    for i = 0; i < count; i++:
+      let route = routes[at]
+      if tzcpu.tz_cpu_memcpy((data+i*width) as int,(input+route.row*width) as int,width*4) != 0: ret false
+      at = route.next
+    let computed = _expert(group,batch,index)
+    defer tn_dyn_tensor_free(computed)
+    let host = _transfer(computed,-1)
+    defer tn_dyn_tensor_free(host)
+    let storage = tn_dyn_tensor_tape_values(host)
+    defer tn_tensor_storage_release(storage)
+    let values = tn_tensor_storage_data(storage) as *f32
+    if values == 0: ret false
+    at = first
+    for i = 0; i < count; i++:
+      let route = routes[at]
+      let target = output+route.row*width
+      let source = values+i*width
+      for j = 0; j < width; j++:
+        target[j] = target[j]+source[j]*route.factor
+      at = route.next
+  ret true
+
+// Bound temporary route metadata, then run each expert once per prompt chunk.
+fn _batch(group:*ExpertGroup, packed:*char, scores:*f32, rows:int, rank:int, shape:*int) -> *char:
+  let none = 0 as *char
+  let routes = malloc(rows*group.active*sizeof(ExpertRoute)) as *ExpertRoute
+  defer free(routes as *char)
+  if routes == 0: ret none
+  let heads:[int;4096]
+  let counts:[int;4096]
+  let ids:[int;64]
+  let factors:[float;64]
+  unsafe:
+    for e = 0; e < group.experts; e++: heads[e] = -1
+    for r = 0; r < rows; r++:
+      if !_routes(scores+r*group.experts,group.experts,group.active,&ids[0],&factors[0]): ret none
+      for i = 0; i < group.active; i++:
+        let expert = ids[i]
+        let index = r*group.active+i
+        routes[index] = ExpertRoute{row:r,next:heads[expert],factor:factors[i] as f32}
+        heads[expert] = index
+        counts[expert] = counts[expert]+1
+    let host = _transfer(packed,-1)
+    defer tn_dyn_tensor_free(host)
+    let source = tn_dyn_tensor_tape_values(host)
+    defer tn_tensor_storage_release(source)
+    let input = tn_tensor_storage_data(source) as *f32
+    let result = nn.tensor_ops.zeros(nn.tensor_ops.on(false,-1),rank,shape)
+    defer tn_dyn_tensor_free(result)
+    let storage = tn_dyn_tensor_tape_values(result)
+    defer tn_tensor_storage_release(storage)
+    let output = tn_tensor_storage_data(storage) as *f32
+    if input == 0 || output == 0: ret none
+    for e = 0; e < group.experts; e++:
+      if counts[e] > 0 && !_batch_expert(group,e,input,output,routes,heads[e],counts[e]): ret none
+    ret _transfer(result,group.cache.ordinal)
+
+fn forward(group:*ExpertGroup, input:*char) -> *char:
+  let none = 0 as *char
+  if group == 0 || input == 0 || tn_dyn_tensor_device(input) != group.cache.ordinal: ret none
+  let shape:[int;8]
+  unsafe:
+    let rank = tn_dyn_tensor_read_shape(input,&shape[0])
+    if (rank != 2 && rank != 3) || shape[rank-1] != group.width || tn_dyn_tensor_check_shape(input,3,rank,&shape[0]) != 0: ret none
+    let rows = shape[0]
+    if rank == 3:
+      if rows < 1 || shape[1] > 2147483647/rows: ret none
+      rows = rows*shape[1]
+    if rows < 1: ret none
+    let dims:[int;2] = [rows,group.width]
+    let ordinal = group.cache.ordinal
+    let ops = nn.tensor_ops.on(false,ordinal)
+    let packed = nn.tensor_ops.reshape(ops,input,2,&dims[0])
+    defer tn_dyn_tensor_free(packed)
+    let scores = nn.tensor_ops.matmul(ops,packed,group.router)
+    defer tn_dyn_tensor_free(scores)
+    let host = _transfer(scores,-1)
+    defer tn_dyn_tensor_free(host)
+    if host == 0: ret none
+    let route_storage = tn_dyn_tensor_tape_values(host)
+    defer tn_tensor_storage_release(route_storage)
+    let route_values = tn_tensor_storage_data(route_storage) as *f32
+    if route_values == 0: ret none
+    if rows >= 4 && rows <= 256:
+      let batched = _batch(group,packed,route_values,rows,rank,&shape[0])
+      if batched != 0: ret batched
+    let result = nn.tensor_ops.zeros(ops,rank,&shape[0])
+    defer tn_dyn_tensor_free(result)
+    let destination_storage = tn_dyn_tensor_tape_values(result)
+    defer tn_tensor_storage_release(destination_storage)
+    let destination = tn_tensor_storage_data(destination_storage) as int
+    if destination == 0: ret none
+    let bytes = group.width*4
+    for r = 0; r < rows; r++:
+      let row = nn.tensor_ops.slice(ops,packed,0,r,r+1,1)
+      defer tn_dyn_tensor_free(row)
+      let values = _row(group,row,route_values+r*group.experts)
+      defer tn_dyn_tensor_free(values)
+      let storage = tn_dyn_tensor_tape_values(values)
+      defer tn_tensor_storage_release(storage)
+      let source = tn_tensor_storage_data(storage) as int
+      if source == 0: ret none
+      if ordinal >= 0:
+        if tzgpu.tz_cuda_copy_rows_on(destination+r*bytes,source,bytes,bytes,1,ordinal) != 0: ret none
+      else if tzcpu.tz_cpu_memcpy(destination+r*bytes,source,bytes) != 0: ret none
+    ret tn_dyn_tensor_retain(result)
+  ret none

@@ -1,6 +1,9 @@
 """Verify a fresh release SDK, its matching native libraries and both CLI names."""
 
 import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
@@ -11,6 +14,7 @@ import sys
 import tarfile
 import tempfile
 from pathlib import Path
+from threading import Thread
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tools/release"))
@@ -55,10 +59,13 @@ def verify_msi_environment(install):
     key = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
     with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as registry:
         path, _ = winreg.QueryValueEx(registry, "Path")
-        sdk_root, _ = winreg.QueryValueEx(registry, "TEZZ_SDK_ROOT")
+        try:
+            sdk_root, _ = winreg.QueryValueEx(registry, "TEZZ_SDK_ROOT")
+        except FileNotFoundError:
+            sdk_root = None
     folders = [Path(item.strip('"')) for item in path.split(";") if item]
-    if install / "bin" not in folders or Path(sdk_root) != install:
-        raise ValueError("The MSI did not register its bin directory and SDK root")
+    if install / "bin" not in folders or (sdk_root and Path(sdk_root) == install):
+        raise ValueError("The MSI must register its bin directory without setting an SDK override")
 
 
 def verify_linux_linkage(install, env):
@@ -73,6 +80,129 @@ def verify_linux_linkage(install, env):
                 path = line.partition(" => ")[2].rsplit(" (", 1)[0]
                 if Path(path).parent != library.parent:
                     raise ValueError(f"{name} used {path} instead of its packaged {dependency}")
+
+
+def exercise_shared_sdk(install, scratch, env, suffix):
+    """Use the installed SDK from two fresh projects, with a private user cache."""
+    launcher = install / "bin" / ("tezz" + suffix)
+    compiler = launcher.with_name("tezzc" + suffix)
+    cache = scratch / "user cache"
+    env = dict(env, TEZZ_PACKAGE_CACHE=str(cache), TEZZ_BUILD_CACHE="1", TEZZ_BUILD_CACHE_TRACE="1")
+    version = json.loads((install / "version.json").read_text(encoding="utf-8"))["version"]
+
+    def command(binary, *args, cwd=scratch, expected=0, custom_env=env):
+        result = subprocess.run([binary, *args], cwd=cwd, env=custom_env, capture_output=True,
+                                text=True, timeout=60)
+        if result.returncode != expected:
+            raise AssertionError((args, result))
+        return result
+
+    command(launcher, "init", "first")
+    command(launcher, "init", "second")
+    first, second = scratch / "first", scratch / "second"
+    manifest = first / "tezz.mod"
+    original = manifest.read_text(encoding="utf-8")
+    assert f"sdk_version = {version}" in original
+    assert (first / "tezz.lock").is_file() and not (first / "lib").exists()
+    assert not (first / ".tezz").exists()
+    program = ('import "str"\nimport "time"\nimport "localdata"\n'
+               'fn main() -> int:\n  if time.monotonic_ns() < 0: ret 1\n'
+               '  say str.str_count("alpha alpha", "alpha") + localdata.value()\n  ret 0\n')
+    (first / "main.tn").write_text(program, encoding="utf-8")
+    local = first / "lib"
+    local.mkdir()
+    stale = local / "str.tn"
+    stale.write_text("intentional local shadow\n", encoding="utf-8")
+    dependency = local / "localdata.tn"
+    dependency.write_text("fn value() -> int:\n  ret 9\n", encoding="utf-8")
+    for binary in (launcher, compiler):
+        command(binary, "check", "main.tn", cwd=first)
+        assert command(binary, "run", "--bc", "main.tn", cwd=first).stdout.strip() == "11"
+    assert "also exists in the selected SDK" in command(launcher, "doctor", cwd=first).stdout
+    manifest.write_text(original + "override.str = local\n", encoding="utf-8")
+    assert "str.tn" in command(compiler, "check", "main.tn", cwd=first, expected=1).stderr
+    command(launcher, "build", "main.tn", "--release", cwd=first, expected=1)
+    manifest.write_text(original.replace(f"sdk_version = {version}", "sdk_version = 99999.0.0"),
+                        encoding="utf-8")
+    assert "selected SDK is" in command(launcher, "check", "main.tn", cwd=first, expected=1).stderr
+    manifest.write_text(original, encoding="utf-8")
+    assert stale.read_text(encoding="utf-8") == "intentional local shadow\n"
+
+    build = ("build", "main.tn", "--release")
+    assert "cache hit" not in command(launcher, *build, cwd=first).stderr
+    assert "cache hit" in command(launcher, *build, cwd=first).stderr
+    dependency.write_text("fn value() -> int:\n  ret 11\n", encoding="utf-8")
+    assert "cache hit" not in command(launcher, *build, cwd=first).stderr
+    runtime = first / "build" / ("tnrt.dll" if suffix else "libtnrt-native.so")
+    runtime.unlink()
+    assert "cache hit" in command(launcher, *build, cwd=first).stderr
+    assert runtime.is_file()
+    runtime_only = scratch / "runtime only"
+    shutil.copytree(first / "build", runtime_only)
+    assert not list(runtime_only.rglob("*.tn"))
+    assert command(runtime_only / ("main" + suffix), cwd=runtime_only,
+                   custom_env=environment(runtime_only)).stdout.strip() == "13"
+
+    def checksum(text):
+        result = 5381
+        for byte in text.encode("utf-8"):
+            result = (result * 33 + byte) & 0x7fffffff
+        return f"{result:08X}"
+
+    origin = scratch / "package-origin"
+    (origin / "fixturepkg").mkdir(parents=True)
+    part = "fn size() -> int:\n  ret 17\n"
+    facade = (f"// package-file fixturepkg/part.tn {checksum(part)}\n"
+              'import "./fixturepkg/part.tn"\n'
+              "fn status() -> int:\n  ret fixturepkg.part.size()\n")
+    (origin / "fixturepkg.tn").write_text(facade, encoding="utf-8")
+    (origin / "fixturepkg/part.tn").write_text(part, encoding="utf-8")
+    requests = Counter()
+
+    class Handler(SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=origin, **kwargs)
+
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            requests[self.path] += 1
+            super().do_GET()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        serving = Thread(target=server.serve_forever)
+        serving.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/fixturepkg.tn"
+            add = ("add", "fixturepkg@0.1.0", url, checksum(facade))
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                additions = [workers.submit(command, launcher, *add, cwd=first) for _ in range(2)]
+                for addition in additions:
+                    addition.result()
+            command(launcher, *add, cwd=second)
+            for directory in (first, second):
+                (directory / "package.tn").write_text(
+                    'import "fixturepkg"\nimport "fixturepkg.part"\n'
+                    'fn main() -> int:\n  say fixturepkg.status() + fixturepkg.part.size()\n  ret 0\n',
+                    encoding="utf-8",
+                )
+                assert command(launcher, "run", "--bc", "package.tn", cwd=directory).stdout.strip() == "34"
+                command(launcher, "verify", cwd=directory)
+            assert requests == {"/fixturepkg.tn": 1, "/fixturepkg/part.tn": 1}
+        finally:
+            server.shutdown()
+            serving.join()
+    assert not (second / "lib").exists()
+    command(launcher, "remove", "fixturepkg", cwd=first)
+    assert "dep.fixturepkg" not in manifest.read_text(encoding="utf-8")
+    assert command(launcher, "run", "--bc", "package.tn", cwd=second).stdout.strip() == "34"
+    command(launcher, "sync", cwd=second)
+    cached = cache / "packages/fixturepkg/0.1.0" / checksum(facade) / "lib/fixturepkg/part.tn"
+    cached.write_text("fn size() -> int:\n  ret 99\n", encoding="utf-8")
+    assert "checksum mismatch" in command(compiler, "check", "package.tn", cwd=second, expected=1).stderr
+    print("PASS installed SDK imports, overrides, native build cache, standalone release and shared packages",
+          flush=True)
 
 
 def exercise_macos(install, scratch, env):
@@ -144,6 +274,10 @@ def exercise(install, scratch, out, platform, arch, revision, require_http3_clie
         return
     compiler = install / "bin" / BINARIES[platform][0]
     tezz = install / "bin" / LAUNCHERS[platform]
+    if arch != "x86":
+        project_area = scratch / "projects"
+        project_area.mkdir()
+        exercise_shared_sdk(install, project_area, env, ".exe" if platform == "windows" else "")
     if platform == "linux":
         verify_linux_linkage(install, env)
     bundled_client = (install / "bin" / CURL_LIBRARY[platform]).is_file()

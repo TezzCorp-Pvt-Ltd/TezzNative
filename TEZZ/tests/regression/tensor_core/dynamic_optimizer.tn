@@ -95,9 +95,36 @@ fn momentum(cuda:bool) -> int:
   if state[0] != 3.0 || state[1] != 6.0: ret 14
   ret 0
 
+fn dense_f32() -> int:
+  let params = tensor_new<f32>(35)
+  let grad = tensor_new<f32>(35)
+  let first = tensor_new<f32>(35)
+  let second = tensor_new<f32>(35)
+  defer tensor_free(params)
+  defer tensor_free(grad)
+  defer tensor_free(first)
+  defer tensor_free(second)
+  for i = 0; i < 35; i++:
+    params[i] = (i+1) as f32
+    grad[i] = (i%3-1) as f32
+  if tensor_adamw_step(params, grad, first, second, 1, 0.125, 0.0, 0.0, 1.0, 0.25) != 0: ret 15
+  for i = 0; i < 35; i++:
+    let g:f32 = (i%3-1) as f32
+    let expected:f32 = ((i+1) as f32)*0.96875-g*0.0625
+    if params[i] != expected || first[i] != g || second[i] != g*g: ret 16
+  if tensor_momentum_step(params, grad, first, 0.125, 0.5, 0.25) != 0: ret 17
+  for i = 0; i < 35; i++:
+    let g:f32 = (i%3-1) as f32
+    let source:f32 = ((i+1) as f32)*0.96875-g*0.0625
+    let velocity:f32 = g*1.5+source*0.25
+    if params[i] != source-velocity*0.125 || first[i] != velocity || second[i] != g*g: ret 18
+  ret 0
+
 fn main() -> int:
   cuda:bool = str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"), "1") != 0
   if cuda && tensor_cuda_count() < 1: ret 1
   status:int = adamw(cuda)
   if status != 0: ret status
-  ret momentum(cuda)
+  status = momentum(cuda)
+  if status != 0: ret status
+  ret dense_f32()

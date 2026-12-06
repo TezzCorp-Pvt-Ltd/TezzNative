@@ -53,7 +53,7 @@ ARCHITECTURES = {
 MANIFEST = "sdk-manifest.json"
 LSP_PROTOCOL = "tezz-lsp-v1"
 LAUNCHERS = {
-    "windows": "tezz.cmd",
+    "windows": "tezz.exe",
     "linux": "tezz",
     "macos": "tezz",
 }
@@ -150,6 +150,14 @@ def library_path(name, directories, system):
 def sdk_binaries(platform, arch):
     # The Windows x86 SDK omits the HTTP/2 and HTTP/3 server provider.
     return BINARIES[platform][:-1] if platform == "windows" and arch == "x86" else BINARIES[platform]
+
+
+def optional_native_binaries(platform, arch):
+    if platform == "windows" and arch != "x86":
+        yield "tnargs.dll"
+    for name in (INFERENCE_RUNNERS.get(platform), CUDA_PLUGINS.get(platform)):
+        if name:
+            yield name
 
 
 def sdk_dependencies(platform, arch, directories):
@@ -257,8 +265,8 @@ def stage_payload(target, native, platform, arch, dependencies, curl_library=Non
         origin = native / name
         require_architecture(origin, platform, arch)
         shutil.copy2(origin, output_bin / name)
-    for optional_binary in (INFERENCE_RUNNERS.get(platform), CUDA_PLUGINS.get(platform)):
-        if optional_binary and (native / optional_binary).is_file():
+    for optional_binary in optional_native_binaries(platform, arch):
+        if (native / optional_binary).is_file():
             require_architecture(native / optional_binary, platform, arch)
             shutil.copy2(native / optional_binary, output_bin / optional_binary)
 
@@ -297,15 +305,10 @@ def stage_payload(target, native, platform, arch, dependencies, curl_library=Non
     voice_license.parent.mkdir(parents=True)
     shutil.copyfile(ROOT / "TEZZC/runtime/speech/LICENSE-whackintalk.txt", voice_license)
     stage_sources(target)
-    launcher = output_bin / LAUNCHERS[platform]
-    if platform == "windows":
-        shutil.copyfile(ROOT / "tools/release/tezz-sdk.cmd", launcher)
-    else:
-        launcher.write_text((ROOT / "tools/release/tezz-sdk.sh").read_text(encoding="utf-8"),
-                            encoding="utf-8", newline="\n")
-    launcher.chmod(0o755)
-
     compiler = output_bin / BINARIES[platform][0]
+    launcher = output_bin / LAUNCHERS[platform]
+    shutil.copy2(compiler, launcher)
+    launcher.chmod(0o755)
     if platform == "linux":
         shutil.copy2(compiler, output_bin / f"tezzc-linux-{arch}")
         shutil.copy2(launcher, target / "tezz")
@@ -315,6 +318,10 @@ def stage_payload(target, native, platform, arch, dependencies, curl_library=Non
     shutil.copy2(compiler, lsp)
     if platform != "macos":
         env = dict(os.environ, TEZZ_SDK_ROOT=str(target))
+        cli_protocol = subprocess.check_output([launcher, "--launcher-capabilities"], cwd=target,
+                                               env=env, text=True, timeout=15)
+        if cli_protocol.strip() != "tezz-native-cli-v1":
+            raise ValueError("The compiler build does not provide the native CLI")
         protocol = subprocess.check_output([lsp, "--capabilities"], cwd=target, env=env, text=True, timeout=15)
         if protocol.strip() != LSP_PROTOCOL:
             raise ValueError("The compiler build does not provide the native language server")
@@ -353,8 +360,8 @@ def verify_payload(target, platform, arch):
         optional = target / "bin" / name
         if optional.exists():
             require_architecture(optional, platform, arch)
-    for optional_binary in (INFERENCE_RUNNERS.get(platform), CUDA_PLUGINS.get(platform)):
-        if optional_binary and (target / "bin" / optional_binary).exists():
+    for optional_binary in optional_native_binaries(platform, arch):
+        if (target / "bin" / optional_binary).exists():
             require_architecture(target / "bin" / optional_binary, platform, arch)
     curl_name = CURL_LIBRARY.get(platform)
     if curl_name and (target / "bin" / curl_name).exists():
@@ -382,6 +389,9 @@ def verify_payload(target, platform, arch):
         raise ValueError("SDK is missing the OpenSSL redistribution notice")
     if not (target / "bin" / LAUNCHERS[platform]).is_file():
         raise ValueError("SDK is missing the tezz launcher")
+    require_architecture(target / "bin" / LAUNCHERS[platform], platform, arch)
+    if files.get(f"bin/{LAUNCHERS[platform]}") != files.get(f"bin/{BINARIES[platform][0]}"):
+        raise ValueError("The native CLI must use the packaged compiler")
     return manifest
 
 
