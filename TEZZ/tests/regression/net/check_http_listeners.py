@@ -222,13 +222,14 @@ def check_app(command, protocols, env, directory, cert, key):
 def reserve_udp_with_free_tcp():
     for _ in range(16):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-            udp.bind(("127.0.0.1", 0))
-            port = udp.getsockname()[1]
-            try:
-                probe = socket.create_server(("127.0.0.1", port))
-            except OSError:
-                continue
-            probe.close()
+            # Windows can allocate UDP ephemeral ports that are excluded for TCP.
+            with socket.create_server(("127.0.0.1", 0)) as tcp:
+                address = tcp.getsockname()
+                try:
+                    udp.bind(address)
+                except OSError:
+                    continue
+            port = address[1]
             yield port
             return
     raise RuntimeError("Could not reserve an available UDP port with a free TCP port")
