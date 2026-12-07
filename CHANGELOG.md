@@ -46,6 +46,9 @@ support notes.
 - Made Network Meter narrower with a rounded translucent background that
   follows Windows appearance. The MSI includes its executable, runtime,
   and Start menu shortcut.
+- Added a clear liquid-glass center with a refracting rim to Network Meter.
+  Standalone packages are available for Windows and Linux on ARM64, x64,
+  and x86.
 - Enabled native Windows x86 GUI executables with the matching 32-bit SDK.
 - Changed the formatter default to four spaces per block. Existing
   two-space source remains supported.

@@ -13,9 +13,7 @@ struct Meter:
     upload:f64
 
 struct MeterPalette:
-    top:i64
-    bottom:i64
-    gleam:i64
+    tint:i64
     divider:i64
     ink:i64
     upload:i64
@@ -24,15 +22,16 @@ struct MeterPalette:
 let METER_WIDTH:i64 = 148
 let METER_HEIGHT:i64 = 30
 let METER_INTERVAL_US:i64 = 1000000
+let METER_GLASS_REFRESH_US:i64 = 200000
 
 fn meter_palette(appearance:i64) -> MeterPalette:
     if appearance == TZ_OVERLAY_DARK_CONTRAST:
-        ret MeterPalette{top: 0, bottom: 0, gleam: 0, divider: 16777215, ink: 16777215, upload: 16777215, download: 16777215}
+        ret MeterPalette{tint: 0, divider: 16777215, ink: 16777215, upload: 16777215, download: 16777215}
     if appearance == TZ_OVERLAY_LIGHT_CONTRAST:
-        ret MeterPalette{top: 16777215, bottom: 16777215, gleam: 16777215, divider: 0, ink: 0, upload: 0, download: 0}
+        ret MeterPalette{tint: 16777215, divider: 0, ink: 0, upload: 0, download: 0}
     if appearance == TZ_OVERLAY_DARK_GLASS || appearance == TZ_OVERLAY_DARK_SOLID:
-        ret MeterPalette{top: 3424080, bottom: 1054759, gleam: 6846089, divider: 4675436, ink: 15792127, upload: 11388415, download: 7989962}
-    ret MeterPalette{top: 16514559, bottom: 14477813, gleam: 16777215, divider: 10794954, ink: 1320765, upload: 2638203, download: 1269072}
+        ret MeterPalette{tint: 1185319, divider: 5464690, ink: 16316927, upload: 12900095, download: 9105105}
+    ret MeterPalette{tint: 15661049, divider: 9545648, ink: 1187389, upload: 2638203, download: 1269072}
 
 fn meter_sample(m:*Meter, now:i64):
     unsafe:
@@ -123,11 +122,9 @@ fn meter_draw(s:*GuiSurface, m:*Meter, appearance:i64):
         let palette:MeterPalette = meter_palette(appearance)
         let w:i64 = s[0].width
         let h:i64 = s[0].height
-        if gui_win.fb_gradient_v(0, 0, w, h, palette.top, palette.bottom) != 0:
+        if gui_win.fb_fill(palette.tint) != 0:
             ret -1
-        let inset:i64 = 12 * w / METER_WIDTH
         let edge:i64 = h / METER_HEIGHT
-        gui_win.fb_fill_rect(inset, edge, w - 2 * inset, edge, palette.gleam)
         gui_win.fb_fill_rect(w / 2, h / 4, edge, h / 2, palette.divider)
         if meter_text(s, 9, 11, "↑", palette.upload) != 0:
             ret -1
@@ -149,6 +146,7 @@ fn main():
         gui.gui_surface(&surface)
         let meter:Meter = Meter{}
         let next_sample:i64 = 0
+        let next_glass:i64 = 0
         let redraw:i64 = 1
         let appearance:i64 = -1
         while gui_win.fb_is_open() != 0:
@@ -178,10 +176,19 @@ fn main():
                 if meter_draw(&surface, &meter, appearance) != 0:
                     ret 2
                 redraw = 0
+                next_glass = now + METER_GLASS_REFRESH_US
+            let wake:i64 = next_sample
+            if appearance == TZ_OVERLAY_LIGHT_GLASS || appearance == TZ_OVERLAY_DARK_GLASS:
+                if now >= next_glass:
+                    if gui.gui_present_region(0, 0, surface.width, surface.height) != 0:
+                        ret 2
+                    next_glass = now + METER_GLASS_REFRESH_US
+                if next_glass < wake:
+                    wake = next_glass
             now = gui_win.fb_time_us()
             if now < 0:
                 ret 2
-            if now < next_sample && gui_win.fb_wait_events_ms((next_sample - now + 999) / 1000) < 0:
+            if now < wake && gui_win.fb_wait_events_ms((wake - now + 999) / 1000) < 0:
                 ret 2
         ret 0
 
