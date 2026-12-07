@@ -131,6 +131,35 @@ when the shape first needs it or its style changes. The
 [two-window example](../TEZZ/examples/dx/native_two_windows.tn) places a
 translucent gradient panel in Project. [HLSL interpolation](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/dx-graphics-hlsl-lerp)
 
+#### Composite text and clip layers
+
+Use `fb_layer_text(width, height)` to create a transparent label layer, then
+`fb_layer_text_set(id, text, color, size, weight, family)` to draw a label.
+Text is one UTF-8 line with up to 8,192 bytes. The raster starts at the
+layer's top-left and clips at its edges. Font size uses framebuffer pixels,
+weight ranges from 100 to 900, and an empty or null family selects Segoe UI.
+Colors use straight-alpha `0xAARRGGBB`. Set an empty string to clear the
+label. A text layer can be up to 4,096 by 1,024 pixels and shares the
+window's layer storage limits.
+
+Windows rasterizes the glyphs when text or style changes. Direct3D uploads
+the changed pixels and composites them. GDI blends the same cached pixels.
+Repeating identical settings reuses the raster. Placement and opacity
+changes reuse it as well. The layer owns its text and font name, and the
+caller may reuse its strings after the call. Invalid UTF-8, invalid
+arguments, and failed draws leave the previous label available.
+[Windows Unicode text drawing](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-exttextoutw)
+
+`fb_layer_clip(id, left, top, right, bottom)` clips any layer to a rectangle
+in its local pixel coordinates. Right and bottom are exclusive. Equal
+edges hide the layer and the full bounds restore it. The clip moves with
+the layer and preserves its content. For example, clipping the left half
+of an image reveals the remaining half at its original position.
+
+The [two-window example](../TEZZ/examples/dx/native_two_windows.tn)
+composites a label over its gradient panel. Use native edit controls for
+editable text.
+
 Regular Windows apps can call `fb_window_limits(min_w, min_h, max_w, max_h)`
 to bound interactive client resizing in 96-DPI units. Zero disables the
 corresponding application bound. The host scales the bounds for the monitor
@@ -733,8 +762,8 @@ continue to provide keyboard input and accessibility while using the app's
 palette. [Windows list box drawing](https://learn.microsoft.com/en-us/windows/win32/controls/about-list-boxes) · [Windows tree custom draw](https://learn.microsoft.com/en-us/windows/win32/controls/nm-customdraw-tree-view)
 
 Open work includes Linux and macOS desktop backends, directly rendered text
-controls, fully custom collection rendering, and GPU rendering of retained
-widget trees and text.
+controls, fully custom collection rendering, GPU rendering of retained widget
+trees, and direct GPU glyph rasterization.
 
 Run the [retained widget example](../TEZZ/examples/dx/tzgui_core_demo.tn)
 with `tezzc run TEZZ/examples/dx/tzgui_core_demo.tn --bc` from the repository
