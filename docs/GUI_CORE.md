@@ -567,14 +567,19 @@ Use `tzgui_native.collection_create(kind, &bounds, name)` while the owning
 window is selected. `TZ_COLLECTION_LIST` and `TZ_COLLECTION_TREE` provide
 single selection. `TZ_COLLECTION_LIST_MULTI` enables Ctrl and Shift
 selection. `TZ_COLLECTION_TREE_CHECK` adds independent checkboxes to tree
-items and keeps a single keyboard selection. The name appears above the
-control and supplies its accessible
+items and keeps a single keyboard selection. `TZ_COLLECTION_TREE_MULTI`
+enables tree row multi-selection. `TZ_COLLECTION_TREE_MULTI_CHECK` enables
+both row multi-selection and independent checkboxes. The name appears above
+the control and supplies its accessible
 label. Bounds include the caption and use framebuffer coordinates.
 `tzgui_native.collection_place` updates bounds after layout or resize.
 Windows supplies keyboard navigation and tree expansion through its native
 controls. UI Automation can add and remove list selections and toggle tree
 checkboxes. The Windows list provider can return a false
 `CanSelectMultiple` value even when item-level selection actions work.
+For multi-select trees, the native Windows provider exposes the caret
+through its single-selection pattern. TezzNative exposes the complete
+row selection through its collection API.
 [Windows list boxes](https://learn.microsoft.com/en-us/windows/win32/winauto/list-box) ·
 [Windows tree views](https://learn.microsoft.com/en-us/windows/win32/winauto/tree-view-control)
 
@@ -584,8 +589,8 @@ checkboxes. The Windows list provider can return a false
 | `fb_collection_remove(control, item)` | Removes a row or an entire tree branch. Pass item `0` to clear the control. |
 | `fb_collection_select(control, item)` | Replaces the selection with the given item. Pass `0` to clear selection. |
 | `fb_collection_selected(control)` | Returns the first selected item ID or `0` for an empty selection. |
-| `fb_collection_selection(control, items, capacity)` | Copies selected IDs in display order up to capacity and returns the total selection count. |
-| `fb_collection_set_selected(control, item, selected)` | Adds or removes one item in a multi-select list. |
+| `fb_collection_selection(control, items, capacity)` | Copies selected IDs up to capacity and returns the total count. Lists use display order and trees use insertion order. |
+| `fb_collection_set_selected(control, item, selected)` | Adds or removes one item in a multi-select list or tree without moving keyboard focus. |
 | `fb_collection_checked(control, items, capacity)` | Copies checked tree item IDs in insertion order up to capacity and returns the total checked count. |
 | `fb_collection_set_checked(control, item, checked)` | Checks or unchecks one tree item independently of the other items and the keyboard selection. |
 | `fb_collection_expand(control, item, expanded)` | Expands or collapses a tree branch. |
@@ -601,6 +606,12 @@ UTF-16 code units per caption or item name.
 Use a null buffer with capacity zero to query a count without copying IDs.
 Collapsed tree branches retain their checkboxes. Removing a branch removes
 its checked descendants from the checked set.
+Ctrl+click toggles a tree row. Shift+click or Shift+arrow selects a range of
+expanded rows from the selection anchor. Ctrl+arrow moves the caret within
+the tree, and Ctrl+Space toggles the row under the caret. In the combined
+mode, Space on its own toggles the checkbox. Collapsing a branch preserves
+selected descendants. Removing a branch removes those descendants from the
+selection.
 
 Listen for `TZ_EVENT_COLLECTION` in the window event loop. Its `data` field
 holds the control ID, `x` holds the item ID, and `key` identifies selection,
@@ -616,8 +627,8 @@ The notification settings example shows native list and tree events alongside
 retained button activation. [Notification settings example](../TEZZ/examples/dx/accessibility_demo.tn)
 
 Open work includes Linux and macOS desktop backends, directly rendered text
-controls, custom styled collection widgets, tree row multi-selection, and
-GPU-backed compositing.
+controls, custom styled collection widgets, full UI Automation exposure
+for multi-select trees, and GPU-backed compositing.
 
 Run the [retained widget example](../TEZZ/examples/dx/tzgui_core_demo.tn)
 with `tezzc run TEZZ/examples/dx/tzgui_core_demo.tn --bc` from the repository

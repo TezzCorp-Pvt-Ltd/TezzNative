@@ -29,6 +29,8 @@ support notes.
   selection, expandable branches, and Windows UI Automation.
 - Added extended list selection and tree checkboxes with stable item IDs,
   selection queries, and change events.
+- Added tree row range selection, independent of optional checkboxes, with
+  Ctrl and Shift gestures and a programmatic selection API.
 - Enabled native Windows x86 GUI executables with the matching 32-bit SDK.
 - Changed the formatter default to four spaces per block. Existing
   two-space source remains supported.
