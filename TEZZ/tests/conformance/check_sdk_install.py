@@ -9,6 +9,7 @@ import json
 import os
 import platform as host_platform
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -314,6 +315,33 @@ def exercise(install, scratch, out, platform, arch, revision, require_http3_clie
     run([sys.executable, NET / "check_serve.py", "--compiler", compiler,
          "--out", out / "serve", "--sdk", install, "--launcher", tezz], scratch, env)
     if arch == "x86":
+        source = scratch / "hosted-x86.tn"
+        source.write_text(
+            'import "gui_win"\n\n'
+            'fn main() -> int:\n'
+            '    unsafe:\n'
+            '        speed:int = 0\n'
+            '        if gui_win.fb_spring_step(4294967296, 4294967296, &speed, 180, 15, 4) != 4294967296: ret 1\n'
+            '        if speed != 0 || gui_win.fb_is_open() != 0: ret 2\n'
+            '        mem:*char = malloc(64)\n'
+            '        if mem == 0: ret 3\n'
+            '        mem[63] = 66\n'
+            '        if mem[63] != 66: ret 4\n'
+            '        free(mem)\n'
+            '    ret 0\n',
+            encoding="utf-8",
+        )
+        executable = scratch / "hosted-x86.exe"
+        run([compiler, "buildexe", source, executable, "--windows-gui", "--verify"], scratch, env)
+        image = executable.read_bytes()
+        pe_offset = struct.unpack_from("<I", image, 0x3C)[0]
+        if (struct.unpack_from("<H", image, pe_offset + 4)[0] != 0x14C or
+                struct.unpack_from("<H", image, pe_offset + 24 + 68)[0] != 2):
+            raise ValueError("The hosted x86 smoke test expected a PE32 Windows GUI executable")
+        if not (scratch / "tnrt.dll").is_file():
+            raise ValueError("The hosted x86 build did not stage its native runtime")
+        run([executable], scratch, env)
+        print("PASS native x86 GUI subsystem, mixed runtime arguments and allocator", flush=True)
         print(f"PASS installed Windows x86 SDK {manifest['version']} ({manifest['compiler_revision']})")
         return
     run([sys.executable, NET / "check_http_listeners.py", "--compiler", compiler,

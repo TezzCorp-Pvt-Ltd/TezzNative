@@ -11,6 +11,14 @@ tezzc buildexe TEZZ/examples/dx/native_window.tn native_window.exe --verify
 .\native_window.exe
 ```
 
+On 32-bit Windows, use the x86 SDK's `tezzc.exe` and matching `tnrt.dll`.
+For a console-free app, add `--windows-gui` to `buildexe`. The compiler
+stages the matching runtime beside the executable. On the x86 SDK,
+`tezzc run` still defaults to bytecode. The x86 native emitter supports
+the hosted Windows GUI and selected runtime imports used by the GUI
+examples. Other native imports and function pointers to hosted x86
+imports need bytecode.
+
 Use `tzgui_native.window_init` for a single window and `window_close` to release
 it. For independent windows on the same GUI thread, call
 `tzgui_native.window_create(&window, title, width, height, dip)` with a
@@ -522,8 +530,8 @@ as for `gui_win.fb_edit_add`. A null initial value opens an empty field.
 
 The [retained notes example](../TEZZ/examples/dx/retained_notes.tn) uses a title
 field and a rich text field inside a scrollable panel. Run it from a checkout
-with `tezzc run TEZZ/examples/dx/retained_notes.tn --bc`. On Windows x64 and ARM64,
-build a native executable with `tezzc buildexe` and `--windows-gui`.
+with `tezzc run TEZZ/examples/dx/retained_notes.tn --bc`. Build a native
+Windows executable with `tezzc buildexe` and `--windows-gui`.
 
 ### Windows accessibility for retained widgets
 

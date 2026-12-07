@@ -299,7 +299,8 @@ def main():
             command = [str(compiler), "buildexe", str(source), str(output), "--target", target]
             result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
             diagnostic = result.stdout + result.stderr
-            expected = "requires native runtime imports"
+            expected = ("x86 hosted ABI is unavailable" if windows and target == "x86"
+                        else "requires native runtime imports")
             if result.returncode == 0 or output.exists() or expected not in diagnostic:
                 raise AssertionError(
                     f"{target} did not fail before emission:\n"

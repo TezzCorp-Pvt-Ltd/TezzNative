@@ -25,8 +25,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 The installer selects the matching MSI for x64, ARM64, or 32-bit x86 and
-verifies its SHA-256 checksum. The x86 SDK defaults to bytecode for hosted
-programs and supports freestanding native x86 output.
+verifies its SHA-256 checksum. The x86 SDK defaults to bytecode for `run`.
+Its compiler also builds native x86 GUI executables with `buildexe`.
 
 **Linux or WSL**
 
@@ -80,7 +80,7 @@ Keep indentation consistent within each block. The formatter accepts
 | --- | --- | --- |
 | Core language | Stable, conformance-gated | Functions, scalar types including `bool`, arrays, structs, enums, imports, loops, explicit casts, and scoped `unsafe` operations. |
 | Type system | Stable core, beta extensions | Static type and call checking, class inheritance and virtual dispatch, generics, traits, and scoped ownership. Check extensions against your target. |
-| Execution | Stable bytecode, beta native | Bytecode supports local development. Hosted native output has Windows and Linux x64 and ARM64 profiles. Windows x86 and macOS have narrower verification scopes. |
+| Execution | Stable bytecode, beta native | Hosted native output covers Windows and Linux x64 and ARM64. Windows x86 supports GUI and selected runtime imports through the x86 SDK. macOS has a narrower verification scope. |
 | Concurrency | Beta | Typed futures, `async fn`, `await`, cooperative cancellation, and local actor mailboxes with supervision. Distributed actors and hot code replacement remain open. |
 | Standard library | Module-specific | Strings and UTF-8, collections, files and directories, paths, JSON, subprocesses, clocks, math, and networking. |
 | Networking | Beta, provider-dependent | TCP, UDP, TLS, HTTP/1.1–3, and WebSocket clients and listeners on tested targets. HTTP/2 and HTTP/3 require compatible bundled providers. |
