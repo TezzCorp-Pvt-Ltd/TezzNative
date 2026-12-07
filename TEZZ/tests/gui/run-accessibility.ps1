@@ -8,6 +8,10 @@ using System;
 using System.Runtime.InteropServices;
 using Accessibility;
 public static class NativeAccess {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr FindWindow(string windowClass, string title);
+    [DllImport("user32.dll")]
+    private static extern int GetWindowThreadProcessId(IntPtr hwnd, out int processId);
     [DllImport("oleacc.dll")]
     private static extern int AccessibleObjectFromWindow(IntPtr hwnd, int obj,
         ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out IAccessible accessible);
@@ -15,6 +19,12 @@ public static class NativeAccess {
         Guid iid = typeof(IAccessible).GUID;
         IAccessible client;
         return AccessibleObjectFromWindow(hwnd, -4, ref iid, out client) == 0 ? client.accChildCount : 0;
+    }
+    public static IntPtr DemoWindow(int processId) {
+        IntPtr hwnd = FindWindow("TezzGuiWnd", "Notification settings");
+        int owner;
+        GetWindowThreadProcessId(hwnd, out owner);
+        return owner == processId ? hwnd : IntPtr.Zero;
     }
 }
 '@
@@ -60,10 +70,16 @@ try {
             $config.Arguments = "run $source --bc"
         }
         $config.UseShellExecute = $false
+        $config.WorkingDirectory = $rootDir
         $config.CreateNoWindow = $true
+        $config.RedirectStandardError = $true
         $proc = [Diagnostics.Process]::Start($config)
         try {
-            $hwnd = Wait-Result { $proc.Refresh(); if ($proc.MainWindowHandle -ne [IntPtr]::Zero) { $proc.MainWindowHandle } } 'app HWND'
+            $hwnd = Wait-Result {
+                if ($proc.HasExited) { throw "$mode process exited early ($($proc.ExitCode)). $($proc.StandardError.ReadToEnd())" }
+                $handle = [NativeAccess]::DemoWindow($proc.Id)
+                if ($handle -ne [IntPtr]::Zero) { $handle }
+            } 'app HWND'
             $null = Wait-Result { [NativeAccess]::ChildCount($hwnd) -ge 3 } 'MSAA children'
 
             $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
