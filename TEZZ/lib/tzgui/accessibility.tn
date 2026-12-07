@@ -1,0 +1,51 @@
+import "frame"
+import "gui_win"
+import "tzgui.state"
+import "tzgui.geometry"
+
+// The optional name is borrowed in the tree. Windows receives a copy when published.
+fn widget_set_accessible_name(tree:*TzWidgetTree, id:int, name:str) -> int:
+    if tree == 0 || tree[0].widgets == 0: ret -1
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+    if slot < 0: ret -1
+    tree[0].widgets[slot].access_name = name
+    ret 0
+
+fn _publish_widget(tree:*TzWidgetTree, slot:int, viewport:*TzRect) -> int:
+    unsafe:
+        item:*TzWidget = &tree[0].widgets[slot]
+        if tzgui.geometry._tree_effective_visible(tree, slot) == 0: ret 0
+        name:str = item[0].access_name
+        if name == 0: name = item[0].text
+        if item[0].kind == tzgui.state._get_TZ_WIDGET_PANEL() && (name == 0 || name[0] == 0): ret 0
+        flags:int = 0
+        if tzgui.geometry._tree_effective_enabled(tree, slot) == 0: flags = 1
+        if item[0].focusable != 0: flags = flags | 2
+        bounds:TzRect
+        tzgui.geometry._tree_screen_rect(tree, slot, &bounds)
+        if tzgui.geometry._tree_clip_ancestors(tree, slot, &bounds) == 0 || frame.tz_rect_intersect(&bounds, &bounds, viewport) == 0:
+            bounds = TzRect{}
+        ret gui_win.fb_access_add(item[0].id, item[0].kind, flags, (&bounds) as *int, name)
+
+// Publish after layout and focus changes while the tree's host window is selected.
+fn tree_publish_accessibility(tree:*TzWidgetTree) -> int:
+    if tree == 0 || tree[0].widgets == 0: ret -1
+    if tree[0].width != gui_win.fb_width() || tree[0].height != gui_win.fb_height(): ret -1
+    status:int = gui_win.fb_access_begin()
+    if status != 0: ret status
+    unsafe:
+        slots:[int;256]
+        count:int = 0
+        slot:int = 0
+        while slot < len(slots):
+            if tree[0].widgets[slot].alive != 0:
+                slots[count] = slot
+                count = count + 1
+            slot = slot + 1
+        tzgui.geometry._tree_sort_widgets(tree, &slots[0], count)
+        viewport:TzRect = TzRect{x:0, y:0, w:tree[0].width, h:tree[0].height}
+        i:int = 0
+        while i < count:
+            if _publish_widget(tree, slots[i], &viewport) != 0: ret -1
+            i = i + 1
+    ret gui_win.fb_access_commit(tree[0].focus_id)

@@ -148,6 +148,7 @@ $DefaultInclude = @(
   "download/sdk/examples/dx/c_extern_call.tn",
   "download/sdk/examples/dx/native_build.tn",
   "download/sdk/examples/dx/retained_notes.tn",
+  "download/sdk/examples/dx/accessibility_demo.tn",
   "download/sdk/examples/dx/tezzdb_small.tn",
   "download/sdk/lib/std.tn",
   "download/sdk/lib/io.tn",

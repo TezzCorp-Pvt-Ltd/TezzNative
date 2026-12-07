@@ -525,8 +525,33 @@ field and a rich text field inside a scrollable panel. Run it from a checkout
 with `tezzc run TEZZ/examples/dx/retained_notes.tn --bc`. On Windows x64 and ARM64,
 build a native executable with `tezzc buildexe` and `--windows-gui`.
 
+### Windows accessibility for retained widgets
+
+Call `tzgui.tree_publish_accessibility(&tree)` after layout, viewport, text, or
+focus changes with the tree's host window selected. The Windows accessibility
+tree exposes labels, buttons, and named panels, including clipped bounds,
+disabled state, and keyboard focus. It also exposes native child controls
+through their Windows providers.
+
+Displayed text supplies the widget's name by default. Pass a UTF-8 name to
+`widget_set_accessible_name` for an icon-only control or a different spoken
+label. Keep the string alive while the tree uses it. The backend copies names
+when it publishes the snapshot and supports up to 1,024 UTF-16 units per name.
+Pass null to restore the default.
+
+Pass `TZ_EVENT_ACCESS` through `tree_process_event` or
+`tzgui_edit.view_process_event`. `TZ_ACCESS_FOCUS` moves retained focus.
+`TZ_ACCESS_PRESS` returns the button's widget ID through the same path as a
+click. The provider declines actions on disabled or offscreen widgets.
+
+The [notification settings example](../TEZZ/examples/dx/accessibility_demo.tn)
+demonstrates the Windows UI Automation and Microsoft Active Accessibility
+bridge. The retained nodes appear as siblings under the window's client
+area and support focus and button invocation. [Microsoft UI Automation and Active Accessibility](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-msaa)
+
 Open work includes Linux and macOS desktop backends, directly rendered text
-controls, accessibility for custom widgets, and GPU-backed compositing.
+controls, hierarchical accessibility for custom composite widgets, and
+GPU-backed compositing.
 
 Run the [retained widget example](../TEZZ/examples/dx/tzgui_core_demo.tn)
 with `tezzc run TEZZ/examples/dx/tzgui_core_demo.tn --bc` from the repository
