@@ -25,9 +25,10 @@ struct TzEditView:
     count:int
     fields:[TzEditField;256]
 
-fn _select(view:*TzEditView) -> int:
+fn _select(view:*TzEditView, require_open:int) -> int:
     if view == 0 || view[0].window == 0 || view[0].window[0].handle != view[0].handle: ret -1
-    if tzgui_native.window_select(view[0].window) != 0 || gui_win.fb_is_open() == 0: ret -1
+    if tzgui_native.window_select(view[0].window) != 0: ret -1
+    if require_open != 0 && gui_win.fb_is_open() == 0: ret -1
     ret 0
 
 fn view_init(view:*TzEditView, tree:*TzWidgetTree, window:*TzWindow) -> int:
@@ -75,7 +76,7 @@ fn _field_sync(tree:*TzWidgetTree, field:*TzEditField) -> int:
     ret 0
 
 fn field_add(view:*TzEditView, spec:*TzWidgetSpec, flags:int, limit:int, initial:str) -> int:
-    if spec == 0 || _select(view) != 0 || view[0].tree[0].widgets == 0 || view[0].count >= 256: ret -1
+    if spec == 0 || _select(view, 1) != 0 || view[0].tree[0].widgets == 0 || view[0].count >= 256: ret -1
     unsafe:
         tree:*TzWidgetTree = view[0].tree
         anchor:TzWidgetSpec = spec[0]
@@ -106,7 +107,7 @@ fn field_add(view:*TzEditView, spec:*TzWidgetSpec, flags:int, limit:int, initial
 
 // Return the native control ID, with the field's window selected for gui_win calls.
 fn field_control(view:*TzEditView, widget:int) -> int:
-    if _select(view) != 0 || view[0].tree[0].widgets == 0: ret -1
+    if _select(view, 1) != 0 || view[0].tree[0].widgets == 0: ret -1
     idx:int = _find(view, widget, 0)
     if idx < 0: ret -1
     if view[0].tree[0].widgets[view[0].fields[idx].slot].id != widget: ret -1
@@ -114,7 +115,7 @@ fn field_control(view:*TzEditView, widget:int) -> int:
 
 // Call after layout or scrolling and before presenting the window.
 fn view_sync(view:*TzEditView) -> int:
-    if _select(view) != 0 || view[0].tree[0].widgets == 0: ret -1
+    if _select(view, 1) != 0 || view[0].tree[0].widgets == 0: ret -1
     unsafe:
         tree:*TzWidgetTree = view[0].tree
         i:int = 0
@@ -131,7 +132,7 @@ fn view_sync(view:*TzEditView) -> int:
 
 fn view_deinit(view:*TzEditView) -> int:
     if view == 0: ret -1
-    if _select(view) == 0:
+    if _select(view, 1) == 0:
         while view[0].count > 0:
             idx:int = view[0].count - 1
             if gui_win.fb_edit_remove(view[0].fields[idx].control) != 0: ret -1
@@ -152,7 +153,7 @@ fn _native_focus(view:*TzEditView, widget:int) -> int:
     ret 0
 
 fn view_focus(view:*TzEditView, widget:int) -> int:
-    if _select(view) != 0 || view[0].tree[0].widgets == 0: ret -1
+    if _select(view, 1) != 0 || view[0].tree[0].widgets == 0: ret -1
     tree:*TzWidgetTree = view[0].tree
     previous:int = tzgui.tree_focus_get(tree)
     if tzgui.tree_focus_set(tree, widget) != 0: ret -1
@@ -168,7 +169,10 @@ fn view_process_event(view:*TzEditView, ev:*GuiEvent) -> int:
     tree:*TzWidgetTree = view[0].tree
     if ev[0].kind == TZ_EVENT_WINDOW && ev[0].key == TZ_WINDOW_CLOSED:
         ret tzgui.tree_process_event(tree, ev)
-    if _select(view) != 0: ret -1
+    if _select(view, 0) != 0: ret -1
+    // An edit blur or input may precede the final close event in the queue.
+    // Once the native window is gone, routing focus to a child is impossible.
+    if gui_win.fb_is_open() == 0: ret 0
     if ev[0].kind == TZ_EVENT_EDIT:
         idx:int = _find(view, ev[0].data, 1)
         if idx < 0: ret 0
