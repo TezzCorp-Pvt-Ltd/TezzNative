@@ -561,9 +561,44 @@ focus and invocation on the nested button. The provider keeps the last
 published tree if a snapshot fails validation.
 [Microsoft UI Automation and Active Accessibility](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-msaa)
 
+### Native Windows lists and trees
+
+Use `tzgui_native.collection_create(kind, &bounds, name)` with
+`TZ_COLLECTION_LIST` or `TZ_COLLECTION_TREE` while the owning window is
+selected. The name appears above the control and supplies its accessible
+label. Bounds include the caption and use framebuffer coordinates.
+`tzgui_native.collection_place` updates bounds after layout or resize.
+Windows supplies keyboard navigation, single selection, and tree
+expansion through its native controls and accessibility providers.
+[Windows list boxes](https://learn.microsoft.com/en-us/windows/win32/winauto/list-box) ·
+[Windows tree views](https://learn.microsoft.com/en-us/windows/win32/winauto/tree-view-control)
+
+| Operation in `gui_win` | Behavior |
+| --- | --- |
+| `fb_collection_add(control, parent, text)` | Appends a UTF-8 label and returns a positive item ID. Use parent `0` for list rows and top-level tree nodes. |
+| `fb_collection_remove(control, item)` | Removes a row or an entire tree branch. Pass item `0` to clear the control. |
+| `fb_collection_select(control, item)` | Selects the item or clears selection when item is `0`. |
+| `fb_collection_selected(control)` | Returns the selected item ID or `0` for an empty selection. |
+| `fb_collection_expand(control, item, expanded)` | Expands or collapses a tree branch. |
+| `fb_collection_focus(control)` | Moves keyboard focus to a visible, enabled control. |
+| `fb_collection_state(control, visible, enabled)` | Sets the visibility and enabled state of the control and its label. |
+| `fb_collection_close(control)` | Destroys the control early. Closing the host window frees its controls automatically. |
+
+Use each control ID with its owning window. Item IDs are local to the
+control and survive changes to row positions. Mutating operations return
+`0` on success, and invalid operations return `-1`. Unsupported hosts
+return `-3`. Each control supports up to 65,536 items, with up to 1,024
+UTF-16 code units per caption or item name.
+
+Listen for `TZ_EVENT_COLLECTION` in the window event loop. Its `data` field
+holds the control ID, `x` holds the item ID, and `key` identifies selection,
+activation, expansion, collapse, or Tab. The `mods` field identifies
+Shift+Tab. Use the Tab event to route focus among the controls in your layout.
+The notification settings example shows native list and tree events alongside
+retained button activation. [Notification settings example](../TEZZ/examples/dx/accessibility_demo.tn)
+
 Open work includes Linux and macOS desktop backends, directly rendered text
-controls, role-specific automation patterns for composite widgets such as
-lists and trees, and GPU-backed compositing.
+controls, custom styled collection widgets, and GPU-backed compositing.
 
 Run the [retained widget example](../TEZZ/examples/dx/tzgui_core_demo.tn)
 with `tezzc run TEZZ/examples/dx/tzgui_core_demo.tn --bc` from the repository

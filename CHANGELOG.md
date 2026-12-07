@@ -25,6 +25,8 @@ support notes.
   state, and keyboard focus order.
 - Added Windows accessibility for retained labels, buttons, and named panels,
   including nested groups, names, states, focus, and button activation.
+- Added native Windows list and tree controls with keyboard navigation,
+  selection, expandable branches, and Windows UI Automation.
 - Enabled native Windows x86 GUI executables with the matching 32-bit SDK.
 - Changed the formatter default to four spaces per block. Existing
   two-space source remains supported.

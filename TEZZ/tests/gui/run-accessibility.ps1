@@ -1,17 +1,94 @@
 param([switch]$BytecodeOnly, [string]$Compiler = "")
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName UIAutomationClient
-Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName Accessibility
 Add-Type -ReferencedAssemblies Accessibility -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 using Accessibility;
+
+// These declarations cover the Windows SDK interfaces used by the probe.
+[ComImport, Guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface NativeAutomation {
+    void _VtblGap1_3();
+    NativeElement ElementFromHandle(IntPtr hwnd);
+    void _VtblGap2_16();
+    [return: MarshalAs(UnmanagedType.IUnknown)]
+    object CreatePropertyCondition(int property, [MarshalAs(UnmanagedType.Struct)] object value);
+}
+
+[ComImport, Guid("d22108aa-8ac5-49a5-837b-37bbb3d7591e"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface NativeElement {
+    void SetFocus();
+    void _VtblGap1_1();
+    NativeElement FindFirst(int scope, [MarshalAs(UnmanagedType.IUnknown)] object condition);
+    void _VtblGap2_4();
+    [return: MarshalAs(UnmanagedType.Struct)]
+    object GetCurrentPropertyValue(int property);
+    void _VtblGap3_5();
+    [return: MarshalAs(UnmanagedType.IUnknown)]
+    object GetCurrentPattern(int pattern);
+}
+
+[ComImport, Guid("a8efa66a-0fda-421a-9194-38021f3578ea"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface NativeSelectionItem {
+    void Select();
+}
+
+[ComImport, Guid("619be086-1f4e-4ee4-bafa-210128738730"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface NativeExpandCollapse {
+    void Expand();
+    void Collapse();
+    int GetCurrentState();
+}
+
+[ComImport, Guid("fb377fbe-8ea6-46d5-9c73-6499642d3059"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface NativeInvoke {
+    void Invoke();
+}
+
+public sealed class AutomationControl {
+    private const int ControlType = 30003, NameProperty = 30005;
+    private const int HasKeyboardFocus = 30008, WindowHandle = 30020;
+    private const int InvokePattern = 10000, SelectionItem = 10010, ExpandCollapse = 10005;
+    private readonly NativeElement element;
+    internal AutomationControl(NativeElement element) { this.element = element; }
+    public string Name { get { return Convert.ToString(element.GetCurrentPropertyValue(NameProperty)); } }
+    public int Kind { get { return Convert.ToInt32(element.GetCurrentPropertyValue(ControlType)); } }
+    public int Handle { get { return Convert.ToInt32(element.GetCurrentPropertyValue(WindowHandle)); } }
+    public bool HasFocus { get { return Convert.ToBoolean(element.GetCurrentPropertyValue(HasKeyboardFocus)); } }
+    public void Focus() { element.SetFocus(); }
+    public void Select() { ((NativeSelectionItem)element.GetCurrentPattern(SelectionItem)).Select(); }
+    public void Invoke() { ((NativeInvoke)element.GetCurrentPattern(InvokePattern)).Invoke(); }
+    private NativeExpandCollapse Branch { get { return (NativeExpandCollapse)element.GetCurrentPattern(ExpandCollapse); } }
+    public int BranchState { get { return Branch.GetCurrentState(); } }
+    public void Expand() { Branch.Expand(); }
+    public void Collapse() { Branch.Collapse(); }
+    internal AutomationControl Find(int scope, object condition) {
+        NativeElement found = element.FindFirst(scope, condition);
+        return found == null ? null : new AutomationControl(found);
+    }
+}
+
 public static class NativeAccess {
+    private static readonly NativeAutomation Automation = (NativeAutomation)Activator.CreateInstance(
+        Type.GetTypeFromCLSID(new Guid("e22ad333-b25f-460c-83d0-0581107395c9")));
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr FindWindow(string windowClass, string title);
     [DllImport("user32.dll")]
     private static extern int GetWindowThreadProcessId(IntPtr hwnd, out int processId);
+    [DllImport("user32.dll")]
+    private static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr key, IntPtr data);
+    public static bool KeyDown(AutomationControl element, int key) {
+        int handle = element.Handle;
+        return handle != 0 && PostMessage(new IntPtr(handle), 0x100, new IntPtr(key), new IntPtr(1));
+    }
+    public static AutomationControl Root(IntPtr hwnd) { return new AutomationControl(Automation.ElementFromHandle(hwnd)); }
+    public static AutomationControl Collection(AutomationControl root, int kind) {
+        return root.Find(4, Automation.CreatePropertyCondition(30003, kind));
+    }
+    public static AutomationControl Named(AutomationControl element, string name, int scope) {
+        return element.Find(scope, Automation.CreatePropertyCondition(30005, name));
+    }
     [DllImport("oleacc.dll")]
     private static extern int AccessibleObjectFromWindow(IntPtr hwnd, int obj,
         ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out IAccessible accessible);
@@ -29,11 +106,8 @@ public static class NativeAccess {
 }
 '@
 
-function Find-Named($Element, [string]$Name, $Scope = [System.Windows.Automation.TreeScope]::Descendants) {
-    $condition = New-Object System.Windows.Automation.PropertyCondition (
-        [System.Windows.Automation.AutomationElement]::NameProperty, $Name
-    )
-    $Element.FindFirst($Scope, $condition)
+function Find-Named($Element, [string]$Name, [int]$Scope = 4) {
+    [NativeAccess]::Named($Element, $Name, $Scope)
 }
 
 function Wait-Result([scriptblock]$Probe, [string]$What) {
@@ -80,24 +154,46 @@ try {
                 $handle = [NativeAccess]::DemoWindow($proc.Id)
                 if ($handle -ne [IntPtr]::Zero) { $handle }
             } 'app HWND'
-            $null = Wait-Result { [NativeAccess]::ChildCount($hwnd) -eq 2 } 'two direct MSAA children'
+            $null = Wait-Result { [NativeAccess]::ChildCount($hwnd) -eq 7 } 'retained and native MSAA children'
 
-            $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
-            $children = [System.Windows.Automation.TreeScope]::Children
+            $root = [NativeAccess]::Root($hwnd)
+            $children = 2
             $settings = Wait-Result { Find-Named $root 'Notification preferences' } 'preferences group'
             $delivery = Wait-Result { Find-Named $settings 'Delivery' $children } 'nested delivery group'
-            if ($settings.Current.ControlType -ne [System.Windows.Automation.ControlType]::Group -or
-                $delivery.Current.ControlType -ne [System.Windows.Automation.ControlType]::Group) { throw 'Incorrect group role' }
+            if ($settings.Kind -ne 50026 -or $delivery.Kind -ne 50026) { throw 'Incorrect group role' }
             $toggle = Wait-Result { Find-Named $delivery 'Toggle notifications' $children } 'nested button'
-            if ($toggle.Current.ControlType -ne [System.Windows.Automation.ControlType]::Button) { throw 'Incorrect button role' }
+            if ($toggle.Kind -ne 50000) { throw 'Incorrect button role' }
             $null = Wait-Result { Find-Named $settings 'Notifications off' $children } 'initial status'
-            $toggle.SetFocus()
-            $null = Wait-Result { if ($toggle.Current.HasKeyboardFocus) { $true } } 'button focus'
-            $toggle.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+            $toggle.Focus()
+            $null = Wait-Result { if ($toggle.HasFocus) { $true } } 'button focus'
+            $toggle.Invoke()
             $null = Wait-Result { Find-Named $settings 'Notifications on' $children } 'updated status'
-            (Find-Named $root 'Close').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+            $channels = Wait-Result { [NativeAccess]::Collection($root, 50008) } 'delivery list'
+            $rules = Wait-Result { [NativeAccess]::Collection($root, 50023) } 'project tree'
+            if ($channels.Name -ne 'Delivery channels' -or $rules.Name -ne 'Rules by project') {
+                throw "Incorrect collection names '$($channels.Name)' and '$($rules.Name)'"
+            }
+            $email = Wait-Result { Find-Named $channels 'Email' } 'email list item'
+            $email.Select()
+            $null = Wait-Result { Find-Named $root 'Email selected' } 'list selection event'
+            $channels.Focus()
+            if (![NativeAccess]::KeyDown($channels, 0x28)) { throw 'Could not send list navigation key' }
+            $null = Wait-Result { Find-Named $root 'Desktop selected' } 'list keyboard selection event'
+            if (![NativeAccess]::KeyDown($channels, 9)) { throw 'Could not send Tab to list' }
+            $null = Wait-Result { if ($rules.HasFocus) { $true } } 'tab navigation to tree'
+
+            $team = Wait-Result { Find-Named $rules 'Team' } 'team tree item'
+            if ($team.BranchState -ne 0) { throw 'Tree branch should start collapsed' }
+            $team.Expand()
+            $null = Wait-Result { if ($team.BranchState -eq 1) { $true } } 'tree expansion'
+            $digest = Wait-Result { Find-Named $team 'Weekly digest' } 'nested tree item'
+            $digest.Select()
+            $null = Wait-Result { Find-Named $root 'Weekly digest selected' } 'tree selection event'
+            $team.Collapse()
+            $null = Wait-Result { if ($team.BranchState -eq 0) { $true } } 'tree collapse'
+            (Find-Named $root 'Close' $children).Invoke()
             if (!$proc.WaitForExit(10000) -or $proc.ExitCode) { throw "App did not close cleanly in $mode mode" }
-            Write-Output "PASS $mode cross-process UI Automation hierarchy, role, focus, invoke and dynamic label"
+            Write-Output "PASS $mode UI Automation hierarchy, invocation, list selection, tree expansion and keyboard navigation"
         } finally {
             if (!$proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }
             $proc.Dispose()
