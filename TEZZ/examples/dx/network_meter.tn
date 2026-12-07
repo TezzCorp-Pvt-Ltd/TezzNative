@@ -12,13 +12,27 @@ struct Meter:
     download:f64
     upload:f64
 
-let METER_WIDTH:i64 = 218
-let METER_HEIGHT:i64 = 34
+struct MeterPalette:
+    top:i64
+    bottom:i64
+    gleam:i64
+    divider:i64
+    ink:i64
+    upload:i64
+    download:i64
+
+let METER_WIDTH:i64 = 148
+let METER_HEIGHT:i64 = 30
 let METER_INTERVAL_US:i64 = 1000000
-let METER_BG:i64 = 1055013
-let METER_INK:i64 = 15397625
-let METER_RX:i64 = 7005889
-let METER_TX:i64 = 11058687
+
+fn meter_palette(appearance:i64) -> MeterPalette:
+    if appearance == TZ_OVERLAY_DARK_CONTRAST:
+        ret MeterPalette{top: 0, bottom: 0, gleam: 0, divider: 16777215, ink: 16777215, upload: 16777215, download: 16777215}
+    if appearance == TZ_OVERLAY_LIGHT_CONTRAST:
+        ret MeterPalette{top: 16777215, bottom: 16777215, gleam: 16777215, divider: 0, ink: 0, upload: 0, download: 0}
+    if appearance == TZ_OVERLAY_DARK_GLASS || appearance == TZ_OVERLAY_DARK_SOLID:
+        ret MeterPalette{top: 3424080, bottom: 1054759, gleam: 6846089, divider: 4675436, ink: 15792127, upload: 11388415, download: 7989962}
+    ret MeterPalette{top: 16514559, bottom: 14477813, gleam: 16777215, divider: 10794954, ink: 1320765, upload: 2638203, download: 1269072}
 
 fn meter_sample(m:*Meter, now:i64):
     unsafe:
@@ -49,7 +63,7 @@ fn meter_text(s:*GuiSurface, x:i64, width:i64, value:*u8, color:i64):
     unsafe:
         let left:i64 = x * s[0].width / METER_WIDTH
         let edge:i64 = (x + width) * s[0].width / METER_WIDTH
-        let size:i64 = 15 * s[0].height / METER_HEIGHT
+        let size:i64 = 14 * s[0].height / METER_HEIGHT
         let available:i64 = edge - left
         if size < 1 || available < 1:
             ret 0
@@ -71,44 +85,57 @@ fn meter_text(s:*GuiSurface, x:i64, width:i64, value:*u8, color:i64):
         gui.gui_clip_reset()
         ret result
 
-fn meter_rate(s:*GuiSurface, x:i64, rate:f64, ready:i64):
+fn meter_rate(s:*GuiSurface, x:i64, width:i64, rate:f64, ready:i64, ink:i64):
     unsafe:
         if ready == 0:
-            ret meter_text(s, x, 77, "—", METER_INK)
-        let units:*u8 = " Mbps"
+            ret meter_text(s, x, width, "—", ink)
+        let units:*u8 = " M/s"
         if rate < 0.99995000000000001:
             rate = rate * 1000.0
-            units = " kbps"
+            units = " K/s"
         else:
             if rate >= 999.95000000000005:
                 rate = rate / 1000.0
-                units = " Gbps"
+                units = " G/s"
         if rate > 1000000000.0:
             rate = 1000000000.0
         let tenths:i64 = (rate * 10.0 + 0.5) as i64
         let whole:*u8 = str.int_to_str(tenths / 10)
+        if whole == 0:
+            ret -1
         defer free(whole)
         let decimal:*u8 = str.int_to_str(tenths % 10)
+        if decimal == 0:
+            ret -1
         defer free(decimal)
         let number:*u8 = str.str_cat3(whole, ".", decimal)
+        if number == 0:
+            ret -1
         defer free(number)
         let display:*u8 = str.str_cat(number, units)
+        if display == 0:
+            ret -1
         defer free(display)
-        if whole == 0 || decimal == 0 || number == 0 || display == 0:
-            ret -1
-        ret meter_text(s, x, 77, display, METER_INK)
+        ret meter_text(s, x, width, display, ink)
 
-fn meter_draw(s:*GuiSurface, m:*Meter):
+fn meter_draw(s:*GuiSurface, m:*Meter, appearance:i64):
     unsafe:
-        if gui_win.fb_fill(METER_BG) != 0:
+        let palette:MeterPalette = meter_palette(appearance)
+        let w:i64 = s[0].width
+        let h:i64 = s[0].height
+        if gui_win.fb_gradient_v(0, 0, w, h, palette.top, palette.bottom) != 0:
             ret -1
-        if meter_text(s, 10, 15, "↑", METER_TX) != 0:
+        let inset:i64 = 12 * w / METER_WIDTH
+        let edge:i64 = h / METER_HEIGHT
+        gui_win.fb_fill_rect(inset, edge, w - 2 * inset, edge, palette.gleam)
+        gui_win.fb_fill_rect(w / 2, h / 4, edge, h / 2, palette.divider)
+        if meter_text(s, 9, 11, "↑", palette.upload) != 0:
             ret -1
-        if meter_rate(s, 29, m[0].upload, m[0].has_rate) != 0:
+        if meter_rate(s, 22, 47, m[0].upload, m[0].has_rate, palette.ink) != 0:
             ret -1
-        if meter_text(s, 119, 15, "↓", METER_RX) != 0:
+        if meter_text(s, 79, 11, "↓", palette.download) != 0:
             ret -1
-        if meter_rate(s, 138, m[0].download, m[0].has_rate) != 0:
+        if meter_rate(s, 92, 47, m[0].download, m[0].has_rate, palette.ink) != 0:
             ret -1
         ret gui.gui_present_region(0, 0, s[0].width, s[0].height)
 
@@ -123,6 +150,7 @@ fn main():
         let meter:Meter = Meter{}
         let next_sample:i64 = 0
         let redraw:i64 = 1
+        let appearance:i64 = -1
         while gui_win.fb_is_open() != 0:
             gui_win.fb_pump_events()
             if gui_win.fb_is_open() == 0:
@@ -137,11 +165,17 @@ fn main():
             if now < 0:
                 ret 2
             if now >= next_sample:
+                let current_appearance:i64 = gui_win.fb_overlay_appearance()
+                if current_appearance < 0:
+                    ret 2
+                if current_appearance != appearance:
+                    appearance = current_appearance
+                    redraw = 1
                 if meter_sample(&meter, now) != 0:
                     redraw = 1
                 next_sample = now + METER_INTERVAL_US
             if redraw != 0:
-                if meter_draw(&surface, &meter) != 0:
+                if meter_draw(&surface, &meter, appearance) != 0:
                     ret 2
                 redraw = 0
             now = gui_win.fb_time_us()

@@ -43,6 +43,9 @@ support notes.
   and borders with live style changes and a cached GDI fallback.
 - Added cached UTF-8 text layers for Windows GUI compositing and local
   clipping for image, shape, and text layers.
+- Made Network Meter narrower with a rounded translucent background that
+  follows Windows appearance. The MSI includes its executable, runtime,
+  and Start menu shortcut.
 - Enabled native Windows x86 GUI executables with the matching 32-bit SDK.
 - Changed the formatter default to four spaces per block. Existing
   two-space source remains supported.

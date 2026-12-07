@@ -790,6 +790,15 @@ fallback. It samples native interface counters once per second and uses
 existing traffic. Drag the overlay by its body. To exit, right-click its
 notification-area icon or the overlay itself and choose **Exit**.
 
+The overlay is 148 × 30 at 96 DPI. Its rounded, translucent background
+follows the Windows app light or dark mode within one second. It uses an
+opaque palette when Windows transparency is disabled and switches to
+high-contrast colors when Windows high contrast is active.
+
+The Windows MSI includes the prebuilt Network Meter and its matching
+`tnrt.dll`. Open **TezzNative Network Meter** from Start or run
+`network_meter.exe` from the SDK's `bin` directory.
+
 Build with `--windows-gui` to launch the overlay without a console window.
 Keep the generated executable and its accompanying `tnrt.dll` together.
 

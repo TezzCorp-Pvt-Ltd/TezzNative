@@ -51,6 +51,7 @@ ARCHITECTURES = {
     "macos": {0x01000007: "x64", 0x0100000C: "arm64"},
 }
 MANIFEST = "sdk-manifest.json"
+NETWORK_METER = "network_meter.exe"
 LSP_PROTOCOL = "tezz-lsp-v1"
 LAUNCHERS = {
     "windows": "tezz.exe",
@@ -249,8 +250,41 @@ def stage_sources(target):
         stage_registry(target, name)
 
 
+def verify_network_meter(bin_dir, arch):
+    executable = bin_dir / NETWORK_METER
+    require_architecture(executable, "windows", arch)
+    require_architecture(bin_dir / "tnrt.dll", "windows", arch)
+    with executable.open("rb") as stream:
+        stream.seek(60)
+        pe = int.from_bytes(stream.read(4), "little")
+        stream.seek(pe + 24 + 68)
+        if int.from_bytes(stream.read(2), "little") != 2:
+            raise ValueError("The packaged Network Meter must use the Windows GUI subsystem")
+
+
+def stage_network_meter(target, arch):
+    bin_dir = target / "bin"
+    compiler = bin_dir / "tezzc.exe"
+    source = target / "examples/dx/network_meter.tn"
+    env = dict(os.environ, TEZZ_SDK_ROOT=str(target))
+    with tempfile.TemporaryDirectory(prefix="network-meter-", dir=target.parent) as directory:
+        work = Path(directory).resolve()
+        subprocess.run([compiler, "buildexe", source, work / NETWORK_METER, "--windows-gui", "--verify"],
+                       cwd=target, env=env, check=True, timeout=90)
+        verify_network_meter(work, arch)
+        for library in work.glob("*.dll"):
+            require_architecture(library, "windows", arch)
+            destination = bin_dir / library.name
+            if destination.exists():
+                if digest(library) != digest(destination):
+                    raise ValueError(f"Network Meter runtime differs from SDK binary: {library.name}")
+            else:
+                shutil.copy2(library, destination)
+        shutil.copy2(work / NETWORK_METER, bin_dir / NETWORK_METER)
+
+
 def stage_payload(target, native, platform, arch, dependencies, curl_library=None, curl_notices=None,
-                  openssl_license=None):
+                  openssl_license=None, network_meter=False):
     if target.exists() and any(target.iterdir()):
         raise ValueError(f"Stage into an empty directory: {target}")
     if (curl_library is None) != (curl_notices is None):
@@ -327,6 +361,8 @@ def stage_payload(target, native, platform, arch, dependencies, curl_library=Non
             raise ValueError("The compiler build does not provide the native language server")
     if curl_library:
         check_client_provider(target, compiler, platform)
+    if network_meter:
+        stage_network_meter(target, arch)
     manifest = {
         "schema": 1,
         "version": json.loads((target / "version.json").read_text(encoding="utf-8"))["version"],
@@ -354,6 +390,8 @@ def verify_payload(target, platform, arch):
         raise ValueError(f"SDK content failed SHA-256 verification: {', '.join(changed[:10])}")
     for name in (*sdk_binaries(platform, arch), *sdk_dependencies(platform, arch, [target / "bin"])):
         require_architecture(target / "bin" / name, platform, arch)
+    if platform == "windows" and f"bin/{NETWORK_METER}" in files:
+        verify_network_meter(target / "bin", arch)
         if platform == "macos":
             verify_macos_dependencies(target / "bin" / name)
     for name in OPTIONAL[platform]:
@@ -460,10 +498,13 @@ def main():
     parser.add_argument("--curl-library", type=Path, help="bundle a native HTTP/2 and HTTP/3 libcurl")
     parser.add_argument("--curl-notices", type=Path, help="directory of libcurl and its embedded dependencies' licenses")
     parser.add_argument("--openssl-license", type=Path, help="OpenSSL license for a macOS SDK archive")
+    parser.add_argument("--network-meter", action="store_true", help="build the Windows Network Meter in the staged SDK")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.arch not in ARCHITECTURES[args.platform].values():
         parser.error(f"unsupported SDK architecture for {args.platform}: {args.arch}")
+    if args.network_meter and (args.platform != "windows" or args.mode != "stage"):
+        parser.error("--network-meter requires Windows SDK staging")
     if bool(args.curl_library) != bool(args.curl_notices):
         parser.error("--curl-library and --curl-notices must be supplied together")
     if args.platform == "macos":
@@ -479,7 +520,7 @@ def main():
         sdk_archive(args.output.resolve(), args)
     else:
         stage_payload(args.output.resolve(), args.native_dir, args.platform, args.arch, args.dependency_dir,
-                      args.curl_library, args.curl_notices, args.openssl_license)
+                      args.curl_library, args.curl_notices, args.openssl_license, args.network_meter)
     print(f"Verified SDK payload for {args.platform}-{args.arch}: {args.output}")
 
 

@@ -60,7 +60,7 @@ try {
   $msi = Join-Path $work ([IO.Path]::GetFileName($OutputPath))
   $sdk = Join-Path $RepoRoot "tools/release/sdk_payload.py"
   $sdkArgs = @("stage", "--platform", "windows", "--arch", $Architecture, "--native-dir", $NativeDir,
-               "--dependency-dir", $DependencyDir, "--output", $payload)
+               "--dependency-dir", $DependencyDir, "--output", $payload, "--network-meter")
   if ($CurlLibrary) { $sdkArgs += @("--curl-library", $CurlLibrary, "--curl-notices", $CurlNotices) }
   & python $sdk @sdkArgs
   if ($LASTEXITCODE -ne 0) { throw "Staging the Windows SDK failed." }
@@ -72,6 +72,14 @@ try {
   $ns.AddNamespace("w", "http://schemas.microsoft.com/wix/2006/wi")
   $win64 = if ($Architecture -eq "x86") { "no" } else { "yes" }
   foreach ($component in $xml.SelectNodes("//w:Component", $ns)) { $component.SetAttribute("Win64", $win64) }
+  $meter = $xml.SelectSingleNode('//w:File[@Source="$(var.PayloadRoot)\bin\network_meter.exe"]', $ns)
+  if (-not $meter) { throw "WiX did not harvest the Network Meter executable." }
+  $shortcut = $xml.CreateElement("Shortcut", $ns.LookupNamespace("w"))
+  $shortcut.SetAttribute("Id", "TezzNativeNetworkMeter")
+  $shortcut.SetAttribute("Name", "TezzNative Network Meter")
+  $shortcut.SetAttribute("Directory", "ProgramMenuFolder")
+  $shortcut.SetAttribute("Advertise", "yes")
+  $null = $meter.AppendChild($shortcut)
   $xml.Save($harvest)
 
   $objDir = Join-Path $work "obj"
