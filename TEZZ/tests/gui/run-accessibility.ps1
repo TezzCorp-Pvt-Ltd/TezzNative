@@ -29,11 +29,11 @@ public static class NativeAccess {
 }
 '@
 
-function Find-Named($Element, [string]$Name) {
+function Find-Named($Element, [string]$Name, $Scope = [System.Windows.Automation.TreeScope]::Descendants) {
     $condition = New-Object System.Windows.Automation.PropertyCondition (
         [System.Windows.Automation.AutomationElement]::NameProperty, $Name
     )
-    $Element.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+    $Element.FindFirst($Scope, $condition)
 }
 
 function Wait-Result([scriptblock]$Probe, [string]$What) {
@@ -80,19 +80,24 @@ try {
                 $handle = [NativeAccess]::DemoWindow($proc.Id)
                 if ($handle -ne [IntPtr]::Zero) { $handle }
             } 'app HWND'
-            $null = Wait-Result { [NativeAccess]::ChildCount($hwnd) -ge 3 } 'MSAA children'
+            $null = Wait-Result { [NativeAccess]::ChildCount($hwnd) -eq 2 } 'two direct MSAA children'
 
             $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
-            $toggle = Wait-Result { Find-Named $root 'Toggle notifications' } 'named button'
+            $children = [System.Windows.Automation.TreeScope]::Children
+            $settings = Wait-Result { Find-Named $root 'Notification preferences' } 'preferences group'
+            $delivery = Wait-Result { Find-Named $settings 'Delivery' $children } 'nested delivery group'
+            if ($settings.Current.ControlType -ne [System.Windows.Automation.ControlType]::Group -or
+                $delivery.Current.ControlType -ne [System.Windows.Automation.ControlType]::Group) { throw 'Incorrect group role' }
+            $toggle = Wait-Result { Find-Named $delivery 'Toggle notifications' $children } 'nested button'
             if ($toggle.Current.ControlType -ne [System.Windows.Automation.ControlType]::Button) { throw 'Incorrect button role' }
-            $null = Wait-Result { Find-Named $root 'Notifications off' } 'initial status'
+            $null = Wait-Result { Find-Named $settings 'Notifications off' $children } 'initial status'
             $toggle.SetFocus()
             $null = Wait-Result { if ($toggle.Current.HasKeyboardFocus) { $true } } 'button focus'
             $toggle.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-            $null = Wait-Result { Find-Named $root 'Notifications on' } 'updated status'
+            $null = Wait-Result { Find-Named $settings 'Notifications on' $children } 'updated status'
             (Find-Named $root 'Close').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
             if (!$proc.WaitForExit(10000) -or $proc.ExitCode) { throw "App did not close cleanly in $mode mode" }
-            Write-Output "PASS $mode cross-process UI Automation name, role, focus, invoke and dynamic label"
+            Write-Output "PASS $mode cross-process UI Automation hierarchy, role, focus, invoke and dynamic label"
         } finally {
             if (!$proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }
             $proc.Dispose()

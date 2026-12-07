@@ -24,7 +24,7 @@ support notes.
 - Added native retained text fields that follow layout, scrolling, inherited
   state, and keyboard focus order.
 - Added Windows accessibility for retained labels, buttons, and named panels,
-  including names, states, focus, and button activation.
+  including nested groups, names, states, focus, and button activation.
 - Enabled native Windows x86 GUI executables with the matching 32-bit SDK.
 - Changed the formatter default to four spaces per block. Existing
   two-space source remains supported.

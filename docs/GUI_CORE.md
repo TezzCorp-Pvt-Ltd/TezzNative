@@ -538,8 +538,10 @@ Windows executable with `tezzc buildexe` and `--windows-gui`.
 Call `tzgui.tree_publish_accessibility(&tree)` after layout, viewport, text, or
 focus changes with the tree's host window selected. The Windows accessibility
 tree exposes labels, buttons, and named panels, including clipped bounds,
-disabled state, and keyboard focus. It also exposes native child controls
-through their Windows providers.
+disabled state, and keyboard focus. Each retained node appears under its
+nearest named panel. Unnamed layout panels carry their children through to
+the next named ancestor or the window. Hidden subtrees are omitted. Native
+child controls appear under the window through their Windows providers.
 
 Displayed text supplies the widget's name by default. Pass a UTF-8 name to
 `widget_set_accessible_name` for an icon-only control or a different spoken
@@ -554,12 +556,14 @@ click. The provider declines actions on disabled or offscreen widgets.
 
 The [notification settings example](../TEZZ/examples/dx/accessibility_demo.tn)
 demonstrates the Windows UI Automation and Microsoft Active Accessibility
-bridge. The retained nodes appear as siblings under the window's client
-area and support focus and button invocation. [Microsoft UI Automation and Active Accessibility](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-msaa)
+bridge. It publishes a named panel inside another named panel and supports
+focus and invocation on the nested button. The provider keeps the last
+published tree if a snapshot fails validation.
+[Microsoft UI Automation and Active Accessibility](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-msaa)
 
 Open work includes Linux and macOS desktop backends, directly rendered text
-controls, hierarchical accessibility for custom composite widgets, and
-GPU-backed compositing.
+controls, role-specific automation patterns for composite widgets such as
+lists and trees, and GPU-backed compositing.
 
 Run the [retained widget example](../TEZZ/examples/dx/tzgui_core_demo.tn)
 with `tezzc run TEZZ/examples/dx/tzgui_core_demo.tn --bc` from the repository
