@@ -33,6 +33,8 @@ support notes.
   Ctrl and Shift gestures and a programmatic selection API.
 - Added live colors, fonts, row sizing, and caption styling for native
   Windows lists and trees, with system palette support in high contrast.
+- Exposed the full tree row selection to Windows UI Automation,
+  including additive selection, selection change events, and collapsed rows.
 - Enabled native Windows x86 GUI executables with the matching 32-bit SDK.
 - Changed the formatter default to four spaces per block. Existing
   two-space source remains supported.

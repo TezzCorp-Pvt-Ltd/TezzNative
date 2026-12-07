@@ -36,6 +36,21 @@ public interface NativeSelectionItem {
     void RemoveFromSelection();
 }
 
+[ComImport, Guid("14314595-b4bc-4055-95f2-58f2e42c9855"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface NativeElementArray {
+    int Length();
+    NativeElement GetElement(int index);
+}
+
+[ComImport, Guid("5ed5202e-b2ac-47a6-b638-4b0bf140d78e"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface NativeSelection {
+    NativeElementArray CurrentSelection();
+    [return: MarshalAs(UnmanagedType.Bool)]
+    bool CanSelectMultiple();
+    [return: MarshalAs(UnmanagedType.Bool)]
+    bool IsSelectionRequired();
+}
+
 [ComImport, Guid("619be086-1f4e-4ee4-bafa-210128738730"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 public interface NativeExpandCollapse {
     void Expand();
@@ -57,14 +72,17 @@ public interface NativeToggle {
 public sealed class AutomationControl {
     private const int ControlType = 30003, NameProperty = 30005;
     private const int HasKeyboardFocus = 30008, WindowHandle = 30020;
+    private const int IsOffscreenProperty = 30022;
     private const int InvokePattern = 10000, SelectionItem = 10010, ExpandCollapse = 10005;
     private const int TogglePattern = 10015, SelectionItemIsSelected = 30079;
+    private const int SelectionPattern = 10001;
     private readonly NativeElement element;
     internal AutomationControl(NativeElement element) { this.element = element; }
     public string Name { get { return Convert.ToString(element.GetCurrentPropertyValue(NameProperty)); } }
     public int Kind { get { return Convert.ToInt32(element.GetCurrentPropertyValue(ControlType)); } }
     public int Handle { get { return Convert.ToInt32(element.GetCurrentPropertyValue(WindowHandle)); } }
     public bool HasFocus { get { return Convert.ToBoolean(element.GetCurrentPropertyValue(HasKeyboardFocus)); } }
+    public bool IsOffscreen { get { return Convert.ToBoolean(element.GetCurrentPropertyValue(IsOffscreenProperty)); } }
     public void Focus() { element.SetFocus(); }
     private NativeSelectionItem Selection { get { return (NativeSelectionItem)element.GetCurrentPattern(SelectionItem); } }
     public bool IsSelected {
@@ -73,6 +91,17 @@ public sealed class AutomationControl {
     public void Select() { Selection.Select(); }
     public void AddToSelection() { Selection.AddToSelection(); }
     public void RemoveFromSelection() { Selection.RemoveFromSelection(); }
+    private NativeSelection SelectionContainer { get { return (NativeSelection)element.GetCurrentPattern(SelectionPattern); } }
+    public bool AllowsMultiple { get { return SelectionContainer.CanSelectMultiple(); } }
+    public bool RequiresSelection { get { return SelectionContainer.IsSelectionRequired(); } }
+    public string[] SelectedNames() {
+        NativeElementArray selected = SelectionContainer.CurrentSelection();
+        if (selected == null) return new string[0];
+        string[] names = new string[selected.Length()];
+        for (int i = 0; i < names.Length; i++)
+            names[i] = new AutomationControl(selected.GetElement(i)).Name;
+        return names;
+    }
     public void Invoke() { ((NativeInvoke)element.GetCurrentPattern(InvokePattern)).Invoke(); }
     private NativeExpandCollapse Branch { get { return (NativeExpandCollapse)element.GetCurrentPattern(ExpandCollapse); } }
     public int BranchState { get { return Branch.GetCurrentState(); } }
@@ -206,15 +235,28 @@ try {
             if (![NativeAccess]::KeyDown($channels, 0x28)) { throw 'Could not send list navigation key' }
             $null = Wait-Result { Find-Named $root 'Desktop selected' } 'list keyboard selection event'
             if (![NativeAccess]::KeyDown($channels, 9)) { throw 'Could not send Tab to list' }
-            $null = Wait-Result { if ($rules.HasFocus) { $true } } 'tab navigation to tree'
-
             $team = Wait-Result { Find-Named $rules 'Team' } 'team tree item'
+            $null = Wait-Result { if ($rules.HasFocus -or $team.HasFocus) { $true } } 'tab navigation to tree'
+            if (!$rules.AllowsMultiple -or $rules.RequiresSelection -or $rules.SelectedNames().Length) {
+                throw 'Incorrect initial tree selection capabilities'
+            }
             if ($team.BranchState -ne 0) { throw 'Tree branch should start collapsed' }
             $team.Expand()
             $null = Wait-Result { if ($team.BranchState -eq 1) { $true } } 'tree expansion'
             $digest = Wait-Result { Find-Named $team 'Weekly digest' } 'nested tree item'
+            if ($digest.IsOffscreen) { throw 'Expanded tree item reports offscreen' }
             $digest.Select()
             $null = Wait-Result { Find-Named $root 'Weekly digest selected' } 'tree selection event'
+            $team.AddToSelection()
+            $null = Wait-Result { Find-Named $root 'Both rule rows selected' } 'extended tree selection event'
+            if (!$team.IsSelected -or !$digest.IsSelected -or ($rules.SelectedNames() -join '|') -ne 'Team|Weekly digest') {
+                throw 'Tree multi-selection did not enumerate both rows'
+            }
+            $team.RemoveFromSelection()
+            $null = Wait-Result { Find-Named $root 'Weekly digest selected' } 'removed tree selection event'
+            if ($team.IsSelected -or ($rules.SelectedNames() -join '|') -ne 'Weekly digest') {
+                throw 'Tree still reports a removed selection'
+            }
             $team.Toggle()
             $null = Wait-Result { Find-Named $root 'Team checked' } 'first tree checkbox event'
             $digest.Focus()
@@ -224,9 +266,16 @@ try {
             if ($digest.CheckState -ne 1) { throw 'Tree item does not report checked state' }
             $team.Collapse()
             $null = Wait-Result { if ($team.BranchState -eq 0) { $true } } 'tree collapse'
+            if (!$digest.IsOffscreen) { throw 'Collapsed descendant reports visible bounds' }
+            if (!$digest.IsSelected -or ($rules.SelectedNames() -join '|') -ne 'Weekly digest') {
+                throw 'Collapsed tree discarded its selected descendant'
+            }
+            $digest.RemoveFromSelection()
+            $null = Wait-Result { Find-Named $root 'No rule rows selected' } 'tree selection cleared'
+            if ($rules.SelectedNames().Length) { throw 'Tree selection remained after clearing its last row' }
             (Find-Named $root 'Close' $children).Invoke()
             if (!$proc.WaitForExit(10000) -or $proc.ExitCode) { throw "App did not close cleanly in $mode mode" }
-            Write-Output "PASS $mode UI Automation hierarchy, list multi-selection, tree checkboxes and keyboard navigation"
+            Write-Output "PASS $mode UI Automation hierarchy, list and tree multi-selection, checkboxes and keyboard navigation"
         } finally {
             if (!$proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }
             $proc.Dispose()

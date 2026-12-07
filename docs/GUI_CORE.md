@@ -577,9 +577,13 @@ Windows supplies keyboard navigation and tree expansion through its native
 controls. UI Automation can add and remove list selections and toggle tree
 checkboxes. The Windows list provider can return a false
 `CanSelectMultiple` value even when item-level selection actions work.
-For multi-select trees, the native Windows provider exposes the caret
-through its single-selection pattern. TezzNative exposes the complete
-row selection through its collection API.
+For multi-select trees, TezzNative exposes the full set through the UI
+Automation Selection pattern. Assistive clients can select a single row,
+add or remove individual rows, and track selection and keyboard focus
+independently. The provider also exposes branch expansion, checkboxes,
+and offscreen descendants. The legacy MSAA tree provider reports the
+native caret.
+[Windows UI Automation Selection pattern](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-implementingselection)
 [Windows list boxes](https://learn.microsoft.com/en-us/windows/win32/winauto/list-box) ·
 [Windows tree views](https://learn.microsoft.com/en-us/windows/win32/winauto/tree-view-control)
 
@@ -658,8 +662,7 @@ continue to provide keyboard input and accessibility while using the app's
 palette. [Windows list box drawing](https://learn.microsoft.com/en-us/windows/win32/controls/about-list-boxes) · [Windows tree custom draw](https://learn.microsoft.com/en-us/windows/win32/controls/nm-customdraw-tree-view)
 
 Open work includes Linux and macOS desktop backends, directly rendered text
-controls, fully custom collection rendering, full UI Automation exposure
-for multi-select trees, and GPU-backed compositing.
+controls, fully custom collection rendering, and GPU-backed compositing.
 
 Run the [retained widget example](../TEZZ/examples/dx/tzgui_core_demo.tn)
 with `tezzc run TEZZ/examples/dx/tzgui_core_demo.tn --bc` from the repository
