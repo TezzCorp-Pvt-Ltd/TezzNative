@@ -147,6 +147,7 @@ $DefaultInclude = @(
   "download/sdk/examples/dx/http_server_route_once.tn",
   "download/sdk/examples/dx/c_extern_call.tn",
   "download/sdk/examples/dx/native_build.tn",
+  "download/sdk/examples/dx/retained_notes.tn",
   "download/sdk/examples/dx/tezzdb_small.tn",
   "download/sdk/lib/std.tn",
   "download/sdk/lib/io.tn",
@@ -157,6 +158,7 @@ $DefaultInclude = @(
   "download/sdk/lib/arena.tn",
   "download/sdk/lib/net.tn",
   "download/sdk/lib/llm_core.tn",
+  "download/sdk/lib/tzgui_edit.tn",
   "download/sdk/tools/tezz.tn",
   "download/sdk/tools/tezz_lsp.tn",
   "download/sdk/tezznative-vscode/snippets/snippets.json"
