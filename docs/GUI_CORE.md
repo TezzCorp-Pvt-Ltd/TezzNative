@@ -626,8 +626,39 @@ set, `x` is zero and `y` is the remaining checked count.
 The notification settings example shows native list and tree events alongside
 retained button activation. [Notification settings example](../TEZZ/examples/dx/accessibility_demo.tn)
 
+#### Style native collections
+
+Start with `tzgui_native.collection_style_default()`, change the fields you
+need, and pass the style to `collection_set_style(control, &style, family)`.
+The palette covers row backgrounds, text, selected rows, disabled text,
+captions, and tree connector lines. Colors use `0xRRGGBB`. Use `-1` for a
+system color. Windows high contrast takes priority over the custom palette.
+
+Font size, row height, caption height, and list padding use 96-DPI units.
+Font size, row height, and caption height accept zero for their defaults.
+Zero list padding gives edge-to-edge text placement. Font weight accepts
+1–1,000 or zero for the default. Pass a UTF-8 Windows font family name or
+null for Segoe UI. Windows supplies the glyphs and native scrollbars,
+tree expanders, and checkboxes.
+
+```tn
+style:TzCollectionStyle = tzgui_native.collection_style_default()
+style.background = 0x1D2B38
+style.text = 0xE7EFF7
+style.selection_background = 0x21695E
+style.selection_text = 0xF0FFF9
+style.row_height = 24
+style.list_padding = 8
+tzgui_native.collection_set_style(channels, &style, "Segoe UI")
+```
+
+Pass a null style to restore the default colors, font, and sizing. Live style
+changes preserve items, focus, selection, and expansion. The native controls
+continue to provide keyboard input and accessibility while using the app's
+palette. [Windows list box drawing](https://learn.microsoft.com/en-us/windows/win32/controls/about-list-boxes) · [Windows tree custom draw](https://learn.microsoft.com/en-us/windows/win32/controls/nm-customdraw-tree-view)
+
 Open work includes Linux and macOS desktop backends, directly rendered text
-controls, custom styled collection widgets, full UI Automation exposure
+controls, fully custom collection rendering, full UI Automation exposure
 for multi-select trees, and GPU-backed compositing.
 
 Run the [retained widget example](../TEZZ/examples/dx/tzgui_core_demo.tn)
