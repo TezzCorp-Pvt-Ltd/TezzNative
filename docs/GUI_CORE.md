@@ -563,13 +563,18 @@ published tree if a snapshot fails validation.
 
 ### Native Windows lists and trees
 
-Use `tzgui_native.collection_create(kind, &bounds, name)` with
-`TZ_COLLECTION_LIST` or `TZ_COLLECTION_TREE` while the owning window is
-selected. The name appears above the control and supplies its accessible
+Use `tzgui_native.collection_create(kind, &bounds, name)` while the owning
+window is selected. `TZ_COLLECTION_LIST` and `TZ_COLLECTION_TREE` provide
+single selection. `TZ_COLLECTION_LIST_MULTI` enables Ctrl and Shift
+selection. `TZ_COLLECTION_TREE_CHECK` adds independent checkboxes to tree
+items and keeps a single keyboard selection. The name appears above the
+control and supplies its accessible
 label. Bounds include the caption and use framebuffer coordinates.
 `tzgui_native.collection_place` updates bounds after layout or resize.
-Windows supplies keyboard navigation, single selection, and tree
-expansion through its native controls and accessibility providers.
+Windows supplies keyboard navigation and tree expansion through its native
+controls. UI Automation can add and remove list selections and toggle tree
+checkboxes. The Windows list provider can return a false
+`CanSelectMultiple` value even when item-level selection actions work.
 [Windows list boxes](https://learn.microsoft.com/en-us/windows/win32/winauto/list-box) ·
 [Windows tree views](https://learn.microsoft.com/en-us/windows/win32/winauto/tree-view-control)
 
@@ -577,8 +582,12 @@ expansion through its native controls and accessibility providers.
 | --- | --- |
 | `fb_collection_add(control, parent, text)` | Appends a UTF-8 label and returns a positive item ID. Use parent `0` for list rows and top-level tree nodes. |
 | `fb_collection_remove(control, item)` | Removes a row or an entire tree branch. Pass item `0` to clear the control. |
-| `fb_collection_select(control, item)` | Selects the item or clears selection when item is `0`. |
-| `fb_collection_selected(control)` | Returns the selected item ID or `0` for an empty selection. |
+| `fb_collection_select(control, item)` | Replaces the selection with the given item. Pass `0` to clear selection. |
+| `fb_collection_selected(control)` | Returns the first selected item ID or `0` for an empty selection. |
+| `fb_collection_selection(control, items, capacity)` | Copies selected IDs in display order up to capacity and returns the total selection count. |
+| `fb_collection_set_selected(control, item, selected)` | Adds or removes one item in a multi-select list. |
+| `fb_collection_checked(control, items, capacity)` | Copies checked tree item IDs in insertion order up to capacity and returns the total checked count. |
+| `fb_collection_set_checked(control, item, checked)` | Checks or unchecks one tree item independently of the other items and the keyboard selection. |
 | `fb_collection_expand(control, item, expanded)` | Expands or collapses a tree branch. |
 | `fb_collection_focus(control)` | Moves keyboard focus to a visible, enabled control. |
 | `fb_collection_state(control, visible, enabled)` | Sets the visibility and enabled state of the control and its label. |
@@ -589,16 +598,26 @@ control and survive changes to row positions. Mutating operations return
 `0` on success, and invalid operations return `-1`. Unsupported hosts
 return `-3`. Each control supports up to 65,536 items, with up to 1,024
 UTF-16 code units per caption or item name.
+Use a null buffer with capacity zero to query a count without copying IDs.
+Collapsed tree branches retain their checkboxes. Removing a branch removes
+its checked descendants from the checked set.
 
 Listen for `TZ_EVENT_COLLECTION` in the window event loop. Its `data` field
 holds the control ID, `x` holds the item ID, and `key` identifies selection,
 activation, expansion, collapse, or Tab. The `mods` field identifies
 Shift+Tab. Use the Tab event to route focus among the controls in your layout.
+For `TZ_COLLECTION_SELECTION_CHANGED`, `x` is the first selected ID or zero
+and `y` is the selection count. A count of `-1` indicates that the runtime
+could not capture the event snapshot. Query the selection to read the current
+state. For `TZ_COLLECTION_CHECK_CHANGED`, a positive `x` identifies the
+changed item and `y` is its new check state. If a deletion changes the checked
+set, `x` is zero and `y` is the remaining checked count.
 The notification settings example shows native list and tree events alongside
 retained button activation. [Notification settings example](../TEZZ/examples/dx/accessibility_demo.tn)
 
 Open work includes Linux and macOS desktop backends, directly rendered text
-controls, custom styled collection widgets, and GPU-backed compositing.
+controls, custom styled collection widgets, tree row multi-selection, and
+GPU-backed compositing.
 
 Run the [retained widget example](../TEZZ/examples/dx/tzgui_core_demo.tn)
 with `tezzc run TEZZ/examples/dx/tzgui_core_demo.tn --bc` from the repository

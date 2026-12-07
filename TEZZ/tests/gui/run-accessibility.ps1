@@ -32,6 +32,8 @@ public interface NativeElement {
 [ComImport, Guid("a8efa66a-0fda-421a-9194-38021f3578ea"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 public interface NativeSelectionItem {
     void Select();
+    void AddToSelection();
+    void RemoveFromSelection();
 }
 
 [ComImport, Guid("619be086-1f4e-4ee4-bafa-210128738730"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -46,10 +48,17 @@ public interface NativeInvoke {
     void Invoke();
 }
 
+[ComImport, Guid("94cf8058-9b8d-4ab9-8bfd-4cd0a33c8c70"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface NativeToggle {
+    void Toggle();
+    int GetCurrentState();
+}
+
 public sealed class AutomationControl {
     private const int ControlType = 30003, NameProperty = 30005;
     private const int HasKeyboardFocus = 30008, WindowHandle = 30020;
     private const int InvokePattern = 10000, SelectionItem = 10010, ExpandCollapse = 10005;
+    private const int TogglePattern = 10015, SelectionItemIsSelected = 30079;
     private readonly NativeElement element;
     internal AutomationControl(NativeElement element) { this.element = element; }
     public string Name { get { return Convert.ToString(element.GetCurrentPropertyValue(NameProperty)); } }
@@ -57,12 +66,21 @@ public sealed class AutomationControl {
     public int Handle { get { return Convert.ToInt32(element.GetCurrentPropertyValue(WindowHandle)); } }
     public bool HasFocus { get { return Convert.ToBoolean(element.GetCurrentPropertyValue(HasKeyboardFocus)); } }
     public void Focus() { element.SetFocus(); }
-    public void Select() { ((NativeSelectionItem)element.GetCurrentPattern(SelectionItem)).Select(); }
+    private NativeSelectionItem Selection { get { return (NativeSelectionItem)element.GetCurrentPattern(SelectionItem); } }
+    public bool IsSelected {
+        get { object value = element.GetCurrentPropertyValue(SelectionItemIsSelected); return value is bool && (bool)value; }
+    }
+    public void Select() { Selection.Select(); }
+    public void AddToSelection() { Selection.AddToSelection(); }
+    public void RemoveFromSelection() { Selection.RemoveFromSelection(); }
     public void Invoke() { ((NativeInvoke)element.GetCurrentPattern(InvokePattern)).Invoke(); }
     private NativeExpandCollapse Branch { get { return (NativeExpandCollapse)element.GetCurrentPattern(ExpandCollapse); } }
     public int BranchState { get { return Branch.GetCurrentState(); } }
     public void Expand() { Branch.Expand(); }
     public void Collapse() { Branch.Collapse(); }
+    private NativeToggle Check { get { return (NativeToggle)element.GetCurrentPattern(TogglePattern); } }
+    public void Toggle() { Check.Toggle(); }
+    public int CheckState { get { return Check.GetCurrentState(); } }
     internal AutomationControl Find(int scope, object condition) {
         NativeElement found = element.FindFirst(scope, condition);
         return found == null ? null : new AutomationControl(found);
@@ -174,8 +192,16 @@ try {
                 throw "Incorrect collection names '$($channels.Name)' and '$($rules.Name)'"
             }
             $email = Wait-Result { Find-Named $channels 'Email' } 'email list item'
+            $desktop = Wait-Result { Find-Named $channels 'Desktop' } 'desktop list item'
             $email.Select()
             $null = Wait-Result { Find-Named $root 'Email selected' } 'list selection event'
+            $desktop.AddToSelection()
+            $null = Wait-Result { Find-Named $root 'Both channels selected' } 'extended selection event'
+            if (!$email.IsSelected -or !$desktop.IsSelected) { throw 'UI Automation did not report both items selected' }
+            $email.RemoveFromSelection()
+            $null = Wait-Result { Find-Named $root 'Desktop selected' } 'removed selection event'
+            $email.Select()
+            $null = Wait-Result { Find-Named $root 'Email selected' } 'replacement selection event'
             $channels.Focus()
             if (![NativeAccess]::KeyDown($channels, 0x28)) { throw 'Could not send list navigation key' }
             $null = Wait-Result { Find-Named $root 'Desktop selected' } 'list keyboard selection event'
@@ -189,11 +215,18 @@ try {
             $digest = Wait-Result { Find-Named $team 'Weekly digest' } 'nested tree item'
             $digest.Select()
             $null = Wait-Result { Find-Named $root 'Weekly digest selected' } 'tree selection event'
+            $team.Toggle()
+            $null = Wait-Result { Find-Named $root 'Team checked' } 'first tree checkbox event'
+            $digest.Focus()
+            $null = Wait-Result { if ($digest.HasFocus) { $true } } 'tree item keyboard focus'
+            if (![NativeAccess]::KeyDown($rules, 0x20)) { throw 'Could not send Space to tree' }
+            $null = Wait-Result { Find-Named $root 'Both rules checked' } 'keyboard tree checkbox event'
+            if ($digest.CheckState -ne 1) { throw 'Tree item does not report checked state' }
             $team.Collapse()
             $null = Wait-Result { if ($team.BranchState -eq 0) { $true } } 'tree collapse'
             (Find-Named $root 'Close' $children).Invoke()
             if (!$proc.WaitForExit(10000) -or $proc.ExitCode) { throw "App did not close cleanly in $mode mode" }
-            Write-Output "PASS $mode UI Automation hierarchy, invocation, list selection, tree expansion and keyboard navigation"
+            Write-Output "PASS $mode UI Automation hierarchy, list multi-selection, tree checkboxes and keyboard navigation"
         } finally {
             if (!$proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }
             $proc.Dispose()
