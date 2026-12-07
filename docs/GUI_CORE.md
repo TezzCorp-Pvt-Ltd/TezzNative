@@ -110,8 +110,26 @@ to 8,192 pixels per dimension. Layer operations return zero on success,
 apart from creation, which returns an ID. They return `-1` for invalid
 arguments, stale IDs, or the wrong window, `-2` when creation reaches a
 resource limit or fails to allocate, and `-3` on unsupported platforms.
-The [two-window example](../TEZZ/examples/dx/native_two_windows.tn) places
-a translucent layer in Project.
+#### Render rounded panels
+
+Use `fb_layer_shape(width, height)` for a procedural layer. Set its style
+with `fb_layer_shape_style(id, radius, first, last, axis, border_width, border)`.
+Colors use straight-alpha `0xAARRGGBB`. Pass the same color for both stops
+for a solid fill, or choose `TZ_LAYER_HORIZONTAL` or `TZ_LAYER_VERTICAL`
+for a gradient. Stops interpolate in premultiplied color space. Radius and
+border width are in framebuffer pixels. The radius clamps to half the
+shorter side. A border wider than the interior fills the shape.
+
+Shape layers share the image-layer limits, placement, opacity, and z-order.
+`fb_layer_write` accepts image layers. `fb_layer_shape_style` accepts shape
+layers. Use `fb_layer_remove` with either kind. A new shape is transparent
+until styled. Style changes invalidate the affected area for the next paint.
+
+Direct3D draws the fill, rounded edges, and border from shader parameters.
+A shape uses no image texture. The GDI fallback rasterizes a cached bitmap
+when the shape first needs it or its style changes. The
+[two-window example](../TEZZ/examples/dx/native_two_windows.tn) places a
+translucent gradient panel in Project. [HLSL interpolation](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/dx-graphics-hlsl-lerp)
 
 Regular Windows apps can call `fb_window_limits(min_w, min_h, max_w, max_h)`
 to bound interactive client resizing in 96-DPI units. Zero disables the
@@ -715,8 +733,8 @@ continue to provide keyboard input and accessibility while using the app's
 palette. [Windows list box drawing](https://learn.microsoft.com/en-us/windows/win32/controls/about-list-boxes) · [Windows tree custom draw](https://learn.microsoft.com/en-us/windows/win32/controls/nm-customdraw-tree-view)
 
 Open work includes Linux and macOS desktop backends, directly rendered text
-controls, fully custom collection rendering, and direct GPU rendering of widget
-shapes and text.
+controls, fully custom collection rendering, and GPU rendering of retained
+widget trees and text.
 
 Run the [retained widget example](../TEZZ/examples/dx/tzgui_core_demo.tn)
 with `tezzc run TEZZ/examples/dx/tzgui_core_demo.tn --bc` from the repository

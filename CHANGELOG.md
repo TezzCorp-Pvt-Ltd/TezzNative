@@ -39,6 +39,8 @@ support notes.
   uploads and GDI fallback for native child controls and unavailable hardware.
 - Added per-window image layers with partial pixel writes, z-order, opacity,
   and Direct3D 11 compositing with a GDI fallback.
+- Added procedural GUI layers for GPU-rendered rounded panels, gradients,
+  and borders with live style changes and a cached GDI fallback.
 - Enabled native Windows x86 GUI executables with the matching 32-bit SDK.
 - Changed the formatter default to four spaces per block. Existing
   two-space source remains supported.
