@@ -11,8 +11,32 @@ tezzc buildexe TEZZ/examples/dx/native_window.tn native_window.exe --verify
 .\native_window.exe
 ```
 
-The hosted framebuffer currently supports one window on its owning GUI thread.
-Use `tzgui_native.window_init` to open it and `window_close` to release it.
+Use `tzgui_native.window_init` for a single window and `window_close` to release
+it. For independent windows on the same GUI thread, call
+`tzgui_native.window_create(&window, title, width, height, dip)` with a
+zero-initialized `TzWindow` for each one. Pass `dip=1` for 96-DPI units or
+`dip=0` for pixels. Keep each window on its creating thread and call
+`window_close` once you have finished reading its events. Each window has its
+own framebuffer, edit controls, menus, and input events.
+
+The window helpers select the supplied window. Call `window_select` explicitly
+before calling low-level drawing, window, menu, or edit APIs on that window.
+Selection directs subsequent calls and leaves Windows keyboard focus alone.
+Read native events with `window_event_next`. It returns `1` for an event, `0`
+when the queue is empty, and `-1` on invalid arguments. The closed event can be
+read after Windows closes the window. Use `window_close` to release that handle.
+The process-wide synthetic events from `gui_event_push_*` stay in the
+`gui_event_next` path.
+
+The [two-window example](../TEZZ/examples/dx/native_two_windows.tn) keeps either
+window usable after the other closes. Use the `fb_window_*` calls directly
+when working without `TzWindow`. `fb_window_create` returns a positive handle
+and preserves the selected window. `fb_window_select(0)` selects the single
+window opened by the legacy initializers. `fb_window_release` closes an open
+managed window and discards its remaining events. Releasing the selected
+window selects the legacy window. All three calls return `-3` on unsupported
+platforms.
+
 `fb_pump_events` dispatches Win32 messages, including the title-bar close
 request. Check `window_is_open` after pumping and call `fb_wait_events` when
 the app is idle. Window creation returns an error on Linux and macOS.
@@ -472,9 +496,8 @@ focus. Hold Shift to scroll horizontally. Make the viewport itself a tab
 stop with `widget_set_focusable(&tree, panel_id, 1)` to scroll even when
 there are no visible focusable descendants.
 
-Open work includes Linux and macOS desktop backends, multiple top-level
-windows, retained text editing, accessibility for custom
-widgets, and GPU-backed compositing.
+Open work includes Linux and macOS desktop backends, retained text editing,
+accessibility for custom widgets, and GPU-backed compositing.
 
 Run the [retained widget example](../TEZZ/examples/dx/tzgui_core_demo.tn)
 with `tezzc run TEZZ/examples/dx/tzgui_core_demo.tn --bc` from the repository

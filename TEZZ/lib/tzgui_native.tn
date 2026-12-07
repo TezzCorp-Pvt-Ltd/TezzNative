@@ -9,6 +9,7 @@ struct TzWindow:
   height:int
   surf:GuiSurface
   ready:int
+  handle:int
 
 fn _window_refresh(w:*TzWindow) -> int:
   w[0].surf = GuiSurface{addr:gui_win.fb_addr(), width:gui_win.fb_width(), height:gui_win.fb_height(), pitch:gui_win.fb_pitch(), bpp:gui_win.fb_bpp()}
@@ -26,11 +27,35 @@ fn window_init(w:*TzWindow, title:str, width:int, height:int) -> int:
     _window_refresh(w)
   ret rc
 
+// Open an independent window into a zero-initialized TzWindow.
+fn window_create(w:*TzWindow, title:str, width:int, height:int, dip:int) -> int:
+  if w == 0 || w[0].ready != 0 || w[0].handle != 0: ret -1
+  handle:int = gui_win.fb_window_create(title, width, height, dip)
+  if handle <= 0: ret handle
+  if gui_win.fb_window_select(handle) != 0:
+    gui_win.fb_window_release(handle)
+    ret -1
+  w[0].title = title
+  w[0].handle = handle
+  w[0].ready = 1
+  ret _window_refresh(w)
+
+fn window_select(w:*TzWindow) -> int:
+  if w == 0 || (w[0].ready == 0 && w[0].handle == 0): ret -1
+  ret gui_win.fb_window_select(w[0].handle)
+
 fn window_is_open(w:*TzWindow) -> int:
-  if w == 0 || w[0].ready == 0: ret 0
+  if window_select(w) != 0: ret 0
   if gui_win.fb_is_open() != 0: ret 1
-  w[0] = TzWindow{}
+  handle:int = w[0].handle
+  w[0] = TzWindow{handle:handle}
   ret 0
+
+// Read a native event from this window, including its final closed event.
+fn window_event_next(w:*TzWindow, ev:*GuiEvent) -> int:
+  if ev == 0 || window_select(w) != 0: ret -1
+  unsafe:
+    ret gui_win.fb_poll_event(ev as *int, 7)
 
 fn window_sync_resize(w:*TzWindow) -> int:
   if window_is_open(w) == 0: ret 0 - 1
@@ -58,6 +83,9 @@ fn window_text(w:*TzWindow, x:int, y:int, text:str, color:int) -> int:
 
 fn window_close(w:*TzWindow) -> int:
   if w == 0: ret 0 - 1
-  if w[0].ready != 0 && gui_win.fb_close() != 0: ret 0 - 1
+  if w[0].handle != 0:
+    if gui_win.fb_window_release(w[0].handle) != 0: ret -1
+  else:
+    if w[0].ready != 0 && (window_select(w) != 0 || gui_win.fb_close() != 0): ret -1
   w[0] = TzWindow{}
   ret 0

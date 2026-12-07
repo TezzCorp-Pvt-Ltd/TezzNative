@@ -88,7 +88,8 @@ Keep indentation consistent within each block. The formatter accepts
 | Packages and tooling | Gated first-party workflows | Project initialization, lockfiles, package checksums, formatter, lint, doctor, build tooling, and VS Code LSP support. |
 | Tensors and neural networks | Experimental | Typed tensors, runtime shapes, views, autograd, optimizers, dense and convolutional layers, recurrent layers, and attention. CPU, CUDA, and selected Direct3D 12 and DirectML fixtures have device coverage. |
 | Local model inference | Experimental | Selected GGUF model families, packed quantization, bounded caches, and CPU or CUDA generation. Model compatibility and token agreement vary by backend. |
-| NPU, speech, and GUI | Experimental, device-dependent | Snapdragon HTP passed an ONNX inference fixture. TTS and STT are prototype workflows. GUI coverage depends on the target and provider. |
+| Windows desktop GUI | Beta | Win32 framebuffer windows with independent input, menus, resize and close handling. Includes retained layout and scrollbars, native text fields, Rich Edit, and file dialogs. [GUI guide](docs/GUI_CORE.md) |
+| NPU and speech | Experimental, device-dependent | Snapdragon HTP passed an ONNX inference fixture. TTS and STT are prototype workflows. |
 | Self-hosting | In development | The TezzNative bootstrap lexer runs from `TEZZ/compiler/`. Full self-hosted compilation remains open. |
 
 See [stability](docs/STABILITY.md), [target support](docs/PLATFORM_SUPPORT.md),

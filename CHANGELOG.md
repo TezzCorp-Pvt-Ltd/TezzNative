@@ -19,6 +19,8 @@ support notes.
   undo and redo, and RTF export.
 - Added transactional RTF open and Explorer file drops for native
   Windows windows and text controls.
+- Added independent Windows top-level windows with their own framebuffers,
+  controls, menus, resize events, and close handling.
 - Changed the formatter default to four spaces per block. Existing
   two-space source remains supported.
 
