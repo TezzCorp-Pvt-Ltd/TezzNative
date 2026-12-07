@@ -37,6 +37,8 @@ support notes.
   including additive selection, selection change events, and collapsed rows.
 - Added optional Direct3D 11 framebuffer presentation with dirty-rectangle
   uploads and GDI fallback for native child controls and unavailable hardware.
+- Added per-window image layers with partial pixel writes, z-order, opacity,
+  and Direct3D 11 compositing with a GDI fallback.
 - Enabled native Windows x86 GUI executables with the matching 32-bit SDK.
 - Changed the formatter default to four spaces per block. Existing
   two-space source remains supported.

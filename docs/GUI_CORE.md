@@ -80,6 +80,39 @@ second. Presentation settings are per window. In the two-window example,
 Project requests hardware presentation and Inspector uses GDI.
 [DXGI dirty rectangle presentation](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/dxgi-1-2-presentation-improvements)
 
+#### Composite image layers
+
+Image layers paint over the selected window's framebuffer. Create one with
+`gui_win.fb_layer_create(width, height)` and keep the positive ID. A new
+layer is transparent at the window origin, with z-order zero and opacity 255.
+Use `fb_layer_place(id, x, y, z, opacity)` to move, reorder, fade, or hide it.
+Coordinates are framebuffer pixels and may be negative. Higher z values
+paint later. At equal z, newer layers paint later. Opacity ranges from
+0 (hidden) to 255 (full source opacity).
+
+`fb_layer_write(id, x, y, width, height, pixels, stride, capacity)` copies a
+rectangle of straight-alpha `u32` pixels in `0xAARRGGBB` format. Its origin
+is inside the layer. The stride and capacity count pixels, and stride may
+include row padding. The runtime copies the pixels during the call so the
+source buffer may be reused immediately. `fb_layer_remove(id)` frees the
+layer; closing the window also frees its layers.
+
+Writes and placement changes invalidate the affected area for the next paint.
+Call `fb_present_rect` or `fb_present` for synchronous presentation.
+Direct3D keeps layer textures resident between paints and uploads changed
+pixels. Move, opacity, and z-order changes reuse the texture. GDI blends
+the same layers when the hardware presenter is inactive. Raw framebuffer
+reads return the underlying pixels. Native child windows appear above the
+composited client area. [Windows alpha blending](https://learn.microsoft.com/en-us/windows/win32/gdi/alpha-blending)
+
+Each window supports 32 layers and 64 MiB of layer pixel storage, with up
+to 8,192 pixels per dimension. Layer operations return zero on success,
+apart from creation, which returns an ID. They return `-1` for invalid
+arguments, stale IDs, or the wrong window, `-2` when creation reaches a
+resource limit or fails to allocate, and `-3` on unsupported platforms.
+The [two-window example](../TEZZ/examples/dx/native_two_windows.tn) places
+a translucent layer in Project.
+
 Regular Windows apps can call `fb_window_limits(min_w, min_h, max_w, max_h)`
 to bound interactive client resizing in 96-DPI units. Zero disables the
 corresponding application bound. The host scales the bounds for the monitor
@@ -682,7 +715,8 @@ continue to provide keyboard input and accessibility while using the app's
 palette. [Windows list box drawing](https://learn.microsoft.com/en-us/windows/win32/controls/about-list-boxes) · [Windows tree custom draw](https://learn.microsoft.com/en-us/windows/win32/controls/nm-customdraw-tree-view)
 
 Open work includes Linux and macOS desktop backends, directly rendered text
-controls, fully custom collection rendering, and GPU rendering of widgets and layers.
+controls, fully custom collection rendering, and direct GPU rendering of widget
+shapes and text.
 
 Run the [retained widget example](../TEZZ/examples/dx/tzgui_core_demo.tn)
 with `tezzc run TEZZ/examples/dx/tzgui_core_demo.tn --bc` from the repository
