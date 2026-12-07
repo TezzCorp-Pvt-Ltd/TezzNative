@@ -60,6 +60,26 @@ A return of `0` means the allocation is unchanged, including while minimized.
 A return of `-1` indicates failure and leaves an existing allocation intact.
 The framebuffer pointer expires when a resize replaces it or the window closes.
 
+### Hardware presentation
+
+GDI is the default. After opening or selecting a window, call
+`gui_win.fb_present_set_mode(TZ_PRESENT_HARDWARE)` to request Direct3D 11.
+The request takes effect at the next paint. Call `gui_win.fb_present_mode()`
+after presenting to read the active backend. It returns
+`TZ_PRESENT_HARDWARE` for Direct3D 11 or `TZ_PRESENT_GDI` for GDI. Pass
+`TZ_PRESENT_GDI` to restore the default. Both calls return `-1` for a closed
+window and `-3` on unsupported platforms. The setter returns `0` when it
+accepts a request and `-1` for an invalid mode.
+
+Direct3D uploads the dirty portion of the software framebuffer to a GPU
+surface and presents it through DXGI. Painting widgets, text, and shapes
+still runs on the CPU. Windows with native child controls, a client area
+awaiting resize synchronization, or an unavailable graphics device use GDI.
+The runtime retries a hardware failure on a later paint, at most once per
+second. Presentation settings are per window. In the two-window example,
+Project requests hardware presentation and Inspector uses GDI.
+[DXGI dirty rectangle presentation](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/dxgi-1-2-presentation-improvements)
+
 Regular Windows apps can call `fb_window_limits(min_w, min_h, max_w, max_h)`
 to bound interactive client resizing in 96-DPI units. Zero disables the
 corresponding application bound. The host scales the bounds for the monitor
@@ -662,7 +682,7 @@ continue to provide keyboard input and accessibility while using the app's
 palette. [Windows list box drawing](https://learn.microsoft.com/en-us/windows/win32/controls/about-list-boxes) · [Windows tree custom draw](https://learn.microsoft.com/en-us/windows/win32/controls/nm-customdraw-tree-view)
 
 Open work includes Linux and macOS desktop backends, directly rendered text
-controls, fully custom collection rendering, and GPU-backed compositing.
+controls, fully custom collection rendering, and GPU rendering of widgets and layers.
 
 Run the [retained widget example](../TEZZ/examples/dx/tzgui_core_demo.tn)
 with `tezzc run TEZZ/examples/dx/tzgui_core_demo.tn --bc` from the repository
