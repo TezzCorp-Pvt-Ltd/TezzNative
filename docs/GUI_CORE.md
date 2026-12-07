@@ -496,8 +496,37 @@ focus. Hold Shift to scroll horizontally. Make the viewport itself a tab
 stop with `widget_set_focusable(&tree, panel_id, 1)` to scroll even when
 there are no visible focusable descendants.
 
-Open work includes Linux and macOS desktop backends, retained text editing,
-accessibility for custom widgets, and GPU-backed compositing.
+### Retained text fields
+
+Import `tzgui_edit` to use native Windows edit controls in a retained tree.
+Initialize a zeroed `TzEditView` with `view_init(&view, &tree, &window)`.
+`field_add(&view, &spec, flags, text_limit, initial_text)` returns a retained
+widget ID and creates its native edit control. The field uses the spec's
+parent, bounds, and visibility. The flags and UTF-16 text limit are the same
+as for `gui_win.fb_edit_add`. A null initial value opens an empty field.
+
+- Pass window events to `view_process_event` in place of
+  `tzgui.tree_process_event`. Tab and Shift+Tab move between retained widgets
+  and text fields. For bound `TZ_EVENT_EDIT` events, `data` becomes the
+  retained widget ID. Use `view_focus` when moving focus from code.
+- Call `view_sync` after layout, scrolling, and visibility or enabled-state
+  changes, before presenting the tree. It clips native fields to ancestor
+  viewports, keeps their text when hidden, and removes their controls when
+  their retained widgets are removed.
+- Use `field_control` to select the owning window and get the native control
+  ID for the existing text, formatting, and selection APIs. The view owns the
+  control's bounds, visibility, and lifetime. Native fields are drawn above the
+  framebuffer, so give them dedicated regions in the layout.
+- Call `view_deinit` before releasing the tree. Keep the tree, view, and
+  window on the same GUI thread, and create one view per tree.
+
+The [retained notes example](../TEZZ/examples/dx/retained_notes.tn) uses a title
+field and a rich text field inside a scrollable panel. Run it from a checkout
+with `tezzc run TEZZ/examples/dx/retained_notes.tn --bc`. On Windows x64 and ARM64,
+build a native executable with `tezzc buildexe` and `--windows-gui`.
+
+Open work includes Linux and macOS desktop backends, directly rendered text
+controls, accessibility for custom widgets, and GPU-backed compositing.
 
 Run the [retained widget example](../TEZZ/examples/dx/tzgui_core_demo.tn)
 with `tezzc run TEZZ/examples/dx/tzgui_core_demo.tn --bc` from the repository

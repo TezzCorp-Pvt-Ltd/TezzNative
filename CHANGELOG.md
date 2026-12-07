@@ -21,6 +21,8 @@ support notes.
   Windows windows and text controls.
 - Added independent Windows top-level windows with their own framebuffers,
   controls, menus, resize events, and close handling.
+- Added native retained text fields that follow layout, scrolling, inherited
+  state, and keyboard focus order.
 - Changed the formatter default to four spaces per block. Existing
   two-space source remains supported.
 

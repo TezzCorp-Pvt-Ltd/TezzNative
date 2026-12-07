@@ -58,6 +58,7 @@ dep.tts = 0.1.0
 dep.stt = 0.1.0
 dep.stt_temporal = 0.1.0
 dep.tzgui_native = 0.1.0
+dep.tzgui_edit = 0.1.0
 dep.tezzdbql = 0.1.0
 dep.mind = 0.1.0
 dep.trainer = 0.1.0

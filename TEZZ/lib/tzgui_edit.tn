@@ -1,0 +1,189 @@
+// Windows edit controls that follow a retained widget tree.
+import "event"
+import "frame"
+import "gui"
+import "gui_win"
+import "tzgui"
+import "tzgui.state"
+import "tzgui.geometry"
+import "tzgui_native"
+
+struct TzEditField:
+    widget:int
+    slot:int
+    control:int
+    readonly:int
+    visible:int
+    enabled:int
+    bounds:TzRect
+    clip:TzRect
+
+struct TzEditView:
+    tree:*TzWidgetTree
+    window:*TzWindow
+    handle:int
+    count:int
+    fields:[TzEditField;256]
+
+fn _select(view:*TzEditView) -> int:
+    if view == 0 || view[0].window == 0 || view[0].window[0].handle != view[0].handle: ret -1
+    if tzgui_native.window_select(view[0].window) != 0 || gui_win.fb_is_open() == 0: ret -1
+    ret 0
+
+fn view_init(view:*TzEditView, tree:*TzWidgetTree, window:*TzWindow) -> int:
+    if view == 0 || view[0].tree != 0 || tree == 0 || tree[0].widgets == 0 || window == 0: ret -1
+    if tzgui_native.window_is_open(window) == 0: ret -1
+    view[0].tree = tree
+    view[0].window = window
+    view[0].handle = window[0].handle
+    ret 0
+
+fn _find(view:*TzEditView, id:int, native:int) -> int:
+    if id <= 0: ret -1
+    i:int = 0
+    while i < view[0].count:
+        if native != 0:
+            if view[0].fields[i].control == id: ret i
+        else:
+            if view[0].fields[i].widget == id: ret i
+        i = i + 1
+    ret -1
+
+fn _rect_equal(a:*TzRect, b:*TzRect) -> int:
+    ret a[0].x == b[0].x && a[0].y == b[0].y && a[0].w == b[0].w && a[0].h == b[0].h
+
+fn _field_sync(tree:*TzWidgetTree, field:*TzEditField) -> int:
+    unsafe:
+        slot:int = field[0].slot
+        area:TzRect
+        tzgui.geometry._tree_screen_rect(tree, slot, &area)
+        viewport:TzRect = TzRect{x:0, y:0, w:tree[0].width, h:tree[0].height}
+        clip:TzRect = area
+        visible:int = tzgui.geometry._tree_effective_visible(tree, slot) != 0 && tzgui.geometry._tree_clip_ancestors(tree, slot, &clip) != 0 && frame.tz_rect_intersect(&clip, &clip, &viewport) != 0
+        enabled:int = tzgui.geometry._tree_effective_enabled(tree, slot) != 0
+        if visible != 0 && (_rect_equal(&area, &field[0].bounds) == 0 || _rect_equal(&clip, &field[0].clip) == 0):
+            if gui_win.fb_edit_place(field[0].control, (&area) as *int, (&clip) as *int) != 0: ret -1
+            field[0].bounds = area
+            field[0].clip = clip
+        if field[0].visible != visible || field[0].enabled != enabled:
+            if gui_win.fb_edit_state(field[0].control, visible, enabled, field[0].readonly) != 0: ret -1
+            if field[0].visible != visible: tzgui.widget_set_focusable(tree, field[0].widget, visible)
+            field[0].visible = visible
+            field[0].enabled = enabled
+        if (visible == 0 || enabled == 0) && tzgui.tree_focus_get(tree) == field[0].widget:
+            tzgui.tree_focus_set(tree, 0)
+    ret 0
+
+fn field_add(view:*TzEditView, spec:*TzWidgetSpec, flags:int, limit:int, initial:str) -> int:
+    if spec == 0 || _select(view) != 0 || view[0].tree[0].widgets == 0 || view[0].count >= 256: ret -1
+    unsafe:
+        tree:*TzWidgetTree = view[0].tree
+        anchor:TzWidgetSpec = spec[0]
+        anchor.kind = tzgui.state._get_TZ_WIDGET_PANEL()
+        anchor.text = 0 as str
+        id:int = tzgui.widget_add(tree, &anchor)
+        if id <= 0: ret -1
+        native_id:int = gui_win.fb_edit_add(0, 0, 1, 1, flags, limit)
+        if native_id <= 0:
+            tzgui.widget_remove(tree, id)
+            ret native_id
+        readonly:int = (flags & TZ_EDIT_READONLY) != 0
+        field:TzEditField = TzEditField{widget:id, slot:tzgui._tree_widget_slot_by_id(tree, id), control:native_id, readonly:readonly, visible:-1, enabled:-1}
+        status:int = 0
+        if initial != 0: status = gui_win.fb_edit_set_text(native_id, initial)
+        if status == 0:
+            tzgui.widget_set_focusable(tree, id, 1)
+            tzgui.tree_layout(tree)
+            status = _field_sync(tree, &field)
+        if status != 0:
+            gui_win.fb_edit_remove(native_id)
+            tzgui.widget_remove(tree, id)
+            tzgui.tree_layout(tree)
+            ret status
+        view[0].fields[view[0].count] = field
+        view[0].count = view[0].count + 1
+        ret id
+
+// Return the native control ID, with the field's window selected for gui_win calls.
+fn field_control(view:*TzEditView, widget:int) -> int:
+    if _select(view) != 0 || view[0].tree[0].widgets == 0: ret -1
+    idx:int = _find(view, widget, 0)
+    if idx < 0: ret -1
+    if view[0].tree[0].widgets[view[0].fields[idx].slot].id != widget: ret -1
+    ret view[0].fields[idx].control
+
+// Call after layout or scrolling and before presenting the window.
+fn view_sync(view:*TzEditView) -> int:
+    if _select(view) != 0 || view[0].tree[0].widgets == 0: ret -1
+    unsafe:
+        tree:*TzWidgetTree = view[0].tree
+        i:int = 0
+        while i < view[0].count:
+            field:*TzEditField = &view[0].fields[i]
+            if tree[0].widgets[field[0].slot].id != field[0].widget || tree[0].widgets[field[0].slot].alive == 0:
+                if gui_win.fb_edit_remove(field[0].control) != 0: ret -1
+                view[0].count = view[0].count - 1
+                view[0].fields[i] = view[0].fields[view[0].count]
+            else:
+                if _field_sync(tree, field) != 0: ret -1
+                i = i + 1
+    ret 0
+
+fn view_deinit(view:*TzEditView) -> int:
+    if view == 0: ret -1
+    if _select(view) == 0:
+        while view[0].count > 0:
+            idx:int = view[0].count - 1
+            if gui_win.fb_edit_remove(view[0].fields[idx].control) != 0: ret -1
+            view[0].count = idx
+    view[0].count = 0
+    view[0].tree = 0 as *TzWidgetTree
+    view[0].window = 0 as *TzWindow
+    view[0].handle = 0
+    ret 0
+
+fn _native_focus(view:*TzEditView, widget:int) -> int:
+    idx:int = _find(view, widget, 0)
+    if idx >= 0:
+        id:int = view[0].fields[idx].control
+        if gui_win.fb_edit_focused() != id: ret gui_win.fb_edit_focus(id)
+    else:
+        if gui_win.fb_edit_focused() > 0: ret gui_win.fb_edit_focus(0)
+    ret 0
+
+fn view_focus(view:*TzEditView, widget:int) -> int:
+    if _select(view) != 0 || view[0].tree[0].widgets == 0: ret -1
+    tree:*TzWidgetTree = view[0].tree
+    previous:int = tzgui.tree_focus_get(tree)
+    if tzgui.tree_focus_set(tree, widget) != 0: ret -1
+    if _native_focus(view, widget) != 0:
+        tzgui.tree_focus_set(tree, previous)
+        ret -1
+    ret 0
+
+// Route native edit events and retained input through a shared focus order.
+// On a bound edit event, replace ev.data with the retained widget ID.
+fn view_process_event(view:*TzEditView, ev:*GuiEvent) -> int:
+    if ev == 0 || view == 0 || view[0].tree == 0 || view[0].tree[0].widgets == 0: ret -1
+    tree:*TzWidgetTree = view[0].tree
+    if ev[0].kind == TZ_EVENT_WINDOW && ev[0].key == TZ_WINDOW_CLOSED:
+        ret tzgui.tree_process_event(tree, ev)
+    if _select(view) != 0: ret -1
+    if ev[0].kind == TZ_EVENT_EDIT:
+        idx:int = _find(view, ev[0].data, 1)
+        if idx < 0: ret 0
+        widget:int = view[0].fields[idx].widget
+        focused:int = gui_win.fb_edit_focused() == ev[0].data
+        ev[0].data = widget
+        if focused != 0 && ev[0].key == TZ_EDIT_FOCUSED:
+            tzgui.tree_focus_set(tree, widget)
+        if focused != 0 && ev[0].key == TZ_EDIT_TAB && tzgui.tree_focus_set(tree, widget) == 0:
+            tzgui.tree_focus_next(tree, ev[0].mods & tzgui.state._get_TZ_GUI_MOD_SHIFT())
+            ret _native_focus(view, tzgui.tree_focus_get(tree))
+        ret 0
+    old:int = tzgui.tree_focus_get(tree)
+    active:int = tzgui.tree_process_event(tree, ev)
+    next:int = tzgui.tree_focus_get(tree)
+    if next != old && _native_focus(view, next) != 0: ret -1
+    if active > 0 && _find(view, active, 0) >= 0: ret 0
+    ret active
