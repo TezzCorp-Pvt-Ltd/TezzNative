@@ -24,7 +24,8 @@ import and export, and styled clipboard transfers. Compositors that expose
 `text-input-v3` can send composition previews and committed text to the
 focused field. [Wayland text input protocol](https://wayland.app/protocols/text-input-unstable-v3)
 
-Windows and X11 provide native list and tree controls. Network Meter's
+The same Pango and Cairo build supports native lists and trees, including
+multi-selection, independent tree checkboxes, and AT-SPI. Network Meter's
 always-on-top overlay uses X11 or XWayland on Linux.
 
 ## Linux X11 windows
@@ -819,7 +820,7 @@ focus and invocation on the nested button. The provider keeps the last
 published tree if a snapshot fails validation.
 [Microsoft UI Automation and Active Accessibility](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-msaa)
 
-### Lists and trees on Windows and X11
+### Lists and trees on Windows, X11, and Wayland
 
 Use `tzgui_native.collection_create(kind, &bounds, name)` while the owning
 window is selected. `TZ_COLLECTION_LIST` and `TZ_COLLECTION_TREE` provide
@@ -828,13 +829,15 @@ selection. `TZ_COLLECTION_TREE_CHECK` adds independent checkboxes to tree
 items and keeps a single keyboard selection. `TZ_COLLECTION_TREE_MULTI`
 enables tree row multi-selection. `TZ_COLLECTION_TREE_MULTI_CHECK` enables
 both row multi-selection and independent checkboxes. The name appears above
-the control. Windows also uses it as the accessible label. Bounds include
+the control and serves as its accessible label. Bounds include
 the caption and use framebuffer coordinates.
 `tzgui_native.collection_place` updates bounds after layout or resize.
-Both backends support keyboard navigation, tree expansion, row selection and
-independent checkboxes. X11 builds with Pango and Cairo’s Xlib backend draw
-the collections in child windows, with Unicode labels, per-monitor font sizing,
-and a draggable scrollbar. Windows UI Automation can add and remove list
+All three backends support keyboard navigation, tree expansion, row selection,
+and independent checkboxes. The Linux backends share Pango text layout and
+Cairo drawing, with Unicode labels, DPI-aware font sizing, a draggable
+scrollbar, and AT-SPI roles, selection, and actions. On Wayland, the controls
+are drawn over the app's framebuffer at presentation time. Windows UI
+Automation can add and remove list
 selections and toggle tree checkboxes. The Windows list provider can return a false
 `CanSelectMultiple` value even when item-level selection actions work.
 For multi-select trees, TezzNative exposes the full set through the UI
@@ -920,7 +923,7 @@ changes preserve items, focus, selection, and expansion. The native controls
 continue to provide keyboard input and accessibility while using the app's
 palette. [Windows list box drawing](https://learn.microsoft.com/en-us/windows/win32/controls/about-list-boxes) · [Windows tree custom draw](https://learn.microsoft.com/en-us/windows/win32/controls/nm-customdraw-tree-view)
 
-Open work includes native Wayland collection controls and touch editing,
+Open work includes native Wayland touch interaction for these controls,
 input-method surrounding text, broader compositor coverage, the macOS
 backend, GPU rendering of retained widget trees, and direct GPU glyph
 rasterization.

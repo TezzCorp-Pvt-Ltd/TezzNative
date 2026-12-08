@@ -97,8 +97,13 @@ The native Wayland editor checks pass on Linux ARM64, x86-64, and i386.
 Rich Notes also passes native executable and bytecode checks under Weston
 with keyboard and styled clipboard input from separate clients.
 
-Wayland collection controls, touch editing, input-method surrounding text,
-standalone overlays, and broader compositor coverage remain open. The
+Wayland also uses the shared Linux collection controls for all six list and
+tree modes. The Notification Settings example exercises pointer and keyboard
+selection, Tab focus, branch expansion, and independent checkboxes under
+Weston in native and bytecode runs. AT-SPI exposes the controls and their rows.
+
+Touch interaction in native controls, input-method surrounding text,
+standalone overlays, and broader Wayland compositor coverage remain open. The
 macOS backend remains open and macOS verification is deferred.
 
 ### Phase 5 standalone distribution verified

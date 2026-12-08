@@ -74,6 +74,8 @@ support notes.
   framebuffer presentation, output scaling, and guarded close.
 - Added native Wayland text controls for single-line, multiline, password,
   and rich-text editing, with styled clipboard transfers and AT-SPI.
+- Added native Wayland lists and trees with single and multiple selection,
+  independent checkboxes, keyboard navigation, shared styles, and AT-SPI.
 - Added Windows color emoji rendering for styled framebuffer text and native
   text layers through DirectWrite and Direct2D.
 - Enabled native Windows x86 GUI executables with the matching 32-bit SDK.
