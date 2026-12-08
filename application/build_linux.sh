@@ -62,6 +62,10 @@ ln -s ../lib/tezz-network-meter/tezz-network-meter "$package/usr/bin/tezz-networ
 glibc=$(LC_ALL=C readelf --version-info "$binary" "$private/libtnrt-native.so" | sed -nE 's/.*Name: GLIBC_([0-9.]+).*/\1/p' | sort -V | tail -n 1)
 test -n "$glibc"
 fonts=
+monitors=
+if LC_ALL=C readelf -d "$private/libtnrt-native.so" | grep -q 'libXrandr.so.2'; then
+    monitors=', libxrandr2'
+fi
 if LC_ALL=C readelf -d "$private/libtnrt-native.so" | grep -q 'libfontconfig.so.1'; then
     fonts=', libfontconfig1, libfreetype6'
 fi
@@ -84,7 +88,7 @@ Architecture: $architecture
 Section: utils
 Priority: optional
 Maintainer: TezzCorp Pvt Ltd
-Depends: libc6 (>= $glibc), libssl3t64 | libssl3, libx11-6, libxext6, libxrender1$fonts$glib$accessibility
+Depends: libc6 (>= $glibc), libssl3t64 | libssl3, libx11-6, libxext6, libxrender1$monitors$fonts$glib$accessibility
 Recommends: fonts-dejavu-core
 Homepage: https://tezznative.org/
 Description: Compact upload and download overlay for an X11 desktop

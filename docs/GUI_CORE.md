@@ -19,10 +19,16 @@ with `window_close_reply`. After a resize, call `window_sync_resize` to
 replace the framebuffer while preserving overlapping pixels.
 
 Pass `dip=1` to `window_create` to specify dimensions in 96-DPI units.
-`window_dpi` reports the X11 screen's desktop DPI from XSETTINGS `Xft/DPI`
-or `Xft.dpi`, with a 96 DPI fallback. A preference change produces
-`TZ_WINDOW_DPI_CHANGED` and adjusts the dimensions of windows created in
-DIPs. Explicit pixel dimensions are preserved. [XSETTINGS](https://specifications.freedesktop.org/xsettings/latest/) · [XSETTINGS registry](https://www.freedesktop.org/specifications/xsettings-registry/)
+On X11 builds with `libxrandr-dev` and a RandR 1.5 or newer server, the runtime
+selects the monitor with the largest overlap with the window. It uses the
+XSETTINGS `Xft/DPI` or `Xft.dpi` preference for the primary monitor, with
+96 DPI as the default. A secondary monitor with valid physical dimensions
+scales by its density relative to the primary. With a single monitor, missing
+dimensions, or a compositor-managed XWayland session, the desktop DPI applies.
+A scale change emits `TZ_WINDOW_DPI_CHANGED` for both logical and pixel-sized
+windows. Logical windows resize and preserve overlapping framebuffer pixels
+when the app calls `window_sync_resize`. Pixel-sized windows keep their dimensions.
+[XSETTINGS](https://specifications.freedesktop.org/xsettings/latest/) · [RandR monitor geometry](https://manpages.debian.org/bookworm/x11-xserver-utils/xrandr.1.en.html)
 
 ```sh
 tezzc buildexe TEZZ/examples/dx/native_theme.tn native-theme --verify

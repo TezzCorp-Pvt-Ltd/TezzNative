@@ -10,6 +10,8 @@ Apple’s Liquid Glass uses a clear interior, lensing, and changing specular hig
 
 Windows follows the system’s app light or dark mode and honors transparency and high-contrast settings. The Linux installer supports X11 and XWayland. X11 needs a compositing manager for the transparent center. XWayland displays the tint and rounded highlights and does not sample the surrounding desktop. Linux follows GNOME’s light or dark setting when available and honors `GTK_THEME`.
 
+On X11 with RandR, Network Meter scales as you drag it between monitors with different pixel densities. XWayland follows the compositor’s scaling.
+
 ## Packages
 
 | Processor | Windows installer | Linux installer |
@@ -28,7 +30,7 @@ On Windows, supply a directory containing `tezzc.exe` and `tnrt.dll` built from 
 .\application\build_windows.ps1 -Architecture arm64 -NativeDir C:\path\to\sdk\bin
 ```
 
-On Debian or Ubuntu, build TEZZC with `libssl-dev`, `libx11-dev`, `libxext-dev`, and `libxrender-dev`, then pass the installed runtime's `bin` directory as `TN_NATIVE_DIR`. Optional build packages include `libfontconfig-dev` and `libfreetype-dev` for styled fonts, `libpango1.0-dev` for text shaping, `libglib2.0-dev` for portal dialogs, and `libatk-bridge2.0-dev` for accessibility. Use `binutils` and `dpkg-dev` for package creation. The build writes to `application/linux/`. When building for i386 from x64, set `TEZZC` to the host compiler and `TN_NATIVE_DIR` to the directory containing the i386 runtime. Use a `CC` that accepts `-m32`, install the target linker dependencies, and configure `pkg-config` to find the target libraries.
+On Debian or Ubuntu, build TEZZC with `libssl-dev`, `libx11-dev`, `libxext-dev`, and `libxrender-dev`, then pass the installed runtime's `bin` directory as `TN_NATIVE_DIR`. Optional build packages include `libxrandr-dev` for per-monitor DPI, `libfontconfig-dev` and `libfreetype-dev` for styled fonts, `libpango1.0-dev` for text shaping, `libglib2.0-dev` for portal dialogs, and `libatk-bridge2.0-dev` for accessibility. Use `binutils` and `dpkg-dev` for package creation. The build writes to `application/linux/`. When building for i386 from x64, set `TEZZC` to the host compiler and `TN_NATIVE_DIR` to the directory containing the i386 runtime. Use a `CC` that accepts `-m32`, install the target linker dependencies, and configure `pkg-config` to find the target libraries.
 
 ```sh
 TN_NATIVE_DIR=/path/to/sdk/bin sh application/build_linux.sh

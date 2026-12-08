@@ -34,10 +34,12 @@ has been retired. XWayland uses a reflective rim without desktop sampling.
 
 Linux X11 now supports independent windows on the same GUI thread. Each
 window owns its framebuffer, input queue, resize state, and close guard.
-The desktop DPI is read from XSETTINGS or `Xft.dpi`, with live notifications
-and framebuffer resize for windows created in logical units. The runtime
-test exercises these behaviors, and the two-window TezzNative example uses
-the same API on Windows and Linux.
+X11 uses RandR monitor geometry for per-window DPI, anchored to the desktop
+preference from XSETTINGS or `Xft.dpi`. Moving between monitors or changing
+the topology updates the DPI and resizes windows created in logical units.
+Tests cover fixed-pixel windows, framebuffer preservation, and monitor removal.
+Network Meter was tested by dragging it between mixed-density virtual displays.
+XWayland keeps the desktop DPI so the compositor handles display scaling.
 
 Linux X11 supports styled Unicode text and optional Pango shaping. Tests cover
 Arabic joining, Devanagari bounds, and mixed writing directions. The X11 input
@@ -59,8 +61,8 @@ safe defaults, guarded-close confirmation, and input isolation from the
 owner. Pango builds preserve color emoji alongside styled text, with matching
 measurements and clipped compositing.
 
-Open platform work includes native Wayland, macOS, Linux per-monitor scaling,
-Linux native edit and collection controls, accessibility for editable text
+Open platform work includes native Wayland, macOS, Linux native edit and
+collection controls, accessibility for editable text
 and complex widgets, and styled color glyph rendering on Windows.
 
 ### Phase 5 standalone distribution verified
