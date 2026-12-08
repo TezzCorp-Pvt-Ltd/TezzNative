@@ -58,6 +58,8 @@ support notes.
 - Added optional complex-script shaping and bidirectional text, X11 IME
   composition callbacks, UTF-8 clipboard interoperability, XDG file selection,
   and AT-SPI support for retained panels, labels, and buttons.
+- Added X11 message dialogs with guarded-close confirmation and color emoji
+  rendering when a compatible Pango build and color font are available.
 - Enabled native Windows x86 GUI executables with the matching 32-bit SDK.
 - Changed the formatter default to four spaces per block. Existing
   two-space source remains supported.

@@ -35,8 +35,11 @@ Install the Fontconfig and FreeType development libraries when building
 TEZZC to enable styled text on Linux. Add Pango and Cairo for complex-script
 shaping, font fallback, and bidirectional layout. `gui_text_style`,
 `gui_text_measure`, and `gui_text_bounds` use the same shaping path for UTF-8
-strings up to 4,096 bytes. Builds with the basic X11 dependencies can use the
-bitmap text path. Color glyph rendering remains open. [Pango text layout](https://gnome.pages.gitlab.gnome.org/pango/Pango/method.Layout.get_pixel_extents.html)
+strings up to 4,096 bytes. When a color font such as Noto Color Emoji is
+available and the runtime is built with Pango 1.50 or later, the renderer
+preserves color glyphs. The same text run can contain styled monochrome text
+and color emoji. Builds with the basic X11 dependencies can use the bitmap
+text path. [Pango text layout](https://gnome.pages.gitlab.gnome.org/pango/Pango/method.Layout.get_pixel_extents.html) · [Pango color glyphs](https://docs.gtk.org/Pango/struct.GlyphVisAttr.html)
 
 On X11 the focused window receives one `TZ_EVENT_TEXT` per committed Unicode
 scalar. With an input method that advertises preedit callbacks, opt in with
@@ -57,6 +60,14 @@ Build with GIO and run in a session with an XDG FileChooser portal to use
 `fb_dialog_path` for open, save, and folder selection on Linux. It returns a
 local UTF-8 path with the same result codes as Windows. For Save, `extension`
 suggests an initial filename. [XDG FileChooser](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html)
+
+`fb_dialog_message` uses an owned X11 window and the shared framebuffer. It
+supports Info, Error, OK/Cancel, and Yes/No. Use Tab or the arrow keys to move
+between buttons and Enter or Space to activate the focused button. Decision
+dialogs initially focus Cancel or No. A long message scrolls with the wheel,
+arrow keys, Page Up and Page Down, Home, and End. The X11 runtime accepts
+titles up to 1,024 UTF-8 bytes and messages up to 8,192 bytes. Use the same
+API from a guarded close handler. [TezzNative dialog example](../TEZZ/examples/dx/native_message_dialog.tn)
 
 Build with the system ATK bridge for Linux accessibility. A regular window can
 publish retained panels, labels, and buttons with `tree_publish_accessibility`.
