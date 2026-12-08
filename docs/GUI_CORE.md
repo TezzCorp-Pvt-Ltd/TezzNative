@@ -25,8 +25,13 @@ import and export, and styled clipboard transfers. Compositors that expose
 focused field. [Wayland text input protocol](https://wayland.app/protocols/text-input-unstable-v3)
 
 The same Pango and Cairo build supports native lists and trees, including
-multi-selection, independent tree checkboxes, and AT-SPI. Network Meter's
-always-on-top overlay uses X11 or XWayland on Linux.
+multi-selection, independent tree checkboxes, and AT-SPI. A tap places the
+caret in a text field or selects a list or tree row. Horizontal drags select
+text, and vertical swipes scroll lists, trees, and multiline text. Touches
+that begin outside native controls reach the app as `TZ_EVENT_TOUCH` events.
+[Wayland touch input protocol](https://wayland.freedesktop.org/docs/html/apa.html#protocol-spec-wl_touch)
+
+Network Meter's always-on-top overlay uses X11 or XWayland on Linux.
 
 ## Linux X11 windows
 
@@ -923,10 +928,9 @@ changes preserve items, focus, selection, and expansion. The native controls
 continue to provide keyboard input and accessibility while using the app's
 palette. [Windows list box drawing](https://learn.microsoft.com/en-us/windows/win32/controls/about-list-boxes) · [Windows tree custom draw](https://learn.microsoft.com/en-us/windows/win32/controls/nm-customdraw-tree-view)
 
-Open work includes native Wayland touch interaction for these controls,
-input-method surrounding text, broader compositor coverage, the macOS
-backend, GPU rendering of retained widget trees, and direct GPU glyph
-rasterization.
+Open work includes Wayland input-method surrounding text, broader compositor
+coverage, the macOS backend, GPU rendering of retained widget trees, and
+direct GPU glyph rasterization.
 
 Run the [retained widget example](../TEZZ/examples/dx/tzgui_core_demo.tn)
 with `tezzc run TEZZ/examples/dx/tzgui_core_demo.tn --bc` from the repository

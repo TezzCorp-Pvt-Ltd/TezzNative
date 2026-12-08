@@ -76,6 +76,8 @@ support notes.
   and rich-text editing, with styled clipboard transfers and AT-SPI.
 - Added native Wayland lists and trees with single and multiple selection,
   independent checkboxes, keyboard navigation, shared styles, and AT-SPI.
+- Added touch support for native Wayland text fields, lists, and trees,
+  including caret placement, text selection, row activation, and scrolling.
 - Added Windows color emoji rendering for styled framebuffer text and native
   text layers through DirectWrite and Direct2D.
 - Enabled native Windows x86 GUI executables with the matching 32-bit SDK.

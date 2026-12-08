@@ -102,9 +102,14 @@ tree modes. The Notification Settings example exercises pointer and keyboard
 selection, Tab focus, branch expansion, and independent checkboxes under
 Weston in native and bytecode runs. AT-SPI exposes the controls and their rows.
 
-Touch interaction in native controls, input-method surrounding text,
-standalone overlays, and broader Wayland compositor coverage remain open. The
-macOS backend remains open and macOS verification is deferred.
+Wayland routes touch to native editors, lists, and trees. Taps move the
+caret or select a row, drags select text, and vertical swipes scroll these
+controls where applicable. Weston tests cover a touch-only seat, gesture
+cancellation, and raw touch events outside native controls.
+
+Input-method surrounding text, standalone overlays, and broader Wayland
+compositor coverage remain open. The macOS backend remains open and macOS
+verification is deferred.
 
 ### Phase 5 standalone distribution verified
 
