@@ -39,9 +39,14 @@ and framebuffer resize for windows created in logical units. The runtime
 test exercises these behaviors, and the two-window TezzNative example uses
 the same API on Windows and Linux.
 
-Next gates are native font selection and Unicode text input with IME,
-clipboard and file dialogs, and accessibility. Per-monitor scale under
-native Wayland and macOS require their own platform gates.
+Linux X11 now renders styled UTF-8 text through Fontconfig and FreeType when
+available. The X11 input method delivers committed Unicode scalars to the
+focused window. The Unicode input example exercises that same event and text
+API in TezzNative.
+
+Next gates are complex-script shaping, application-drawn IME preedit,
+clipboard and file dialogs, and accessibility. Native Wayland, macOS, and
+per-monitor scaling require their own platform gates.
 
 ### Phase 5 standalone distribution verified
 

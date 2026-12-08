@@ -5,7 +5,7 @@
 Build the compiler and runtime with the X11, Xext, and Xrender development
 packages. The shared backend supports independent windows on the same GUI
 thread, draggable overlays, software framebuffer presentation, resize,
-mouse, wheel, keyboard, and a bitmap font fallback. Each managed window
+mouse, wheel, keyboard, and Unicode input. Each managed window
 has its own event queue and framebuffer. The same `.tn` code and `.tcss` layouts run on Windows
 and Linux. XWayland provides windowing and the reflective rim. Live desktop
 refraction is available on X11, and a compositor is required for the transparent
@@ -30,6 +30,20 @@ tezzc buildexe TEZZ/examples/dx/native_theme.tn native-theme --verify
 tezzc buildexe TEZZ/examples/dx/native_two_windows.tn two-windows --verify
 ./two-windows
 ```
+
+Install the Fontconfig and FreeType development libraries when building
+TEZZC to enable native styled text on Linux. `gui_text_style`,
+`gui_text_measure`, and `gui_text_bounds` use the same font selection,
+glyph fallback, and metrics. Builds with the basic X11 dependencies can
+use the bitmap text path. Complex-script shaping and color glyph rendering
+remain open. [Fontconfig reference](https://fontconfig.pages.freedesktop.org/fontconfig/fontconfig-devel/) · [FreeType glyph rendering](https://freetype.org/freetype2/docs/reference/ft2-glyph_retrieval.html)
+
+On X11 the focused window receives one `TZ_EVENT_TEXT` per committed Unicode
+scalar. The desktop input method owns preedit display when it supports that
+input style. The local Compose input method is available when supported by
+the active locale. `TZ_EVENT_KEY` still reports navigation and shortcuts.
+Try the [Unicode input example](../TEZZ/examples/dx/native_unicode_input.tn)
+with your keyboard layout or Compose key. [Xlib input methods](https://xorg.freedesktop.org/releases/current/doc/libX11/libX11/libX11.html)
 
 For the 32-bit Linux distribution build, `tezzc buildir --target hosted-c`
 lowers the same TezzNative source to C for the system toolchain to link with

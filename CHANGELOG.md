@@ -53,6 +53,8 @@ support notes.
   framebuffer backend now builds Network Meter from the shared TezzNative source.
 - Enabled independent windows, live desktop DPI, resize limits, and guarded
   closing on Linux X11 through the shared TezzNative window API.
+- Enabled Linux styled Unicode text with native fonts and X11 input-method
+  commits. Added a TezzNative demo for entering and drawing Unicode text.
 - Enabled native Windows x86 GUI executables with the matching 32-bit SDK.
 - Changed the formatter default to four spaces per block. Existing
   two-space source remains supported.

@@ -61,6 +61,10 @@ done
 ln -s ../lib/tezz-network-meter/tezz-network-meter "$package/usr/bin/tezz-network-meter"
 glibc=$(LC_ALL=C readelf --version-info "$binary" "$private/libtnrt-native.so" | sed -nE 's/.*Name: GLIBC_([0-9.]+).*/\1/p' | sort -V | tail -n 1)
 test -n "$glibc"
+fonts=
+if LC_ALL=C readelf -d "$private/libtnrt-native.so" | grep -q 'libfontconfig.so.1'; then
+    fonts=', libfontconfig1, libfreetype6'
+fi
 
 cat > "$package/DEBIAN/control" <<EOF
 Package: tezz-network-meter
@@ -69,8 +73,8 @@ Architecture: $architecture
 Section: utils
 Priority: optional
 Maintainer: TezzCorp Pvt Ltd
-Depends: libc6 (>= $glibc), libssl3t64 | libssl3, libx11-6, libxext6, libxrender1
-Recommends: libglib2.0-0 | libglib2.0-0t64
+Depends: libc6 (>= $glibc), libssl3t64 | libssl3, libx11-6, libxext6, libxrender1$fonts
+Recommends: libglib2.0-0 | libglib2.0-0t64, fonts-dejavu-core
 Homepage: https://tezznative.org/
 Description: Compact upload and download overlay for an X11 desktop
  Network Meter shows live adapter traffic in a draggable glass overlay.
