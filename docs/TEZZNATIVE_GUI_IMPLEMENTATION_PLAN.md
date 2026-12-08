@@ -70,9 +70,19 @@ X11 lists and trees now use the shared collection API for all six modes.
 Tests cover keyboard and mouse selection, branch expansion, independent
 checkboxes, style updates, and removal of deeply nested branches.
 
-Open platform work includes native Wayland, macOS, Linux rich text,
-AT-SPI for editable text and collections, and styled color glyph rendering
-on Windows.
+AT-SPI exposes the X11 editors and collection rows. Assistive clients can
+read and edit Unicode text, move the caret, change selections, activate list
+items, expand branches, and toggle checkboxes. Password fields expose
+masking glyphs. Live tests use the TezzNative notification settings example
+and a form with both regular and password fields.
+
+Windows styled text and native text layers render color emoji through
+DirectWrite and Direct2D. The framebuffer test checks the rendered glyph
+colors, clip bounds, and consistent measurement, and the layer test checks
+color on a translucent text layer.
+
+Linux rich text, native Wayland, and the macOS backend remain open. macOS
+verification is deferred until a test machine is available.
 
 ### Phase 5 standalone distribution verified
 

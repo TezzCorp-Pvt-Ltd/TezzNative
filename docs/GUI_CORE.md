@@ -47,6 +47,12 @@ preserves color glyphs. The same text run can contain styled monochrome text
 and color emoji. Builds with the basic X11 dependencies can use the bitmap
 text path. [Pango text layout](https://gnome.pages.gitlab.gnome.org/pango/Pango/method.Layout.get_pixel_extents.html) · [Pango color glyphs](https://docs.gtk.org/Pango/struct.GlyphVisAttr.html)
 
+Windows draws emoji and other color glyphs in styled framebuffer text and
+native text layers using DirectWrite and Direct2D. A UTF-8 run can combine
+ordinary text in the requested RGB color with emoji in the system font's
+palette. Use `Segoe UI Emoji` to request the Windows emoji family explicitly.
+Ordinary labels continue to use the cached GDI renderer. [Windows color fonts](https://learn.microsoft.com/en-us/windows/win32/directwrite/color-fonts)
+
 On X11 the focused window receives one `TZ_EVENT_TEXT` per committed Unicode
 scalar. With an input method that advertises preedit callbacks, opt in with
 `fb_ime_preedit_mode(1)`. `TZ_EVENT_IME` reports whether composition is active
@@ -79,6 +85,14 @@ Build with the system ATK bridge for Linux accessibility. A regular window can
 publish retained panels, labels, and buttons with `tree_publish_accessibility`.
 Keep pumping the window event loop and pass `TZ_EVENT_ACCESS` to
 `tree_process_event` for focus and activation. [Accessibility example](../TEZZ/examples/dx/accessibility_demo.tn) · [AT-SPI interfaces](https://ubuntu.com/desktop/docs/en/latest/reference/accessibility/dbus/)
+
+Native X11 edit fields expose their text, caret, and selection through AT-SPI,
+with character offsets in Unicode code points. Assistive clients can edit
+writable fields and use the clipboard. Password fields expose masking glyphs
+and block copying or cutting secret text. Native lists and trees expose the
+items, selection, expansion, check state, and activation actions. These
+controls register when created, including in apps without a retained widget
+tree. Keep pumping the GUI event loop to serve accessibility requests. [AT-SPI editable text](https://gnome.pages.gitlab.gnome.org/at-spi2-core/libatspi/iface.EditableText.html)
 
 For the 32-bit Linux distribution build, `tezzc buildir --target hosted-c`
 lowers the same TezzNative source to C for the system toolchain to link with
@@ -873,9 +887,8 @@ changes preserve items, focus, selection, and expansion. The native controls
 continue to provide keyboard input and accessibility while using the app's
 palette. [Windows list box drawing](https://learn.microsoft.com/en-us/windows/win32/controls/about-list-boxes) · [Windows tree custom draw](https://learn.microsoft.com/en-us/windows/win32/controls/nm-customdraw-tree-view)
 
-Open work includes native Wayland and macOS backends, Linux rich text and
-AT-SPI for edit fields and collections, GPU rendering of retained widget trees,
-and direct GPU glyph rasterization.
+Open work includes native Wayland and macOS backends, Linux rich text, GPU
+rendering of retained widget trees, and direct GPU glyph rasterization.
 
 Run the [retained widget example](../TEZZ/examples/dx/tzgui_core_demo.tn)
 with `tezzc run TEZZ/examples/dx/tzgui_core_demo.tn --bc` from the repository

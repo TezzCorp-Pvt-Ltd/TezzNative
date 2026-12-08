@@ -66,6 +66,10 @@ support notes.
   password masking, and undo and redo for plain text.
 - Added X11 lists and trees with single and multiple selection, branch
   expansion, independent checkboxes, and the shared collection style API.
+- Exposed X11 edit fields, lists, and trees through AT-SPI, including
+  accessible text editing and masked password values.
+- Added Windows color emoji rendering for styled framebuffer text and native
+  text layers through DirectWrite and Direct2D.
 - Enabled native Windows x86 GUI executables with the matching 32-bit SDK.
 - Changed the formatter default to four spaces per block. Existing
   two-space source remains supported.
