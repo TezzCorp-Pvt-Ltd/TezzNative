@@ -458,8 +458,7 @@ X11 text fields accept up to 1,048,576 UTF-16 units per field. The plain-text
 selection API uses UTF-16 offsets, counts CRLF as two units, and rejects
 positions inside a surrogate pair or line ending. X11 supports undo and redo
 through `fb_edit_history` and keyboard shortcuts in ordinary editable fields.
-Password fields suppress copy, cut, and undo history. Rich text and RTF use
-the Windows backend. [Pango bidirectional cursor movement](https://docs.gtk.org/Pango/method.Layout.move_cursor_visually.html)
+Password fields suppress copy, cut, and undo history. [Pango bidirectional cursor movement](https://docs.gtk.org/Pango/method.Layout.move_cursor_visually.html)
 
 Drain `TZ_EVENT_EDIT` through the usual GUI event loop. The event's
 `data` holds the control ID. The `key` identifies `TZ_EDIT_CHANGED`,
@@ -479,16 +478,16 @@ tezzc buildexe TEZZ/examples/dx/native_form.tn native_form.exe --windows-gui --v
 .\native_form.exe
 ```
 
-### Rich text on Windows
+### Rich text on Windows and Linux X11
 
-Create a multiline Rich Edit field with
+Create a multiline rich text field with
 `TZ_EDIT_MULTILINE | TZ_EDIT_RICH`. Use the existing text setter and getter
-for plain UTF-8. The Windows control supports its normal text editing,
-clipboard, and formatting undo behavior.
+for plain UTF-8. On X11, build TEZZC with Pango and Cairo’s Xlib backend.
+Both backends support styled selections, format-on-type, and undo and redo.
 
 - `fb_edit_select(id, start, end)` selects a half-open range in native
   UTF-16 units. Use `-1` for the end of the document. Rich Edit counts
-  a paragraph break as one unit. `fb_edit_selection(id, range, 2)`
+  a paragraph break as one unit on both backends. `fb_edit_selection(id, range, 2)`
   writes the selection start and end to a caller-owned integer array.
 - `fb_edit_format(id, effects, mask, color, points)` applies bold,
   italic, underline, or strike-through to the selection or typing format.
@@ -513,9 +512,16 @@ clipboard, and formatting undo behavior.
   Return codes are `0` on success, `-1` for invalid RTF or a host error,
   `-2` for a document or text limit, and `-3` on unsupported hosts.
 
-The [rich notes example](../TEZZ/examples/dx/native_rich_notes.tn) combines
-formatting shortcuts, undo and redo, RTF open and export, and guarded close.
-[Microsoft Rich Edit controls](https://learn.microsoft.com/en-us/windows/win32/controls/about-rich-edit-controls)
+X11 imports Windows-1252 text and Unicode escapes, paragraph breaks, tabs,
+and the character styles listed above. It uses the platform font instead
+of importing font families. X11 supports up to 65,536 distinct formatting
+runs and 256 nested RTF groups. The clipboard offers `text/rtf` alongside
+plain text. AT-SPI exposes styles, size, and explicit foreground color as
+text attributes. [Microsoft text formatting and RTF](https://learn.microsoft.com/en-us/windows/win32/controls/about-text-object-model)
+
+The Rich Notes example combines formatting shortcuts, undo and redo, RTF
+open and export, and guarded close. It uses an accessible toolbar on X11
+and a system menu on Windows. [Rich Notes example](../TEZZ/examples/dx/native_rich_notes.tn)
 
 ### File drops on Windows
 
@@ -887,7 +893,7 @@ changes preserve items, focus, selection, and expansion. The native controls
 continue to provide keyboard input and accessibility while using the app's
 palette. [Windows list box drawing](https://learn.microsoft.com/en-us/windows/win32/controls/about-list-boxes) · [Windows tree custom draw](https://learn.microsoft.com/en-us/windows/win32/controls/nm-customdraw-tree-view)
 
-Open work includes native Wayland and macOS backends, Linux rich text, GPU
+Open work includes native Wayland and macOS backends, GPU
 rendering of retained widget trees, and direct GPU glyph rasterization.
 
 Run the [retained widget example](../TEZZ/examples/dx/tzgui_core_demo.tn)

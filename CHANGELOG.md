@@ -68,6 +68,8 @@ support notes.
   expansion, independent checkboxes, and the shared collection style API.
 - Exposed X11 edit fields, lists, and trees through AT-SPI, including
   accessible text editing and masked password values.
+- Added X11 rich-text editing with character styles, formatting undo, styled
+  clipboard transfers, RTF import and export, and accessible format runs.
 - Added Windows color emoji rendering for styled framebuffer text and native
   text layers through DirectWrite and Direct2D.
 - Enabled native Windows x86 GUI executables with the matching 32-bit SDK.

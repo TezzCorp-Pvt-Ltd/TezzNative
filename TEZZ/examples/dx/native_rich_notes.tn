@@ -3,6 +3,8 @@ import "gui"
 import "gui_win"
 import "io"
 import "str"
+import "tzgui"
+import "tzgui.state"
 import "tzgui_native"
 
 enum NotesCommand:
@@ -26,6 +28,7 @@ fn menu_add_shortcut(menu:int, command:int, label:str, key:int) -> int:
 
 fn notes_menu() -> int:
     file:int = gui_win.fb_menu_group(0, "&File")
+    if file == -3: ret -3
     edit:int = gui_win.fb_menu_group(0, "&Edit")
     format:int = gui_win.fb_menu_group(0, "F&ormat")
     if file <= 0 || edit <= 0 || format <= 0: ret -1
@@ -36,6 +39,36 @@ fn notes_menu() -> int:
     if menu_add_shortcut(format, NOTES_BOLD, "&Bold\tCtrl+B", 66) != 0: ret -1
     if menu_add_shortcut(format, NOTES_ITALIC, "&Italic\tCtrl+I", 73) != 0: ret -1
     ret menu_add_shortcut(format, NOTES_UNDERLINE, "&Underline\tCtrl+U", 85)
+
+fn notes_toolbar(tree:*TzWidgetTree, commands:*int) -> int:
+    unsafe:
+        let labels:[str;7] = ["Export", "Bold", "Italic", "Underline", "Undo", "Redo", "Open"]
+        let x:int = 12
+        let i:int = 0
+        while i < len(labels):
+            let button:TzWidgetSpec = TzWidgetSpec{kind:tzgui.state._get_TZ_WIDGET_BUTTON(), x:x, y:12, w:73, h:34, visible:1, bg:0x36536C, fg:0xE7EFF7, text:labels[i]}
+            let id:int = tzgui.widget_add(tree, &button)
+            if id <= 0:
+                ret -1
+            commands[i] = id
+            x = x + 80
+            i = i + 1
+    ret 0
+
+fn notes_shortcut(kind:int, mods:int, key:int) -> int:
+    if kind != TZ_EVENT_KEY || (mods & 6) != 2:
+        ret 0
+    if key == 79:
+        ret NOTES_OPEN
+    if key == 83:
+        ret NOTES_EXPORT
+    if key == 66:
+        ret NOTES_BOLD
+    if key == 73:
+        ret NOTES_ITALIC
+    if key == 85:
+        ret NOTES_UNDERLINE
+    ret 0
 
 fn notes_toggle(field:int, effect:int) -> int:
     unsafe:
@@ -100,19 +133,34 @@ fn main() -> int:
         window:TzWindow
         if tzgui_native.window_init(&window, "TezzNative | Rich notes", 640, 430) != 0: ret 1
         defer tzgui_native.window_close(&window)
-        if notes_menu() != 0 || gui_win.fb_window_limits(260, 170, 0, 0) != 0: ret 2
+        menu:int = notes_menu()
+        if menu != 0 && menu != -3: ret 2
+        toolbar:int = menu == -3
+        min_width:int = 260
+        if toolbar != 0: min_width = 578
+        if gui_win.fb_window_limits(min_width, 170, 0, 0) != 0: ret 2
+        tree:TzWidgetTree
+        if tzgui.tree_init(&tree, window.width, window.height) != 0: ret 2
+        defer tzgui.tree_deinit(&tree)
+        tzgui.tree_set_clear_color(&tree, 0x172533)
+        commands:[int;7]
+        if toolbar != 0 && notes_toolbar(&tree, &commands[0]) != 0: ret 2
         field:int = gui_win.fb_edit_add(0, 0, 1, 1, TZ_EDIT_MULTILINE | TZ_EDIT_RICH, 1048576)
         if field <= 0: ret 3
-        if gui_win.fb_edit_set_text(field, "Meeting notes\nSelect text to format it, or drop an RTF file to open it.") != 0: ret 3
+        drop:int = gui_win.fb_drop_enable(1)
+        if drop != 0 && drop != -3: ret 4
+        intro:str = "Meeting notes\nSelect text to format it, or choose Open to load an RTF file."
+        if drop == 0: intro = "Meeting notes\nSelect text to format it, or drop an RTF file to open it."
+        if gui_win.fb_edit_set_text(field, intro) != 0: ret 3
         if gui_win.fb_edit_select(field, 0, 13) != 0: ret 3
-        if gui_win.fb_edit_format(field, TZ_RICH_BOLD, TZ_RICH_BOLD, 0x1f487e, 20) != 0: ret 3
+        if gui_win.fb_edit_format(field, TZ_RICH_BOLD, TZ_RICH_BOLD, -1, 20) != 0: ret 3
         if gui_win.fb_edit_select(field, 14, 14) != 0: ret 3
         gui_win.fb_edit_focus(field)
         redraw:int = 1
         dirty:int = 0
         initial_style_change:int = 1
         ev:GuiEvent
-        if gui_win.fb_close_guard(1) != 0 || gui_win.fb_drop_enable(1) != 0: ret 4
+        if gui_win.fb_close_guard(1) != 0: ret 4
         while tzgui_native.window_is_open(&window) != 0:
             gui.gui_pump_input()
             while gui.gui_event_next(&ev) != 0:
@@ -133,6 +181,29 @@ fn main() -> int:
                     while picked != 0:
                         if picked < 0: break
                         picked = gui_win.fb_drop_read(&document_path[0], len(document_path))
+                if toolbar != 0:
+                    if ev.kind == TZ_EVENT_EDIT && ev.key == TZ_EDIT_TAB && ev.data == field:
+                        endpoint:int = 0
+                        if (ev.mods & 1) != 0: endpoint = len(commands) - 1
+                        gui_win.fb_edit_focus(0)
+                        tzgui.tree_focus_set(&tree, commands[endpoint])
+                        continue
+                    if ev.kind == TZ_EVENT_KEY && ev.key == 9 && gui_win.fb_edit_focused() == 0:
+                        endpoint:int = len(commands) - 1
+                        if (ev.mods & 1) != 0: endpoint = 0
+                        if tzgui.tree_focus_get(&tree) == commands[endpoint]:
+                            tzgui.tree_focus_set(&tree, 0)
+                            gui_win.fb_edit_focus(field)
+                            continue
+                    activated:int = tzgui.tree_process_event(&tree, &ev)
+                    command:int = notes_shortcut(ev.kind, ev.mods, ev.key)
+                    i:int = 0
+                    while activated > 0 && i < len(commands):
+                        if activated == commands[i]: command = NOTES_EXPORT + i
+                        i = i + 1
+                    if command != 0:
+                        ev.kind = TZ_EVENT_MENU
+                        ev.key = command
                 if ev.kind == TZ_EVENT_MENU:
                     if ev.key == NOTES_OPEN:
                         picked:int = gui_win.fb_dialog_path(TZ_PATH_OPEN, "Open notes", "Rich Text Format", "*.rtf", 0 as str, &document_path[0], len(document_path))
@@ -151,9 +222,18 @@ fn main() -> int:
             resized:int = tzgui_native.window_sync_resize(&window)
             if resized < 0: ret 5
             if resized != 0 || redraw != 0:
-                if gui_win.fb_edit_bounds(field, 12, 12, window.width - 24, window.height - 24) != 0: ret 6
-                tzgui_native.window_clear(&window, 0x172533)
-                tzgui_native.window_present(&window)
+                edit_y:int = 12
+                if toolbar != 0: edit_y = 58
+                if gui_win.fb_edit_bounds(field, 12, edit_y, window.width - 24, window.height - edit_y - 12) != 0: ret 6
+                if toolbar != 0:
+                    tzgui.tree_resize(&tree, window.width, window.height)
+                else:
+                    tzgui_native.window_clear(&window, 0x172533)
+                    tzgui_native.window_present(&window)
                 redraw = 0
+            if toolbar != 0:
+                accessible:int = tzgui.tree_publish_accessibility(&tree)
+                if accessible != 0 && accessible != -3: ret 6
+                if tzgui.tree_present_dirty(&tree, &window.surf) < 0: ret 6
             if gui_win.fb_wait_events() != 0: ret 7
     ret 0

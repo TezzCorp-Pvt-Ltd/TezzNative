@@ -81,8 +81,15 @@ DirectWrite and Direct2D. The framebuffer test checks the rendered glyph
 colors, clip bounds, and consistent measurement, and the layer test checks
 color on a translucent text layer.
 
-Linux rich text, native Wayland, and the macOS backend remain open. macOS
-verification is deferred until a test machine is available.
+X11 rich-text fields share the Windows-facing edit API for formatting,
+typing styles, undo and redo, and RTF import and export. The X11 backend
+preserves supported styles on the clipboard and exposes formatting runs
+through AT-SPI. Rich Notes uses an accessible TezzNative toolbar on X11
+and the native menu on Windows.
+
+Phase 4 remains open for native Wayland and macOS. The X11 rich-text
+interop contract covers text-only RTF with the documented character
+formatting. macOS verification is deferred.
 
 ### Phase 5 standalone distribution verified
 
