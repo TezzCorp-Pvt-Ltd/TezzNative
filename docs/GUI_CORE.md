@@ -62,10 +62,10 @@ local UTF-8 path with the same result codes as Windows. For Save, `extension`
 suggests an initial filename. [XDG FileChooser](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html)
 
 `fb_dialog_message` uses an owned X11 window and the shared framebuffer. It
-supports Info, Error, OK/Cancel, and Yes/No. Use Tab or the arrow keys to move
+supports Info, Error, OK/Cancel, and Yes/No. Use Tab, Left, or Right to move
 between buttons and Enter or Space to activate the focused button. Decision
 dialogs initially focus Cancel or No. A long message scrolls with the wheel,
-arrow keys, Page Up and Page Down, Home, and End. The X11 runtime accepts
+Up and Down, Page Up and Page Down, Home, and End. The X11 runtime accepts
 titles up to 1,024 UTF-8 bytes and messages up to 8,192 bytes. Use the same
 API from a guarded close handler. [TezzNative dialog example](../TEZZ/examples/dx/native_message_dialog.tn)
 
