@@ -17,8 +17,15 @@ The clipboard requires a recent input event in the window that sets it.
 Desktop file selection uses the XDG portal when available. [Wayland protocol](https://wayland.freedesktop.org/docs/html/apa.html) · [XDG shell](https://wayland.app/protocols/xdg-shell)
 
 The native Wayland backend supports retained widgets and their AT-SPI
-hierarchy. Native edit, list, and tree controls are currently available on
-Windows and X11. Network Meter's always-on-top overlay uses X11 or XWayland.
+hierarchy. With Pango and Cairo, it also supports single-line, multiline,
+password, and rich-text fields through the same `gui` APIs as Windows and X11.
+Rich Notes uses this backend for selection, formatting, undo and redo, RTF
+import and export, and styled clipboard transfers. Compositors that expose
+`text-input-v3` can send composition previews and committed text to the
+focused field. [Wayland text input protocol](https://wayland.app/protocols/text-input-unstable-v3)
+
+Windows and X11 provide native list and tree controls. Network Meter's
+always-on-top overlay uses X11 or XWayland on Linux.
 
 ## Linux X11 windows
 
@@ -913,9 +920,10 @@ changes preserve items, focus, selection, and expansion. The native controls
 continue to provide keyboard input and accessibility while using the app's
 palette. [Windows list box drawing](https://learn.microsoft.com/en-us/windows/win32/controls/about-list-boxes) · [Windows tree custom draw](https://learn.microsoft.com/en-us/windows/win32/controls/nm-customdraw-tree-view)
 
-Open work includes native Wayland edit and collection controls, broader
-Wayland compositor coverage, the macOS backend, GPU rendering of retained
-widget trees, and direct GPU glyph rasterization.
+Open work includes native Wayland collection controls and touch editing,
+input-method surrounding text, broader compositor coverage, the macOS
+backend, GPU rendering of retained widget trees, and direct GPU glyph
+rasterization.
 
 Run the [retained widget example](../TEZZ/examples/dx/tzgui_core_demo.tn)
 with `tezzc run TEZZ/examples/dx/tzgui_core_demo.tn --bc` from the repository

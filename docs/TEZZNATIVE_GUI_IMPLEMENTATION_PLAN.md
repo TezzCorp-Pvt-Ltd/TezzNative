@@ -90,9 +90,16 @@ and the native menu on Windows.
 Native Wayland supports ordinary desktop windows without XWayland.
 The framebuffer runs through XDG shell and Wayland shared memory.
 The backend integrates native input, retained accessibility, clipboard,
-and dialogs. Native edit and collection controls, standalone overlays,
-and broader compositor coverage remain open on Wayland. The macOS
-backend also remains open. macOS verification is deferred.
+and dialogs. Native Wayland uses the shared Linux editor for single-line,
+multiline, password, and rich-text controls. Rich Notes supports keyboard
+navigation, accessible formatting, undo and redo, and RTF exchange.
+The native Wayland editor checks pass on Linux ARM64, x86-64, and i386.
+Rich Notes also passes native executable and bytecode checks under Weston
+with keyboard and styled clipboard input from separate clients.
+
+Wayland collection controls, touch editing, input-method surrounding text,
+standalone overlays, and broader compositor coverage remain open. The
+macOS backend remains open and macOS verification is deferred.
 
 ### Phase 5 standalone distribution verified
 
