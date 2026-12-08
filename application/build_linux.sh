@@ -19,23 +19,47 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 package="$work/package"
-binary="$package/usr/bin/tezz-network-meter"
+private="$package/usr/lib/tezz-network-meter"
+binary="$private/tezz-network-meter"
+mkdir -p "$private"
 mkdir -p "$package/DEBIAN" "$package/usr/bin" "$package/usr/share/applications" "$package/usr/share/doc/tezz-network-meter"
 
-set -- -lX11 -lXext -lXrender
-if test -n "${X11_LIB_DIR:-}"; then
-    set -- -idirafter /usr/include -L"$X11_LIB_DIR" -Wl,-rpath-link,"$X11_LIB_DIR" -l:libX11.so.6 -l:libXext.so.6 -l:libXrender.so.1
-fi
-# Keep x87 square root inline on 32-bit builds to support older libm versions.
-if test "$architecture" = i386; then set -- -fexcess-precision=fast "$@"; fi
-"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -O2 -fno-math-errno -fstack-protector-strong -fPIE -pie \
-    -Wl,-z,relro,-z,now "$app/network_meter_x11.c" "$@" -lm -ldl -o "$binary"
-actual=$(LC_ALL=C readelf -h "$binary" | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p')
-if test "$actual" != "$machine"; then
-    echo "Expected $machine, got $actual" >&2
+native=${TN_NATIVE_DIR:?Set TN_NATIVE_DIR to the directory containing the target libtnrt-native.so}
+compiler=${TEZZC:-$native/tezzc}
+source="$root/TEZZ/examples/dx/network_meter.tn"
+runtime="$native/libtnrt-native.so"
+test -x "$compiler"
+test -f "$runtime"
+if ! LC_ALL=C readelf -d "$runtime" | grep -q 'libX11.so.6'; then
+    echo 'Build the target runtime with X11 development libraries before packaging.' >&2
     exit 1
 fi
-glibc=$(LC_ALL=C readelf --version-info "$binary" | sed -nE 's/.*Name: GLIBC_([0-9.]+).*/\1/p' | sort -V | tail -n 1)
+# Resolve the checkout's .tn modules and the selected architecture's runtime together.
+mkdir -p "$work/sdk/bin"
+ln -s "$root/TEZZ/lib" "$work/sdk/lib"
+cp "$root/version.json" "$work/sdk/version.json"
+ln -s "$(realpath "$runtime")" "$work/sdk/bin/libtnrt-native.so"
+export TEZZ_SDK_ROOT="$work/sdk"
+case "$architecture" in
+    i386)
+        "$compiler" buildir "$source" "$work/meter.c" --target hosted-c
+        "${CC:-cc}" -m32 -O2 -fstack-protector-strong -fPIE -pie -Wl,-z,relro,-z,now '-Wl,-rpath,$ORIGIN' \
+            "$work/meter.c" "$(realpath "$runtime")" -o "$binary"
+        cp "$runtime" "$private/libtnrt-native.so"
+        ;;
+    arm64) "$compiler" buildexe "$source" "$binary" --target linux-arm64 --verify ;;
+    amd64) "$compiler" buildexe "$source" "$binary" --target linux --verify ;;
+esac
+chmod 755 "$binary"
+for elf in "$binary" "$private/libtnrt-native.so"; do
+    actual=$(LC_ALL=C readelf -h "$elf" | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p')
+    if test "$actual" != "$machine"; then
+        echo "Expected $machine, got $actual in $elf" >&2
+        exit 1
+    fi
+done
+ln -s ../lib/tezz-network-meter/tezz-network-meter "$package/usr/bin/tezz-network-meter"
+glibc=$(LC_ALL=C readelf --version-info "$binary" "$private/libtnrt-native.so" | sed -nE 's/.*Name: GLIBC_([0-9.]+).*/\1/p' | sort -V | tail -n 1)
 test -n "$glibc"
 
 cat > "$package/DEBIAN/control" <<EOF
@@ -45,7 +69,7 @@ Architecture: $architecture
 Section: utils
 Priority: optional
 Maintainer: TezzCorp Pvt Ltd
-Depends: libc6 (>= $glibc), libx11-6, libxext6, libxrender1, xfonts-base
+Depends: libc6 (>= $glibc), libssl3t64 | libssl3, libx11-6, libxext6, libxrender1
 Recommends: libglib2.0-0 | libglib2.0-0t64
 Homepage: https://tezznative.org/
 Description: Compact upload and download overlay for an X11 desktop

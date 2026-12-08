@@ -1,5 +1,25 @@
 # TezzNative GUI Core
 
+## Linux X11 windows
+
+Build the compiler and runtime with the X11, Xext, and Xrender development
+packages. The shared backend supports a single regular window or overlay,
+software framebuffer presentation, resize, mouse, wheel, keyboard, and a
+bitmap font fallback. The same `.tn` code and `.tcss` layouts run on Windows
+and Linux. XWayland provides windowing and the reflective rim. Live desktop
+refraction is available on X11, and a compositor is required for the transparent
+center. Use `tzgui_native.window_init` for single-window applications.
+
+```sh
+tezzc buildexe TEZZ/examples/dx/native_theme.tn native-theme --verify
+./native-theme
+```
+
+For the 32-bit Linux distribution build, `tezzc buildir --target hosted-c`
+lowers the same TezzNative source to C for the system toolchain to link with
+the target runtime. See the [GUI implementation plan](TEZZNATIVE_GUI_IMPLEMENTATION_PLAN.md)
+for the platform work still open.
+
 ## Native Windows windows
 
 The Windows framebuffer host uses Win32 and GDI from the operating system.
@@ -47,7 +67,7 @@ platforms.
 
 `fb_pump_events` dispatches Win32 messages, including the title-bar close
 request. Check `window_is_open` after pumping and call `fb_wait_events` when
-the app is idle. Window creation returns an error on Linux and macOS.
+the app is idle. The managed multiple-window API currently requires Windows.
 Use `gui_win.fb_wait_events_ms` when the app has periodic work. A timeout
 returns 1. The Windows message pump services the entire owning thread,
 including helper windows and thread messages.
@@ -179,7 +199,7 @@ rendered by the platform text path. Styled GDI text respects the active clip.
 
 `tzgui` is the retained UI layer. A `TzWidgetTree` stores widgets by stable ID,
 tracks damage, paints by z-order, and now supports parent-relative absolute
-layout plus row and column flex layout. Flex containers support padding, gaps,
+layout, row and column flex layout, and grid layout. Flex containers support padding, gaps,
 justify and cross-axis alignment; children support margins, grow, shrink, and
 alignment overrides. `tree_hit_test` returns the topmost visible, enabled
 hit-testable widget ID.
@@ -199,15 +219,15 @@ in z-order preserves overlapping widgets without repainting the whole frame.
 Use `focus_color = -1` to disable a widget's focus outline; RGB value `0` is
 available for a black state color.
 
-### Style retained widgets with CSS
+### Style retained widgets with TCSS
 
-Use `tzcss.css_sheet_parse(&sheet, source, &error_offset)` to compile a
-stylesheet into a `TzCssSheet`. The sheet owns its rules, so a string read
-with `io.read_all` can be freed after parsing. Parsing returns `0` on
-success and `-2` for unsupported syntax or a limit violation. The optional
-error pointer receives the byte offset where parsing stopped. A failed
-parse leaves the sheet empty. The sheet holds up to 64 rules and uses
-case-sensitive ASCII class names of up to 31 bytes.
+Use `tzcss.tcss_load(&sheet, path, &error_offset)` for `.tcss` files up to
+64 KiB, or `tzcss.css_sheet_parse(&sheet, source, &error_offset)` for an in-memory
+stylesheet. The sheet owns its rules. Parsing returns `0` on success and `-2`
+for invalid syntax. The optional error pointer receives the byte offset.
+File loading also returns `-1` for invalid arguments or extension and `-3`
+for a read failure or size limit. A failed load or parse leaves the sheet empty.
+The sheet holds up to 64 rules with case-sensitive ASCII class names up to 31 bytes.
 
 ```css
 .toolbar {
@@ -216,6 +236,15 @@ case-sensitive ASCII class names of up to 31 bytes.
     align-items: center;
     padding: 12px 16px;
 }
+
+.dashboard {
+    display: grid;
+    grid-template-columns: 180px 1fr 2fr;
+    grid-template-rows: auto 1fr;
+    gap: 12px;
+}
+
+.summary { grid-column: 1 / span 3; grid-row: 1; }
 
 .button {
     background: #2f485d;
@@ -246,17 +275,26 @@ state as the application runs.
 | Paint | `background` and `background-color` with RGB hex colors, `color`, `border-color`, `border-width`, `border-radius`, and `border: 1px solid #abc` or `border: none` |
 | Typography | `font-size`, `font-weight` from 100 to 900 or `normal` / `bold`, generic `font-family`, and `text-align` |
 | Box | `width`, `height`, one-to-four-value `padding` and `margin`, and their individual sides |
-| Layout | `display: flex` or `block` (absolute child layout), `flex-direction`, `gap`, `justify-content`, `align-items`, `align-self`, `flex-grow`, and `flex-shrink` |
+| Flex | `display: flex`, `flex-direction`, `gap`, `justify-content`, `align-items`, `align-self`, `flex-grow`, and `flex-shrink` |
+| Grid | `display: grid`, `grid-template-columns`, `grid-template-rows`, `grid-column`, `grid-row`, `gap`, `align-items`, and `align-self` |
+| Absolute | `display: block` uses each child's requested bounds |
 | States | `:hover` supports background and border color, `:active` and `:disabled` support background, and `:focus` supports `outline-color` |
 
 Lengths use nonnegative whole pixels. Unitless zero is valid for spacing.
+Grid templates accept up to 16 tracks per axis using whole `px`, positive whole
+`fr` weights, or `auto` sizes. Additional rows use `auto`. Use 1-based positions
+or `auto` and an optional `/ span N` for grid items. Explicit cells reserve
+their space first. The remaining widgets fill available cells in row-major
+order. `tree_layout` returns `-2` for overlapping explicit items or a placement
+outside the grid's 16-column and 256-row limits.
 Rules use one class with an optional state. Inheritance, complex selectors,
 percentages, and styling of separate native Windows child controls are
 beyond this stylesheet subset. The existing style API provides additional
 native painting features. [W3C selectors](https://www.w3.org/TR/selectors-4/) · [W3C flex layout](https://www.w3.org/TR/css-flexbox-1/)
 
 The [notification settings example](../TEZZ/examples/dx/native_theme.tn)
-loads its [theme](../TEZZ/examples/dx/native_theme.css) from disk. Run it
+loads its [theme](../TEZZ/examples/dx/native_theme.tcss) from disk. It nests a
+grid of actions inside a flex column. Run it
 from the repository root to try mouse, keyboard, and disabled states.
 
 ```powershell
@@ -761,9 +799,9 @@ changes preserve items, focus, selection, and expansion. The native controls
 continue to provide keyboard input and accessibility while using the app's
 palette. [Windows list box drawing](https://learn.microsoft.com/en-us/windows/win32/controls/about-list-boxes) · [Windows tree custom draw](https://learn.microsoft.com/en-us/windows/win32/controls/nm-customdraw-tree-view)
 
-Open work includes Linux and macOS desktop backends, directly rendered text
-controls, fully custom collection rendering, GPU rendering of retained widget
-trees, and direct GPU glyph rasterization.
+Open work includes native Wayland and macOS backends, Linux native controls
+and accessibility, directly rendered text controls, fully custom collection
+rendering, GPU rendering of retained widget trees, and direct GPU glyph rasterization.
 
 Run the [retained widget example](../TEZZ/examples/dx/tzgui_core_demo.tn)
 with `tezzc run TEZZ/examples/dx/tzgui_core_demo.tn --bc` from the repository
@@ -783,12 +821,12 @@ to the monitor's work area. `fb_init_ex` takes framebuffer pixels.
 
 ### Network meter
 
-The [network meter](../TEZZ/examples/dx/network_meter.tn) is a small topmost
-overlay showing live upload and download rates for the Windows adapter
-selected by the routing table, with a connected physical adapter as a
-fallback. It samples native interface counters once per second and uses
-existing traffic. Drag the overlay by its body. To exit, right-click its
-notification-area icon or the overlay itself and choose **Exit**.
+The [network meter](../TEZZ/examples/dx/network_meter.tn) uses one TezzNative
+application for Windows and Linux. The topmost overlay samples native interface
+counters once per second for the adapter selected by the routing table. Drag
+the overlay by its body. On Windows, right-click its notification-area icon
+or the overlay itself and choose **Exit**. On Linux, right-click the overlay
+to exit.
 
 The overlay is 148 × 30 at 96 DPI. Its liquid-glass capsule keeps the center
 clear and bends nearby screen detail at the rim. Highlights shift as the

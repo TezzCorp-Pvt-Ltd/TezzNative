@@ -2,6 +2,8 @@
 
 Network Meter is a 148 × 30 topmost overlay that shows live upload and download rates. Drag it by its body. On Windows, choose **Exit** from its notification-area or overlay menu. On Linux, right-click the overlay to exit.
 
+Windows and Linux are built from the same [TezzNative application](../TEZZ/examples/dx/network_meter.tn). The native runtime provides the platform window and interface-counter APIs.
+
 ## Liquid glass
 
 Apple’s Liquid Glass uses a clear interior, lensing, and changing specular highlights. Windows Acrylic creates a frosted surface by blurring fine background detail. Network Meter uses a clear center and bends pixels from narrow strips around the capsule’s curved rim. The highlights shift as you drag it. [Apple Liquid Glass](https://developer.apple.com/videos/play/wwdc2025/219/) · [Windows Acrylic](https://learn.microsoft.com/en-us/windows/apps/develop/ui/system-backdrops)
@@ -16,7 +18,7 @@ Windows follows the system’s app light or dark mode and honors transparency an
 | x64 | [MSI](https://tezznative.org/download/network-meter/network-meter-1.0.0-windows-x64.msi) | [DEB](https://tezznative.org/download/network-meter/network-meter-1.0.0-linux-amd64.deb) |
 | x86 (32-bit) | [MSI](https://tezznative.org/download/network-meter/network-meter-1.0.0-windows-x86.msi) | [DEB](https://tezznative.org/download/network-meter/network-meter-1.0.0-linux-i386.deb) |
 
-On Windows, open the MSI and launch **Network Meter** from Start. The installer includes the matching `tnrt.dll` and the console-free executable. On Debian or Ubuntu, run `sudo apt install ./network-meter-1.0.0-linux-amd64.deb`, substituting your architecture, then open **Network Meter** or run `tezz-network-meter`. Each download has a companion `.sha256` file.
+On Windows, open the MSI and launch **Network Meter** from Start. The installer includes the matching `tnrt.dll` and the console-free executable. On a Debian-based system with glibc 2.43 or newer, run `sudo apt install ./network-meter-1.0.0-linux-amd64.deb`, substituting your architecture, then open **Network Meter** or run `tezz-network-meter`. Each download has a companion `.sha256` file.
 
 ## Build from source
 
@@ -26,8 +28,8 @@ On Windows, supply a directory containing `tezzc.exe` and `tnrt.dll` built from 
 .\application\build_windows.ps1 -Architecture arm64 -NativeDir C:\path\to\sdk\bin
 ```
 
-On Debian or Ubuntu, install `build-essential`, `binutils`, `dpkg-dev`, `libx11-dev`, `libxext-dev`, and `libxrender-dev`. The build writes to `application/linux/`. For a cross-build, supply `CC` and `X11_LIB_DIR` for the target and pass the Debian architecture to the script.
+On Debian or Ubuntu, build TEZZC with `libssl-dev`, `libx11-dev`, `libxext-dev`, and `libxrender-dev`, then pass the installed runtime's `bin` directory as `TN_NATIVE_DIR`. Install `binutils` and `dpkg-dev` for package creation. The build writes to `application/linux/`. When building for i386 from x64, set `TEZZC` to the host compiler and `TN_NATIVE_DIR` to the directory containing the i386 runtime. The i386 build also needs a `CC` that accepts `-m32` and the target linker dependencies.
 
 ```sh
-sh application/build_linux.sh
+TN_NATIVE_DIR=/path/to/sdk/bin sh application/build_linux.sh
 ```

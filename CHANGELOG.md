@@ -49,6 +49,8 @@ support notes.
 - Added a clear liquid-glass center with a refracting rim to Network Meter.
   Standalone packages are available for Windows and Linux on ARM64, x64,
   and x86.
+- Added `.tcss` themes with retained Flex and Grid layout. The Linux X11
+  framebuffer backend now builds Network Meter from the shared TezzNative source.
 - Enabled native Windows x86 GUI executables with the matching 32-bit SDK.
 - Changed the formatter default to four spaces per block. Existing
   two-space source remains supported.

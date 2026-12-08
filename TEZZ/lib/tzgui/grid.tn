@@ -1,0 +1,192 @@
+import "tzgui.state"
+import "tzgui.geometry"
+
+fn _valid_tracks(tracks:*TzGridTracks) -> bool:
+    if tracks == 0: ret true
+    if tracks[0].count < 0 || tracks[0].count > 16: ret false
+    i:int = 0
+    while i < tracks[0].count:
+        if tracks[0].sizes[i] < -1024 || tracks[0].sizes[i] > 16384: ret false
+        i = i + 1
+    ret true
+
+fn set_tracks(tree:*TzWidgetTree, id:int, columns:*TzGridTracks, rows:*TzGridTracks) -> int:
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+    if slot < 0: ret -1
+    if !_valid_tracks(columns) || !_valid_tracks(rows): ret -2
+    if columns != 0: tree[0].widgets[slot].grid_columns = columns[0]
+    if rows != 0: tree[0].widgets[slot].grid_rows = rows[0]
+    tzgui.geometry.tree_request_full_redraw(tree, tzgui.state._get_TZ_FULL_REDRAW_LAYOUT_RESET())
+    ret 0
+
+fn set_item(tree:*TzWidgetTree, id:int, item:*TzGridPlacement) -> int:
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+    if slot < 0 || item == 0: ret -1
+    if item[0].column < 0 || item[0].column > 16 || item[0].row < 0 || item[0].row > 256: ret -2
+    if item[0].columns < 0 || item[0].columns > 16 || item[0].rows < 0 || item[0].rows > 256: ret -2
+    tree[0].widgets[slot].grid_item = item[0]
+    tzgui.geometry.tree_request_full_redraw(tree, tzgui.state._get_TZ_FULL_REDRAW_LAYOUT_RESET())
+    ret 0
+
+fn _max(a:int, b:int) -> int:
+    if a > b: ret a
+    ret b
+
+fn _track(tracks:*TzGridTracks, i:int, fallback:int) -> int:
+    if i < tracks[0].count: ret tracks[0].sizes[i]
+    ret fallback
+
+fn _place(used:*u8, width:int, column:int, row:int, columns:int, rows:int) -> int:
+    first:int = 0
+    last:int = width * (256 - rows + 1)
+    if row > 0:
+        first = (row - 1) * width
+        last = first + width
+    pos:int = first
+    while pos < last:
+        x:int = pos % width
+        y:int = pos / width
+        if x + columns <= width && y + rows <= 256 && (column == 0 || x == column - 1):
+            free_cell:bool = true
+            r:int = 0
+            while r < rows && free_cell:
+                c:int = 0
+                while c < columns && free_cell:
+                    free_cell = used[pos + r * width + c] == 0
+                    c = c + 1
+                r = r + 1
+            if free_cell:
+                r = 0
+                while r < rows:
+                    c:int = 0
+                    while c < columns:
+                        used[pos + r * width + c] = 1 as u8
+                        c = c + 1
+                    r = r + 1
+                ret pos
+        pos = pos + 1
+    ret -1
+
+// Auto tracks absorb intrinsic size deficits from single and spanning items.
+fn _intrinsic(tracks:*TzGridTracks, fallback:int, sizes:*int, start:int, span:int, gap:int, request:int) -> int:
+    total:int = gap * (span - 1)
+    autos:int = 0
+    i:int = start
+    while i < start + span:
+        total = total + sizes[i]
+        if _track(tracks, i, fallback) == 0: autos = autos + 1
+        i = i + 1
+    if total >= request || autos == 0: ret 0
+    remaining:int = request - total
+    i = start
+    while i < start + span:
+        if _track(tracks, i, fallback) == 0:
+            added:int = (remaining + autos - 1) / autos
+            sizes[i] = sizes[i] + added
+            remaining = remaining - added
+            autos = autos - 1
+        i = i + 1
+    ret 0
+
+fn _fixed(tracks:*TzGridTracks, count:int, scale:int, design:int, sizes:*int) -> int:
+    i:int = 0
+    while i < count:
+        value:int = _track(tracks, i, 0)
+        if value > 0: sizes[i] = _max(1, value * scale / design)
+        else: sizes[i] = 0
+        i = i + 1
+    ret 0
+
+fn _offsets(tracks:*TzGridTracks, fallback:int, count:int, origin:int, available:int, gap:int, sizes:*int, offsets:*int) -> int:
+    weight:int = 0
+    free_space:int = available - gap * (count - 1)
+    i:int = 0
+    while i < count:
+        value:int = _track(tracks, i, fallback)
+        if value < 0: weight = weight - value
+        else: free_space = free_space - sizes[i]
+        i = i + 1
+    free_space = _max(0, free_space)
+    prefix:int = 0
+    cursor:int = origin
+    i = 0
+    while i < count:
+        value:int = _track(tracks, i, fallback)
+        if value < 0:
+            next:int = prefix - value
+            sizes[i] = next * free_space / weight - prefix * free_space / weight
+            prefix = next
+        offsets[i] = cursor
+        cursor = cursor + sizes[i] + gap
+        i = i + 1
+    offsets[count] = cursor
+    ret 0
+
+fn layout_grid(tree:*TzWidgetTree, parent:int, children:*int, count:int, x:int, y:int, w:int, h:int) -> int:
+    panel:*TzWidget = &tree[0].widgets[parent]
+    columns:*TzGridTracks = &panel[0].grid_columns
+    rows:*TzGridTracks = &panel[0].grid_rows
+    column_count:int = _max(1, columns[0].count)
+    row_count:int = rows[0].count
+    used:[u8;4096]
+    cells:[int;256]
+    i:int = 0
+    while i < column_count * 256:
+        used[i] = 0 as u8
+        i = i + 1
+    pass:int = 0
+    while pass < 2:
+        i = 0
+        while i < count:
+            item:*TzGridPlacement = &tree[0].widgets[children[i]].grid_item
+            explicit:bool = item[0].column > 0 && item[0].row > 0
+            if (pass == 0 && explicit) || (pass == 1 && !explicit):
+                across:int = _max(1, item[0].columns)
+                down:int = _max(1, item[0].rows)
+                if across > column_count: ret -2
+                cell:int = _place(&used[0], column_count, item[0].column, item[0].row, across, down)
+                if cell < 0: ret -2
+                cells[i] = cell
+                row_count = _max(row_count, cell / column_count + down)
+            i = i + 1
+        pass = pass + 1
+
+    widths:[int;16]
+    heights:[int;256]
+    lefts:[int;17]
+    tops:[int;257]
+    gap:int = panel[0].layout_gap
+    _fixed(columns, column_count, tree[0].width, tree[0].design_width, &widths[0])
+    _fixed(rows, row_count, tree[0].height, tree[0].design_height, &heights[0])
+    i = 0
+    while i < count:
+        child:*TzWidget = &tree[0].widgets[children[i]]
+        requested_w:int = child[0].requested_w + child[0].margin_left + child[0].margin_right
+        requested_h:int = child[0].requested_h + child[0].margin_top + child[0].margin_bottom
+        _intrinsic(columns, -1, &widths[0], cells[i] % column_count, _max(1, child[0].grid_item.columns), gap, requested_w)
+        _intrinsic(rows, 0, &heights[0], cells[i] / column_count, _max(1, child[0].grid_item.rows), gap, requested_h)
+        i = i + 1
+    _offsets(columns, -1, column_count, x, w, gap, &widths[0], &lefts[0])
+    _offsets(rows, 0, row_count, y, h, gap, &heights[0], &tops[0])
+
+    changed:int = 0
+    i = 0
+    while i < count:
+        slot:int = children[i]
+        child:*TzWidget = &tree[0].widgets[slot]
+        col:int = cells[i] % column_count
+        row:int = cells[i] / column_count
+        left:int = lefts[col] + child[0].margin_left
+        top:int = tops[row] + child[0].margin_top
+        cw:int = _max(1, lefts[col + _max(1, child[0].grid_item.columns)] - gap - left - child[0].margin_right)
+        ch:int = _max(1, tops[row + _max(1, child[0].grid_item.rows)] - gap - top - child[0].margin_bottom)
+        align:int = child[0].align_self
+        if align < 0: align = panel[0].layout_align
+        if align != 3 && child[0].requested_h < ch:
+            slack:int = ch - child[0].requested_h
+            if align == 1: top = top + slack / 2
+            if align == 2: top = top + slack
+            ch = child[0].requested_h
+        changed = changed + tzgui.geometry._tree_apply_layout_bounds(tree, slot, left, top, cw, ch)
+        i = i + 1
+    ret changed

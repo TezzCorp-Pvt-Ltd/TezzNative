@@ -1,10 +1,13 @@
 // Compiled class rules for the retained GUI. The sheet owns the rule data.
 import "str"
 import "tzgui"
+import "io"
 
 struct TzCssRule:
     name:[char;32]
-    values:[int;32]
+    values:[int;36]
+    columns:TzGridTracks
+    rows:TzGridTracks
 
 struct TzCssSheet:
     rules:[TzCssRule;64]
@@ -47,6 +50,10 @@ enum TzCssProperty:
     CSS_MARGIN_RIGHT = 29
     CSS_MARGIN_BOTTOM = 30
     CSS_MARGIN_LEFT = 31
+    CSS_GRID_COLUMN = 32
+    CSS_GRID_ROW = 33
+    CSS_GRID_COLUMN_SPAN = 34
+    CSS_GRID_ROW_SPAN = 35
 
 fn _css_byte(c:*TzCssCursor) -> int:
     ret c[0].source[c[0].pos] as int
@@ -174,6 +181,7 @@ fn _css_keyword(c:*TzCssCursor, property:int) -> int:
     if property == CSS_DISPLAY:
         if str.str_eq(value, "block"): ret 0
         if str.str_eq(value, "flex"): ret 1
+        if str.str_eq(value, "grid"): ret 3
     else if property == CSS_DIRECTION:
         if str.str_eq(value, "row"): ret 1
         if str.str_eq(value, "column"): ret 2
@@ -239,12 +247,62 @@ fn _css_box(c:*TzCssCursor, rule:*TzCssRule, p:int) -> bool:
         i = i + 1
     ret true
 
+fn _css_tracks(c:*TzCssCursor, tracks:*TzGridTracks) -> bool:
+    tracks[0].count = 0
+    while tracks[0].count < 16:
+        value:int = 0
+        if _css_digit(_css_byte(c)):
+            size:int = _css_number(c, 16384, false)
+            if size < 0: ret false
+            if _css_byte(c) == 'p' && c[0].source[c[0].pos + 1] == 'x' && size > 0:
+                value = size
+            else if _css_byte(c) == 'f' && c[0].source[c[0].pos + 1] == 'r' && size > 0 && size <= 1024:
+                value = 0 - size
+            else:
+                ret false
+            c[0].pos = c[0].pos + 2
+        else:
+            word:[char;32]
+            if !_css_word(c, &word[0]) || !str.str_eq(&word[0], "auto"): ret false
+        tracks[0].sizes[tracks[0].count] = value
+        tracks[0].count = tracks[0].count + 1
+        before:int = c[0].pos
+        if !_css_skip(c): ret false
+        if _css_byte(c) == ';' || _css_byte(c) == '}': ret true
+        if c[0].pos == before: ret false
+    ret false
+
+fn _css_grid_item(c:*TzCssCursor, rule:*TzCssRule, p:int, limit:int) -> bool:
+    start:int = 0
+    word:[char;32]
+    if _css_digit(_css_byte(c)):
+        start = _css_number(c, limit, false)
+        if start < 1: ret false
+    else if !_css_word(c, &word[0]) || !str.str_eq(&word[0], "auto"):
+        ret false
+    if !_css_skip(c): ret false
+    span:int = 1
+    if _css_byte(c) == '/':
+        c[0].pos = c[0].pos + 1
+        if !_css_skip(c) || !_css_word(c, &word[0]) || !str.str_eq(&word[0], "span"): ret false
+        if !_css_skip(c): ret false
+        span = _css_number(c, limit, false)
+        if span < 1 || (start > 0 && start + span - 1 > limit): ret false
+    rule[0].values[p] = start
+    rule[0].values[p + 2] = span
+    ret true
+
 fn _css_declaration(c:*TzCssCursor, rule:*TzCssRule, state:int) -> bool:
     word:[char;32]
     if !_css_word(c, &word[0]) || !_css_skip(c) || _css_byte(c) != 58: ret false
     property:str = &word[0]
     c[0].pos = c[0].pos + 1
     if !_css_skip(c): ret false
+    if state == 0:
+        if str.str_eq(property, "grid-template-columns"): ret _css_tracks(c, &rule[0].columns)
+        if str.str_eq(property, "grid-template-rows"): ret _css_tracks(c, &rule[0].rows)
+        if str.str_eq(property, "grid-column"): ret _css_grid_item(c, rule, CSS_GRID_COLUMN, 16)
+        if str.str_eq(property, "grid-row"): ret _css_grid_item(c, rule, CSS_GRID_ROW, 256)
     if state == 0 && str.str_eq(property, "border"):
         if !_css_digit(_css_byte(c)):
             if !_css_word(c, &word[0]) || !str.str_eq(&word[0], "none"): ret false
@@ -285,7 +343,9 @@ fn _css_rule(c:*TzCssCursor, rule:*TzCssRule) -> bool:
     if !_css_skip(c) || _css_byte(c) != 123: ret false
     c[0].pos = c[0].pos + 1
     i:int = 0
-    while i < 32:
+    rule[0].columns.count = 0
+    rule[0].rows.count = 0
+    while i < 36:
         rule[0].values[i] = -1
         i = i + 1
     if !_css_skip(c): ret false
@@ -315,6 +375,34 @@ fn sheet_parse(sheet:*TzCssSheet, source:str, error_offset:*int) -> int:
     if error_offset != 0: error_offset[0] = c.pos
     sheet[0].count = 0
     ret -2
+
+// Keep file loads bounded and distinguish filesystem errors from parse errors.
+fn sheet_load(sheet:*TzCssSheet, path:str, error_offset:*int) -> int:
+    if error_offset != 0: error_offset[0] = -1
+    if sheet == 0: ret -1
+    sheet[0].count = 0
+    if path == 0 || len(path) < 6: ret -1
+    suffix:int = len(path) - 5
+    if path[suffix] != '.' || path[suffix + 1] != 't' || path[suffix + 2] != 'c' || path[suffix + 3] != 's' || path[suffix + 4] != 's': ret -1
+    file:*File = io.open_rb(path)
+    if file == 0: ret -3
+    defer io.file_close(file)
+    limit:int = 65536
+    unsafe:
+        source:*char = malloc(limit + 1) as *char
+        if source == 0: ret -3
+        defer free(source)
+        size:int = io.file_read(file, source, limit + 1)
+        if size < 0 || io.file_eof(file) == 0: ret -3
+        if size > limit: ret -3
+        i:int = 0
+        while i < size:
+            if source[i] == 0:
+                if error_offset != 0: error_offset[0] = i
+                ret -2
+            i = i + 1
+        source[size] = 0 as char
+        ret sheet_parse(sheet, source, error_offset)
 
 fn _css_has_class(classes:str, name:str) -> bool:
     i:int = 0
@@ -371,15 +459,18 @@ fn _css_apply_layout(tree:*TzWidgetTree, widget:*TzWidget, values:*int) -> int:
     mode:int = widget[0].layout_mode
     if values[CSS_DISPLAY] == 0:
         mode = 0
-    else if values[CSS_DIRECTION] >= 0:
+    else if values[CSS_DISPLAY] == 3:
+        mode = 3
+    else if values[CSS_DIRECTION] >= 0 && (mode != 3 || values[CSS_DISPLAY] == 1):
         mode = values[CSS_DIRECTION]
-    else if values[CSS_DISPLAY] == 1 && mode == 0:
+    else if values[CSS_DISPLAY] == 1 && (mode == 0 || mode == 3):
         mode = 1
     layout:TzWidgetLayout
     tzgui.widget_layout_init(&layout, mode)
     layout.gap = _css_get(values, CSS_GAP, widget[0].layout_gap)
     layout.justify = _css_get(values, CSS_JUSTIFY, widget[0].layout_justify)
-    layout.align = _css_get(values, CSS_ALIGN, widget[0].layout_align)
+    if mode != 3 || widget[0].layout_mode == 3: layout.align = widget[0].layout_align
+    layout.align = _css_get(values, CSS_ALIGN, layout.align)
     layout.pad_top = _css_get(values, CSS_PADDING_TOP, widget[0].pad_top)
     layout.pad_right = _css_get(values, CSS_PADDING_RIGHT, widget[0].pad_right)
     layout.pad_bottom = _css_get(values, CSS_PADDING_BOTTOM, widget[0].pad_bottom)
@@ -397,9 +488,11 @@ fn sheet_apply(sheet:*TzCssSheet, tree:*TzWidgetTree, widget_id:int, classes:str
     if sheet == 0 || sheet[0].count < 0 || sheet[0].count > 64 || classes == 0: ret -1
     slot:int = tzgui._tree_widget_slot_by_id(tree, widget_id)
     if slot < 0: ret -1
-    values:[int;32]
+    values:[int;36]
+    columns:*TzGridTracks = 0 as *TzGridTracks
+    rows:*TzGridTracks = 0 as *TzGridTracks
     i:int = 0
-    while i < 32:
+    while i < 36:
         values[i] = -1
         i = i + 1
     matched:int = 0
@@ -409,7 +502,9 @@ fn sheet_apply(sheet:*TzCssSheet, tree:*TzWidgetTree, widget_id:int, classes:str
         if _css_has_class(classes, &rule[0].name[0]):
             matched = matched + 1
             i = 0
-            while i < 32:
+            if rule[0].columns.count > 0: columns = &rule[0].columns
+            if rule[0].rows.count > 0: rows = &rule[0].rows
+            while i < 36:
                 if rule[0].values[i] >= 0: values[i] = rule[0].values[i]
                 i = i + 1
         r = r + 1
@@ -421,6 +516,17 @@ fn sheet_apply(sheet:*TzCssSheet, tree:*TzWidgetTree, widget_id:int, classes:str
         tzgui.widget_set_preferred_size(tree, widget_id, values[CSS_WIDTH], values[CSS_HEIGHT])
     if _css_has_value(&values[0], CSS_DISPLAY, CSS_ALIGN) || _css_has_value(&values[0], CSS_PADDING_TOP, CSS_PADDING_LEFT):
         _css_apply_layout(tree, widget, &values[0])
+    if columns != 0 || rows != 0:
+        if tzgui.widget_set_grid_tracks(tree, widget_id, columns, rows) != 0: ret -2
+    if values[CSS_GRID_COLUMN] >= 0 || values[CSS_GRID_ROW] >= 0:
+        item:TzGridPlacement = widget[0].grid_item
+        if values[CSS_GRID_COLUMN] >= 0:
+            item.column = values[CSS_GRID_COLUMN]
+            item.columns = values[CSS_GRID_COLUMN_SPAN]
+        if values[CSS_GRID_ROW] >= 0:
+            item.row = values[CSS_GRID_ROW]
+            item.rows = values[CSS_GRID_ROW_SPAN]
+        if tzgui.widget_set_grid_item(tree, widget_id, &item) != 0: ret -2
     if values[CSS_ALIGN_SELF] >= 0:
         align:int = values[CSS_ALIGN_SELF]
         if align == 4: align = -1
