@@ -70,6 +70,8 @@ support notes.
   accessible text editing and masked password values.
 - Added X11 rich-text editing with character styles, formatting undo, styled
   clipboard transfers, RTF import and export, and accessible format runs.
+- Added a native Linux Wayland backend for ordinary windows, with
+  framebuffer presentation, output scaling, and guarded close.
 - Added Windows color emoji rendering for styled framebuffer text and native
   text layers through DirectWrite and Direct2D.
 - Enabled native Windows x86 GUI executables with the matching 32-bit SDK.

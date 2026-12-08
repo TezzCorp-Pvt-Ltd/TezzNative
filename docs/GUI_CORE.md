@@ -1,5 +1,25 @@
 # TezzNative GUI Core
 
+## Native Linux Wayland windows
+
+Build with Wayland client and cursor development libraries, xkbcommon,
+`wayland-protocols`, and `wayland-scanner`. A Wayland build can also include
+the X11 backend. Use `TEZZ_GUI_PLATFORM=wayland` to select native Wayland
+explicitly, or `TEZZ_GUI_PLATFORM=x11` to select X11 or XWayland. A process
+with `WAYLAND_DISPLAY` and no `DISPLAY` selects native Wayland for ordinary
+windows.
+
+The framebuffer API supports independent windows, shared-memory presentation,
+partial updates, integer output scaling, close guards, and keyboard, pointer,
+and touch input. Compositors that provide server-side decorations draw the
+title bar. Other compositors use a client title bar with drag and close.
+The clipboard requires a recent input event in the window that sets it.
+Desktop file selection uses the XDG portal when available. [Wayland protocol](https://wayland.freedesktop.org/docs/html/apa.html) · [XDG shell](https://wayland.app/protocols/xdg-shell)
+
+The native Wayland backend supports retained widgets and their AT-SPI
+hierarchy. Native edit, list, and tree controls are currently available on
+Windows and X11. Network Meter's always-on-top overlay uses X11 or XWayland.
+
 ## Linux X11 windows
 
 Build the compiler and runtime with the X11, Xext, and Xrender development
@@ -893,8 +913,9 @@ changes preserve items, focus, selection, and expansion. The native controls
 continue to provide keyboard input and accessibility while using the app's
 palette. [Windows list box drawing](https://learn.microsoft.com/en-us/windows/win32/controls/about-list-boxes) · [Windows tree custom draw](https://learn.microsoft.com/en-us/windows/win32/controls/nm-customdraw-tree-view)
 
-Open work includes native Wayland and macOS backends, GPU
-rendering of retained widget trees, and direct GPU glyph rasterization.
+Open work includes native Wayland edit and collection controls, broader
+Wayland compositor coverage, the macOS backend, GPU rendering of retained
+widget trees, and direct GPU glyph rasterization.
 
 Run the [retained widget example](../TEZZ/examples/dx/tzgui_core_demo.tn)
 with `tezzc run TEZZ/examples/dx/tzgui_core_demo.tn --bc` from the repository

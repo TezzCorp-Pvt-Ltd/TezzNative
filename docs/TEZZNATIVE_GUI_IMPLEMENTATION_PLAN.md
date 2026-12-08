@@ -87,9 +87,12 @@ preserves supported styles on the clipboard and exposes formatting runs
 through AT-SPI. Rich Notes uses an accessible TezzNative toolbar on X11
 and the native menu on Windows.
 
-Phase 4 remains open for native Wayland and macOS. The X11 rich-text
-interop contract covers text-only RTF with the documented character
-formatting. macOS verification is deferred.
+Native Wayland supports ordinary desktop windows without XWayland.
+The framebuffer runs through XDG shell and Wayland shared memory.
+The backend integrates native input, retained accessibility, clipboard,
+and dialogs. Native edit and collection controls, standalone overlays,
+and broader compositor coverage remain open on Wayland. The macOS
+backend also remains open. macOS verification is deferred.
 
 ### Phase 5 standalone distribution verified
 

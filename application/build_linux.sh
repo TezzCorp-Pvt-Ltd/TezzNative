@@ -80,6 +80,10 @@ accessibility=
 if LC_ALL=C readelf -d "$private/libtnrt-native.so" | grep -q 'libatk-bridge-2.0.so.0'; then
     accessibility=', libatk-bridge2.0-0t64 | libatk-bridge2.0-0, libatk1.0-0t64 | libatk1.0-0'
 fi
+wayland=
+if LC_ALL=C readelf -d "$private/libtnrt-native.so" | grep -q 'libwayland-client.so.0'; then
+    wayland=', libwayland-client0, libwayland-cursor0, libxkbcommon0'
+fi
 
 cat > "$package/DEBIAN/control" <<EOF
 Package: tezz-network-meter
@@ -88,7 +92,7 @@ Architecture: $architecture
 Section: utils
 Priority: optional
 Maintainer: TezzCorp Pvt Ltd
-Depends: libc6 (>= $glibc), libssl3t64 | libssl3, libx11-6, libxext6, libxrender1$monitors$fonts$glib$accessibility
+Depends: libc6 (>= $glibc), libssl3t64 | libssl3, libx11-6, libxext6, libxrender1$monitors$fonts$glib$accessibility$wayland
 Recommends: fonts-dejavu-core
 Homepage: https://tezznative.org/
 Description: Compact upload and download overlay for an X11 desktop
