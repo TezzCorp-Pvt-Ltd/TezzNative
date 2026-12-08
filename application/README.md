@@ -28,7 +28,7 @@ On Windows, supply a directory containing `tezzc.exe` and `tnrt.dll` built from 
 .\application\build_windows.ps1 -Architecture arm64 -NativeDir C:\path\to\sdk\bin
 ```
 
-On Debian or Ubuntu, build TEZZC with `libssl-dev`, `libx11-dev`, `libxext-dev`, and `libxrender-dev`, then pass the installed runtime's `bin` directory as `TN_NATIVE_DIR`. Install `libfontconfig-dev` and `libfreetype-dev` to enable native fonts, and `binutils` and `dpkg-dev` for package creation. The build writes to `application/linux/`. When building for i386 from x64, set `TEZZC` to the host compiler and `TN_NATIVE_DIR` to the directory containing the i386 runtime. The i386 build also needs a `CC` that accepts `-m32` and the target linker dependencies.
+On Debian or Ubuntu, build TEZZC with `libssl-dev`, `libx11-dev`, `libxext-dev`, and `libxrender-dev`, then pass the installed runtime's `bin` directory as `TN_NATIVE_DIR`. Optional build packages include `libfontconfig-dev` and `libfreetype-dev` for styled fonts, `libpango1.0-dev` for text shaping, `libglib2.0-dev` for portal dialogs, and `libatk-bridge2.0-dev` for accessibility. Use `binutils` and `dpkg-dev` for package creation. The build writes to `application/linux/`. When building for i386 from x64, set `TEZZC` to the host compiler and `TN_NATIVE_DIR` to the directory containing the i386 runtime. Use a `CC` that accepts `-m32`, install the target linker dependencies, and configure `pkg-config` to find the target libraries.
 
 ```sh
 TN_NATIVE_DIR=/path/to/sdk/bin sh application/build_linux.sh

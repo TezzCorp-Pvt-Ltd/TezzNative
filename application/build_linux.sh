@@ -65,6 +65,17 @@ fonts=
 if LC_ALL=C readelf -d "$private/libtnrt-native.so" | grep -q 'libfontconfig.so.1'; then
     fonts=', libfontconfig1, libfreetype6'
 fi
+if LC_ALL=C readelf -d "$private/libtnrt-native.so" | grep -q 'libpangocairo-1.0.so.0'; then
+    fonts="$fonts, libpangocairo-1.0-0, libpango-1.0-0, libcairo2"
+fi
+glib=
+if LC_ALL=C readelf -d "$private/libtnrt-native.so" | grep -Eq 'lib(gio|gobject|glib)-2.0.so.0'; then
+    glib=', libglib2.0-0t64 | libglib2.0-0'
+fi
+accessibility=
+if LC_ALL=C readelf -d "$private/libtnrt-native.so" | grep -q 'libatk-bridge-2.0.so.0'; then
+    accessibility=', libatk-bridge2.0-0t64 | libatk-bridge2.0-0, libatk1.0-0t64 | libatk1.0-0'
+fi
 
 cat > "$package/DEBIAN/control" <<EOF
 Package: tezz-network-meter
@@ -73,8 +84,8 @@ Architecture: $architecture
 Section: utils
 Priority: optional
 Maintainer: TezzCorp Pvt Ltd
-Depends: libc6 (>= $glibc), libssl3t64 | libssl3, libx11-6, libxext6, libxrender1$fonts
-Recommends: libglib2.0-0 | libglib2.0-0t64, fonts-dejavu-core
+Depends: libc6 (>= $glibc), libssl3t64 | libssl3, libx11-6, libxext6, libxrender1$fonts$glib$accessibility
+Recommends: fonts-dejavu-core
 Homepage: https://tezznative.org/
 Description: Compact upload and download overlay for an X11 desktop
  Network Meter shows live adapter traffic in a draggable glass overlay.

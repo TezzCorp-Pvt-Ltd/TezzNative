@@ -55,6 +55,9 @@ support notes.
   closing on Linux X11 through the shared TezzNative window API.
 - Enabled Linux styled Unicode text with native fonts and X11 input-method
   commits. Added a TezzNative demo for entering and drawing Unicode text.
+- Added optional complex-script shaping and bidirectional text, X11 IME
+  composition callbacks, UTF-8 clipboard interoperability, XDG file selection,
+  and AT-SPI support for retained panels, labels, and buttons.
 - Enabled native Windows x86 GUI executables with the matching 32-bit SDK.
 - Changed the formatter default to four spaces per block. Existing
   two-space source remains supported.

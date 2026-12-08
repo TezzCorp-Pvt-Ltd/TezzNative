@@ -32,18 +32,36 @@ tezzc buildexe TEZZ/examples/dx/native_two_windows.tn two-windows --verify
 ```
 
 Install the Fontconfig and FreeType development libraries when building
-TEZZC to enable native styled text on Linux. `gui_text_style`,
-`gui_text_measure`, and `gui_text_bounds` use the same font selection,
-glyph fallback, and metrics. Builds with the basic X11 dependencies can
-use the bitmap text path. Complex-script shaping and color glyph rendering
-remain open. [Fontconfig reference](https://fontconfig.pages.freedesktop.org/fontconfig/fontconfig-devel/) · [FreeType glyph rendering](https://freetype.org/freetype2/docs/reference/ft2-glyph_retrieval.html)
+TEZZC to enable styled text on Linux. Add Pango and Cairo for complex-script
+shaping, font fallback, and bidirectional layout. `gui_text_style`,
+`gui_text_measure`, and `gui_text_bounds` use the same shaping path for UTF-8
+strings up to 4,096 bytes. Builds with the basic X11 dependencies can use the
+bitmap text path. Color glyph rendering remains open. [Pango text layout](https://gnome.pages.gitlab.gnome.org/pango/Pango/method.Layout.get_pixel_extents.html)
 
 On X11 the focused window receives one `TZ_EVENT_TEXT` per committed Unicode
-scalar. The desktop input method owns preedit display when it supports that
-input style. The local Compose input method is available when supported by
-the active locale. `TZ_EVENT_KEY` still reports navigation and shortcuts.
-Try the [Unicode input example](../TEZZ/examples/dx/native_unicode_input.tn)
-with your keyboard layout or Compose key. [Xlib input methods](https://xorg.freedesktop.org/releases/current/doc/libX11/libX11/libX11.html)
+scalar. With an input method that advertises preedit callbacks, opt in with
+`fb_ime_preedit_mode(1)`. `TZ_EVENT_IME` reports whether composition is active
+in `key`, the caret's codepoint offset in `mods`, and the current codepoint
+count in `data`. Read the UTF-8 snapshot with `fb_ime_preedit_text`. The call
+returns its byte length and supports a null buffer to query that length. A
+short buffer returns `-2`. The default input-method rendering remains available
+when callback mode returns `-3`. `TZ_EVENT_KEY` reports navigation and
+shortcuts. [Unicode input example](../TEZZ/examples/dx/native_unicode_input.tn) · [Xlib input methods](https://xorg.freedesktop.org/archive/current/doc/libX11/libX11/libX11.html)
+
+Use `fb_clipboard_set_text` and `fb_clipboard_get_text` to exchange UTF-8 text
+with other X11 applications. The runtime handles the X11 `CLIPBOARD` selection
+and incremental transfers up to 16 MiB. A desktop clipboard manager can keep
+the selection after the final window closes. [X11 clipboard conventions](https://www.x.org/docs/ICCCM/icccm.pdf)
+
+Build with GIO and run in a session with an XDG FileChooser portal to use
+`fb_dialog_path` for open, save, and folder selection on Linux. It returns a
+local UTF-8 path with the same result codes as Windows. For Save, `extension`
+suggests an initial filename. [XDG FileChooser](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html)
+
+Build with the system ATK bridge for Linux accessibility. A regular window can
+publish retained panels, labels, and buttons with `tree_publish_accessibility`.
+Keep pumping the window event loop and pass `TZ_EVENT_ACCESS` to
+`tree_process_event` for focus and activation. [Accessibility example](../TEZZ/examples/dx/accessibility_demo.tn) · [AT-SPI interfaces](https://ubuntu.com/desktop/docs/en/latest/reference/accessibility/dbus/)
 
 For the 32-bit Linux distribution build, `tezzc buildir --target hosted-c`
 lowers the same TezzNative source to C for the system toolchain to link with

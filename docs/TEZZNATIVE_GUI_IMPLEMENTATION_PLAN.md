@@ -30,7 +30,7 @@ Linux desktop runtime supplies framebuffer presentation, input, resize,
 overlay appearance, and native adapter counters. The standalone C application
 has been retired. XWayland uses a reflective rim without desktop sampling.
 
-### Phase 4 in progress
+### Phase 4 · Shared desktop features and platform gaps
 
 Linux X11 now supports independent windows on the same GUI thread. Each
 window owns its framebuffer, input queue, resize state, and close guard.
@@ -39,14 +39,24 @@ and framebuffer resize for windows created in logical units. The runtime
 test exercises these behaviors, and the two-window TezzNative example uses
 the same API on Windows and Linux.
 
-Linux X11 now renders styled UTF-8 text through Fontconfig and FreeType when
-available. The X11 input method delivers committed Unicode scalars to the
-focused window. The Unicode input example exercises that same event and text
-API in TezzNative.
+Linux X11 supports styled Unicode text and optional Pango shaping. Tests cover
+Arabic joining, Devanagari bounds, and mixed writing directions. The X11 input
+method delivers committed Unicode scalars and can expose preedit snapshots to
+TezzNative when the active input method offers callbacks. The Unicode input
+example draws those snapshots and supports copying and pasting UTF-8. A
+controlled XIM server verified that Japanese composition is drawn separately
+and becomes committed text. Desktop IME compatibility still needs broader
+testing.
 
-Next gates are complex-script shaping, application-drawn IME preedit,
-clipboard and file dialogs, and accessibility. Native Wayland, macOS, and
-per-monitor scaling require their own platform gates.
+The X11 clipboard interoperates with other clients, including incremental
+transfers for large copies. The optional XDG portal provides file open, save,
+and folder selection. AT-SPI exposes retained panels, labels, and buttons. An
+external accessibility client verified the hierarchy, control names and bounds,
+activation, and live label updates.
+
+Open platform work includes native Wayland, macOS, Linux per-monitor scaling,
+color glyph rendering, Linux message dialogs and native edit and collection
+controls, and accessibility for editable text and complex widgets.
 
 ### Phase 5 standalone distribution verified
 
