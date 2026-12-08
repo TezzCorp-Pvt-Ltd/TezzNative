@@ -62,6 +62,8 @@ support notes.
   rendering when a compatible Pango build and color font are available.
 - Added X11 per-monitor DPI with RandR, including logical window resizing,
   fixed pixel dimensions, and live monitor changes.
+- Added X11 editable text fields with Unicode input, clipboard, selection,
+  password masking, and undo and redo for plain text.
 - Enabled native Windows x86 GUI executables with the matching 32-bit SDK.
 - Changed the formatter default to four spaces per block. Existing
   two-space source remains supported.

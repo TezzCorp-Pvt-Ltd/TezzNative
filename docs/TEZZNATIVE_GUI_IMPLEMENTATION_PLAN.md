@@ -61,9 +61,14 @@ safe defaults, guarded-close confirmation, and input isolation from the
 owner. Pango builds preserve color emoji alongside styled text, with matching
 measurements and clipped compositing.
 
-Open platform work includes native Wayland, macOS, Linux native edit and
-collection controls, accessibility for editable text
-and complex widgets, and styled color glyph rendering on Windows.
+X11 plain-text controls now share the Windows-facing `fb_edit_*` and
+`tzgui_edit` APIs. They support single-line, multiline, read-only, and password
+fields, Unicode selection, clipboard shortcuts, and bounded undo and redo.
+The native form and retained notes examples exercise the shared text controls.
+
+Open platform work includes native Wayland, macOS, Linux native collection
+controls and rich text, accessibility for editable text and complex widgets,
+and styled color glyph rendering on Windows.
 
 ### Phase 5 standalone distribution verified
 

@@ -406,7 +406,7 @@ between calls, so handle a short buffer on the read. [Microsoft Win32 clipboard 
 | `-3` | Clipboard backend unavailable |
 | `-4` | Clipboard contains no text |
 
-### Native text fields on Windows
+### Native text fields on Windows and X11
 
 With a regular host window open, call
 `gui_win.fb_edit_add(x, y, width, height, flags, text_limit)` from its GUI
@@ -417,9 +417,10 @@ scrollbar, `TZ_EDIT_READONLY` to allow selection without edits, and
 except for multiline and password. Masking limits on-screen exposure. The
 owning application can still read the password as text.
 
-The native Windows control handles the caret, selection, undo, clipboard
-shortcuts, and IME input. Its font tracks the window DPI. These controls
-are child windows above the framebuffer. Position them with
+Both backends use child windows above the framebuffer and handle the caret,
+selection, clipboard shortcuts, and IME input. The font tracks the window DPI.
+Linux builds with Pango and Cairo’s Xlib backend support word wrapping,
+bidirectional caret movement and grapheme deletion. Position the controls with
 `fb_edit_bounds(id, x, y, width, height)` in framebuffer coordinates. When
 the app stretches its framebuffer, the fields follow that scaling.
 Recompute layout after synchronizing the framebuffer size. Use
@@ -438,6 +439,13 @@ extra byte for the terminator. The functions return `-1` on invalid
 arguments, closed controls, or host errors, `-2` for a text or buffer
 limit, and `-3` on hosts without native edit support. Other operations
 return `0` on success, apart from `fb_edit_add` returning an ID.
+
+X11 text fields accept up to 1,048,576 UTF-16 units per field. The plain-text
+selection API uses UTF-16 offsets, counts CRLF as two units, and rejects
+positions inside a surrogate pair or line ending. X11 supports undo and redo
+through `fb_edit_history` and keyboard shortcuts in ordinary editable fields.
+Password fields suppress copy, cut, and undo history. Rich text and RTF use
+the Windows backend. [Pango bidirectional cursor movement](https://docs.gtk.org/Pango/method.Layout.move_cursor_visually.html)
 
 Drain `TZ_EVENT_EDIT` through the usual GUI event loop. The event's
 `data` holds the control ID. The `key` identifies `TZ_EDIT_CHANGED`,
@@ -709,7 +717,7 @@ there are no visible focusable descendants.
 
 ### Retained text fields
 
-Import `tzgui_edit` to use native Windows edit controls in a retained tree.
+Import `tzgui_edit` to use platform text fields in a retained tree.
 Initialize a zeroed `TzEditView` with `view_init(&view, &tree, &window)`.
 `field_add(&view, &spec, flags, text_limit, initial_text)` returns a retained
 widget ID and creates its native edit control. The field uses the spec's
