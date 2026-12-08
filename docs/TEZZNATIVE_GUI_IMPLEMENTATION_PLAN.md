@@ -66,9 +66,13 @@ X11 plain-text controls now share the Windows-facing `fb_edit_*` and
 fields, Unicode selection, clipboard shortcuts, and bounded undo and redo.
 The native form and retained notes examples exercise the shared text controls.
 
-Open platform work includes native Wayland, macOS, Linux native collection
-controls and rich text, accessibility for editable text and complex widgets,
-and styled color glyph rendering on Windows.
+X11 lists and trees now use the shared collection API for all six modes.
+Tests cover keyboard and mouse selection, branch expansion, independent
+checkboxes, style updates, and removal of deeply nested branches.
+
+Open platform work includes native Wayland, macOS, Linux rich text,
+AT-SPI for editable text and collections, and styled color glyph rendering
+on Windows.
 
 ### Phase 5 standalone distribution verified
 

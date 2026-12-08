@@ -772,7 +772,7 @@ focus and invocation on the nested button. The provider keeps the last
 published tree if a snapshot fails validation.
 [Microsoft UI Automation and Active Accessibility](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-msaa)
 
-### Native Windows lists and trees
+### Lists and trees on Windows and X11
 
 Use `tzgui_native.collection_create(kind, &bounds, name)` while the owning
 window is selected. `TZ_COLLECTION_LIST` and `TZ_COLLECTION_TREE` provide
@@ -781,12 +781,14 @@ selection. `TZ_COLLECTION_TREE_CHECK` adds independent checkboxes to tree
 items and keeps a single keyboard selection. `TZ_COLLECTION_TREE_MULTI`
 enables tree row multi-selection. `TZ_COLLECTION_TREE_MULTI_CHECK` enables
 both row multi-selection and independent checkboxes. The name appears above
-the control and supplies its accessible
-label. Bounds include the caption and use framebuffer coordinates.
+the control. Windows also uses it as the accessible label. Bounds include
+the caption and use framebuffer coordinates.
 `tzgui_native.collection_place` updates bounds after layout or resize.
-Windows supplies keyboard navigation and tree expansion through its native
-controls. UI Automation can add and remove list selections and toggle tree
-checkboxes. The Windows list provider can return a false
+Both backends support keyboard navigation, tree expansion, row selection and
+independent checkboxes. X11 builds with Pango and Cairo’s Xlib backend draw
+the collections in child windows, with Unicode labels, per-monitor font sizing,
+and a draggable scrollbar. Windows UI Automation can add and remove list
+selections and toggle tree checkboxes. The Windows list provider can return a false
 `CanSelectMultiple` value even when item-level selection actions work.
 For multi-select trees, TezzNative exposes the full set through the UI
 Automation Selection pattern. Assistive clients can select a single row,
@@ -853,8 +855,7 @@ Font size, row height, caption height, and list padding use 96-DPI units.
 Font size, row height, and caption height accept zero for their defaults.
 Zero list padding gives edge-to-edge text placement. Font weight accepts
 1–1,000 or zero for the default. Pass a UTF-8 Windows font family name or
-null for Segoe UI. Windows supplies the glyphs and native scrollbars,
-tree expanders, and checkboxes.
+null for the platform default. X11 uses Pango to draw and fit text to each row.
 
 ```tn
 style:TzCollectionStyle = tzgui_native.collection_style_default()
@@ -872,9 +873,9 @@ changes preserve items, focus, selection, and expansion. The native controls
 continue to provide keyboard input and accessibility while using the app's
 palette. [Windows list box drawing](https://learn.microsoft.com/en-us/windows/win32/controls/about-list-boxes) · [Windows tree custom draw](https://learn.microsoft.com/en-us/windows/win32/controls/nm-customdraw-tree-view)
 
-Open work includes native Wayland and macOS backends, Linux native controls
-and accessibility, directly rendered text controls, fully custom collection
-rendering, GPU rendering of retained widget trees, and direct GPU glyph rasterization.
+Open work includes native Wayland and macOS backends, Linux rich text and
+AT-SPI for edit fields and collections, GPU rendering of retained widget trees,
+and direct GPU glyph rasterization.
 
 Run the [retained widget example](../TEZZ/examples/dx/tzgui_core_demo.tn)
 with `tezzc run TEZZ/examples/dx/tzgui_core_demo.tn --bc` from the repository

@@ -64,6 +64,8 @@ support notes.
   fixed pixel dimensions, and live monitor changes.
 - Added X11 editable text fields with Unicode input, clipboard, selection,
   password masking, and undo and redo for plain text.
+- Added X11 lists and trees with single and multiple selection, branch
+  expansion, independent checkboxes, and the shared collection style API.
 - Enabled native Windows x86 GUI executables with the matching 32-bit SDK.
 - Changed the formatter default to four spaces per block. Existing
   two-space source remains supported.
