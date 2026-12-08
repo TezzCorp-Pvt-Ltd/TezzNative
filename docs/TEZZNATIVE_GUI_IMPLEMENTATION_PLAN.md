@@ -32,10 +32,16 @@ has been retired. XWayland uses a reflective rim without desktop sampling.
 
 ### Phase 4 in progress
 
-The single-window application API and retained widgets work with the Linux
-framebuffer backend. Next gates are independent windows and DPI, native font
-selection and Unicode text input with IME, clipboard and file dialogs, and
-accessibility. Native Wayland and macOS require their own platform gates.
+Linux X11 now supports independent windows on the same GUI thread. Each
+window owns its framebuffer, input queue, resize state, and close guard.
+The desktop DPI is read from XSETTINGS or `Xft.dpi`, with live notifications
+and framebuffer resize for windows created in logical units. The runtime
+test exercises these behaviors, and the two-window TezzNative example uses
+the same API on Windows and Linux.
+
+Next gates are native font selection and Unicode text input with IME,
+clipboard and file dialogs, and accessibility. Per-monitor scale under
+native Wayland and macOS require their own platform gates.
 
 ### Phase 5 standalone distribution verified
 

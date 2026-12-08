@@ -3,16 +3,32 @@
 ## Linux X11 windows
 
 Build the compiler and runtime with the X11, Xext, and Xrender development
-packages. The shared backend supports a single regular window or overlay,
-software framebuffer presentation, resize, mouse, wheel, keyboard, and a
-bitmap font fallback. The same `.tn` code and `.tcss` layouts run on Windows
+packages. The shared backend supports independent windows on the same GUI
+thread, draggable overlays, software framebuffer presentation, resize,
+mouse, wheel, keyboard, and a bitmap font fallback. Each managed window
+has its own event queue and framebuffer. The same `.tn` code and `.tcss` layouts run on Windows
 and Linux. XWayland provides windowing and the reflective rim. Live desktop
 refraction is available on X11, and a compositor is required for the transparent
-center. Use `tzgui_native.window_init` for single-window applications.
+center.
+
+Use `tzgui_native.window_init` for a single window or `window_create` for
+independent windows. Pump events once per GUI thread and use
+`window_event_next` to read each window's queue. A guarded close produces
+`TZ_WINDOW_CLOSE_REQUEST` until the application accepts or declines it
+with `window_close_reply`. After a resize, call `window_sync_resize` to
+replace the framebuffer while preserving overlapping pixels.
+
+Pass `dip=1` to `window_create` to specify dimensions in 96-DPI units.
+`window_dpi` reports the X11 screen's desktop DPI from XSETTINGS `Xft/DPI`
+or `Xft.dpi`, with a 96 DPI fallback. A preference change produces
+`TZ_WINDOW_DPI_CHANGED` and adjusts the dimensions of windows created in
+DIPs. Explicit pixel dimensions are preserved. [XSETTINGS](https://specifications.freedesktop.org/xsettings/latest/) · [XSETTINGS registry](https://www.freedesktop.org/specifications/xsettings-registry/)
 
 ```sh
 tezzc buildexe TEZZ/examples/dx/native_theme.tn native-theme --verify
 ./native-theme
+tezzc buildexe TEZZ/examples/dx/native_two_windows.tn two-windows --verify
+./two-windows
 ```
 
 For the 32-bit Linux distribution build, `tezzc buildir --target hosted-c`
@@ -65,9 +81,9 @@ managed window and discards its remaining events. Releasing the selected
 window selects the legacy window. All three calls return `-3` on unsupported
 platforms.
 
-`fb_pump_events` dispatches Win32 messages, including the title-bar close
-request. Check `window_is_open` after pumping and call `fb_wait_events` when
-the app is idle. The managed multiple-window API currently requires Windows.
+On Windows, `fb_pump_events` dispatches Win32 messages, including the
+title-bar close request. Check `window_is_open` after pumping and call
+`fb_wait_events` when the app is idle.
 Use `gui_win.fb_wait_events_ms` when the app has periodic work. A timeout
 returns 1. The Windows message pump services the entire owning thread,
 including helper windows and thread messages.

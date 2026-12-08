@@ -51,6 +51,8 @@ support notes.
   and x86.
 - Added `.tcss` themes with retained Flex and Grid layout. The Linux X11
   framebuffer backend now builds Network Meter from the shared TezzNative source.
+- Enabled independent windows, live desktop DPI, resize limits, and guarded
+  closing on Linux X11 through the shared TezzNative window API.
 - Enabled native Windows x86 GUI executables with the matching 32-bit SDK.
 - Changed the formatter default to four spaces per block. Existing
   two-space source remains supported.
