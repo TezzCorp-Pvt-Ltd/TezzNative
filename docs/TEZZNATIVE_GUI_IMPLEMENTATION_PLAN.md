@@ -107,9 +107,14 @@ caret or select a row, drags select text, and vertical swipes scroll these
 controls where applicable. Weston tests cover a touch-only seat, gesture
 cancellation, and raw touch events outside native controls.
 
-Input-method surrounding text, standalone overlays, and broader Wayland
-compositor coverage remain open. The macOS backend remains open and macOS
-verification is deferred.
+The native Wayland editor exchanges UTF-8 surrounding text with input
+methods that use `text-input-v3`. It validates deletion boundaries and
+applies replacement batches as one undo step. Password fields withhold
+surrounding text. The Weston protocol fixture checks Unicode replacements,
+selection and formatting preservation, serial ordering, and password privacy.
+
+Standalone overlays and broader Wayland compositor coverage remain open.
+The macOS backend remains open and macOS verification is deferred.
 
 ### Phase 5 standalone distribution verified
 

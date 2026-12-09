@@ -22,7 +22,11 @@ password, and rich-text fields through the same `gui` APIs as Windows and X11.
 Rich Notes uses this backend for selection, formatting, undo and redo, RTF
 import and export, and styled clipboard transfers. Compositors that expose
 `text-input-v3` can send composition previews and committed text to the
-focused field. [Wayland text input protocol](https://wayland.app/protocols/text-input-unstable-v3)
+focused field. Editable fields share up to 4,000 bytes of UTF-8 context
+around the caret and selection so the input method can replace or correct
+nearby text. A replacement is one undo step. Password fields and selections
+that exceed the protocol limit withhold surrounding text. Read-only fields
+disable composition. [Wayland text input protocol](https://wayland.app/protocols/text-input-unstable-v3)
 
 The same Pango and Cairo build supports native lists and trees, including
 multi-selection, independent tree checkboxes, and AT-SPI. A tap places the
@@ -928,9 +932,8 @@ changes preserve items, focus, selection, and expansion. The native controls
 continue to provide keyboard input and accessibility while using the app's
 palette. [Windows list box drawing](https://learn.microsoft.com/en-us/windows/win32/controls/about-list-boxes) · [Windows tree custom draw](https://learn.microsoft.com/en-us/windows/win32/controls/nm-customdraw-tree-view)
 
-Open work includes Wayland input-method surrounding text, broader compositor
-coverage, the macOS backend, GPU rendering of retained widget trees, and
-direct GPU glyph rasterization.
+Open work includes broader Wayland compositor coverage, the macOS backend,
+GPU rendering of retained widget trees, and direct GPU glyph rasterization.
 
 Run the [retained widget example](../TEZZ/examples/dx/tzgui_core_demo.tn)
 with `tezzc run TEZZ/examples/dx/tzgui_core_demo.tn --bc` from the repository
