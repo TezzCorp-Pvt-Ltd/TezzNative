@@ -30,8 +30,13 @@ source="$root/TEZZ/examples/dx/network_meter.tn"
 runtime="$native/libtnrt-native.so"
 test -x "$compiler"
 test -f "$runtime"
-if ! LC_ALL=C readelf -d "$runtime" | grep -q 'libX11.so.6'; then
-    echo 'Build the target runtime with X11 development libraries before packaging.' >&2
+runtime_deps=$(LC_ALL=C readelf -d "$runtime")
+x11=
+if printf '%s\n' "$runtime_deps" | grep -q 'libX11.so.6'; then
+    x11=', libx11-6, libxext6, libxrender1'
+fi
+if test -z "$x11" && ! printf '%s\n' "$runtime_deps" | grep -q 'libwayland-client.so.0'; then
+    echo 'Build the target runtime with X11 or Wayland development libraries before packaging.' >&2
     exit 1
 fi
 # Resolve the checkout's .tn modules and the selected architecture's runtime together.
@@ -40,16 +45,17 @@ ln -s "$root/TEZZ/lib" "$work/sdk/lib"
 cp "$root/version.json" "$work/sdk/version.json"
 ln -s "$(realpath "$runtime")" "$work/sdk/bin/libtnrt-native.so"
 export TEZZ_SDK_ROOT="$work/sdk"
-case "$architecture" in
-    i386)
-        "$compiler" buildir "$source" "$work/meter.c" --target hosted-c
-        "${CC:-cc}" -m32 -O2 -fstack-protector-strong -fPIE -pie -Wl,-z,relro,-z,now '-Wl,-rpath,$ORIGIN' \
-            "$work/meter.c" "$(realpath "$runtime")" -o "$binary"
-        cp "$runtime" "$private/libtnrt-native.so"
-        ;;
-    arm64) "$compiler" buildexe "$source" "$binary" --target linux-arm64 --verify ;;
-    amd64) "$compiler" buildexe "$source" "$binary" --target linux --verify ;;
-esac
+if test "$architecture" = i386 || test "${TN_METER_HOSTED_C:-0}" = 1; then
+    if test "$architecture" = i386; then set -- -m32; else set --; fi
+    "$compiler" buildir "$source" "$work/meter.c" --target hosted-c
+    "${CC:-cc}" "$@" -O2 -fstack-protector-strong -fPIE -pie -Wl,-z,relro,-z,now '-Wl,-rpath,$ORIGIN' \
+        "$work/meter.c" "$(realpath "$runtime")" ${LDFLAGS:-} -o "$binary"
+    cp "$runtime" "$private/libtnrt-native.so"
+elif test "$architecture" = arm64; then
+    "$compiler" buildexe "$source" "$binary" --target linux-arm64 --verify
+else
+    "$compiler" buildexe "$source" "$binary" --target linux --verify
+fi
 chmod 755 "$binary"
 for elf in "$binary" "$private/libtnrt-native.so"; do
     actual=$(LC_ALL=C readelf -h "$elf" | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p')
@@ -92,10 +98,10 @@ Architecture: $architecture
 Section: utils
 Priority: optional
 Maintainer: TezzCorp Pvt Ltd
-Depends: libc6 (>= $glibc), libssl3t64 | libssl3, libx11-6, libxext6, libxrender1$monitors$fonts$glib$accessibility$wayland
+Depends: libc6 (>= $glibc), libssl3t64 | libssl3$x11$monitors$fonts$glib$accessibility$wayland
 Recommends: fonts-dejavu-core
 Homepage: https://tezznative.org/
-Description: Compact upload and download overlay for an X11 desktop
+Description: Compact upload and download overlay for Linux desktops
  Network Meter shows live adapter traffic in a draggable glass overlay.
 EOF
 cat > "$package/usr/share/applications/tezz-network-meter.desktop" <<'EOF'
@@ -110,6 +116,9 @@ Categories=Utility;Monitor;
 EOF
 cp "$root/LICENSE.txt" "$package/usr/share/doc/tezz-network-meter/copyright"
 cp "$root/TEZZC/LICENSE" "$package/usr/share/doc/tezz-network-meter/TEZZC-LICENSE"
+if test -n "$wayland"; then
+    cp "$root/TEZZC/src/wayland/wlr-layer-shell-unstable-v1.xml" "$package/usr/share/doc/tezz-network-meter/"
+fi
 name="network-meter-$version-linux-$architecture.deb"
 dpkg-deb --root-owner-group --build "$package" "$work/$name"
 (cd "$work" && sha256sum "$name" > "$name.sha256")

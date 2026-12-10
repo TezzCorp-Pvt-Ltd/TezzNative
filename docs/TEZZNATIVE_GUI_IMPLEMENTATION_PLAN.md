@@ -113,8 +113,13 @@ applies replacement batches as one undo step. Password fields withhold
 surrounding text. The Weston protocol fixture checks Unicode replacements,
 selection and formatting preservation, serial ordering, and password privacy.
 
-Standalone overlays and broader Wayland compositor coverage remain open.
-The macOS backend remains open and macOS verification is deferred.
+Network Meter supports native Wayland overlays through layer shell and
+viewporter. It uses a translucent body with a reflective rim and accepts
+mouse and touch drags within its selected output. X11 and XWayland provide
+the fallback on desktops without the required Wayland protocols.
+
+Broader Wayland compositor coverage, cross-output overlay movement, and
+the macOS backend remain open. macOS verification is deferred.
 
 ### Phase 5 standalone distribution verified
 

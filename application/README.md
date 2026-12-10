@@ -8,9 +8,9 @@ Windows and Linux are built from the same [TezzNative application](../TEZZ/examp
 
 Apple’s Liquid Glass uses a clear interior, lensing, and changing specular highlights. Windows Acrylic creates a frosted surface by blurring fine background detail. Network Meter uses a clear center and bends pixels from narrow strips around the capsule’s curved rim. The highlights shift as you drag it. [Apple Liquid Glass](https://developer.apple.com/videos/play/wwdc2025/219/) · [Windows Acrylic](https://learn.microsoft.com/en-us/windows/apps/develop/ui/system-backdrops)
 
-Windows follows the system’s app light or dark mode and honors transparency and high-contrast settings. The Linux installer supports X11 and XWayland. X11 needs a compositing manager for the transparent center. XWayland displays the tint and rounded highlights and does not sample the surrounding desktop. Linux follows GNOME’s light or dark setting when available and honors `GTK_THEME`.
+Windows follows the system’s app light or dark mode and honors transparency and high-contrast settings. On Linux, Network Meter uses native Wayland on compositors that expose layer shell and viewporter. X11 or XWayland is available when the desktop provides it. Native Wayland and XWayland use a translucent tint and reflective rim. X11 needs a compositing manager for the transparent center and can refract nearby desktop pixels. Native Wayland follows the desktop appearance portal when available. Linux also honors `GTK_THEME`.
 
-On X11 with RandR, Network Meter scales as you drag it between monitors with different pixel densities. XWayland follows the compositor’s scaling.
+On X11 with RandR, Network Meter scales as you drag it between monitors with different pixel densities. XWayland follows the compositor’s scaling. On native Wayland, the overlay follows its output’s scale and can be dragged within that output with a mouse or touchscreen.
 
 ## Packages
 
@@ -30,7 +30,9 @@ On Windows, supply a directory containing `tezzc.exe` and `tnrt.dll` built from 
 .\application\build_windows.ps1 -Architecture arm64 -NativeDir C:\path\to\sdk\bin
 ```
 
-On Debian or Ubuntu, build TEZZC with `libssl-dev`, `libx11-dev`, `libxext-dev`, and `libxrender-dev`, then pass the installed runtime's `bin` directory as `TN_NATIVE_DIR`. Optional build packages include `libxrandr-dev` for per-monitor DPI, `libfontconfig-dev` and `libfreetype-dev` for styled fonts, `libpango1.0-dev` for text shaping, `libglib2.0-dev` for portal dialogs, and `libatk-bridge2.0-dev` for accessibility. Use `binutils` and `dpkg-dev` for package creation. The build writes to `application/linux/`. When building for i386 from x64, set `TEZZC` to the host compiler and `TN_NATIVE_DIR` to the directory containing the i386 runtime. Use a `CC` that accepts `-m32`, install the target linker dependencies, and configure `pkg-config` to find the target libraries.
+On Debian or Ubuntu, build TEZZC with `libssl-dev`. For Wayland, install `libwayland-dev`, `libwayland-bin`, `wayland-protocols`, and `libxkbcommon-dev`. For X11, install `libx11-dev`, `libxext-dev`, and `libxrender-dev`, with `libxrandr-dev` for per-monitor DPI. Install `libfontconfig-dev` and `libfreetype-dev` for Network Meter's styled text. `libpango1.0-dev`, `libglib2.0-dev`, and `libatk-bridge2.0-dev` enable text shaping, portal integration, and accessibility. Use `binutils` and `dpkg-dev` for package creation. The build uses the runtime in `TN_NATIVE_DIR` and writes to `application/linux/`.
+
+Cross-builds can use `TN_METER_HOSTED_C=1` with `TEZZC` set to the host compiler, `CC` set to the target C compiler, and `TN_NATIVE_DIR` set to the target runtime's `bin` directory. The i386 package always uses hosted C and requires a compiler that accepts `-m32`. Install the target linker dependencies and configure `pkg-config` to find their metadata.
 
 ```sh
 TN_NATIVE_DIR=/path/to/sdk/bin sh application/build_linux.sh

@@ -80,6 +80,8 @@ support notes.
   including caret placement, text selection, row activation, and scrolling.
 - Added surrounding text and Unicode-aware input-method replacements for
   native Wayland editors, with one-step undo and password privacy.
+- Added native Wayland overlays with layer shell, including Network Meter's
+  rounded translucent body, desktop appearance, and mouse or touch dragging.
 - Added Windows color emoji rendering for styled framebuffer text and native
   text layers through DirectWrite and Direct2D.
 - Enabled native Windows x86 GUI executables with the matching 32-bit SDK.

@@ -35,7 +35,12 @@ text, and vertical swipes scroll lists, trees, and multiline text. Touches
 that begin outside native controls reach the app as `TZ_EVENT_TOUCH` events.
 [Wayland touch input protocol](https://wayland.freedesktop.org/docs/html/apa.html#protocol-spec-wl_touch)
 
-Network Meter's always-on-top overlay uses X11 or XWayland on Linux.
+Network Meter uses the native overlay layer when the Wayland compositor
+exposes layer shell and viewporter. The body accepts input and can be dragged
+within its output with a mouse or touchscreen. The rest of the output passes
+input to the windows underneath. Right-click the body to close the meter.
+The tint and reflective rim use alpha blending. When layer shell is absent,
+automatic mode can use X11 or XWayland if available. [Layer shell protocol](https://wayland.app/protocols/wlr-layer-shell-unstable-v1)
 
 ## Linux X11 windows
 
