@@ -140,6 +140,7 @@ portal and accessibility flags indicate compiled integration.
 | Tray and desktop notifications | Explorer tray and Shell notifications | StatusNotifier watcher and Freedesktop notification service | StatusNotifier watcher and Freedesktop notification service |
 | File and folder dialog | Windows common dialog | XDG portal build | XDG portal build |
 | Clipboard and file drop | Both | Clipboard and XDND copy transfers | Both with a Wayland data device. Clipboard writes require a recent input serial. |
+| Start a native file drag | Unsupported | Unsupported | Copy-only. Requires a Wayland data device version 3 or later and an active pointer or touch gesture. |
 | Clipboard PNG and HTML | PNG, DIB, and Windows HTML Format | X11 selection targets with incremental transfers | PNG and HTML MIME offers |
 | Native editors and collections | Yes | Build with Pango and Cairo | Build with Pango and Cairo |
 | Accessibility bridge | UIA and MSAA | AT-SPI build | AT-SPI build |
@@ -191,6 +192,24 @@ the drop position in client pixels. The GUI can continue to receive input
 and repaint while the source sends the list. Wayland accepts up to 1 MiB
 per list and cancels a pending transfer after 2.5 seconds, when the app
 disables drops, or when the receiving window closes. [XDND protocol](https://www.freedesktop.org/specifications/xdnd/) · [Wayland data device](https://wayland.app/protocols/wayland#wl_data_device)
+
+Apps can start a native copy drag with
+`tzgui_native.window_drag_files(&window, &paths[0], count)`. Test
+`TZ_GUI_CAP_FILE_DRAG` first. Call it during a primary pointer press or a
+single touch gesture that began inside the window. Build a fixed array of
+absolute UTF-8 file paths, including the initial slash on Linux. The runtime
+copies and encodes the list before returning. The limit is 16 paths and
+1 MiB for the encoded list. File names may include spaces, non-ASCII
+characters, and literal URI punctuation.
+
+A return of `0` means the request was queued. `TZ_EVENT_DRAG` carries
+`TZ_DRAG_COPIED` after the target reads the list and confirms the drop, or
+`TZ_DRAG_CANCELLED` after rejection, timeout, or explicit cancellation with
+`window_drag_cancel`. The copied event acknowledges delivery of the file
+list. The receiving application decides how to use each file. The start
+call returns `-1` for invalid paths or gestures, `-2` for size limits,
+`-3` for an unavailable backend, and `-4` while another file drag is active.
+[Wayland drag source](https://wayland.app/protocols/wayland#wl_data_source)
 
 When `TZ_WINDOW_DISPLAY_CHANGED` arrives, refresh layout decisions based on
 the current desktop. `TZ_WINDOW_DPI_CHANGED` reports the window's new DPI.
@@ -386,6 +405,13 @@ UTF-8 filenames, short buffers, unsupported offers, and cancellation.
 
 ```sh
 sh TEZZ/tests/gui/wayland_frame_session.sh <native-sdk/bin> drop
+```
+
+Run the outbound regression with `drag`. Set `TN_WAYLAND_DRAG_LANGUAGE=1`
+to also verify the public API in a native executable and in bytecode.
+
+```sh
+TN_WAYLAND_DRAG_LANGUAGE=1 sh TEZZ/tests/gui/wayland_frame_session.sh <native-sdk/bin> drag
 ```
 
 ## Linux X11 windows

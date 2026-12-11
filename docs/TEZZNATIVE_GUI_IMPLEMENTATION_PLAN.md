@@ -432,6 +432,13 @@ The regression covers ordinary and delayed copies, malformed or oversized
 offers, timeout, and cancellation when a receiver disables drops or closes.
 [Wayland file-drop contract](GUI_CORE.md#desktop-services-and-display-changes)
 
+The public desktop API can start an outbound copy drag on native Wayland
+from a pointer press or touch gesture. It reports delivery or cancellation,
+encodes absolute UTF-8 paths, and supports app cancellation. The compositor
+tests verify a separate drop target, and the language contract exercises the
+native and bytecode entry points. Win32 and X11 drag sources remain open.
+[File drag API and test commands](GUI_CORE.md#desktop-services-and-display-changes)
+
 ### Phase 13 · Tooling, packaging, and desktop release
 
 **Status** · Implemented in the SDK. The VSIX passed its installed editor
