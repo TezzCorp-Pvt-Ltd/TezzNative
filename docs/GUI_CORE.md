@@ -769,6 +769,13 @@ Orca's speech log on Weston confirms the spoken expanded state during the
 Workspace tree check. Full spoken-output walkthroughs with Narrator and
 Orca and an installed Windows IME candidate session are open.
 
+Apps can use the built-in English TezzVoice through `import "tts"`.
+`tts_set_rate(engine, 1.0)` sets the normal speaking rate. Values such as
+`0.5` and `2.0` double or halve the duration and stay in effect when the
+app changes the voice preset. `tts_speak_to_file` writes the same synthesized
+PCM to a WAV file for playback or inspection. TezzVoice uses its own
+pronunciation and synthesis rules. Narrator and Orca select their own voices.
+
 ```powershell
 powershell -NoProfile -File TEZZ/tests/gui/semantics_windows.ps1 -Compiler <tezzc.exe> -SdkRoot <sdk> -Output build/gui-semantics
 ```

@@ -258,6 +258,11 @@ Workspace and Notification Settings reflow and scroll in compact windows.
 Desktop gates exercise pixel clipping, hit testing, keyboard scrolling, and
 native editor focus in a compact window.
 
+The built-in TezzVoice keeps the requested speaking rate when an app changes
+presets. Speech tests cover duration at half and double speed, English
+pronunciation in context, and version numbers and initialisms used in UI
+text. Screen readers use their configured speech engines.
+
 The app loop publishes retained roles, names, range values, states, virtual
 rows, and live status. Native text controls expose their own editing
 interfaces and accept application labels. External MSAA and AT-SPI clients
