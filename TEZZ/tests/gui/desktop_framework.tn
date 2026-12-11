@@ -1,0 +1,144 @@
+import "event"
+import "gui"
+import "tzgui"
+import "tzgui.app"
+import "tzgui.geometry"
+import "tzgui_native"
+
+struct Probe:
+    sequence:int
+    releases:int
+    paints:int
+    capture_events:int
+
+fn release_context(context:*char) -> int:
+    unsafe:
+        probe:*Probe = context as *Probe
+        probe[0].releases = probe[0].releases + 1
+        ret 0
+
+fn deliver_first(window:*TzAppWindow, context:*char) -> int:
+    unsafe:
+        probe:*Probe = context as *Probe
+        if probe[0].sequence != 0: ret -1
+        probe[0].sequence = 1
+        ret 0
+
+fn deliver_second(window:*TzAppWindow, context:*char) -> int:
+    unsafe:
+        probe:*Probe = context as *Probe
+        if probe[0].sequence != 1: ret -1
+        probe[0].sequence = 2
+        ret tzgui.app.app_close(window)
+
+fn never_deliver(window:*TzAppWindow, context:*char) -> int:
+    ret -1
+
+fn paint(window:*TzAppWindow, surface:*GuiSurface) -> int:
+    unsafe:
+        probe:*Probe = window[0].context as *Probe
+        probe[0].paints = probe[0].paints + 1
+        ret gui.gui_rect(surface, 0, 0, surface[0].width, surface[0].height, 0x234567)
+
+fn pointer(tree:*TzWidgetTree, id:int, event:*GuiEvent, context:*char) -> int:
+    unsafe:
+        probe:*Probe = context as *Probe
+        if event[0].kind == TZ_EVENT_BUTTON:
+            if (event[0].buttons & 1) != 0:
+                ret tzgui.tree_capture_pointer(tree, id)
+            probe[0].capture_events = probe[0].capture_events + 1
+        if event[0].kind == TZ_EVENT_POINTER && event[0].x > 500:
+            probe[0].capture_events = probe[0].capture_events + 1
+        ret 0
+
+fn finish(window:*TzAppWindow, context:*char) -> int:
+    unsafe:
+        probe:*Probe = context as *Probe
+        if probe[0].paints != 2: ret -1
+        ret tzgui.app.app_close(window)
+
+fn main() -> int:
+    app:TzApp = TzApp{}
+    first:TzAppWindow = TzAppWindow{}
+    second:TzAppWindow = TzAppWindow{}
+    probe:Probe = Probe{}
+    scope:TzFocusScope = TzFocusScope{}
+    nested:TzFocusScope = TzFocusScope{}
+    unsafe:
+        defer tzgui.app.app_deinit(&app)
+        if tzgui.app.app_open(&app, &first, "Framework widgets", 320, 200) != 0: ret 1
+        if tzgui.app.app_open(&app, &second, "Framework canvas", 220, 150) != 0: ret 2
+        capabilities:int = tzgui_native.window_capabilities(&first.native)
+        second.context = (&probe) as *char
+        second.handlers.paint = paint
+        tree:*TzWidgetTree = &first.tree
+        root_spec:TzWidgetSpec = TzWidgetSpec{kind:1, visible:1, x:10, y:10, w:290, h:170}
+        button_spec:TzWidgetSpec = TzWidgetSpec{kind:3, visible:1, x:10, y:10, w:100, h:30, text:"Owned widget"}
+        root:int = tzgui.component_mount(tree, 1, &root_spec)
+        other:int = tzgui.component_mount(tree, 2, &button_spec)
+        button_spec.parent = root
+        anchor:int = tzgui.component_mount(tree, 3, &button_spec)
+        button_spec.x = 115
+        next:int = tzgui.component_mount(tree, 4, &button_spec)
+        if root <= 0 || other <= 0 || anchor <= 0 || next <= 0: ret 3
+        if tzgui.component_set_state(tree, anchor, (&probe) as *char, release_context) != 0: ret 4
+        if tzgui.component_on_event(tree, anchor, pointer) != 0: ret 5
+        if tzgui.tree_focus_set(tree, other) != 0: ret 6
+        if tzgui.focus_scope_push(tree, root, &scope) != 0 || tzgui.tree_focus_get(tree) != anchor: ret 7
+        if tzgui.focus_scope_push(tree, root, &nested) != 0 || tzgui.focus_scope_pop(&scope) == 0: ret 8
+        if tzgui.focus_scope_pop(&nested) != 0 || tzgui.tree_focus_set(tree, other) == 0: ret 9
+        if tzgui.component_move(tree, next, root, anchor) != 0: ret 10
+        if tzgui.tree_focus_get(tree) != anchor || tzgui.tree_focus_next(tree, 0) != next: ret 11
+        if tzgui.focus_scope_pop(&scope) != 0 || tzgui.tree_focus_get(tree) != other: ret 12
+
+        grid_spec:TzWidgetSpec = TzWidgetSpec{kind:1, visible:1, parent:root, w:80, h:80}
+        grid:int = tzgui.component_mount(tree, 5, &grid_spec)
+        if grid <= 0: ret 13
+        label_spec:TzWidgetSpec = TzWidgetSpec{kind:2, visible:1, parent:grid, w:1, h:1}
+        i:int = 100
+        while i < 650:
+            if tzgui.component_mount(tree, i, &label_spec) <= 0: ret 13
+            i = i + 1
+        if tzgui.tree_widget_count(tree) != 555 || tzgui.component_state(tree, anchor) != ((&probe) as *char): ret 14
+        if tzgui.component_find(tree, root, 3) != anchor: ret 15
+        text:str = "This label contains more than ninety-six bytes so the GUI must own its complete text and preserve the UTF-8 suffix. é漢"
+        if tzgui.widget_set_text_copy(tree, anchor, text) != 0: ret 16
+        slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, anchor)
+        if slot < 0 || len(tree[0].widgets[slot].text as str) != len(text): ret 16
+        layout:TzWidgetLayout
+        tzgui.widget_layout_init(&layout, 1)
+        if tzgui.widget_set_layout(tree, root, &layout) < 0: ret 17
+        tzgui.widget_layout_init(&layout, 3)
+        columns:TzGridTracks = TzGridTracks{count:4}
+        rows:TzGridTracks = TzGridTracks{}
+        if tzgui.widget_set_grid_tracks(tree, grid, &columns, &rows) < 0 || tzgui.widget_set_layout(tree, grid, &layout) < 0: ret 17
+        if tzgui.app.app_step(&app) != 1 || second.present_count != 1 || first.present_count != 1: ret 18
+        if tzgui.app.app_step(&app) != 1 || second.present_count != 1: ret 19
+        if tzgui.app.app_invalidate_canvas(&second) != 0 || tzgui.app.app_step(&app) != 1 || second.present_count != 2: ret 20
+        bounds:TzRect
+        if tzgui.widget_get_bounds(tree, anchor, &bounds) != 0: ret 21
+        ev:GuiEvent = GuiEvent{kind:TZ_EVENT_BUTTON, buttons:1, x:bounds.x + 1, y:bounds.y + 1}
+        if tzgui.app.app_send_event(&first, &ev) != 0: ret 22
+        ev.kind = TZ_EVENT_POINTER
+        ev.x = 700
+        if tzgui.app.app_send_event(&first, &ev) != 0: ret 23
+        ev.kind = TZ_EVENT_BUTTON
+        ev.buttons = 0
+        if tzgui.app.app_send_event(&first, &ev) != 0 || probe.capture_events != 2: ret 24
+
+        if tzgui.app.app_post(&first, anchor, never_deliver, (&probe) as *char, release_context) <= 0: ret 25
+        if tzgui.widget_remove(tree, root) < 0 || tzgui.tree_widget_count(tree) != 1: ret 26
+        if tzgui.app.app_post(&first, 0, deliver_first, (&probe) as *char, release_context) <= 0: ret 27
+        if tzgui.app.app_post(&first, 0, deliver_second, (&probe) as *char, release_context) <= 0: ret 28
+        if tzgui.app.app_step(&app) != 1 || first.app != 0 || second.app == 0 || probe.sequence != 2 || probe.releases != 4: ret 29
+        if tzgui.app.app_timer(&second, 0, 20, 0, finish, (&probe) as *char, release_context) <= 0: ret 30
+        if tzgui.app.app_run(&app) != 0 || probe.releases != 5 || second.app != 0: ret 31
+        if tzgui.desktop_has(capabilities, TZ_GUI_CAP_OVERLAY):
+            probe.paints = 0
+            if tzgui.app.app_open_overlay(&app, &second, "Framework overlay", 148, 30) != 0: ret 32
+            second.context = (&probe) as *char
+            second.handlers.paint = paint
+            if tzgui.app.app_step(&app) != 1 || probe.paints != 1 || second.present_count != 1: ret 33
+            if tzgui.app.app_close(&second) != 0 || tzgui.app.app_run(&app) != 0: ret 34
+        say("PASS desktop component growth, focus, capture, timers, and two-window lifetime")
+    ret 0

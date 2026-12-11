@@ -26,32 +26,23 @@ def replace(source, anchor, replacement):
 
 
 def calculator(source):
-    source = replace(source, "    while g_calc_running != 0:", """    bench_ready:i64 = 0
-    bench_input:i64 = 0
-    bench_latency:i64 = 0
-    bench_frames:int = 0
-    while g_calc_running != 0:""")
-    return replace(source, "      if rendered < 0 || gui.gui_wait_input() != 0:\n        ret 5", """      if rendered < 0: ret 5
-      bench_now:i64 = gui_win.fb_time_us()
-      if rendered > 0:
-        bench_frames = bench_frames + 1
-        if bench_ready == 0:
-          bench_ready = bench_now
-          say("GUI_READY ", bench_ready)
-          bench_event:GuiEvent = GuiEvent{kind:TZ_EVENT_TEXT, key:55}
-          bench_input = gui_win.fb_time_us()
-          if calc_keyboard_event(&bench_event) != 1: ret 6
-          continue
-        if bench_latency == 0:
-          bench_latency = bench_now - bench_input
-          if g_calc_tree.present_w <= 0 || g_calc_tree.present_h <= 0: ret 7
-          say("GUI_UPDATE ", bench_latency, " ", rendered, " ", g_calc_tree.present_w * g_calc_tree.present_h)
-      bench_left:i64 = bench_ready + 2000000 - bench_now
-      if bench_left <= 0:
-        if bench_latency == 0: ret 7
-        say("GUI_FRAMES ", bench_frames)
-        break
-      if gui_win.fb_wait_events_ms((bench_left + 999) / 1000) < 0: ret 8""")
+    source = replace(source, 'import "tzgui.app"', 'import "tzgui.app"\nimport "gui_win"')
+    source = replace(source, "fn main() -> int:", """fn bench_close(window:*TzAppWindow, context:*char) -> int:
+  unsafe:
+    say("GUI_FRAMES ", window[0].present_count)
+  ret tzgui.app.app_close(window)
+
+fn main() -> int:""")
+    return replace(source, "    ret tzgui.app.app_run(&app)", """    if tzgui.app.app_step(&app) != 1 || g_calc_window.present_count != 1: ret 6
+    bench_ready:int = gui_win.fb_time_us()
+    say("GUI_READY ", bench_ready)
+    bench_event:GuiEvent = GuiEvent{kind:TZ_EVENT_TEXT, key:55}
+    bench_input:int = gui_win.fb_time_us()
+    if tzgui.app.app_send_event(&g_calc_window, &bench_event) != 0 || tzgui.app.app_step(&app) != 1: ret 7
+    if g_calc_window.last_dirty_regions <= 0: ret 8
+    say("GUI_UPDATE ", gui_win.fb_time_us() - bench_input, " ", g_calc_window.last_dirty_regions, " ", g_calc_window.tree.present_w * g_calc_window.tree.present_h)
+    if tzgui.app.app_timer(&g_calc_window, 0, 2000, 0, bench_close, 0 as *char, 0 as fn(*char)->int) <= 0: ret 9
+    ret tzgui.app.app_run(&app)""")
 
 
 def network_meter(source):
@@ -83,6 +74,24 @@ def two_windows(source):
         if draw(&second, 0x221E36, 0xC3A7FF) != 0: ret 10
     ret 0
 """
+
+
+def notification_settings(source):
+    source = replace(source, 'import "tzgui.app"', 'import "tzgui.app"\nimport "event"\nimport "gui"')
+    return replace(source, "        ret tzgui.app.app_run(&app)", """        if tzgui.app.app_step(&app) != 1: ret 6
+        bounds:TzRect
+        if tzgui.widget_get_bounds(tree, toggle, &bounds) != 0: ret 7
+        ev:GuiEvent = GuiEvent{kind:TZ_EVENT_BUTTON, buttons:1, x:bounds.x + 1, y:bounds.y + 1}
+        if tzgui.app.app_send_event(&window, &ev) != 0: ret 8
+        ev.buttons = 0
+        if tzgui.app.app_send_event(&window, &ev) != 0 || view.enabled != 0: ret 9
+        ev.buttons = 1
+        if tzgui.app.app_send_event(&window, &ev) != 0: ret 10
+        ev.buttons = 0
+        if tzgui.app.app_send_event(&window, &ev) != 0 || view.enabled != 1: ret 11
+        if tzgui.app.app_step(&app) != 1: ret 12
+        say("PASS Notification Settings toggled using the application event route")
+        ret 0""")
 
 
 def process_output(stream, output):
@@ -252,6 +261,13 @@ def main():
         capability = int(match.split()[1])
         if capability & 3 != expected_backend:
             raise RuntimeError(f"Requested {args.backend}, got capability mask {capability}")
+
+    settings = args.output / "notification_settings_probe.tn"
+    settings.write_text(notification_settings((EXAMPLES / "native_theme.tn").read_text(encoding="utf-8")),
+                        encoding="utf-8")
+    for source in (TESTS / "desktop_framework.tn", TESTS / "desktop_work.tn", settings):
+        for command in ([args.compiler, "run", source, "--bc"], [build(source)]):
+            print(run(command).strip(), flush=True)
 
     results = {}
     for name, instrument, collect_idle in (("tzcalculator", calculator, True),

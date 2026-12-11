@@ -1,0 +1,65 @@
+// Keyed composition over the retained widget tree.
+import "gui"
+import "tzgui.state"
+import "tzgui.geometry"
+import "tzgui.interaction"
+import "tzgui.tree"
+import "tzgui.widgets"
+
+fn component_find(tree:*TzWidgetTree, parent:int, key:int) -> int:
+    if tree == 0 || key <= 0: ret 0
+    i:int = 0
+    while i < tree[0].capacity:
+        if tree[0].widgets[i].alive != 0 && tree[0].widgets[i].parent == parent && tree[0].widgets[i].component_key == key:
+            ret tree[0].widgets[i].id
+        i = i + 1
+    ret 0
+
+// Mount a new component or return its existing identity within this parent.
+// Subsequent presentation changes use the ordinary widget setters.
+fn component_mount(tree:*TzWidgetTree, key:int, spec:*TzWidgetSpec) -> int:
+    if tree == 0 || spec == 0 || key <= 0 || spec[0].parent < 0: ret -1
+    if spec[0].kind < tzgui.state._get_TZ_WIDGET_PANEL() || spec[0].kind > tzgui.state._get_TZ_WIDGET_BUTTON(): ret -1
+    id:int = component_find(tree, spec[0].parent, key)
+    if id > 0:
+        slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+        if tree[0].widgets[slot].kind != spec[0].kind: ret -3
+        ret id
+    initial:TzWidgetSpec = spec[0]
+    initial.text = 0 as str
+    unsafe:
+        id = tzgui.tree.widget_add(tree, &initial)
+    if id <= 0: ret id
+    status:int = tzgui.widgets.widget_set_text_copy(tree, id, spec[0].text)
+    if status != 0:
+        tzgui.widgets.widget_remove(tree, id)
+        ret status
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+    tree[0].widgets[slot].component_key = key
+    ret id
+
+fn component_set_state(tree:*TzWidgetTree, id:int, state:*char, release:fn(*char)->int) -> int:
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+    if slot < 0 || tree[0].widgets[slot].component_key == 0 || state == 0 || tree[0].widgets[slot].component_state != 0:
+        ret -1
+    tree[0].widgets[slot].component_state = state
+    tree[0].widgets[slot].component_dispose = release
+    ret 0
+
+fn component_state(tree:*TzWidgetTree, id:int) -> *char:
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+    if slot < 0: ret 0 as *char
+    ret tree[0].widgets[slot].component_state
+
+fn component_on_event(tree:*TzWidgetTree, id:int, callback:fn(*TzWidgetTree,int,*GuiEvent,*char)->int) -> int:
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+    if slot < 0 || tree[0].widgets[slot].component_key == 0: ret -1
+    tree[0].widgets[slot].component_event = callback
+    ret 0
+
+fn component_dispatch(tree:*TzWidgetTree, id:int, ev:*GuiEvent) -> int:
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+    if slot < 0 || ev == 0: ret 0
+    callback:fn(*TzWidgetTree,int,*GuiEvent,*char)->int = tree[0].widgets[slot].component_event
+    if callback == 0: ret 0
+    ret callback(tree, id, ev, tree[0].widgets[slot].component_state)

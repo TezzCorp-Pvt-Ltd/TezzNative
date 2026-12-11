@@ -8,6 +8,19 @@ import "tzgui.geometry"
 import "tzgui.interaction"
 import "tzgui.layout"
 
+fn _widget_dispose(tree:*TzWidgetTree, slot:int) -> int:
+  payload:*char = tree[0].widgets[slot].component_state
+  release:fn(*char)->int = tree[0].widgets[slot].component_dispose
+  if tree[0].widgets[slot].owned_text != 0:
+    free(tree[0].widgets[slot].owned_text)
+    tree[0].widgets[slot].owned_text = 0 as *char
+    tree[0].widgets[slot].text = 0 as *char
+  tree[0].widgets[slot].component_state = 0 as *char
+  if payload != 0:
+    if release != 0: ret release(payload)
+    free(payload)
+  ret 0
+
 fn widget_set_text(tree:*TzWidgetTree, widget_id:int, text:str) -> int:
   slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, widget_id)
   if slot < 0:
@@ -16,11 +29,7 @@ fn widget_set_text(tree:*TzWidgetTree, widget_id:int, text:str) -> int:
     tzgui.geometry._tree_widget_mark_rect(tree, slot)
   // Text is borrowed to avoid copying through the module boundary. Callers
   // keep dynamic strings alive until replacing the text or deinitializing tree.
-  if text == 0:
-    tree[0].widgets[slot].text = tree[0].text_storage + slot * tzgui.state._get_TZ_WIDGET_TEXT_MAX()
-    tzgui.geometry._tree_clear_text(tree[0].widgets[slot].text)
-  else:
-    tree[0].widgets[slot].text = text as *char
+  tree[0].widgets[slot].text = text as *char
   tree[0].widgets[slot].dirty = 1
   if tree[0].widgets[slot].visible != 0:
     tzgui.geometry._tree_widget_mark_rect(tree, slot)
@@ -30,38 +39,27 @@ fn widget_set_text(tree:*TzWidgetTree, widget_id:int, text:str) -> int:
 // temporary buffers, and any text whose lifetime ends before the next frame.
 
 fn widget_set_text_copy(tree:*TzWidgetTree, widget_id:int, text:str) -> int:
-  if tree == 0 || tree[0].widgets == 0 || tree[0].text_storage == 0:
-    ret 0 - 1
   slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, widget_id)
-  if slot < 0:
-    ret 0 - 1
-  n:int = 0
-  if text != 0:
-    n = len(text)
-    if n > tzgui.state._get_TZ_WIDGET_TEXT_MAX() - 1:
-      n = tzgui.state._get_TZ_WIDGET_TEXT_MAX() - 1
-  dst:*char = tree[0].text_storage + slot * tzgui.state._get_TZ_WIDGET_TEXT_MAX()
-  if tree[0].widgets[slot].text == dst:
+  if slot < 0: ret -1
+  if text == 0: ret widget_set_text(tree, widget_id, text)
+  n:int = len(text)
+  dst:*char = tree[0].widgets[slot].owned_text
+  if dst != 0 && tree[0].widgets[slot].text == dst:
     same:int = 0
-    while same < n && dst[same] == text[same]:
+    while same < n && dst[same] != 0 && dst[same] == text[same]:
       same = same + 1
-    if same == n && dst[n] == 0 as char:
-      ret 0
-  if tree[0].widgets[slot].visible != 0:
-    tzgui.geometry._tree_widget_mark_rect(tree, slot)
-  i:int = 0
-  while i < n:
-    dst[i] = text[i]
-    i = i + 1
-  i = n
-  while i < tzgui.state._get_TZ_WIDGET_TEXT_MAX():
-    dst[i] = 0 as char
-    i = i + 1
-  tree[0].widgets[slot].text = dst
-  tree[0].widgets[slot].dirty = 1
-  if tree[0].widgets[slot].visible != 0:
-    tzgui.geometry._tree_widget_mark_rect(tree, slot)
-  ret 0
+    if same == n && dst[n] == 0: ret 0
+  if n >= tree[0].widgets[slot].text_capacity:
+    next:*char = malloc(n + 1)
+    if next == 0: ret -2
+    memcpy(next, text as *char, n + 1)
+    if dst != 0: free(dst)
+    dst = next
+    tree[0].widgets[slot].owned_text = next
+    tree[0].widgets[slot].text_capacity = n + 1
+  else:
+    memmove(dst, text as *char, n + 1)
+  ret widget_set_text(tree, widget_id, dst as str)
 
 fn widget_set_colors(tree:*TzWidgetTree, widget_id:int, bg:int, fg:int) -> int:
   slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, widget_id)
@@ -87,6 +85,42 @@ fn widget_set_z(tree:*TzWidgetTree, widget_id:int, z:int) -> int:
   tree[0].widgets[slot].dirty = 1
   if tree[0].widgets[slot].visible != 0:
     tzgui.geometry._tree_widget_mark_rect(tree, slot)
+  ret 0
+
+fn widget_move(tree:*TzWidgetTree, id:int, parent:int, before:int) -> int:
+  slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+  if slot < 0 || parent < 0 || before < 0: ret -1
+  parent_slot:int = -1
+  if parent != 0:
+    parent_slot = tzgui.geometry._tree_widget_slot_by_id(tree, parent)
+    if parent_slot < 0 || tzgui.geometry._tree_is_within(tree, parent_slot, id): ret -1
+  before_slot:int = -1
+  if before != 0:
+    before_slot = tzgui.geometry._tree_widget_slot_by_id(tree, before)
+    if before_slot < 0 || tree[0].widgets[before_slot].parent != parent: ret -1
+    if before == id: ret 0
+  key:int = tree[0].widgets[slot].component_key
+  i:int = 0
+  while key > 0 && i < tree[0].capacity:
+    if i != slot && tree[0].widgets[i].alive != 0 && tree[0].widgets[i].parent == parent && tree[0].widgets[i].component_key == key:
+      ret -2
+    i = i + 1
+  order:int = tree[0].next_order
+  if before_slot >= 0:
+    order = tree[0].widgets[before_slot].order
+    i = 0
+    while i < tree[0].capacity:
+      if tree[0].widgets[i].alive != 0 && tree[0].widgets[i].order >= order:
+        tree[0].widgets[i].order = tree[0].widgets[i].order + 1
+      i = i + 1
+  tree[0].next_order = tree[0].next_order + 1
+  tree[0].widgets[slot].order = order
+  tree[0].widgets[slot].parent = parent
+  tree[0].widgets[slot].parent_slot = parent_slot
+  if parent == 0:
+    tzgui.geometry._tree_apply_layout_bounds(tree, slot, tree[0].widgets[slot].requested_x, tree[0].widgets[slot].requested_y, tree[0].widgets[slot].requested_w, tree[0].widgets[slot].requested_h)
+  if tzgui.interaction.tree_focus_set(tree, tree[0].focus_id) != 0: tzgui.interaction.tree_focus_set(tree, 0)
+  if tzgui.geometry.tree_request_full_redraw(tree, tzgui.state._get_TZ_FULL_REDRAW_TREE_RESET()) < 0: ret -1
   ret 0
 
 fn widget_set_visible(tree:*TzWidgetTree, widget_id:int, visible:int) -> int:
@@ -120,41 +154,35 @@ fn widget_set_visible(tree:*TzWidgetTree, widget_id:int, visible:int) -> int:
   ret tzgui.geometry.tree_request_full_redraw(tree, tzgui.state._get_TZ_FULL_REDRAW_TREE_RESET())
 
 fn widget_remove(tree:*TzWidgetTree, widget_id:int) -> int:
-  if tree == 0:
-    ret 0 - 1
-  if tzgui.geometry._tree_widget_slot_by_id(tree, widget_id) < 0:
-    ret 0 - 1
-  remove_ids:[int;256]
-  remove_count:int = 1
-  remove_ids[0] = widget_id
-  remove_idx:int = 0
-  while remove_idx < remove_count && remove_idx < tzgui.state._get_TZ_WIDGET_MAX():
-    current_id:int = remove_ids[remove_idx]
-    child_slot:int = 0
-    while child_slot < tzgui.state._get_TZ_WIDGET_MAX():
-      if tree[0].widgets[child_slot].alive != 0 && tree[0].widgets[child_slot].parent == current_id:
-        if remove_count < tzgui.state._get_TZ_WIDGET_MAX():
-          remove_ids[remove_count] = tree[0].widgets[child_slot].id
-          remove_count = remove_count + 1
-      child_slot = child_slot + 1
-    removed_slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, current_id)
-    if removed_slot >= 0:
-      if tree[0].focus_id == current_id:
-        tzgui.interaction.tree_focus_set(tree, 0)
-      if tree[0].hovered_id == current_id:
-        tzgui.geometry._tree_mark_interaction(tree, current_id)
-        tree[0].hovered_id = 0
-      if tree[0].pressed_id == current_id:
-        tzgui.geometry._tree_mark_interaction(tree, current_id)
-        tree[0].pressed_id = 0
-      tree[0].widgets[removed_slot].alive = 0
-      tree[0].widgets[removed_slot].visible = 0
-      tree[0].widgets[removed_slot].dirty = 0
-      tree[0].widgets[removed_slot].id = 0
-      tree[0].widgets[removed_slot].order = 0
-      if tree[0].widget_count > 0:
-        tree[0].widget_count = tree[0].widget_count - 1
-    remove_idx = remove_idx + 1
+  slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, widget_id)
+  if slot < 0: ret -1
+  queue:*int = tree[0].scratch
+  heads:*int = queue + tree[0].capacity
+  children:*int = heads + tree[0].capacity
+  tzgui.geometry._tree_children(tree, heads, children)
+  queue[0] = slot
+  count:int = 1
+  i:int = 0
+  while i < count:
+    child:int = heads[queue[i]]
+    while child >= 0:
+      queue[count] = child
+      count = count + 1
+      child = children[child]
+    i = i + 1
+  i = count - 1
+  while i >= 0:
+    removed:int = queue[i]
+    id:int = tree[0].widgets[removed].id
+    if tree[0].focus_id == id: tzgui.interaction.tree_focus_set(tree, 0)
+    if tree[0].hovered_id == id: tree[0].hovered_id = 0
+    if tree[0].pressed_id == id: tree[0].pressed_id = 0
+    if tree[0].pointer_capture == id: tree[0].pointer_capture = 0
+    if tree[0].focus_scope == id: tree[0].focus_scope = 0
+    tzgui.widgets._widget_dispose(tree, removed)
+    tree[0].widgets[removed].alive = 0
+    tree[0].widget_count = tree[0].widget_count - 1
+    i = i - 1
   tzgui.layout.tree_layout(tree)
   ret tzgui.geometry.tree_request_full_redraw(tree, tzgui.state._get_TZ_FULL_REDRAW_TREE_RESET())
 
@@ -218,7 +246,7 @@ fn tree_animate_tick(tree:*TzWidgetTree, dt_ms:int) -> int:
     dt_ms = 16
   active_count:int = 0
   i:int = 0
-  while i < tzgui.state._get_TZ_WIDGET_MAX():
+  while i < tree[0].capacity:
     if tree[0].widgets[i].alive != 0 && tree[0].widgets[i].anim_active != 0:
       active_count = active_count + 1
       tree[0].widgets[i].anim_elapsed = tree[0].widgets[i].anim_elapsed + dt_ms

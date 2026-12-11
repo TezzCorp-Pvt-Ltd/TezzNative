@@ -3,6 +3,7 @@
 ## Desktop application contract
 
 Import `tzgui` for retained widgets, layout, focus, and partial redraws.
+Import `tzgui.app` for window lifecycle, input dispatch, and repainting.
 Import `tzcss` to load and apply `.tcss` styles. Use `tzgui_native` when
 you need independent windows or native controls. `gui` exposes low-level
 drawing and input, and `gui_win` continues to expose framebuffer imports on
@@ -11,7 +12,7 @@ can continue using those modules. To migrate a screen, keep its host window
 and events, create a retained `TzWidgetTree`, then connect layout and input
 through `tree_layout`, `tree_process_event`, and `tree_present_dirty`.
 
-`tzgui.api_version()` identifies this desktop contract as `0.1.0`. It is a
+`tzgui.api_version()` identifies this desktop contract as `0.2.0`. It is a
 pre-stable API version, independent of the compiler and SDK version. Use a
 compiler, standard library, and native runtime from the same SDK revision.
 Capability flags and backend IDs are additive. Existing bit values are
@@ -35,11 +36,59 @@ reserved, and callers should test the flags they use.
   app answers it.
 - Initialize a `TzWidgetTree` before use and call `tree_deinit` when done.
   IDs belong to their tree and expire on widget removal or tree
-  destruction. Use `widget_add_text` or `widget_set_text` to copy UTF-8
-  text into tree storage. Keep strings declared as borrowed by an API alive
+  destruction. Use `component_mount` or `widget_set_text_copy` to copy
+  UTF-8 text into tree storage. Keep strings declared as borrowed by an API alive
   for the duration of use, including a custom accessible name or font
   family. Call layout after geometry changes and publish accessibility
   when semantic state or clipped bounds change.
+
+### Components and the application loop
+
+Create a zero-initialized `TzApp` and `TzAppWindow`. Open the window with
+`tzgui.app.app_open`, populate its tree, set its typed handlers, then call
+`app_run`. Keep the app and window records at the same addresses until
+`app_deinit` returns. `app_close` requests closure on the current loop
+turn. `app_step` performs one nonblocking turn for tests or embedding. The
+loop pumps native input once, drains each window, runs due work, and then
+updates the framebuffer and retained layout. Idle windows wait for native
+input or the earliest timer.
+
+- `component_mount(tree, key, spec)` mounts a widget under its parent and
+  copies its initial UTF-8 text. Keys are positive integers scoped to a parent.
+  Mounting the same key and kind returns the existing ID. Apply later changes
+  with the widget setters. `component_move` reorders or reparents the same
+  widget, preserving ID and state. Pass zero for the `before` ID to append.
+  Request layout through `app_invalidate_layout` after a batch of moves.
+- `component_set_state` attaches state once. It transfers ownership on
+  success. Supply a release callback or pass a null callback for memory
+  allocated with `malloc`. State remains attached until unmount, including
+  while the tree grows. Release callbacks must avoid changing the tree being
+  torn down. Growable storage supports up to 32,768 widget slots. Store IDs
+  across callbacks and updates since tree growth can relocate widget storage.
+- `focus_scope_push` records the current focus and confines focus traversal
+  and component hit testing to a subtree. Pop scopes in reverse order before
+  their tree is destroyed. `tree_capture_pointer` routes pointer events
+  through the pressed window to the capture owner. Release, input
+  cancellation, and unmount clear capture.
+- `app_timer` schedules one-shot or repeating callbacks. Use `app_post` for
+  deferred UI work and `app_cancel_timer` to cancel a ticket. Pass an owning
+  component ID or zero to tie the callback to the window. Ownership
+  cancellation skips the callback and releases its data. Manually submitted
+  events use `app_send_event` on the UI thread.
+- `tzgui.work.app_work` runs a worker function on the task runtime and
+  delivers the result through the window loop. Give the worker its own data
+  or a buffer that remains valid until release. The worker can check
+  `task.cancelled()` during long work. When its window or component closes,
+  the app skips completion, requests cancellation, and waits to release data
+  until the worker stops. `app_deinit` joins any remaining owned workers.
+- Set the window's `paint` handler for a custom canvas. Draw through the
+  supplied `GuiSurface`, then let the loop present the frame. Use
+  `app_invalidate_canvas` to request another paint. `app_open_overlay`
+  provides the same paint path when the desktop supports overlays.
+
+Calculator routes keyboard and button actions through application handlers.
+Notification Settings uses keyed components and a TCSS stylesheet. Both
+declare their UI and state in TezzNative. [Calculator source](../TEZZ/examples/dx/tzcalculator.tn) · [Notification Settings source](../TEZZ/examples/dx/native_theme.tn)
 
 ### Backend and service discovery
 
@@ -78,7 +127,9 @@ runtime into a staging SDK. The benchmark runner stages the checkout's
 `.tn` modules alongside that runtime. It runs the retained layout, tree,
 viewport, calculator arithmetic, and public desktop contract, followed by
 instrumented Calculator, Two Windows, and Network Meter runs in bytecode
-and native modes. It writes `baseline.json` under the chosen output path.
+and native modes. The runner also checks component growth, window and canvas
+lifecycle, timer ownership, worker completion, and Notification Settings
+activation. It writes `baseline.json` under the chosen output path.
 
 Run on the active Windows desktop.
 

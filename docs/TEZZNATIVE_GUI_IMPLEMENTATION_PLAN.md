@@ -141,7 +141,11 @@ JSON. [Verification commands](GUI_CORE.md#reproduce-desktop-checks)
 
 ### Phase 7 · Components, application state, and event loop
 
-**Status** · Open. The retained implementation and per-window queues are the starting point.
+**Status** · Complete for the Windows and Linux desktop baseline. The GUI
+API is now `0.2.0`. Component keys are scoped to a parent. Handles, state,
+and focus survive a move, and unmount releases owned state. The retained
+tree grows from 32 to 32,768 slots. Child order feeds layout, and is the
+default for focus traversal and painting within the same tab or z order.
 
 - Build typed `.tn` composition with stable keyed handles, owned text and
   callbacks, scoped component state, and allocator-backed tree storage. Define
@@ -157,6 +161,21 @@ keyed components safely. Reordering preserves the intended focus and state.
 Background work, idle waits, two-window lifetimes, and shutdown pass tests.
 The reference apps compose their UI without direct framebuffer or manual
 event-queue code in each screen.
+
+**Verification** · The framework regression mounts 555 widgets, lays out a
+550-item Grid, reorders focused components, captures the pointer outside a
+widget's bounds, and checks that an idle custom canvas stays idle. It also
+checks overlay painting where supported and timer cancellation on unmount.
+A separate regression verifies background completion, cancellation, and
+payload disposal while two windows have independent lifetimes.
+
+Calculator and Notification Settings use the shared app loop. Their
+bytecode and native checks cover input dispatch, painting, and clean exit.
+Testing ran on Intel Windows x64 and x86 and Snapdragon Windows ARM64.
+Linux used headless X11 and Weston under WSL on Intel x64 and i386, plus
+X11, Weston, and Sway under WSL on Snapdragon ARM64. The i386 native path
+uses hosted C and its bytecode checks use the x64 VM. macOS remains
+deferred. [Framework contract](GUI_CORE.md#components-and-the-application-loop) · [Regression runner](../benchmarks/gui/desktop_baseline.py)
 
 ### Phase 8 · Responsive TCSS and TezzNative design system
 

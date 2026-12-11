@@ -1,0 +1,57 @@
+import "gui_win"
+import "task"
+import "tzgui.app"
+import "tzgui.work"
+
+struct WorkProbe:
+    delivered:int
+    released:int
+
+fn calculate(data:*char) -> int:
+    sleep_ms(25)
+    ret 42
+
+fn wait_for_cancel(data:*char) -> int:
+    i:int = 0
+    while i < 500 && task.cancelled() == 0:
+        sleep_ms(1)
+        i = i + 1
+    ret 17
+
+fn released(data:*char) -> int:
+    unsafe:
+        probe:*WorkProbe = data as *WorkProbe
+        probe[0].released = probe[0].released + 1
+    ret 0
+
+fn cancel(window:*TzAppWindow, data:*char) -> int:
+    ret tzgui.app.app_close(window)
+
+fn rejected(window:*TzAppWindow, result:int, data:*char) -> int:
+    ret -1
+
+fn delivered(window:*TzAppWindow, result:int, data:*char) -> int:
+    if result != 42 || gui_win.fb_width() < 1: ret -1
+    unsafe:
+        probe:*WorkProbe = data as *WorkProbe
+        if probe[0].delivered != 0: ret -1
+        probe[0].delivered = 1
+    ret tzgui.app.app_close(window)
+
+fn main() -> int:
+    app:TzApp = TzApp{}
+    first:TzAppWindow = TzAppWindow{}
+    second:TzAppWindow = TzAppWindow{}
+    probe:WorkProbe = WorkProbe{}
+    unsafe:
+        if tzgui.app.app_open(&app, &first, "Cancelled worker", 180, 130) != 0: ret 1
+        defer tzgui.app.app_deinit(&app)
+        if tzgui.app.app_open(&app, &second, "Completed worker", 180, 130) != 0: ret 2
+        context:*char = (&probe) as *char
+        if tzgui.app.app_timer(&first, 0, 4, 0, cancel, 0 as *char, 0 as fn(*char)->int) <= 0: ret 4
+        if tzgui.work.app_work(&first, 0, wait_for_cancel, rejected, context, released) <= 0: ret 3
+        if tzgui.work.app_work(&second, 0, calculate, delivered, context, released) <= 0: ret 5
+        if tzgui.app.app_run(&app) != 0 || probe.delivered != 1: ret 6
+        if tzgui.app.app_deinit(&app) != 0 || probe.released != 2: ret 7
+        say("PASS desktop worker completion, cancellation, and payload release")
+    ret 0

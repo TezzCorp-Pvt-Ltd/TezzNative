@@ -1,19 +1,44 @@
-import "event"
-import "gui"
-import "gui_win"
+import "tzgui.app"
 import "tzcss"
 import "tzgui"
 
 static let sheet:TzCssSheet
 
-fn add_styled(tree:*TzWidgetTree, spec:*TzWidgetSpec, text:*u8, classes:*u8):
+struct NotificationView:
+    enabled:int
+    status:int
+    toggle:int
+    preview:int
+
+fn add_styled(tree:*TzWidgetTree, key:int, spec:*TzWidgetSpec, text:str, classes:str) -> int:
     unsafe:
-        let id:i64 = tzgui.widget_add_text(tree, spec, text)
+        spec[0].text = text
+        let id = tzgui.component_mount(tree, key, spec)
         if id <= 0 || tzcss.css_sheet_apply(&sheet, tree, id, classes) <= 0:
             ret -1
         ret id
 
-fn main():
+fn notification_action(window:*TzAppWindow, action:int) -> int:
+    unsafe:
+        view:*NotificationView = window[0].context as *NotificationView
+        tree:*TzWidgetTree = &window[0].tree
+        if action == view[0].toggle:
+            view[0].enabled = 1 - view[0].enabled
+            tzgui.widget_set_enabled(tree, view[0].preview, view[0].enabled)
+            if view[0].enabled != 0:
+                tzgui.widget_set_text(tree, view[0].toggle, "Disable notifications")
+                tzgui.widget_set_text(tree, view[0].status, "Notifications are enabled.")
+            else:
+                tzgui.widget_set_text(tree, view[0].toggle, "Enable notifications")
+                tzgui.widget_set_text(tree, view[0].status, "Notifications are disabled.")
+        else if action == view[0].preview:
+            tzgui.widget_set_text(tree, view[0].status, "Preview received.")
+    ret 0
+
+fn main() -> int:
+    app:TzApp = TzApp{}
+    window:TzAppWindow = TzAppWindow{}
+    view:NotificationView = NotificationView{enabled:1}
     unsafe:
         let error:i64
         let parsed:i64 = tzcss.tcss_load(&sheet, "TEZZ/examples/dx/native_theme.tcss", &error)
@@ -25,55 +50,26 @@ fn main():
         if parsed != 0:
             say("Run the theme example from the repository or SDK root.")
             ret 1
-        if gui_win.fb_init_dip("TezzNative | Notification settings", 500, 255) != 0:
+        if tzgui.app.app_open(&app, &window, "TezzNative | Notification settings", 500, 255) != 0:
             ret 3
-        defer gui_win.fb_close()
-        let surface:GuiSurface
-        if gui.gui_surface(&surface) != 0:
-            ret 4
-        let tree:TzWidgetTree
-        if tzgui.tree_init(&tree, 500, 255) != 0:
-            ret 4
-        defer tzgui.tree_deinit(&tree)
-        tzgui.tree_set_clear_color(&tree, 923683)
+        defer tzgui.app.app_deinit(&app)
+        window.handlers.activate = notification_action
+        window.context = (&view) as *char
+        tree:*TzWidgetTree = &window.tree
+        tzgui.tree_set_clear_color(tree, 923683)
         let spec:TzWidgetSpec = TzWidgetSpec{kind: 1, visible: 1, x: 20, y: 20, w: 460, h: 215}
-        let panel:i64 = add_styled(&tree, &spec, "", "settings")
+        let panel:i64 = add_styled(tree, 1, &spec, "", "settings")
         spec = TzWidgetSpec{kind: 2, visible: 1, parent: panel, z: 1, w: 300, h: 40}
-        let heading:i64 = add_styled(&tree, &spec, "Notifications", "heading")
-        let status:i64 = add_styled(&tree, &spec, "Notifications are enabled.", "status")
+        let heading:i64 = add_styled(tree, 2, &spec, "Notifications", "heading")
+        let status:i64 = add_styled(tree, 3, &spec, "Notifications are enabled.", "status")
         spec.kind = 1
-        let row:i64 = add_styled(&tree, &spec, "", "actions")
+        let row:i64 = add_styled(tree, 4, &spec, "", "actions")
         spec = TzWidgetSpec{kind: 3, visible: 1, parent: row, z: 2, w: 170, h: 44}
-        let toggle:i64 = add_styled(&tree, &spec, "Disable notifications", "button primary")
-        let preview:i64 = add_styled(&tree, &spec, "Preview notification", "button")
+        let toggle:i64 = add_styled(tree, 5, &spec, "Disable notifications", "button primary")
+        let preview:i64 = add_styled(tree, 6, &spec, "Preview notification", "button")
         if panel <= 0 || heading <= 0 || status <= 0 || row <= 0 || toggle <= 0 || preview <= 0:
             ret 5
-        if tzgui.tree_layout(&tree) < 0:
-            ret 5
-        tzgui.tree_resize(&tree, surface.width, surface.height)
-        let enabled:i64 = 1
-        let ev:GuiEvent
-        while gui_win.fb_is_open() != 0:
-            gui.gui_pump_input()
-            while gui.gui_event_next(&ev) != 0:
-                let action:i64 = tzgui.tree_process_event(&tree, &ev)
-                if action == toggle:
-                    enabled = 1 - enabled
-                    tzgui.widget_set_enabled(&tree, preview, enabled)
-                    if enabled != 0:
-                        tzgui.widget_set_text(&tree, toggle, "Disable notifications")
-                        tzgui.widget_set_text(&tree, status, "Notifications are enabled.")
-                    else:
-                        tzgui.widget_set_text(&tree, toggle, "Enable notifications")
-                        tzgui.widget_set_text(&tree, status, "Notifications are disabled.")
-                else:
-                    if action == preview:
-                        tzgui.widget_set_text(&tree, status, "Preview received.")
-            if gui_win.fb_is_open() == 0:
-                break
-            if gui_win.fb_sync_resize() > 0:
-                gui.gui_surface(&surface)
-                tzgui.tree_resize(&tree, surface.width, surface.height)
-            if tzgui.tree_present_dirty(&tree, &surface) == 0:
-                gui.gui_wait_input()
-    ret 0
+        view.status = status
+        view.toggle = toggle
+        view.preview = preview
+        ret tzgui.app.app_run(&app)

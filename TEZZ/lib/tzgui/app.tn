@@ -1,0 +1,332 @@
+// Application lifecycle and UI-thread dispatch for managed desktop windows.
+import "event"
+import "gui"
+import "gui_win"
+import "tzgui_native"
+import "tzgui.state"
+import "tzgui.geometry"
+import "tzgui.interaction"
+import "tzgui.component"
+import "tzgui.layout"
+import "tzgui.render"
+import "tzgui.tree"
+
+struct TzAppHandlers:
+    event:fn(*TzAppWindow,*GuiEvent)->int
+    activate:fn(*TzAppWindow,int)->int
+    prepare:fn(*TzAppWindow,bool)->int
+    paint:fn(*TzAppWindow,*GuiSurface)->int
+
+struct TzAppWindow:
+    app:*TzApp
+    next:*TzAppWindow
+    native:TzWindow
+    tree:TzWidgetTree
+    handlers:TzAppHandlers
+    context:*char
+    layout_dirty:int
+    canvas_dirty:int
+    closing:int
+    present_count:int
+    last_dirty_regions:int
+
+struct TzAppTimer:
+    next:*TzAppTimer
+    window:*TzAppWindow
+    component:int
+    id:int
+    due:int
+    repeat_us:int
+    cancelled:int
+    callback:fn(*TzAppWindow,*char)->int
+    release:fn(*char)->int
+    cancel_ready:fn(*char)->bool
+    data:*char
+
+struct TzApp:
+    windows:*TzAppWindow
+    timers:*TzAppTimer
+    last_timer:*TzAppTimer
+    next_timer:int
+    stepping:int
+
+fn _open(app:*TzApp, window:*TzAppWindow, title:str, width:int, height:int, overlay:bool) -> int:
+    if app == 0 || window == 0 || window[0].app != 0 || width < 1 || height < 1: ret -1
+    native:TzWindow = TzWindow{}
+    status:int
+    unsafe:
+        if overlay:
+            status = tzgui_native.window_init_overlay(&native, title, width, height)
+        else:
+            status = tzgui_native.window_create(&native, title, width, height, 1)
+        if status != 0: ret status
+        if tzgui.tree.tree_init(&window[0].tree, width, height) != 0:
+            tzgui_native.window_close(&native)
+            ret -2
+    window[0].app = app
+    window[0].next = app[0].windows
+    window[0].native = native
+    window[0].layout_dirty = 1
+    window[0].canvas_dirty = 1
+    window[0].closing = 0
+    app[0].windows = window
+    ret 0
+
+fn app_open(app:*TzApp, window:*TzAppWindow, title:str, width:int, height:int) -> int:
+    ret _open(app, window, title, width, height, false)
+
+fn app_open_overlay(app:*TzApp, window:*TzAppWindow, title:str, width:int, height:int) -> int:
+    ret _open(app, window, title, width, height, true)
+
+fn app_close(window:*TzAppWindow) -> int:
+    if window == 0 || window[0].app == 0: ret -1
+    window[0].closing = 1
+    ret 0
+
+fn app_invalidate_canvas(window:*TzAppWindow) -> int:
+    if window == 0 || window[0].app == 0: ret -1
+    window[0].canvas_dirty = 1
+    ret 0
+
+fn app_invalidate_layout(window:*TzAppWindow) -> int:
+    if window == 0 || window[0].app == 0: ret -1
+    window[0].layout_dirty = 1
+    ret 0
+
+fn app_set_icon(window:*TzAppWindow, kind:int, primary:int, accent:int) -> int:
+    if window == 0 || tzgui_native.window_select(&window[0].native) != 0: ret -1
+    ret gui_win.fb_set_app_icon(kind, primary, accent)
+
+fn _timer(window:*TzAppWindow, component:int, delay_ms:int, repeat_ms:int, callback:fn(*TzAppWindow,*char)->int, data:*char, release:fn(*char)->int, cancel_ready:fn(*char)->bool) -> int:
+    if window == 0 || window[0].app == 0 || window[0].closing != 0 || callback == 0:
+        ret -1
+    if delay_ms < 0 || repeat_ms < 0 || delay_ms > 9223372036854775 || repeat_ms > 9223372036854775:
+        ret -1
+    if component < 0 || (component > 0 && tzgui.geometry._tree_widget_slot_by_id(&window[0].tree, component) < 0):
+        ret -1
+    now:int = gui_win.fb_time_us()
+    if now < 0 || now > 9223372036854775807 - delay_ms * 1000: ret -1
+    timer:*TzAppTimer = malloc(sizeof(TzAppTimer)) as *TzAppTimer
+    if timer == 0: ret -2
+    app:*TzApp = window[0].app
+    app[0].next_timer = app[0].next_timer + 1
+    timer[0] = TzAppTimer{window:window, component:component, id:app[0].next_timer, due:now + delay_ms * 1000, repeat_us:repeat_ms * 1000, callback:callback, data:data, release:release, cancel_ready:cancel_ready}
+    if app[0].last_timer != 0:
+        app[0].last_timer[0].next = timer
+    else:
+        app[0].timers = timer
+    app[0].last_timer = timer
+    ret timer[0].id
+
+fn app_timer(window:*TzAppWindow, component:int, delay_ms:int, repeat_ms:int, callback:fn(*TzAppWindow,*char)->int, data:*char, release:fn(*char)->int) -> int:
+    ret _timer(window, component, delay_ms, repeat_ms, callback, data, release, 0 as fn(*char)->bool)
+
+fn app_post(window:*TzAppWindow, component:int, callback:fn(*TzAppWindow,*char)->int, data:*char, release:fn(*char)->int) -> int:
+    ret app_timer(window, component, 0, 0, callback, data, release)
+
+fn app_cancel_timer(app:*TzApp, id:int) -> int:
+    if app == 0 || id < 1: ret -1
+    timer:*TzAppTimer = app[0].timers
+    while timer != 0:
+        if timer[0].id == id:
+            timer[0].cancelled = 1
+            ret 0
+        timer = timer[0].next
+    ret -1
+
+fn _cancel_window(app:*TzApp, window:*TzAppWindow) -> int:
+    timer:*TzAppTimer = app[0].timers
+    while timer != 0:
+        if timer[0].window == window:
+            timer[0].window = 0 as *TzAppWindow
+            timer[0].cancelled = 1
+        timer = timer[0].next
+    ret 0
+
+fn _release_timers(app:*TzApp, wait:bool) -> int:
+    unsafe:
+        link:**TzAppTimer = &app[0].timers
+        previous:*TzAppTimer = 0 as *TzAppTimer
+        while link[0] != 0:
+            timer:*TzAppTimer = link[0]
+            if timer[0].cancelled != 0:
+                cancel_ready:fn(*char)->bool = timer[0].cancel_ready
+                if !wait && cancel_ready != 0 && !cancel_ready(timer[0].data):
+                    link = &timer[0].next
+                    previous = timer
+                    continue
+                link[0] = timer[0].next
+                if app[0].last_timer == timer: app[0].last_timer = previous
+                release:fn(*char)->int = timer[0].release
+                if release != 0: release(timer[0].data)
+                free(timer)
+            else:
+                link = &timer[0].next
+                previous = timer
+    ret 0
+
+fn _run_timers(app:*TzApp, now:int) -> int:
+    limit:int = app[0].next_timer
+    timer:*TzAppTimer = app[0].timers
+    while timer != 0 && timer[0].id <= limit:
+        window:*TzAppWindow = timer[0].window
+        if window == 0 || window[0].closing != 0 || (timer[0].component > 0 && tzgui.geometry._tree_widget_slot_by_id(&window[0].tree, timer[0].component) < 0):
+            timer[0].cancelled = 1
+        if timer[0].cancelled == 0 && now >= timer[0].due:
+            if tzgui_native.window_select(&window[0].native) != 0: ret -1
+            callback:fn(*TzAppWindow,*char)->int = timer[0].callback
+            if timer[0].repeat_us == 0 || now > 9223372036854775807 - timer[0].repeat_us:
+                timer[0].cancelled = 1
+            else:
+                timer[0].due = now + timer[0].repeat_us
+            if callback(window, timer[0].data) < 0: ret -1
+        timer = timer[0].next
+    ret _release_timers(app, false)
+
+fn _wait_ms(app:*TzApp) -> int:
+    deadline:int = -1
+    cleaning:bool = false
+    timer:*TzAppTimer = app[0].timers
+    while timer != 0:
+        if timer[0].cancelled == 0 && (deadline < 0 || timer[0].due < deadline):
+            deadline = timer[0].due
+        if timer[0].cancelled != 0: cleaning = true
+        timer = timer[0].next
+    if deadline < 0:
+        if cleaning: ret 16
+        ret -1
+    remaining:int = deadline - gui_win.fb_time_us()
+    if remaining <= 0: ret 0
+    delay:int = (remaining - 1) / 1000 + 1
+    if cleaning && delay > 16: ret 16
+    ret delay
+
+fn _dispatch(window:*TzAppWindow, ev:*GuiEvent) -> int:
+    unsafe:
+        if ev[0].kind == TZ_EVENT_WINDOW && ev[0].key == TZ_WINDOW_CLOSED:
+            window[0].closing = 1
+            ret 0
+        callback:fn(*TzAppWindow,*GuiEvent)->int = window[0].handlers.event
+        if callback != 0:
+            result:int = callback(window, ev)
+            if result < 0: ret result
+            if result > 0 || window[0].closing != 0: ret 0
+        tree:*TzWidgetTree = &window[0].tree
+        target:int = 0
+        if ev[0].kind == TZ_EVENT_POINTER || ev[0].kind == TZ_EVENT_BUTTON:
+            target = tzgui.interaction.tree_pointer_captured(tree)
+            if target == 0: target = tzgui.interaction.tree_hit_test(tree, ev[0].x, ev[0].y)
+        if ev[0].kind == TZ_EVENT_WINDOW && ev[0].key == TZ_WINDOW_INPUT_CANCEL:
+            target = tzgui.interaction.tree_pointer_captured(tree)
+        activated:int = tzgui.interaction.tree_process_event(tree, ev)
+        if activated < 0: ret activated
+        if activated > 0:
+            target = activated
+            activate:fn(*TzAppWindow,int)->int = window[0].handlers.activate
+            if activate != 0 && activate(window, activated) < 0: ret -1
+        if target > 0 && window[0].closing == 0:
+            ret tzgui.component.component_dispatch(tree, target, ev)
+    ret 0
+
+fn app_send_event(window:*TzAppWindow, ev:*GuiEvent) -> int:
+    if window == 0 || ev == 0 || window[0].app == 0 || window[0].closing != 0: ret -1
+    if tzgui_native.window_select(&window[0].native) != 0: ret -1
+    ret _dispatch(window, ev)
+
+fn _render(window:*TzAppWindow) -> int:
+    unsafe:
+        changed:int = tzgui_native.window_sync_resize(&window[0].native)
+        if changed < 0: ret -1
+        tree:*TzWidgetTree = &window[0].tree
+        surface:*GuiSurface = &window[0].native.surf
+        resized:bool = changed > 0 || surface[0].width != tree[0].width || surface[0].height != tree[0].height
+        if resized:
+            if tzgui.tree.tree_resize(tree, surface[0].width, surface[0].height) < 0: ret -1
+            window[0].canvas_dirty = 1
+        if window[0].layout_dirty != 0:
+            if !resized && tzgui.layout.tree_layout(tree) < 0: ret -1
+            window[0].layout_dirty = 0
+        prepare:fn(*TzAppWindow,bool)->int = window[0].handlers.prepare
+        if prepare != 0 && prepare(window, resized) < 0: ret -1
+        if window[0].closing != 0: ret 0
+        if tzgui_native.window_select(&window[0].native) != 0: ret -1
+        window[0].last_dirty_regions = 0
+        paint:fn(*TzAppWindow,*GuiSurface)->int = window[0].handlers.paint
+        if paint != 0:
+            if window[0].canvas_dirty == 0: ret 0
+            window[0].canvas_dirty = 0
+            gui.gui_clip_reset()
+            painted:int = paint(window, surface)
+            gui.gui_clip_reset()
+            if painted < 0: ret -1
+            if window[0].closing != 0: ret 0
+            if tzgui_native.window_present(&window[0].native) < 0: ret -1
+            window[0].present_count = window[0].present_count + 1
+            ret 0
+        regions:int = tzgui.render.tree_present_dirty(tree, surface)
+        if regions < 0: ret regions
+        window[0].last_dirty_regions = regions
+        if regions > 0: window[0].present_count = window[0].present_count + 1
+    ret 0
+
+fn _close_windows(app:*TzApp) -> int:
+    unsafe:
+        link:**TzAppWindow = &app[0].windows
+        while link[0] != 0:
+            window:*TzAppWindow = link[0]
+            if window[0].closing != 0:
+                _cancel_window(app, window)
+                if tzgui_native.window_close(&window[0].native) != 0: ret -1
+                link[0] = window[0].next
+                tzgui.tree.tree_deinit(&window[0].tree)
+                window[0] = TzAppWindow{}
+            else:
+                link = &window[0].next
+    ret _release_timers(app, false)
+
+fn _step(app:*TzApp) -> int:
+    if gui_win.fb_pump_events() < 0: ret -1
+    window:*TzAppWindow = app[0].windows
+    unsafe:
+        while window != 0:
+            ev:GuiEvent
+            while window[0].closing == 0 && tzgui_native.window_event_next(&window[0].native, &ev) == 1:
+                if _dispatch(window, &ev) < 0: ret -1
+            if tzgui_native.window_is_open(&window[0].native) == 0:
+                window[0].closing = 1
+            window = window[0].next
+    now:int = gui_win.fb_time_us()
+    if now < 0 || _run_timers(app, now) < 0: ret -1
+    window = app[0].windows
+    while window != 0:
+        if window[0].closing == 0 && _render(window) < 0: ret -1
+        window = window[0].next
+    if _close_windows(app) < 0: ret -1
+    ret (app[0].windows != 0) as int
+
+fn app_step(app:*TzApp) -> int:
+    if app == 0 || app[0].stepping != 0: ret -1
+    if app[0].windows == 0: ret 0
+    app[0].stepping = 1
+    status:int = _step(app)
+    app[0].stepping = 0
+    ret status
+
+fn app_run(app:*TzApp) -> int:
+    while true:
+        status:int = app_step(app)
+        if status <= 0: ret status
+        if gui_win.fb_wait_events_ms(_wait_ms(app)) < 0: ret -1
+    ret 0
+
+fn app_deinit(app:*TzApp) -> int:
+    if app == 0 || app[0].stepping != 0: ret -1
+    app[0].stepping = 1
+    window:*TzAppWindow = app[0].windows
+    while window != 0:
+        window[0].closing = 1
+        window = window[0].next
+    status:int = _close_windows(app)
+    if status == 0: status = _release_timers(app, true)
+    app[0].stepping = 0
+    ret status

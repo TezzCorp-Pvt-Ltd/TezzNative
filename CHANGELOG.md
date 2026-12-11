@@ -85,6 +85,11 @@ support notes.
 - Documented the TezzNative desktop API version and added per-window capability
   discovery for Win32, X11, and Wayland. Added reproducible desktop checks and
   a reference-app performance baseline.
+- Added keyed GUI components with growable widget storage, owned text and
+  state, focus scopes, and pointer capture. Calculator and Notification
+  Settings now use the shared application loop with coalesced resize and paint.
+- Added window-scoped and component-scoped timers, UI-thread worker completion,
+  and custom painting for ordinary windows and overlays.
 - Fixed native Linux x64 code generation across syscall-backed calls and
   corrected the pointer arguments for print calls lowered through hosted C.
   Wayland now submits resized buffers without waiting on an old frame and

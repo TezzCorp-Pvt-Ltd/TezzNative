@@ -11,7 +11,7 @@ shift
 if [ "$backend" = x11 ]; then
     unset WAYLAND_DISPLAY WAYLAND_SOCKET
     export TEZZ_GUI_PLATFORM=x11 XDG_SESSION_TYPE=x11 XMODIFIERS=@im=local LC_ALL=C.UTF-8
-    exec xvfb-run -a "$@"
+    exec xvfb-run -a -s '-screen 0 1280x1024x24 -noreset' "$@"
 fi
 
 case "$backend" in weston|sway) ;; *) exit 2 ;; esac

@@ -12,9 +12,9 @@ fn tree_hit_test(tree:*TzWidgetTree, x:int, y:int) -> int:
     ret 0
   best_slot:int = 0 - 1
   i:int = 0
-  while i < tzgui.state._get_TZ_WIDGET_MAX():
+  while i < tree[0].capacity:
     if tree[0].widgets[i].alive != 0 && tree[0].widgets[i].visible != 0 && tree[0].widgets[i].hit_testable != 0 && tzgui.geometry._tree_effective_visible(tree, i) != 0 && tzgui.geometry._tree_effective_enabled(tree, i) != 0:
-      if _tree_point_in_widget(tree, i, x, y) != 0:
+      if tzgui.geometry._tree_is_within(tree, i, tree[0].focus_scope) && _tree_point_in_widget(tree, i, x, y) != 0:
         if best_slot < 0 || tree[0].widgets[i].z > tree[0].widgets[best_slot].z || (tree[0].widgets[i].z == tree[0].widgets[best_slot].z && tree[0].widgets[i].order > tree[0].widgets[best_slot].order):
           best_slot = i
     i = i + 1
@@ -30,6 +30,7 @@ fn _tree_point_in_widget(tree:*TzWidgetTree, slot:int, x:int, y:int) -> int:
 fn _tree_can_focus(tree:*TzWidgetTree, slot:int) -> int:
   if slot < 0 || tree[0].widgets[slot].focusable == 0 || tzgui.geometry._tree_effective_visible(tree, slot) == 0 || tzgui.geometry._tree_effective_enabled(tree, slot) == 0:
     ret 0
+  if !tzgui.geometry._tree_is_within(tree, slot, tree[0].focus_scope): ret 0
   rect:TzRect
   tzgui.geometry._tree_screen_rect(tree, slot, &rect)
   ret tzgui.geometry._tree_clip_ancestors(tree, slot, &rect)
@@ -56,6 +57,52 @@ fn tree_focus_get(tree:*TzWidgetTree) -> int:
     ret 0
   ret tree[0].focus_id
 
+fn focus_scope_push(tree:*TzWidgetTree, root:int, scope:*TzFocusScope) -> int:
+  if tree == 0 || scope == 0 || scope[0].tree != 0: ret -1
+  slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, root)
+  if slot < 0 || tzgui.geometry._tree_effective_visible(tree, slot) == 0 || tzgui.geometry._tree_effective_enabled(tree, slot) == 0:
+    ret -1
+  tree[0].next_focus_scope_serial = tree[0].next_focus_scope_serial + 1
+  scope[0] = TzFocusScope{tree:tree, serial:tree[0].next_focus_scope_serial, previous_serial:tree[0].focus_scope_serial, previous_root:tree[0].focus_scope, previous_focus:tree[0].focus_id}
+  tree[0].focus_scope = root
+  tree[0].focus_scope_serial = scope[0].serial
+  tree[0].pointer_capture = 0
+  if tree_focus_set(tree, tree[0].focus_id) != 0 || tree[0].focus_id == 0:
+    tree_focus_next(tree, 0)
+  ret 0
+
+fn focus_scope_pop(scope:*TzFocusScope) -> int:
+  if scope == 0 || scope[0].tree == 0: ret -1
+  tree:*TzWidgetTree = scope[0].tree
+  if tree[0].focus_scope_serial != scope[0].serial: ret -1
+  tree[0].focus_scope_serial = scope[0].previous_serial
+  tree[0].focus_scope = scope[0].previous_root
+  if tzgui.geometry._tree_widget_slot_by_id(tree, tree[0].focus_scope) < 0:
+    tree[0].focus_scope = 0
+  tree[0].pointer_capture = 0
+  if tree_focus_set(tree, scope[0].previous_focus) != 0: tree_focus_next(tree, 0)
+  scope[0] = TzFocusScope{}
+  ret 0
+
+fn tree_pointer_captured(tree:*TzWidgetTree) -> int:
+  if tree == 0: ret 0
+  id:int = tree[0].pointer_capture
+  slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+  if slot >= 0 && tzgui.geometry._tree_effective_visible(tree, slot) != 0 && tzgui.geometry._tree_effective_enabled(tree, slot) != 0 && tzgui.geometry._tree_is_within(tree, slot, tree[0].focus_scope):
+    ret id
+  tree[0].pointer_capture = 0
+  ret 0
+
+fn tree_capture_pointer(tree:*TzWidgetTree, id:int) -> int:
+  if tree == 0: ret -1
+  if id != 0 && (tree[0].pointer_buttons & tzgui.state._get_TZ_GUI_POINTER_PRIMARY()) == 0: ret -1
+  previous:int = tree[0].pointer_capture
+  tree[0].pointer_capture = id
+  if id != 0 && tree_pointer_captured(tree) != id:
+    tree[0].pointer_capture = previous
+    ret -1
+  ret 0
+
 fn tree_hovered_get(tree:*TzWidgetTree) -> int:
   if tree == 0:
     ret 0
@@ -69,10 +116,10 @@ fn tree_pressed_get(tree:*TzWidgetTree) -> int:
 fn tree_focus_next(tree:*TzWidgetTree, reverse:int) -> int:
   if tree == 0:
     ret 0 - 1
-  slots:[int;256]
+  slots:*int = tree[0].scratch
   n:int = 0
   i:int = 0
-  while i < tzgui.state._get_TZ_WIDGET_MAX():
+  while i < tree[0].capacity:
     if tree[0].widgets[i].alive != 0 && _tree_can_focus(tree, i) != 0:
       slots[n] = i
       n = n + 1
@@ -196,21 +243,15 @@ fn _tree_pointer_widgets(tree:*TzWidgetTree, x:int, y:int, buttons:int) -> int:
     tree[0].pressed_id = hit_id
     if hit_id > 0:
       hit_slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, hit_id)
-      if hit_slot >= 0 && tree[0].widgets[hit_slot].focusable != 0:
-        // Avoid routing pointer focus through the public setter while the
-        // pointer packet queue is being drained; mark damage with the common
-        // interaction path after updating focus.
-        old_focus:int = tree[0].focus_id
-        tree[0].focus_id = hit_id
-        if old_focus != hit_id:
-          tzgui.geometry._tree_mark_interaction(tree, old_focus)
-          tzgui.geometry._tree_mark_interaction(tree, hit_id)
+      if _tree_can_focus(tree, hit_slot) != 0:
+        tree_focus_set(tree, hit_id)
       else:
         tree_focus_set(tree, 0)
   if was_down != 0 && is_down == 0:
     if previous_pressed > 0 && previous_pressed == hit_id:
       activated = previous_pressed
     tree[0].pressed_id = 0
+    tree[0].pointer_capture = 0
   if previous_pressed != tree[0].pressed_id:
     tzgui.geometry._tree_mark_interaction(tree, previous_pressed)
     tzgui.geometry._tree_mark_interaction(tree, tree[0].pressed_id)
@@ -276,7 +317,7 @@ fn widget_scroll_get(tree:*TzWidgetTree, widget_id:int, out_x:*int, out_y:*int) 
 fn _tree_scroll_target(tree:*TzWidgetTree, x:int, y:int) -> int:
   best:int = -1
   i:int = 0
-  while i < tzgui.state._get_TZ_WIDGET_MAX():
+  while i < tree[0].capacity:
     if tree[0].widgets[i].alive != 0 && (tree[0].widgets[i].hit_testable != 0 || tree[0].widgets[i].scroll_width > 0 || tree[0].widgets[i].scroll_height > 0):
       if tzgui.geometry._tree_effective_visible(tree, i) != 0 && tzgui.geometry._tree_effective_enabled(tree, i) != 0 && _tree_point_in_widget(tree, i, x, y) != 0:
         if best < 0 || tree[0].widgets[i].z > tree[0].widgets[best].z || (tree[0].widgets[i].z == tree[0].widgets[best].z && tree[0].widgets[i].order > tree[0].widgets[best].order):
@@ -480,6 +521,7 @@ fn _tree_access_event(tree:*TzWidgetTree, action:int, id:int) -> int:
   slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
   if slot < 0 || tzgui.geometry._tree_effective_visible(tree, slot) == 0 || tzgui.geometry._tree_effective_enabled(tree, slot) == 0:
     ret 0
+  if !tzgui.geometry._tree_is_within(tree, slot, tree[0].focus_scope): ret 0
   area:TzRect
   tzgui.geometry._tree_screen_rect(tree, slot, &area)
   if tzgui.geometry._tree_clip_ancestors(tree, slot, &area) == 0 || area.w <= 0 || area.h <= 0:
@@ -510,6 +552,7 @@ fn tree_process_event(tree:*TzWidgetTree, ev:*GuiEvent) -> int:
     tree[0].pressed_id = 0
     tree[0].hovered_id = 0
     tree[0].pointer_buttons = 0
+    tree[0].pointer_capture = 0
     tree[0].active_touch = 0
     tree[0].active_touch_id = 0
     tree[0].touch_scroll_id = 0

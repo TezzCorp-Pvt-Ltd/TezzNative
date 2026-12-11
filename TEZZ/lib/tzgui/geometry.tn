@@ -21,36 +21,52 @@ fn _tree_color_scale(color:int, pct:int) -> int:
   ret r * 65536 + g * 256 + b
 
 fn _tree_clear_text(out:*char) -> int:
-  if out == 0:
-    ret 0 - 1
+  if out == 0: ret -1
+  let limit = tzgui.state._get_TZ_WIDGET_TEXT_MAX()
   i:int = 0
-  while i < tzgui.state._get_TZ_WIDGET_TEXT_MAX():
+  while i < limit:
     out[i] = 0 as char
     i = i + 1
   ret 0
 
 fn _tree_text_length(text:*char) -> int:
-  if text == 0:
-    ret 0
-  n:int = 0
-  while n < tzgui.state._get_TZ_WIDGET_TEXT_MAX():
-    ch:int = 0
-    unsafe:
-      ch = text[n] as int
-    if ch == 0:
-      break
-    n = n + 1
-  ret n
+  if text == 0: ret 0
+  ret len(text as str)
 
 fn _tree_widget_slot_by_id(tree:*TzWidgetTree, widget_id:int) -> int:
   if tree == 0 || tree[0].widgets == 0 || widget_id <= 0:
     ret 0 - 1
   i:int = 0
-  while i < tzgui.state._get_TZ_WIDGET_MAX():
+  while i < tree[0].capacity:
     if tree[0].widgets[i].alive != 0 && tree[0].widgets[i].id == widget_id:
       ret i
     i = i + 1
   ret 0 - 1
+
+fn _tree_is_within(tree:*TzWidgetTree, slot:int, root:int) -> bool:
+  if root == 0: ret true
+  remaining:int = tree[0].widget_count
+  while slot >= 0 && remaining > 0:
+    if tree[0].widgets[slot].id == root: ret true
+    slot = tree[0].widgets[slot].parent_slot
+    remaining = remaining - 1
+  ret false
+
+// The last two scratch segments hold the direct child lists for this pass.
+fn _tree_children(tree:*TzWidgetTree, head:*int, next:*int) -> int:
+  i:int = 0
+  while i < tree[0].capacity:
+    head[i] = -1
+    i = i + 1
+  i = tree[0].capacity - 1
+  while i >= 0:
+    if tree[0].widgets[i].alive != 0:
+      parent:int = tree[0].widgets[i].parent_slot
+      if parent >= 0:
+        next[i] = head[parent]
+        head[parent] = i
+    i = i - 1
+  ret 0
 
 fn _tree_add_rect(tree:*TzWidgetTree, x:int, y:int, w:int, h:int) -> int:
   if tree == 0:
@@ -90,11 +106,11 @@ fn _tree_screen_rect(tree:*TzWidgetTree, slot:int, out:*TzRect) -> int:
   out[0].y = tree[0].widgets[slot].y
   out[0].w = tree[0].widgets[slot].w
   out[0].h = tree[0].widgets[slot].h
-  current:int = _tree_widget_slot_by_id(tree, tree[0].widgets[slot].parent)
+  current:int = tree[0].widgets[slot].parent_slot
   while current >= 0:
     out[0].x = out[0].x - tree[0].widgets[current].scroll_x
     out[0].y = out[0].y - tree[0].widgets[current].scroll_y
-    current = _tree_widget_slot_by_id(tree, tree[0].widgets[current].parent)
+    current = tree[0].widgets[current].parent_slot
   ret 1
 
 // Axis 1 is horizontal and axis 2 is vertical. Keep the uncut geometry so
@@ -137,7 +153,7 @@ fn _tree_scrollbar(tree:*TzWidgetTree, slot:int, axis:int, track:*TzRect, thumb:
   ret 1
 
 fn _tree_clip_ancestors(tree:*TzWidgetTree, slot:int, bounds:*TzRect) -> int:
-  current:int = _tree_widget_slot_by_id(tree, tree[0].widgets[slot].parent)
+  current:int = tree[0].widgets[slot].parent_slot
   while current >= 0:
     if tree[0].widgets[current].scroll_width > 0 || tree[0].widgets[current].scroll_height > 0:
       viewport:TzRect
@@ -145,13 +161,13 @@ fn _tree_clip_ancestors(tree:*TzWidgetTree, slot:int, bounds:*TzRect) -> int:
       _tree_viewport_size(&tree[0].widgets[current], &viewport)
       if frame.tz_rect_intersect(bounds, bounds, &viewport) == 0:
         ret 0
-    current = _tree_widget_slot_by_id(tree, tree[0].widgets[current].parent)
+    current = tree[0].widgets[current].parent_slot
   ret 1
 
 fn _tree_widget_mark_rect(tree:*TzWidgetTree, slot:int) -> int:
   if tree == 0:
     ret 0 - 1
-  if slot < 0 || slot >= tzgui.state._get_TZ_WIDGET_MAX():
+  if slot < 0 || slot >= tree[0].capacity:
     ret 0 - 1
   if tree[0].widgets[slot].alive == 0:
     ret 0
@@ -197,7 +213,7 @@ fn _tree_sort_slots_by_order(tree:*TzWidgetTree, slots:*int, n:int) -> int:
   ret 0
 
 fn _tree_apply_layout_bounds(tree:*TzWidgetTree, slot:int, x:int, y:int, w:int, h:int) -> int:
-  if tree == 0 || slot < 0 || slot >= tzgui.state._get_TZ_WIDGET_MAX():
+  if tree == 0 || slot < 0 || slot >= tree[0].capacity:
     ret 0 - 1
   if w < 1:
     w = 1
@@ -218,34 +234,34 @@ fn _tree_apply_layout_bounds(tree:*TzWidgetTree, slot:int, x:int, y:int, w:int, 
   ret 1
 
 fn _tree_effective_visible(tree:*TzWidgetTree, slot:int) -> int:
-  if tree == 0 || slot < 0 || slot >= tzgui.state._get_TZ_WIDGET_MAX():
+  if tree == 0 || slot < 0 || slot >= tree[0].capacity:
     ret 0
   current:int = slot
   depth:int = 0
-  while current >= 0 && depth < tzgui.state._get_TZ_WIDGET_MAX():
+  while current >= 0 && depth < tree[0].capacity:
     if tree[0].widgets[current].alive == 0 || tree[0].widgets[current].visible == 0:
       ret 0
     parent_id:int = tree[0].widgets[current].parent
     if parent_id <= 0:
       ret 1
-    current = _tree_widget_slot_by_id(tree, parent_id)
+    current = tree[0].widgets[current].parent_slot
     if current < 0:
       ret 0
     depth = depth + 1
   ret 0
 
 fn _tree_effective_enabled(tree:*TzWidgetTree, slot:int) -> int:
-  if tree == 0 || slot < 0 || slot >= tzgui.state._get_TZ_WIDGET_MAX():
+  if tree == 0 || slot < 0 || slot >= tree[0].capacity:
     ret 0
   current:int = slot
   depth:int = 0
-  while current >= 0 && depth < tzgui.state._get_TZ_WIDGET_MAX():
+  while current >= 0 && depth < tree[0].capacity:
     if tree[0].widgets[current].alive == 0 || tree[0].widgets[current].enabled == 0:
       ret 0
     parent_id:int = tree[0].widgets[current].parent
     if parent_id <= 0:
       ret 1
-    current = _tree_widget_slot_by_id(tree, parent_id)
+    current = tree[0].widgets[current].parent_slot
     if current < 0:
       ret 0
     depth = depth + 1
@@ -323,8 +339,8 @@ struct TzWidgetTextPlacement:
   ink:TzRect
 
 fn _tree_text_placement(tree:*TzWidgetTree, slot:int, rect:*TzRect, out:*TzWidgetTextPlacement) -> int:
-  text:str = &tree[0].widgets[slot].text[0]
-  if text[0] == 0 as char:
+  text:str = tree[0].widgets[slot].text as str
+  if text == 0 || text[0] == 0 as char:
     ret 0
   size:int = _tree_font_size(tree, slot)
   weight:int = _tree_font_weight(tree, slot)
@@ -365,7 +381,7 @@ fn _tree_draw_text(tree:*TzWidgetTree, surface:*GuiSurface, slot:int, rect:*TzRe
   placed:TzWidgetTextPlacement
   if _tree_text_placement(tree, slot, rect, &placed) == 0:
     ret 0
-  ret gui.gui_text_style(surface, placed.x, placed.y, &tree[0].widgets[slot].text[0], color, placed.size, placed.weight, placed.family)
+  ret gui.gui_text_style(surface, placed.x, placed.y, tree[0].widgets[slot].text as str, color, placed.size, placed.weight, placed.family)
 
 fn _tree_draw_system_icon(surface:*GuiSurface, x:int, y:int, size:int, icon_id:int, color:int) -> int:
   if surface[0].addr == 0 || surface[0].addr != os.fb_addr() || os.fb_host_windowing() == 0:
@@ -493,7 +509,7 @@ fn _tree_draw_icon(surface:*GuiSurface, x:int, y:int, w:int, h:int, icon_id:int,
 fn _tree_draw_widget(tree:*TzWidgetTree, surface:*GuiSurface, slot:int, draw_text:int) -> int:
   if tree == 0 || surface == 0:
     ret 0 - 1
-  if slot < 0 || slot >= tzgui.state._get_TZ_WIDGET_MAX():
+  if slot < 0 || slot >= tree[0].capacity:
     ret 0 - 1
   if tree[0].widgets[slot].alive == 0 || tree[0].widgets[slot].visible == 0 || _tree_effective_visible(tree, slot) == 0:
     ret 0
@@ -571,7 +587,7 @@ fn _tree_draw_widget(tree:*TzWidgetTree, surface:*GuiSurface, slot:int, draw_tex
   ret 0
 
 fn _tree_widget_text_bounds(tree:*TzWidgetTree, slot:int, out:*TzRect) -> int:
-  if tree == 0 || out == 0 || slot < 0 || slot >= tzgui.state._get_TZ_WIDGET_MAX():
+  if tree == 0 || out == 0 || slot < 0 || slot >= tree[0].capacity:
     ret 0 - 1
   if tree[0].widgets[slot].alive == 0:
     ret 0
@@ -585,7 +601,7 @@ fn _tree_widget_text_bounds(tree:*TzWidgetTree, slot:int, out:*TzRect) -> int:
   ret _tree_clip_ancestors(tree, slot, out)
 
 fn _tree_widget_render_bounds(tree:*TzWidgetTree, slot:int, out:*TzRect) -> int:
-  if tree == 0 || out == 0 || slot < 0 || slot >= tzgui.state._get_TZ_WIDGET_MAX():
+  if tree == 0 || out == 0 || slot < 0 || slot >= tree[0].capacity:
     ret 0 - 1
   if tree[0].widgets[slot].alive == 0:
     ret 0

@@ -1,0 +1,71 @@
+// Worker completion is delivered on the application's UI thread.
+import "task"
+import "tzgui.app"
+
+struct TzAppWork:
+    handle:*char
+    ticket:int
+    cancel_sent:bool
+    data:*char
+    run:fn(*char)->int
+    complete:fn(*TzAppWindow,int,*char)->int
+    release:fn(*char)->int
+
+fn _work_run(context:int) -> int:
+    unsafe:
+        job:*TzAppWork = context as *TzAppWork
+        run:fn(*char)->int = job[0].run
+        ret run(job[0].data)
+
+fn _work_cancel_ready(context:*char) -> bool:
+    unsafe:
+        job:*TzAppWork = context as *TzAppWork
+        handle:*char = job[0].handle
+        if handle == 0: ret true
+        if !job[0].cancel_sent:
+            task.cancel(handle)
+            job[0].cancel_sent = true
+        ret task.status_finished(task.status(handle))
+
+fn _work_release(context:*char) -> int:
+    unsafe:
+        job:*TzAppWork = context as *TzAppWork
+        if job[0].handle != 0:
+            if !job[0].cancel_sent: task.cancel(job[0].handle)
+            task.join(job[0].handle)
+        release:fn(*char)->int = job[0].release
+        if release != 0: release(job[0].data)
+        free(job)
+        ret 0
+
+fn _work_deliver(window:*TzAppWindow, context:*char) -> int:
+    unsafe:
+        job:*TzAppWork = context as *TzAppWork
+        status:int = task.status(job[0].handle)
+        if status < 0: ret -1
+        if !task.status_finished(status): ret 0
+        result:int = task.join(job[0].handle)
+        job[0].handle = 0 as *char
+        tzgui.app.app_cancel_timer(window[0].app, job[0].ticket)
+        if task.status_cancelled(status): ret 0
+        complete:fn(*TzAppWindow,int,*char)->int = job[0].complete
+        ret complete(window, result, job[0].data)
+
+fn app_work(window:*TzAppWindow, component:int, run:fn(*char)->int, complete:fn(*TzAppWindow,int,*char)->int, data:*char, release:fn(*char)->int) -> int:
+    unsafe:
+        if window == 0 || window[0].app == 0 || run == 0 || complete == 0: ret -1
+        job:*TzAppWork = malloc(sizeof(TzAppWork)) as *TzAppWork
+        if job == 0: ret -2
+        job[0] = TzAppWork{data:data, run:run, complete:complete}
+        id:int = tzgui.app._timer(window, component, 16, 16, _work_deliver, job as *char, _work_release, _work_cancel_ready)
+        if id < 0:
+            free(job)
+            ret id
+        worker:AsyncTask = task.spawn1(_work_run, job as int)
+        if worker.handle == 0:
+            tzgui.app.app_cancel_timer(window[0].app, id)
+            ret -2
+        job[0].handle = worker.handle
+        job[0].ticket = id
+        job[0].release = release
+        ret id
