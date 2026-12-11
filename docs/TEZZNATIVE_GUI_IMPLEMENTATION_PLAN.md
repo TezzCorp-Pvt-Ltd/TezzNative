@@ -436,8 +436,15 @@ The public desktop API can start an outbound copy drag on native Wayland
 from a pointer press or touch gesture. It reports delivery or cancellation,
 encodes absolute UTF-8 paths, and supports app cancellation. The compositor
 tests verify a separate drop target, and the language contract exercises the
-native and bytecode entry points. Win32 and X11 drag sources remain open.
+native and bytecode entry points.
 [File drag API and test commands](GUI_CORE.md#desktop-services-and-display-changes)
+
+X11 and XWayland can start copy drags from a primary pointer press. The
+backend negotiates XDND 3 through 5, supports proxy targets and incremental
+file lists, and handles cancellation, selection changes, and slowly
+responding targets. The X11 fixture checks the native and bytecode entry
+points. Win32 drag sources remain open.
+[X11 file-drag fixture](GUI_CORE.md#linux-x11-windows)
 
 ### Phase 13 · Tooling, packaging, and desktop release
 
