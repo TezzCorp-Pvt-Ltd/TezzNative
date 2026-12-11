@@ -246,8 +246,23 @@ work when moving between retained and native controls.
 
 ### Phase 10 · Text, input, and accessibility parity
 
-**Status** · Open for release-level parity. Windows and Linux already have native editors
-and accessibility providers.
+**Status** · The shared semantics and automated desktop checks are implemented.
+Manual Narrator and Orca walkthroughs and an installed Windows IME candidate
+session remain open.
+
+The app loop publishes retained roles, names, range values, states, virtual
+rows, and live status. Native text controls expose their own editing
+interfaces and accept application labels. External MSAA and AT-SPI clients
+complete the Workspace form and list/tree flows. The desktop suites cover
+Windows ARM64, x64, and x86 and Linux X11 and Wayland on ARM64, x86-64, and
+i386. Windows and Linux tests verify grapheme-safe deletion, caret movement,
+and clipboard behavior. The Weston protocol fixture verifies composition and
+cancellation, atomic replacement, undo, and password privacy. X11 tests
+exercise XIM composition. macOS is awaiting hardware.
+
+AT-SPI tests use a real accessibility bus. Native Wayland IME availability
+depends on compositor support for `text-input-v3`. The Weston fixture drives
+that protocol deterministically. [Text and accessibility guide](GUI_CORE.md#text-input-and-accessibility)
 
 - Unify the semantics contract across retained and native controls. Define
   roles, names, values, state changes, focus, live announcements, and actions.

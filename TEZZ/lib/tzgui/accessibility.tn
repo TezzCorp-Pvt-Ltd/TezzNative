@@ -1,54 +1,131 @@
+import "event"
 import "frame"
+import "gui"
 import "gui_win"
 import "tzgui.state"
 import "tzgui.geometry"
 
-// The optional name is borrowed in the tree. Windows receives a copy when published.
+fn access_action_mask(action:int) -> int:
+    if action < 1 || action > 8: ret 0
+    ret 1 << (action - 1)
+
+// The name, description and optional value text are borrowed until replaced.
 fn widget_set_accessible_name(tree:*TzWidgetTree, id:int, name:str) -> int:
-    if tree == 0 || tree[0].widgets == 0: ret -1
     slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
     if slot < 0: ret -1
     tree[0].widgets[slot].access_name = name
+    tree[0].access_dirty = 1
+    ret 0
+
+fn widget_set_semantics(tree:*TzWidgetTree, id:int, semantic:*TzSemantics) -> int:
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+    if slot < 0 || semantic == 0: ret -1
+    if semantic[0].role < 0 || semantic[0].role > 17 || semantic[0].state < 0 || semantic[0].state > 127 || semantic[0].actions < 0 || semantic[0].actions > 255: ret -1
+    if semantic[0].minimum < -1000000000 || semantic[0].maximum > 1000000000 || semantic[0].value < semantic[0].minimum || semantic[0].value > semantic[0].maximum || semantic[0].step < 0 || semantic[0].step > 2000000000: ret -1
+    tree[0].widgets[slot].semantics = semantic[0]
+    tree[0].access_dirty = 1
+    ret 0
+
+fn widget_announce(tree:*TzWidgetTree, id:int) -> int:
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+    if slot < 0: ret -1
+    tree[0].access_announcement = id
+    tree[0].access_dirty = 1
     ret 0
 
 fn _access_name(item:*TzWidget) -> str:
     if item[0].access_name != 0: ret item[0].access_name
     ret item[0].text
 
+fn _container(role:int) -> bool:
+    ret role == TZ_ROLE_GROUP || role == TZ_ROLE_LIST || role == TZ_ROLE_TREE || role == TZ_ROLE_TABLE || role == TZ_ROLE_BRANCH || role == TZ_ROLE_ROW || role == TZ_ROLE_TAB
+
+fn _access_role(item:*TzWidget) -> int:
+    if item[0].native_editor != 0: ret 0
+    if item[0].semantics.role > 0: ret item[0].semantics.role
+    if item[0].kind == 1:
+        name:str = _access_name(item)
+        if name == 0 || name[0] == 0: ret 0
+    ret item[0].kind
+
 fn _access_parent(tree:*TzWidgetTree, slot:int) -> int:
-    parent:int = tree[0].widgets[slot].parent
-    while parent > 0:
-        ancestor:int = tzgui.geometry._tree_widget_slot_by_id(tree, parent)
-        if ancestor < 0: break
-        unsafe:
-            item:*TzWidget = &tree[0].widgets[ancestor]
-            if item[0].kind == tzgui.state._get_TZ_WIDGET_PANEL():
-                name:str = _access_name(item)
-                if name != 0 && name[0] != 0: ret parent
-            parent = item[0].parent
+    parent:int = tree[0].widgets[slot].parent_slot
+    while parent >= 0:
+        item:*TzWidget = &tree[0].widgets[parent]
+        if _container(_access_role(item)): ret item[0].id
+        parent = item[0].parent_slot
     ret 0
 
-fn _publish_widget(tree:*TzWidgetTree, slot:int, viewport:*TzRect) -> int:
-    unsafe:
-        item:*TzWidget = &tree[0].widgets[slot]
-        if tzgui.geometry._tree_effective_visible(tree, slot) == 0: ret 0
-        name:str = _access_name(item)
-        if item[0].kind == tzgui.state._get_TZ_WIDGET_PANEL() && (name == 0 || name[0] == 0): ret 0
-        flags:int = 0
-        if tzgui.geometry._tree_effective_enabled(tree, slot) == 0: flags = 1
-        if item[0].focusable != 0: flags = flags | 2
-        bounds:TzRect
-        tzgui.geometry._tree_screen_rect(tree, slot, &bounds)
-        if tzgui.geometry._tree_clip_ancestors(tree, slot, &bounds) == 0 || frame.tz_rect_intersect(&bounds, &bounds, viewport) == 0:
-            bounds = TzRect{}
-        ret gui_win.fb_access_add_child(item[0].id, _access_parent(tree, slot), item[0].kind, flags, (&bounds) as *int, name)
+// Child providers reserve a disjoint range in the 32-bit platform ID space.
+fn access_reserve(tree:*TzWidgetTree, id:int, count:int) -> int:
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+    if slot < 0 || count < 0 || count > 2147483647 - tree[0].access_next: ret -1
+    base:int = tree[0].access_next
+    tree[0].access_next = base + count
+    tree[0].widgets[slot].access_base = base
+    tree[0].widgets[slot].access_count = count
+    tree[0].access_dirty = 1
+    ret base
 
-// Publish after layout and focus changes while the tree's host window is selected.
+fn access_child_provider(tree:*TzWidgetTree, id:int, children:fn(*TzWidgetTree,int,*TzRect,*char)->int, route:fn(*TzWidgetTree,int,*GuiEvent,*char)->int) -> int:
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+    if slot < 0: ret -1
+    tree[0].widgets[slot].access_children = children
+    tree[0].widgets[slot].access_route = route
+    tree[0].access_dirty = 1
+    ret 0
+
+fn access_publish_node(tree:*TzWidgetTree, id:int, parent:int, name:str, semantic:*TzSemantics, bounds:*TzRect) -> int:
+    if tree == 0 || semantic == 0 || bounds == 0: ret -1
+    if tree[0].access_nodes >= 1024: ret 1
+    fields:[int;13] = [id, parent, semantic[0].role, semantic[0].state, semantic[0].actions, bounds[0].x, bounds[0].y, bounds[0].w, bounds[0].h, semantic[0].minimum, semantic[0].maximum, semantic[0].step, semantic[0].value]
+    status:int = gui_win.fb_access_node(&fields[0], name, semantic[0].description, semantic[0].value_text)
+    if status == 0: tree[0].access_nodes = tree[0].access_nodes + 1
+    ret status
+
+fn access_virtual_event(tree:*TzWidgetTree, event:*GuiEvent) -> int:
+    if tree == 0 || event == 0 || event[0].kind != TZ_EVENT_ACCESS: ret 0
+    id:int = event[0].data
+    if id < 1073741824: ret 0
+    slot:int = 0
+    while slot < tree[0].capacity:
+        item:*TzWidget = &tree[0].widgets[slot]
+        route:fn(*TzWidgetTree,int,*GuiEvent,*char)->int = item[0].access_route
+        if item[0].alive != 0 && route != 0 && id >= item[0].access_base && id - item[0].access_base < item[0].access_count:
+            if tzgui.geometry._tree_effective_visible(tree, slot) == 0 || tzgui.geometry._tree_effective_enabled(tree, slot) == 0 || !tzgui.geometry._tree_is_within(tree, slot, tree[0].focus_scope): ret 1
+            status:int = route(tree, item[0].id, event, item[0].component_state)
+            if status < 0: ret status
+            ret 1
+        slot = slot + 1
+    // A provider action queued before its row was unmounted is stale.
+    ret 1
+
+fn _publish_widget(tree:*TzWidgetTree, slot:int, viewport:*TzRect) -> int:
+    item:*TzWidget = &tree[0].widgets[slot]
+    if tzgui.geometry._tree_effective_visible(tree, slot) == 0: ret 0
+    role:int = _access_role(item)
+    if role <= 0: ret 0
+    semantic:TzSemantics = item[0].semantics
+    semantic.role = role
+    if semantic.role == TZ_ROLE_BUTTON && semantic.actions == 0:
+        semantic.actions = access_action_mask(TZ_ACCESS_PRESS)
+    if tzgui.geometry._tree_effective_enabled(tree, slot) == 0 || !tzgui.geometry._tree_is_within(tree, slot, tree[0].focus_scope):
+        semantic.state = semantic.state | TZ_ACCESS_DISABLED
+    if item[0].focusable != 0: semantic.state = semantic.state | TZ_ACCESS_FOCUSABLE
+    bounds:TzRect
+    tzgui.geometry._tree_screen_rect(tree, slot, &bounds)
+    if tzgui.geometry._tree_clip_ancestors(tree, slot, &bounds) == 0 || frame.tz_rect_intersect(&bounds, &bounds, viewport) == 0:
+        bounds = TzRect{}
+    ret access_publish_node(tree, item[0].id, _access_parent(tree, slot), _access_name(item), &semantic, &bounds)
+
+// Layout and focus are already resolved when the application loop calls this.
 fn tree_publish_accessibility(tree:*TzWidgetTree) -> int:
     if tree == 0 || tree[0].widgets == 0: ret -1
     if tree[0].width != gui_win.fb_width() || tree[0].height != gui_win.fb_height(): ret -1
     status:int = gui_win.fb_access_begin()
     if status != 0: ret status
+    tree[0].access_nodes = 0
+    tree[0].access_focus = tree[0].focus_id
     unsafe:
         slots:*int = tree[0].scratch
         count:int = 0
@@ -60,8 +137,56 @@ fn tree_publish_accessibility(tree:*TzWidgetTree) -> int:
             slot = slot + 1
         tzgui.geometry._tree_sort_widgets(tree, slots, count)
         viewport:TzRect = TzRect{x:0, y:0, w:tree[0].width, h:tree[0].height}
+        // A visual z-order can put a child below its container. Publish
+        // parents first by walking the tree's existing parent adjacency.
+        queue:*int = slots + tree[0].capacity
+        stack:*int = queue + tree[0].capacity
+        heads:*int = stack + tree[0].capacity
+        siblings:*int = heads + tree[0].capacity
+        tzgui.geometry._tree_children(tree, heads, siblings)
+        queued:int = 0
         i:int = 0
         while i < count:
-            if _publish_widget(tree, slots[i], &viewport) != 0: ret -1
+            if tree[0].widgets[slots[i]].parent_slot < 0:
+                queue[queued] = slots[i]
+                queued = queued + 1
             i = i + 1
-    ret gui_win.fb_access_commit(tree[0].focus_id)
+        i = 0
+        while i < queued:
+            slot = queue[i]
+            result:int = _publish_widget(tree, slot, &viewport)
+            if result < 0: ret result
+            if result > 0: break
+            child:int = heads[slot]
+            children:int = 0
+            while child >= 0:
+                stack[children] = child
+                children = children + 1
+                child = siblings[child]
+            tzgui.geometry._tree_sort_slots_by_order(tree, stack, children)
+            n:int = 0
+            while n < children:
+                queue[queued] = stack[n]
+                queued = queued + 1
+                n = n + 1
+            i = i + 1
+        i = 0
+        while i < count && tree[0].access_nodes < 1024:
+            item:*TzWidget = &tree[0].widgets[slots[i]]
+            child_provider:fn(*TzWidgetTree,int,*TzRect,*char)->int = item[0].access_children
+            if child_provider != 0 && _access_role(item) > 0 && tzgui.geometry._tree_effective_visible(tree, slots[i]) != 0:
+                result:int = child_provider(tree, item[0].id, &viewport, item[0].component_state)
+                if result < 0: ret result
+            i = i + 1
+    status = gui_win.fb_access_commit(tree[0].access_focus)
+    if status != 0: ret status
+    tree[0].access_committed_focus = tree[0].focus_id
+    tree[0].access_dirty = 0
+    announce:int = tree[0].access_announcement
+    if announce > 0:
+        tree[0].access_announcement = 0
+        slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, announce)
+        if slot >= 0:
+            text:str = _access_name(&tree[0].widgets[slot])
+            if text != 0 && text[0] != 0: gui_win.fb_access_announce(announce, text)
+    ret 0

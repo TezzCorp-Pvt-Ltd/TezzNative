@@ -118,7 +118,8 @@ def workspace(source):
         area:TzRect
         if tzgui.widget_get_bounds(&window.tree, work.table.widget, &area) != 0: ret 21
         visible:int = (area.h - work.table.style.header_height + work.table.style.row_height - 1) / work.table.style.row_height
-        if work.index.count != 100000 || work.rows.reads > 4 * visible || window.tree.widget_count > 40: ret 22
+        if work.index.count != 100000 || work.rows.reads > 8 * visible || window.tree.widget_count > 40: ret 22
+        if (gui_win.fb_desktop_caps() & 512) != 0 && window.accessibility_status != 0: ret 58
         if work.table.last_painted < 1 || work.table.last_painted > visible: ret 23
         say("WORKSPACE initial records ", work.index.count, " widgets ", window.tree.widget_count, " painted rows ", work.table.last_painted)
         key:int = row_key(0 as *char, 99999)

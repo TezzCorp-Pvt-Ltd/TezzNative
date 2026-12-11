@@ -1,5 +1,7 @@
 // Application lifecycle and UI-thread dispatch for managed desktop windows.
 import "event"
+import "frame"
+import "tzgui.accessibility"
 import "gui"
 import "gui_win"
 import "tzgui_native"
@@ -29,6 +31,7 @@ struct TzAppWindow:
     closing:int
     present_count:int
     last_dirty_regions:int
+    accessibility_status:int
 
 struct TzAppTimer:
     next:*TzAppTimer
@@ -234,12 +237,17 @@ fn _dispatch(window:*TzAppWindow, ev:*GuiEvent) -> int:
                     tzgui.interaction.tree_focus_next(tree, ev[0].mods & 1)
                     _apply_editor_focus(tree)
                 ret 0
+        if ev[0].kind == TZ_EVENT_ACCESS:
+            handled:int = tzgui.accessibility.access_virtual_event(tree, ev)
+            if handled < 0: ret handled
+            if handled > 0: ret 0
         target:int = 0
         if ev[0].kind == TZ_EVENT_POINTER || ev[0].kind == TZ_EVENT_BUTTON || ev[0].kind == TZ_EVENT_TOUCH:
             target = tzgui.interaction.tree_pointer_captured(tree)
             if target == 0: target = tzgui.interaction.tree_hit_test(tree, ev[0].x, ev[0].y)
         if ev[0].kind == TZ_EVENT_SCROLL:
             target = tzgui.interaction.tree_hit_test(tree, ev[0].x, ev[0].y)
+        if ev[0].kind == TZ_EVENT_ACCESS: target = ev[0].data
         if ev[0].kind == TZ_EVENT_KEY || ev[0].kind == TZ_EVENT_TEXT:
             target = tzgui.interaction.tree_focus_get(tree)
         if ev[0].kind == TZ_EVENT_WINDOW && ev[0].key == TZ_WINDOW_INPUT_CANCEL:
@@ -290,6 +298,8 @@ fn _render(window:*TzAppWindow) -> int:
         if prepare != 0 && prepare(window, resized) < 0: ret -1
         if window[0].closing != 0: ret 0
         if tzgui_native.window_select(&window[0].native) != 0: ret -1
+        if (gui_win.fb_desktop_caps() & 512) != 0 && (tree[0].access_dirty != 0 || tree[0].access_committed_focus != tree[0].focus_id || frame.tz_damage_count(tree[0].damage) > 0 || window[0].canvas_dirty != 0):
+            window[0].accessibility_status = tzgui.accessibility.tree_publish_accessibility(tree)
         window[0].last_dirty_regions = 0
         paint:fn(*TzAppWindow,*GuiSurface)->int = window[0].handlers.paint
         if paint != 0:
@@ -303,6 +313,7 @@ fn _render(window:*TzAppWindow) -> int:
             if tzgui_native.window_present(&window[0].native) < 0: ret -1
             window[0].present_count = window[0].present_count + 1
             ret 0
+        window[0].canvas_dirty = 0
         regions:int = tzgui.render.tree_present_dirty(tree, surface)
         if regions < 0: ret regions
         window[0].last_dirty_regions = regions

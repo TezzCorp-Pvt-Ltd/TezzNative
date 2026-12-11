@@ -3,6 +3,7 @@ import "frame"
 import "gui"
 import "gui_win"
 import "tzgui.app"
+import "tzgui.accessibility"
 import "tzgui.component"
 import "tzgui.data"
 import "tzgui.geometry"
@@ -34,6 +35,9 @@ struct TzDataView:
     offset:int
     column:int
     last_painted:int
+    name_column:int
+    access_base:int
+    access_revision:int
     editor:int
     edit_key:int
     edit_column:int
@@ -268,6 +272,7 @@ fn data_view_edit_start(view:*TzDataView) -> int:
     editor:int = gui_win.fb_edit_add(0, 0, 1, 1, 0, 511)
     if editor <= 0: ret editor
     view[0].editor = editor
+    gui_win.fb_edit_label(editor,"Edit selected cell")
     view[0].edit_key = index[0].selected
     view[0].edit_column = view[0].column
     if gui_win.fb_edit_set_text(editor, &text[0]) < 0 || data_view_sync(view) < 0 || gui_win.fb_edit_focus(editor) < 0:
@@ -431,6 +436,105 @@ fn _input(tree:*TzWidgetTree, id:int, event:*GuiEvent, context:*char) -> int:
         ret 1
     ret 0
 
+fn _semantic_text(out:*char, used:int, value:str) -> int:
+    if value == 0: ret used
+    length:int = len(value)
+    if used + length > 1024: ret used
+    memcpy(out + used, value as *char, length)
+    out[used + length] = 0 as char
+    ret used + length
+
+fn _semantic_child(tree:*TzWidgetTree, id:int, view:*TzDataView, position:int, first:int, bounds:*TzRect) -> int:
+    index:*TzDataIndex = view[0].index
+    row:int = index[0].order[position]
+    role:int = TZ_ROLE_ITEM
+    parent:int = id
+    if index[0].source.columns > 1: role = TZ_ROLE_ROW
+    if index[0].parent != 0:
+        role = TZ_ROLE_BRANCH
+        above:int = index[0].parent[row]
+        if above >= 0 && index[0].positions[above] >= first: parent = view[0].access_base + above
+    info:TzSemantics = TzSemantics{role:role, state:TZ_ACCESS_FOCUSABLE, actions:tzgui.accessibility.access_action_mask(TZ_ACCESS_SELECT)}
+    if index[0].selected > 0 && tzgui.data.data_key(index,row) == index[0].selected:
+        info.state = info.state | TZ_ACCESS_SELECTED
+        if tree[0].focus_id == id && view[0].editor == 0: tree[0].access_focus = view[0].access_base + row
+    if _branch(view,row):
+        info.state = info.state | TZ_ACCESS_EXPANDABLE
+        if index[0].expanded[row] == 0 && index[0].query[0] == 0:
+            info.actions = info.actions | tzgui.accessibility.access_action_mask(TZ_ACCESS_EXPAND)
+        else:
+            info.state = info.state | TZ_ACCESS_EXPANDED
+            if index[0].query[0] == 0: info.actions = info.actions | tzgui.accessibility.access_action_mask(TZ_ACCESS_COLLAPSE)
+    char_name:[char;512]
+    name_col:int = view[0].name_column
+    if name_col < 0 || name_col >= index[0].source.columns: name_col = 0
+    tzgui.data.data_read(index,row,name_col,&char_name[0],512)
+    detail:[char;1025]
+    detail[0] = 0 as char
+    text:[char;512]
+    c:int = 0
+    used:int = 0
+    if role == TZ_ROLE_ROW:
+        while c < index[0].source.columns:
+            if c != name_col && tzgui.data.data_read(index,row,c,&text[0],512) > 0:
+                if used > 0: used = _semantic_text(&detail[0],used,". ")
+                if view[0].headers[c] != 0:
+                    used = _semantic_text(&detail[0],used,view[0].headers[c])
+                    used = _semantic_text(&detail[0],used,": ")
+                used = _semantic_text(&detail[0],used,&text[0])
+            c = c + 1
+    if used > 0: info.description = &detail[0]
+    ret tzgui.accessibility.access_publish_node(tree,view[0].access_base + row,parent,&char_name[0],&info,bounds)
+
+fn _semantic_rows(tree:*TzWidgetTree, id:int, viewport:*TzRect, context:*char) -> int:
+    view:*TzDataView = context as *TzDataView
+    if view[0].index[0].count <= 0: ret 0
+    if view[0].access_revision != view[0].index[0].revision:
+        view[0].access_base = tzgui.accessibility.access_reserve(tree,id,view[0].index[0].source.rows)
+        if view[0].access_base < 0: ret -1
+        view[0].access_revision = view[0].index[0].revision
+    bounds:TzRect
+    if _panel(view,&bounds) < 0: ret -1
+    _limit_offset(view,&bounds)
+    body:TzRect = bounds
+    body.y = body.y + view[0].style.header_height
+    body.h = body.h - view[0].style.header_height
+    clip:TzRect = body
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree,id)
+    if clip.h <= 0 || tzgui.geometry._tree_clip_ancestors(tree,slot,&clip) == 0 || frame.tz_rect_intersect(&clip,&clip,viewport) == 0: ret 0
+    row_height:int = view[0].style.row_height
+    first:int = view[0].offset + (clip.y - body.y) / row_height
+    position:int = first
+    y:int = body.y + (position - view[0].offset) * row_height
+    while y < clip.y + clip.h && position < view[0].index[0].count:
+        area:TzRect = TzRect{x:body.x, y:y, w:body.w, h:row_height}
+        if frame.tz_rect_intersect(&area,&area,&clip) != 0:
+            status:int = _semantic_child(tree,id,view,position,first,&area)
+            if status < 0: ret status
+            if status > 0: break
+        position = position + 1
+        y = y + row_height
+    ret 0
+
+fn _semantic_action(tree:*TzWidgetTree, id:int, event:*GuiEvent, context:*char) -> int:
+    view:*TzDataView = context as *TzDataView
+    index:*TzDataIndex = view[0].index
+    row:int = event[0].data - view[0].access_base
+    if view[0].access_revision != index[0].revision || row < 0 || row >= index[0].source.rows: ret 0
+    bounds:TzRect
+    if _panel(view,&bounds) < 0: ret -1
+    position:int = index[0].positions[row]
+    if position < view[0].offset || position > view[0].offset + _page_size(view,&bounds): ret 0
+    action:int = event[0].key
+    key:int = tzgui.data.data_key(index,row)
+    if action == TZ_ACCESS_FOCUS || action == TZ_ACCESS_SELECT:
+        if tzgui.app.app_focus(view[0].window,id) < 0: ret -1
+        ret data_view_select(view,key,view[0].column)
+    if (action == TZ_ACCESS_EXPAND || action == TZ_ACCESS_COLLAPSE) && _branch(view,row):
+        if tzgui.data.data_expand(index,key,action == TZ_ACCESS_EXPAND) < 0: ret -1
+        ret data_view_invalidate(view)
+    ret 0
+
 fn data_view_mount(view:*TzDataView, window:*TzAppWindow, key:int, spec:*TzWidgetSpec, index:*TzDataIndex, style:*TzDataViewStyle) -> int:
     if view == 0 || view[0].widget != 0 || window == 0 || spec == 0 || index == 0 || index[0].sorted == 0 || style == 0: ret -1
     if style[0].row_height < 12 || style[0].row_height > 256 || style[0].header_height < 0 || style[0].header_height > 256 || style[0].font_size < 8 || style[0].font_size > 128: ret -1
@@ -452,6 +556,12 @@ fn data_view_mount(view:*TzDataView, window:*TzAppWindow, key:int, spec:*TzWidge
         tzgui.layout.widget_set_hit_testable(tree, id, 1)
         tzgui.component.component_on_paint(tree, id, _paint)
         tzgui.component.component_on_input(tree, id, _input)
+        role:int = TZ_ROLE_LIST
+        if index[0].parent != 0: role = TZ_ROLE_TREE
+        else if index[0].source.columns > 1: role = TZ_ROLE_TABLE
+        info:TzSemantics = TzSemantics{role:role}
+        if tzgui.accessibility.widget_set_semantics(tree,id,&info) < 0: ret -1
+        tzgui.accessibility.access_child_provider(tree,id,_semantic_rows,_semantic_action)
         ret id
 
 fn data_view_remove(view:*TzDataView) -> int:

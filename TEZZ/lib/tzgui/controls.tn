@@ -3,6 +3,7 @@ import "frame"
 import "gui"
 import "gui_win"
 import "tzgui.app"
+import "tzgui.accessibility"
 import "tzgui.component"
 import "tzgui.geometry"
 import "tzgui.interaction"
@@ -46,6 +47,28 @@ fn control_value(control:*TzControl) -> int:
     if control[0].kind == TZ_CONTROL_RADIO: ret control[0].radio[0].selected == control[0].widget
     ret control[0].value
 
+fn _control_semantics(tree:*TzWidgetTree, control:*TzControl) -> int:
+    id:int = control[0].widget
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree,id)
+    if slot < 0: ret -1
+    info:TzSemantics = tree[0].widgets[slot].semantics
+    info.role = TZ_ROLE_BUTTON + control[0].kind - 1
+    info.state = info.state & (0 - 5)
+    info.actions = tzgui.accessibility.access_action_mask(TZ_ACCESS_PRESS)
+    if control[0].kind >= TZ_CONTROL_TOGGLE && control[0].kind <= TZ_CONTROL_RADIO:
+        if control_value(control) != 0: info.state = info.state | TZ_ACCESS_CHECKED
+    if control[0].kind >= TZ_CONTROL_SLIDER:
+        info.minimum = control[0].minimum
+        info.maximum = control[0].maximum
+        info.value = control[0].value
+        info.step = control[0].step
+        info.actions = 0
+        if control[0].kind == TZ_CONTROL_SLIDER:
+            info.actions = tzgui.accessibility.access_action_mask(TZ_ACCESS_INCREMENT) | tzgui.accessibility.access_action_mask(TZ_ACCESS_DECREMENT) | tzgui.accessibility.access_action_mask(TZ_ACCESS_SET_VALUE)
+        else:
+            info.state = info.state | TZ_ACCESS_READONLY
+    ret tzgui.accessibility.widget_set_semantics(tree,id,&info)
+
 fn control_set(tree:*TzWidgetTree, control:*TzControl, value:int) -> int:
     if tree == 0 || control == 0 || control[0].widget <= 0: ret -1
     kind:int = control[0].kind
@@ -61,9 +84,13 @@ fn control_set(tree:*TzWidgetTree, control:*TzControl, value:int) -> int:
         old:int = control[0].radio[0].selected
         control[0].radio[0].selected = 0
         if value != 0: control[0].radio[0].selected = control[0].widget
-        if old > 0: tzgui.component.component_invalidate(tree, old)
+        if old > 0:
+            slot:int = tzgui.geometry._tree_widget_slot_by_id(tree,old)
+            if slot >= 0:
+                tree[0].widgets[slot].semantics.state = tree[0].widgets[slot].semantics.state & (0 - 5)
+                tzgui.component.component_invalidate(tree,old)
     control[0].value = value
-    if tzgui.component.component_invalidate(tree, control[0].widget) < 0: ret -1
+    if _control_semantics(tree,control) < 0 || tzgui.component.component_invalidate(tree, control[0].widget) < 0: ret -1
     ret 1
 
 fn _change(tree:*TzWidgetTree, control:*TzControl, value:int) -> int:
@@ -125,6 +152,14 @@ fn _slider_input(tree:*TzWidgetTree, id:int, event:*GuiEvent, data:*char) -> int
         control[0].dragging = false
         control[0].touch = 0
         ret 0
+    if event[0].kind == TZ_EVENT_ACCESS:
+        value:int = control[0].value
+        if event[0].key == TZ_ACCESS_SET_VALUE: value = event[0].x
+        else if event[0].key == TZ_ACCESS_INCREMENT: value = value + control[0].step
+        else if event[0].key == TZ_ACCESS_DECREMENT: value = value - control[0].step
+        else: ret 0
+        if _change(tree,control,value) < 0: ret -1
+        ret 1
     if event[0].kind == TZ_EVENT_KEY:
         key:int = event[0].key
         value:int = control[0].value
@@ -197,7 +232,8 @@ fn control_mount(tree:*TzWidgetTree, key:int, spec:*TzWidgetSpec, control:*TzCon
     if kind >= TZ_CONTROL_SLIDER:
         control[0].value = _clamp(control[0].value, control[0].minimum, control[0].maximum)
     if kind == TZ_CONTROL_RADIO && control[0].value != 0:
-        control[0].radio[0].selected = id
+        if control_set(tree,control,1) < 0: ret -1
+    if _control_semantics(tree,control) < 0: ret -1
     ret id
 
 struct TzTextInput:
@@ -255,6 +291,12 @@ fn text_input_open(input:*TzTextInput, window:*TzAppWindow, anchor:int, flags:in
         text_input_close(input)
     ret -1
 
+fn text_input_label(input:*TzTextInput, label:str) -> int:
+    if input == 0 || input[0].handle <= 0 || label == 0: ret -1
+    unsafe:
+        if tzgui_native.window_select(&input[0].window[0].native) != 0: ret -1
+    ret gui_win.fb_edit_label(input[0].handle,label)
+
 fn text_input_get(input:*TzTextInput, buffer:*char, capacity:int) -> int:
     if input == 0 || input[0].handle <= 0: ret -1
     unsafe:
@@ -300,7 +342,11 @@ fn form_validate(tree:*TzWidgetTree, fields:*TzFormField, count:int) -> int:
                 if tzgui.widgets.widget_set_text_copy(tree, field[0].error_widget, error) < 0: ret -1
         if field[0].validate == 0 || (bytes == 0 && field[0].required):
             if tzgui.widgets.widget_set_text_copy(tree, field[0].error_widget, error) < 0: ret -1
-        if first == 0 && invalid: first = field[0].input[0].anchor
+        if first == 0 && invalid:
+            first = field[0].input[0].anchor
+            info:TzSemantics = TzSemantics{role:TZ_ROLE_STATUS}
+            tzgui.accessibility.widget_set_semantics(tree,field[0].error_widget,&info)
+            tzgui.accessibility.widget_announce(tree,field[0].error_widget)
         i = i + 1
     ret first
 

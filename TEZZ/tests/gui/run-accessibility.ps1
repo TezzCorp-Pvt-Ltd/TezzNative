@@ -1,4 +1,4 @@
-param([switch]$BytecodeOnly, [string]$Compiler = "")
+param([switch]$BytecodeOnly, [string]$Compiler = "", [string]$SdkRoot = "")
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName Accessibility
 Add-Type -ReferencedAssemblies Accessibility -TypeDefinition @'
@@ -171,7 +171,8 @@ $rootDir = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
 if (!$Compiler) { $Compiler = Join-Path $rootDir 'TEZZC/tezzc.exe' }
 $Compiler = (Resolve-Path $Compiler).Path
 $previousSdkRoot = $env:TEZZ_SDK_ROOT
-$env:TEZZ_SDK_ROOT = $rootDir
+if ($SdkRoot) { $env:TEZZ_SDK_ROOT = (Resolve-Path $SdkRoot).Path }
+elseif (!$previousSdkRoot) { $env:TEZZ_SDK_ROOT = $rootDir }
 Push-Location $rootDir
 try {
     $source = 'TEZZ/examples/dx/accessibility_demo.tn'

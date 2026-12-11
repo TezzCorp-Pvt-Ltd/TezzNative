@@ -290,18 +290,12 @@ Up and Down, Page Up and Page Down, Home, and End. The X11 runtime accepts
 titles up to 1,024 UTF-8 bytes and messages up to 8,192 bytes. Use the same
 API from a guarded close handler. [TezzNative dialog example](../TEZZ/examples/dx/native_message_dialog.tn)
 
-Build with the system ATK bridge for Linux accessibility. A regular window can
-publish retained panels, labels, and buttons with `tree_publish_accessibility`.
-Keep pumping the window event loop and pass `TZ_EVENT_ACCESS` to
-`tree_process_event` for focus and activation. [Accessibility example](../TEZZ/examples/dx/accessibility_demo.tn) · [AT-SPI interfaces](https://ubuntu.com/desktop/docs/en/latest/reference/accessibility/dbus/)
-
-Native X11 edit fields expose their text, caret, and selection through AT-SPI,
-with character offsets in Unicode code points. Assistive clients can edit
-writable fields and use the clipboard. Password fields expose masking glyphs
-and block copying or cutting secret text. Native lists and trees expose the
-items, selection, expansion, check state, and activation actions. These
-controls register when created, including in apps without a retained widget
-tree. Keep pumping the GUI event loop to serve accessibility requests. [AT-SPI editable text](https://gnome.pages.gitlab.gnome.org/at-spi2-core/libatspi/iface.EditableText.html)
+On Linux, enable the ATK bridge to expose the application through AT-SPI.
+The retained app loop publishes accessibility after layout. Native editors
+and collections contribute their own text, caret, selection, and editing
+interfaces to the same window. On Wayland, the compositor owns global
+window positioning and IME routing. Use window coordinates for accessible
+geometry. [Shared accessibility contract](#text-input-and-accessibility) ? [AT-SPI interfaces](https://ubuntu.com/desktop/docs/en/latest/reference/accessibility/dbus/)
 
 For the 32-bit Linux distribution build, `tezzc buildir --target hosted-c`
 lowers the same TezzNative source to C for the system toolchain to link with
@@ -719,6 +713,66 @@ tezzc buildexe TEZZ/examples/dx/workspace.tn workspace.exe --windows-gui --verif
 On Linux, use `tezzc buildexe TEZZ/examples/dx/workspace.tn workspace --verify`
 and run `./workspace`.
 
+## Text, input, and accessibility
+
+`tzgui.app` publishes the accessibility snapshot automatically on the
+owning GUI thread after layout and the prepare callback. Widget mutations,
+focus changes, and new paint damage refresh the snapshot. Native editors and
+collections keep their platform text and selection interfaces. Use
+`TZ_GUI_CAP_ACCESSIBILITY` to discover the bridge and inspect
+`TzAppWindow.accessibility_status` for the last publication result.
+
+| Need | API and behavior |
+| --- | --- |
+| Name and role | Set a visible label or use `widget_set_accessible_name`, then call `tzgui.accessibility.widget_set_semantics` to add an explicit role, state, or a description. Ordinary panels, labels, and buttons have defaults. |
+| Inputs | `tzgui.controls.text_input_label` names an actual native field. The retained position anchor is omitted from the snapshot so the field appears once. |
+| Actions | Retained buttons, toggles, checks, radio controls, tabs, and sliders expose actions. Integer ranges include current value, minimum, maximum, and step. Windows provides these through MSAA and the UI Automation bridge. Linux provides them through AT-SPI and ATK Value. |
+| Virtual collections | Lists, trees, and tables publish their currently visible rows with stable IDs within a model snapshot, selected state, and expansion actions. Tables expose the other displayed cells in each row description. Filtering and scrolling update the exposed viewport. |
+| Live announcements | Assign a status role to a label and call `widget_announce` after updating its text. Windows sends a UI Automation notification when available and a live-region event otherwise. Linux sends an AT-SPI announcement when supported and uses a visible-data change on older bridges. |
+| Custom components | Use `access_child_provider`, `access_reserve`, and `access_publish_node` for bounded child semantics. A child can receive its routed action only while its owner remains mounted and in the active focus scope. |
+
+A snapshot supports up to 1,024 retained nodes across the window. Virtualized
+controls expose visible content within that bound. Names, descriptions, and
+optional value text passed into retained setters must remain valid until
+replaced. Apps with a custom event loop can still publish with
+`tree_publish_accessibility` while the host window is selected and process
+`TZ_EVENT_ACCESS` through the retained tree or their component routes.
+
+Windows edit controls use the system ICU grapheme break service for arrow
+movement and deletion at extended grapheme boundaries. The native edit first
+determines the visual direction of caret movement. X11 and Wayland editors
+use Pango's cursor stops and visual movement. The low-level selection APIs
+still report UTF-16 offsets. Linux AT-SPI interfaces report Unicode character
+offsets. Composition previews remain separate from committed editor text.
+Password controls mask accessible text, suppress copy, cut, and undo, and
+withhold surrounding text from the Wayland input method.
+
+The Windows UI Automation and MSAA checks and the external Linux AT-SPI
+clients exercise focus, roles, actions, selection, value changes, and form
+validation. The tests cover combining marks, an emoji joined by a zero-width
+joiner, clipboard round trips, and complex-script shaping. The Weston
+protocol fixture verifies composition cancellation, UTF-8 replacement as one
+undo step, and surrounding-text privacy. X11 also exercises XIM composition.
+Wayland input methods depend on compositor support for `text-input-v3`. The
+protocol fixture supplies a deterministic input method through Weston.
+Manual spoken-output walkthroughs with Narrator and Orca and an installed
+Windows IME candidate session are open.
+
+```powershell
+powershell -NoProfile -File TEZZ/tests/gui/semantics_windows.ps1 -Compiler <tezzc.exe> -SdkRoot <sdk> -Output build/gui-semantics
+```
+
+```sh
+dbus-run-session -- python3 benchmarks/gui/semantics_atspi.py ./workspace
+sh TEZZ/tests/gui/wayland-ime/run.sh /path/to/sdk/bin
+```
+
+The AT-SPI check needs PyGObject and pyatspi in a graphical session with
+the accessibility bus. The IME fixture needs Weston 14, libweston and
+Wayland development files, the protocol XML, and a matching SDK runtime.
+The [Workspace](../TEZZ/examples/dx/workspace.tn) provides the form,
+list/tree, and value-change workflows for a manual screen-reader walkthrough.
+
 ## Fonts, icons, and presentation
 
 On Windows, `gui_text_style` and `gui_text_measure` share the GDI font and
@@ -758,7 +812,7 @@ between calls, so handle a short buffer on the read. [Microsoft Win32 clipboard 
 | `-3` | Clipboard backend unavailable |
 | `-4` | Clipboard contains no text |
 
-### Native text fields on Windows and X11
+### Native text fields on Windows, X11, and Wayland
 
 With a regular host window open, call
 `gui_win.fb_edit_add(x, y, width, height, flags, text_limit)` from its GUI
