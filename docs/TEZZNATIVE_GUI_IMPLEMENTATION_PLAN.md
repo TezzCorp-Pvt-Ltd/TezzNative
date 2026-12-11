@@ -419,6 +419,12 @@ DIBV5 images. The tests exercise independent clipboard clients, Unicode
 fallback text, bounded reads, and large transfers.
 [Clipboard API and test commands](GUI_CORE.md#exchange-images-and-html-on-the-clipboard)
 
+Wayland client-side frames now support compositor-aware minimize, maximize,
+restore, window menus, and edge resizing. Mouse and touch share release-based
+controls and respect the app's close guard. The frame follows desktop color and
+contrast preferences while preserving window content bounds and input coordinates.
+[Wayland support and regression command](GUI_CORE.md#native-linux-wayland-windows)
+
 ### Phase 13 · Tooling, packaging, and desktop release
 
 **Status** · Implemented in the SDK. The VSIX passed its installed editor

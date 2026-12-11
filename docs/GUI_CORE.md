@@ -316,7 +316,13 @@ windows.
 The framebuffer API supports independent windows, shared-memory presentation,
 partial updates, fractional or integer output scaling, close guards, and keyboard, pointer,
 and touch input. Compositors that provide server-side decorations draw the
-title bar. Other compositors use a client title bar with drag and close.
+title bar. Other compositors use a TezzNative frame outside the application's
+framebuffer. The title bar follows desktop color and high-contrast preferences.
+Use the title to move the window, double-click it to maximize or restore,
+and drag the available edges or corners to resize. The frame offers minimize,
+maximize, and the right-click window menu according to compositor capabilities.
+Fixed-size windows keep their size limits. Mouse and touch activate title
+buttons on release inside the same button, and closing honors the app's guard.
 The clipboard requires a recent input event in the window that sets it.
 Desktop file selection uses the XDG portal when available. [Wayland protocol](https://wayland.freedesktop.org/docs/html/apa.html) · [XDG shell](https://wayland.app/protocols/xdg-shell)
 
@@ -359,6 +365,15 @@ TN_TEST_SWAY_OUTPUTS=2 TN_TEST_SWAY_CONFIG="$PWD/TEZZ/tests/gui/sway-mixed.conf"
   sh TEZZ/tests/gui/desktop-session.sh sway python3 benchmarks/gui/wayland_display.py window <host_gui_wayland_smoke> <pointer-fixture>
 TN_TEST_SWAY_OUTPUTS=2 TN_TEST_SWAY_CONFIG="$PWD/TEZZ/tests/gui/sway-mixed.conf" \
   sh TEZZ/tests/gui/desktop-session.sh sway python3 benchmarks/gui/wayland_display.py overlay <host_gui_wayland_smoke> <pointer-fixture>
+```
+
+Run the frame regression under Weston 14 with its development headers installed.
+It verifies client pointer coordinates, edge resizing, fixed size limits,
+minimize requests, title-bar double-clicks, maximize and restore, and guarded
+mouse and touch close.
+
+```sh
+sh TEZZ/tests/gui/wayland_frame_session.sh <native-sdk/bin>
 ```
 
 ## Linux X11 windows
