@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$Compiler, [Parameter(Mandatory=$true)][string]$Output, [string]$SdkRoot = "")
+param([Parameter(Mandatory=$true)][string]$Compiler, [Parameter(Mandatory=$true)][string]$Output, [string]$SdkRoot = "", [string]$NotificationProbe = "")
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName Accessibility
 Add-Type -ReferencedAssemblies Accessibility -TypeDefinition @"
@@ -76,6 +76,9 @@ $compilerPath = (Resolve-Path $Compiler).Path
 $outputPath = [IO.Path]::GetFullPath($Output)
 New-Item -ItemType Directory -Path $outputPath -Force | Out-Null
 $exe = Join-Path $outputPath 'workspace-semantics.exe'
+$probe = $null
+$probePath = $null
+if ($NotificationProbe) { $probePath = (Resolve-Path -LiteralPath $NotificationProbe).Path }
 $previousRoot = $env:TEZZ_SDK_ROOT
 if ($SdkRoot) { $env:TEZZ_SDK_ROOT = (Resolve-Path $SdkRoot).Path }
 elseif (!$previousRoot) { $env:TEZZ_SDK_ROOT = $repo }
@@ -88,6 +91,11 @@ try {
             $candidate = [SemanticWindow]::Root($app.Id)
             if ($candidate -and $candidate.Find('Task records')) { $candidate }
         } 'published Workspace root'
+        if ($probePath) {
+            $probeLog = Join-Path $outputPath 'uia-notifications.log'
+            $probe = Start-Process -WindowStyle Hidden -FilePath $probePath -ArgumentList ([string]$app.Id) -RedirectStandardOutput $probeLog -PassThru
+            $null = Wait-Node { (Get-Content -LiteralPath $probeLog -Raw -ErrorAction SilentlyContinue) -match 'listener ready' } 'UIA event listener'
+        }
         $table = Wait-Node { $root.Find('Task records') } 'Task records'
         if ($table.Role -ne 24 -or $table.Count -lt 1 -or $table.Count -gt 64) { throw "Unexpected virtual table role or child count" }
         $row = Wait-Node { $table.Find('Task 000001') } 'first visible row'
@@ -127,8 +135,19 @@ try {
         $form.Value = 'Accessible workspace'
         $validate.Invoke()
         $null = Wait-Node { $root.Find('Name accepted.') } 'valid form state'
+        if ($probe) {
+            $null = Wait-Node {
+                $events = Get-Content -LiteralPath $probeLog -Raw -ErrorAction SilentlyContinue
+                $events -match '(?m)^UI Automation notification: Required\.' -and $events -match '(?m)^UI Automation notification: Name accepted\.'
+            } 'both UIA notifications'
+            'PASS external UI Automation received the error and success notifications'
+        }
         'PASS external MSAA table, tree, range, labeled native editor and form'
     } finally {
+        if ($probe) {
+            if (!$probe.HasExited) { $probe.Kill(); $probe.WaitForExit() }
+            $probe.Dispose()
+        }
         if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }
         $app.Dispose()
     }

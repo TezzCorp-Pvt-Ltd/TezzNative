@@ -765,9 +765,13 @@ protocol fixture verifies composition cancellation, UTF-8 replacement as one
 undo step, and surrounding-text privacy. X11 also exercises XIM composition.
 Wayland input methods depend on compositor support for `text-input-v3`. The
 protocol fixture supplies a deterministic input method through Weston.
-Orca's speech log on Weston confirms the spoken expanded state during the
-Workspace tree check. Full spoken-output walkthroughs with Narrator and
-Orca and an installed Windows IME candidate session are open.
+The Workspace form publishes both error and success notifications. AT-SPI
+receives polite announcements on X11 and Wayland, and Windows UI Automation
+receives both form messages. Orca on Weston spoke tree items, expansion,
+and validation output in the automated checks. Live Fcitx5/Mozc tests verify
+Japanese composition, cancellation, selection replacement, and undo on X11.
+The full Narrator and Orca walkthroughs and the Windows IME candidate
+session remain open. [ATK notification signal](https://gnome.pages.gitlab.gnome.org/at-spi2-core/atk/signal.Object.notification.html) · [Windows UI Automation events](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-eventsoverview)
 
 Apps can use the built-in English TezzVoice through `import "tts"`.
 `tts_set_rate(engine, 1.0)` sets the normal speaking rate. Values such as
@@ -775,14 +779,21 @@ Apps can use the built-in English TezzVoice through `import "tts"`.
 app changes the voice preset. `tts_speak_to_file` writes the same synthesized
 PCM to a WAV file for playback or inspection. TezzVoice uses its own
 pronunciation and synthesis rules. Narrator and Orca select their own voices.
+Grouped numbers such as `1,024.50` are spoken as one decimal quantity in
+TezzVoice.
 
 ```powershell
 powershell -NoProfile -File TEZZ/tests/gui/semantics_windows.ps1 -Compiler <tezzc.exe> -SdkRoot <sdk> -Output build/gui-semantics
 ```
 
+Pass `-NotificationProbe` with the compiled `TEZZ/tests/gui/uia_notification.c`
+probe to verify Windows notification delivery. Link the probe with
+`ole32`, `oleaut32`, and `uuid`.
+
 ```sh
 dbus-run-session -- python3 benchmarks/gui/semantics_atspi.py ./workspace
 sh TEZZ/tests/gui/wayland-ime/run.sh /path/to/sdk/bin
+sh TEZZ/tests/gui/xim_mozc.sh ./workspace
 ```
 
 The AT-SPI check needs PyGObject and pyatspi in a graphical session with

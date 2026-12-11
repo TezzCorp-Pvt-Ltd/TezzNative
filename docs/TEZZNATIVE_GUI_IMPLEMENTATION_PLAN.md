@@ -247,10 +247,12 @@ work when moving between retained and native controls.
 ### Phase 10 · Text, input, and accessibility parity
 
 **Status** · Shared text and input geometry, retained overflow handling,
-and automated accessibility checks are implemented. Orca's Weston speech log
-confirms the spoken expansion state of a Workspace tree item. Full Narrator
-and Orca walkthroughs and an installed Windows IME candidate session remain
-open.
+and automated accessibility checks are implemented. Windows UI Automation
+and Linux AT-SPI both receive Workspace error and success announcements.
+Orca's Weston logs include tree navigation and spoken validation. Live
+Fcitx5/Mozc on X11 passes composition, cancellation, replacement, and undo.
+The full Narrator and Orca walkthroughs and the Windows IME candidate
+session remain open.
 
 Labels and table cells clip to their content boxes. Responsive Flex and Grid
 clip descendants by default and preserve explicit `overflow: visible`.
@@ -260,8 +262,8 @@ native editor focus in a compact window.
 
 The built-in TezzVoice keeps the requested speaking rate when an app changes
 presets. Speech tests cover duration at half and double speed, English
-pronunciation in context, and version numbers and initialisms used in UI
-text. Screen readers use their configured speech engines.
+pronunciation in context, grouped decimals, version numbers, and initialisms
+used in UI text. Screen readers use their configured speech engines.
 
 The app loop publishes retained roles, names, range values, states, virtual
 rows, and live status. Native text controls expose their own editing

@@ -43,7 +43,7 @@ def act(element, name):
     assert actions.doAction(index), name
 
 
-def test_workspace():
+def test_workspace(strict=False):
     root = named(pyatspi.Registry.getDesktop(0), "TezzNative Workspace")
     table = named(root, "Task records")
     assert table.getRole() == pyatspi.ROLE_TABLE
@@ -91,26 +91,33 @@ def test_workspace():
     assert field.getRole() == pyatspi.ROLE_ENTRY
     announcements = []
     def on_announcement(event):
-        announcements.append((event.source.name, event.any_data))
+        if event.type.startswith("object:announcement"):
+            announcements.append((event.any_data, event.detail1))
+        elif not strict:
+            announcements.append((event.source.name, None))
     pyatspi.Registry.registerEventListener(on_announcement, "object:announcement", "object:visible-data-changed")
     act(named(root, "Validate"), "click")
     status = named(root, "Required.")
     assert status.getRole() == pyatspi.ROLE_STATUS_BAR
-    until(lambda: any(name == "Required." or value == "Required." for name, value in announcements), "live validation announcement")
-    pyatspi.Registry.deregisterEventListener(on_announcement, "object:announcement", "object:visible-data-changed")
+    until(lambda: ("Required.", 1) in announcements or (not strict and any(
+        message == "Required." for message, _ in announcements)), "live validation announcement")
     assert field.queryEditableText().setTextContents("Accessible workspace")
     act(named(root, "Validate"), "click")
     named(root, "Name accepted.")
+    until(lambda: ("Name accepted.", 1) in announcements or (not strict and any(
+        message == "Name accepted." for message, _ in announcements)), "live success announcement")
+    pyatspi.Registry.deregisterEventListener(on_announcement, "object:announcement", "object:visible-data-changed")
     print("PASS external AT-SPI table, tree, range, native editor, form and live status")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--polite-announcements", action="store_true")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     proc = subprocess.Popen(args.command)
     try:
-        test_workspace()
+        test_workspace(args.polite_announcements)
         if proc.poll() is not None:
             raise RuntimeError(f"Workspace exited with {proc.returncode}")
     finally:
