@@ -1361,6 +1361,42 @@ $env:TEZZ_SDK_ROOT = (Get-Location).Path
 `gui_win.fb_init_dip` takes dimensions in 96-DPI units and fits the window
 to the monitor's work area. `fb_init_ex` takes framebuffer pixels.
 
+### Rendering and animation
+
+`tzgui.widget_animate_bounds` schedules a bounds transition for a managed
+window. The app loop advances elapsed time on a monotonic 60 Hz frame clock
+and suspends its animation wakeups when no transitions remain. It uses the
+widget's reduced-motion preference. Apps that operate a widget tree directly
+can continue to call `tzgui.tree_animate_tick`.
+
+Retained windows paint the damaged regions in stacking order and retain any
+additional invalidation requested during painting for the next step. Native
+Windows editors and collections use the GDI fallback when sharing a window
+with the retained surface. Eligible windows can opt in to Direct3D
+presentation. The presenter keeps the CPU surface for software fallback, and
+retries initialization when a DXGI device becomes unavailable.
+[DXGI device recovery](https://learn.microsoft.com/en-us/windows/uwp/gaming/handling-device-lost-scenarios)
+
+Set `window.measure_frames = 1` to read `window.frame_timing` after each
+app step. Paint includes native text work. Presentation includes the CPU
+upload and submit durations reported by the backend. These times measure
+the application's work through submission. Wayland can queue a frame
+until a buffer is available, and the compositor controls when it displays.
+[Wayland surface frame callbacks](https://wayland.freedesktop.org/docs/html/apa.html#protocol-spec-wl_surface-request-frame)
+
+From the repository root, use a matching SDK and runtime to reproduce the
+Workspace scroll trace and compare Calculator and Network Meter:
+
+```powershell
+python benchmarks/gui/render_profile.py $env:TEZZ_SDK_ROOT build/scroll --width 1920 --height 1080 --frames 96 --runs 4 --present software --trace
+python benchmarks/gui/desktop_baseline.py "$env:TEZZ_SDK_ROOT/bin/tezzc.exe" build/desktop --backend win32 --samples 3
+```
+
+The trace records actual framebuffer dimensions after DPI scaling, first and
+subsequent launch times, peak process working set, and per-stage frame
+statistics. Record other processes running during the measurement when
+comparing p95 results.
+
 ### Network meter
 
 The [network meter](../TEZZ/examples/dx/network_meter.tn) uses one TezzNative

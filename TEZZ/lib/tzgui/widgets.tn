@@ -86,7 +86,9 @@ fn widget_set_z(tree:*TzWidgetTree, widget_id:int, z:int) -> int:
   slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, widget_id)
   if slot < 0:
     ret 0 - 1
+  if tree[0].widgets[slot].z == z: ret 0
   tree[0].widgets[slot].z = z
+  tree[0].render_revision = tree[0].render_revision + 1
   tree[0].widgets[slot].dirty = 1
   if tree[0].widgets[slot].visible != 0:
     tzgui.geometry._tree_widget_mark_rect(tree, slot)
@@ -120,8 +122,15 @@ fn widget_move(tree:*TzWidgetTree, id:int, parent:int, before:int) -> int:
       i = i + 1
   tree[0].next_order = tree[0].next_order + 1
   tree[0].widgets[slot].order = order
+  previous_parent:int = tree[0].widgets[slot].parent_slot
+  if previous_parent != parent_slot:
+    if previous_parent >= 0:
+      tree[0].widgets[previous_parent].child_count = tree[0].widgets[previous_parent].child_count - 1
+    if parent_slot >= 0:
+      tree[0].widgets[parent_slot].child_count = tree[0].widgets[parent_slot].child_count + 1
   tree[0].widgets[slot].parent = parent
   tree[0].widgets[slot].parent_slot = parent_slot
+  tree[0].render_revision = tree[0].render_revision + 1
   if parent == 0:
     tzgui.geometry._tree_apply_layout_bounds(tree, slot, tree[0].widgets[slot].requested_x, tree[0].widgets[slot].requested_y, tree[0].widgets[slot].requested_w, tree[0].widgets[slot].requested_h)
   if tzgui.interaction.tree_focus_set(tree, tree[0].focus_id) != 0: tzgui.interaction.tree_focus_set(tree, 0)
@@ -139,6 +148,7 @@ fn widget_set_visible(tree:*TzWidgetTree, widget_id:int, visible:int) -> int:
     ret 0
   tzgui.geometry._tree_widget_mark_rect(tree, slot)
   tree[0].widgets[slot].visible = vis
+  tree[0].render_revision = tree[0].render_revision + 1
   tree[0].widgets[slot].dirty = 1
   if vis == 0:
     if tree[0].focus_id > 0:
@@ -161,6 +171,10 @@ fn widget_set_visible(tree:*TzWidgetTree, widget_id:int, visible:int) -> int:
 fn widget_remove(tree:*TzWidgetTree, widget_id:int) -> int:
   slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, widget_id)
   if slot < 0: ret -1
+  parent:int = tree[0].widgets[slot].parent_slot
+  if parent >= 0:
+    tree[0].widgets[parent].child_count = tree[0].widgets[parent].child_count - 1
+  tree[0].render_revision = tree[0].render_revision + 1
   queue:*int = tree[0].scratch
   heads:*int = queue + tree[0].capacity
   children:*int = heads + tree[0].capacity
@@ -184,6 +198,8 @@ fn widget_remove(tree:*TzWidgetTree, widget_id:int) -> int:
     if tree[0].pressed_id == id: tree[0].pressed_id = 0
     if tree[0].pointer_capture == id: tree[0].pointer_capture = 0
     if tree[0].focus_scope == id: tree[0].focus_scope = 0
+    if tree[0].widgets[removed].anim_active != 0:
+      tree[0].animation_count = tree[0].animation_count - 1
     tzgui.widgets._widget_dispose(tree, removed)
     tree[0].widgets[removed].alive = 0
     tree[0].widget_count = tree[0].widget_count - 1
@@ -229,10 +245,14 @@ fn widget_animate_bounds(tree:*TzWidgetTree, widget_id:int, target_x:int, target
   if slot < 0:
     ret 0 - 1
   if tree[0].widgets[slot].responsive.reduced_motion != 0:
-    tree[0].widgets[slot].anim_active = 0
+    if tree[0].widgets[slot].anim_active != 0:
+      tree[0].animation_count = tree[0].animation_count - 1
+      tree[0].widgets[slot].anim_active = 0
     ret tzgui.layout.widget_update_bounds(tree, widget_id, target_x, target_y, target_w, target_h)
   if duration_ms <= 0:
     duration_ms = 1
+  if tree[0].widgets[slot].anim_active == 0:
+    tree[0].animation_count = tree[0].animation_count + 1
   tree[0].widgets[slot].anim_active = 1
   tree[0].widgets[slot].anim_start_x = tree[0].widgets[slot].x
   tree[0].widgets[slot].anim_start_y = tree[0].widgets[slot].y
@@ -248,7 +268,7 @@ fn widget_animate_bounds(tree:*TzWidgetTree, widget_id:int, target_x:int, target
   ret 0
 
 fn tree_animate_tick(tree:*TzWidgetTree, dt_ms:int) -> int:
-  if tree == 0:
+  if tree == 0 || tree[0].animation_count == 0:
     ret 0
   if dt_ms <= 0:
     dt_ms = 16
@@ -257,11 +277,20 @@ fn tree_animate_tick(tree:*TzWidgetTree, dt_ms:int) -> int:
   while i < tree[0].capacity:
     if tree[0].widgets[i].alive != 0 && tree[0].widgets[i].anim_active != 0:
       active_count = active_count + 1
-      tree[0].widgets[i].anim_elapsed = tree[0].widgets[i].anim_elapsed + dt_ms
-      p:int = tree[0].widgets[i].anim_elapsed * 1000 / tree[0].widgets[i].anim_dur
-      if p >= 1000 || tree[0].widgets[i].responsive.reduced_motion != 0:
-        p = 1000
+      elapsed:int = tree[0].widgets[i].anim_elapsed
+      duration:int = tree[0].widgets[i].anim_dur
+      p:int = 1000
+      if dt_ms >= duration - elapsed || tree[0].widgets[i].responsive.reduced_motion != 0:
+        tree[0].widgets[i].anim_elapsed = duration
         tree[0].widgets[i].anim_active = 0
+        tree[0].animation_count = tree[0].animation_count - 1
+      else:
+        elapsed = elapsed + dt_ms
+        tree[0].widgets[i].anim_elapsed = elapsed
+        if elapsed <= 9223372036854775:
+          p = elapsed * 1000 / duration
+        else:
+          p = ((elapsed as f64) * 1000.0 / (duration as f64)) as int
       // Apply easing
       eased:int = p
       if tree[0].widgets[i].anim_easing == 1:

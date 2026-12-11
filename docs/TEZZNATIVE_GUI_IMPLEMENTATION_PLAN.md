@@ -295,8 +295,8 @@ methods where available. Test and document any compositor-specific limitation.
 
 ### Phase 11 · Rendering, animation, and low-end performance
 
-**Status** · Open for the shared retained pipeline. Dirty painting and Windows
-GPU presentation are implemented.
+**Status** · Implemented and verified on the available ARM64 and Intel
+systems. The older 1080p laptop acceptance run remains open.
 
 - Measure layout, paint, text, upload, and presentation separately with
   repeatable traces. Cache ordered render candidates and layout and text
@@ -313,6 +313,48 @@ hardware. On a documented older laptop at 1080p, target a p95 frame time within
 16.7 ms for continuous reference scrolling on a 60 Hz display. Verify that a
 static window does not repaint continuously. Record cold and warm results,
 memory peaks, and the software fallback separately.
+
+#### Verification · December 11, 2026
+
+The retained renderer caches paint order until the widget hierarchy, visibility,
+or stacking order changes. Each damaged frame resolves candidate geometry and
+ancestor clips once. Tests cover invalidation during a paint callback, old and
+new pixels when overflowing children move, and clean idle steps between
+updates. Managed windows schedule bounds animations on a monotonic 60 Hz clock,
+honor reduced motion, and return to an event wait when the last animation ends.
+The Windows software path caches text ink metrics by font and text, fills the
+opaque part of rounded corners as spans, and reuses the existing image and
+rasterized text layers. The Direct3D presenter reuses layer textures. An injected
+DXGI device loss verified software presentation and hardware recovery.
+
+| Windows native workload | Snapdragon X Elite ARM64 | Intel Core i5-12400F x64 |
+| --- | ---: | ---: |
+| Calculator first frame, Phase 6 → Phase 11 | 59.0 → 40.7 ms | 39.9 → 84.3 ms |
+| Calculator first frame, same-session Phase 10 → Phase 11 | 40.6 → 40.7 ms | 89.7 → 84.3 ms |
+| Calculator digit to present, Phase 6 → Phase 11 | 1.93 → 1.58 ms | 1.93 → 1.33 ms |
+| Network Meter first frame, Phase 6 → Phase 11 | 55.3 → 56.4 ms | 116.4 → 91.7 ms |
+| Network Meter presentations per two seconds, Phase 6 → Phase 11 | 11 → 5 | 11 → 5 |
+| Network Meter idle working set | 14.4 MiB | 11.3 MiB |
+| Workspace scroll p95, Phase 10 → Phase 11 | 19.08 → 14.79 ms | 11.07 → 8.58 ms |
+| Workspace first launch / median subsequent launch | 134.7 / 87.2 ms | 236.2 / 150.9 ms |
+| Workspace peak working set | 52.1 MiB | 44.0 MiB |
+
+Workspace used the GDI software path at actual framebuffer sizes of
+2616×1438 and 2370×1308, respectively. Phase 6 did not record its scroll
+distribution. The ARM64 trace covers 380 warm scroll frames and the Intel trace
+covers 285. On ARM64, median paint fell from 16.59 to 12.60 ms, with native
+text work inside paint falling from 9.54 to 5.64 ms. One ARM64 run taken
+during concurrent verification work reached 18.43 ms p95. Both Windows
+sessions sampled 0% of one core during the short native Network Meter idle
+interval. Small CPU times are sensitive to Windows process timing granularity.
+
+The Linux ARM64 suite passed in headless X11 and Sway sessions under WSL.
+Stopping a nested Weston compositor closed the Wayland window safely. A new
+process then opened and presented through X11.
+The available Windows systems establish a measured reference for the 16.7 ms
+goal. A documented older laptop, its physical 1080p output, and display scanout
+remain separate acceptance measurements. macOS is outside this hardware run.
+The repeatable commands are in the [rendering guide](GUI_CORE.md#rendering-and-animation).
 
 ### Phase 12 · Native desktop services and display parity
 

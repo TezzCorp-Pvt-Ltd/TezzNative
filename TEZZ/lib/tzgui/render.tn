@@ -1,5 +1,6 @@
 // tzgui implementation: render.
 import "gui"
+import "gui_win"
 import "frame"
 import "io"
 import "os"
@@ -20,96 +21,120 @@ fn _draw_scrollbar(tree:*TzWidgetTree, surface:*GuiSurface, slot:int, axis:int) 
   gui.gui_rect(surface, track.x, track.y, track.w, track.h, 0x293548)
   ret gui.gui_round_rect(surface, thumb.x, thumb.y, thumb.w, thumb.h, color, tree[0].widgets[slot].scrollbar_size / 2)
 
+fn _build_display_list(tree:*TzWidgetTree) -> int:
+  order:*int = tree[0].scratch + 5 * tree[0].capacity
+  if tree[0].render_order_revision != tree[0].render_revision:
+    count:int = 0
+    slot:int = 0
+    while slot < tree[0].capacity:
+      if tree[0].widgets[slot].alive != 0:
+        order[count] = slot
+        count = count + 1
+      slot = slot + 1
+    tzgui.geometry._tree_sort_widgets(tree, order, count)
+    tree[0].render_order_count = count
+    tree[0].render_order_revision = tree[0].render_revision
+  count:int = 0
+  i:int = 0
+  while i < tree[0].render_order_count:
+    slot:int = order[i]
+    if tzgui.geometry._tree_effective_visible(tree, slot) != 0:
+      item:TzRenderItem = TzRenderItem{slot:slot, clip:TzRect{w:tree[0].width, h:tree[0].height}}
+      if tzgui.geometry._tree_clip_ancestors(tree, slot, &item.clip) != 0:
+        tzgui.geometry._tree_screen_rect(tree, slot, &item.bounds)
+        widget:*TzWidget = &tree[0].widgets[slot]
+        extent:int = widget[0].shadow_size
+        if widget[0].focusable != 0: extent = extent + 2
+        item.ink = TzRect{x:item.bounds.x - extent, y:item.bounds.y - extent, w:item.bounds.w + 2 * extent, h:item.bounds.h + 2 * extent}
+        if frame.tz_rect_intersect(&item.ink, &item.ink, &item.clip) != 0:
+          tree[0].render_items[count] = item
+          count = count + 1
+    i = i + 1
+  ret count
+
+fn _paint_region(tree:*TzWidgetTree, surface:*GuiSurface, count:int, revision:int, damage:*TzRect) -> int:
+  gui.gui_clip_set(surface, damage[0].x, damage[0].y, damage[0].w, damage[0].h)
+  gui.gui_rect(surface, damage[0].x, damage[0].y, damage[0].w, damage[0].h, tree[0].clear_color)
+  i:int = 0
+  while i < count:
+    item:*TzRenderItem = &tree[0].render_items[i]
+    clip:TzRect
+    if frame.tz_rect_intersect(&clip, &item[0].ink, damage) != 0:
+      frame.tz_rect_intersect(&clip, &item[0].clip, damage)
+      slot:int = item[0].slot
+      tree[0].render_candidates = tree[0].render_candidates + 1
+      gui.gui_clip_set(surface, clip.x, clip.y, clip.w, clip.h)
+      tzgui.geometry._tree_draw_item(tree, surface, slot, item[0].bounds, &clip, 1)
+      widget:*TzWidget = &tree[0].widgets[slot]
+      widget[0].dirty = 0
+      paint:fn(*TzWidgetTree,int,*GuiSurface,*TzRect,*TzRect,*char)->int = widget[0].component_paint
+      if paint != 0:
+        bounds:TzRect = item[0].bounds
+        content:TzRect
+        if frame.tz_rect_intersect(&content, &bounds, &clip) != 0:
+          gui.gui_clip_set(surface, content.x, content.y, content.w, content.h)
+          status:int = paint(tree, widget[0].id, surface, &bounds, &content, widget[0].component_state)
+          if status < 0: ret status
+          if tree[0].render_revision != revision: ret 1
+          gui.gui_clip_set(surface, clip.x, clip.y, clip.w, clip.h)
+      if tree[0].widgets[slot].scrollbar_size > 0:
+        _draw_scrollbar(tree, surface, slot, 1)
+        _draw_scrollbar(tree, surface, slot, 2)
+    i = i + 1
+  ret 0
+
 fn tree_render_dirty(tree:*TzWidgetTree, surface:*GuiSurface) -> int:
-  if tree == 0 || surface == 0:
-    ret 0 - 1
-  gui.gui_clip_reset()
+  if tree == 0 || surface == 0 || tree[0].rendering != 0: ret -1
   tree[0].present_x = 0
   tree[0].present_y = 0
   tree[0].present_w = 0
   tree[0].present_h = 0
+  tree[0].render_candidates = 0
   n:int = frame.tz_damage_count(tree[0].damage)
-  if n <= 0:
-    ret 0
-  idxs:*int = tree[0].scratch
-  d_i:int = 0
-  while d_i < n:
-    dr:TzRect
-    if frame.tz_damage_take(tree[0].damage, d_i, &dr) != 0:
-      if tree[0].present_w == 0 || tree[0].present_h == 0:
-        tree[0].present_x = dr.x
-        tree[0].present_y = dr.y
-        tree[0].present_w = dr.w
-        tree[0].present_h = dr.h
-      else:
-        px1:int = tree[0].present_x
-        py1:int = tree[0].present_y
-        px2:int = px1 + tree[0].present_w
-        py2:int = py1 + tree[0].present_h
-        if dr.x < px1:
-          px1 = dr.x
-        if dr.y < py1:
-          py1 = dr.y
-        if dr.x + dr.w > px2:
-          px2 = dr.x + dr.w
-        if dr.y + dr.h > py2:
-          py2 = dr.y + dr.h
-        tree[0].present_x = px1
-        tree[0].present_y = py1
-        tree[0].present_w = px2 - px1
-        tree[0].present_h = py2 - py1
-      gui.gui_clip_set(surface, dr.x, dr.y, dr.w, dr.h)
-      gui.gui_rect(surface, dr.x, dr.y, dr.w, dr.h, tree[0].clear_color)
-      w_i:int = 0
-      c:int = 0
-      while w_i < tree[0].capacity:
-        if tree[0].widgets[w_i].alive != 0 && tree[0].widgets[w_i].visible != 0 && tzgui.geometry._tree_effective_visible(tree, w_i) != 0:
-          wr:TzRect
-          ir:TzRect
-          if tzgui.geometry._tree_widget_render_bounds(tree, w_i, &wr) > 0 && frame.tz_rect_intersect(&ir, &wr, &dr) != 0:
-            idxs[c] = w_i
-            c = c + 1
-        w_i = w_i + 1
-      tzgui.geometry._tree_sort_widgets(tree, idxs, c)
-      j:int = 0
-      while j < c:
-        clip:TzRect = dr
-        if tzgui.geometry._tree_clip_ancestors(tree, idxs[j], &clip) != 0:
-          gui.gui_clip_set(surface, clip.x, clip.y, clip.w, clip.h)
-          tzgui.geometry._tree_draw_widget(tree, surface, idxs[j], 1, &clip)
-          slot:int = idxs[j]
-          widget:*TzWidget = &tree[0].widgets[slot]
-          paint:fn(*TzWidgetTree,int,*GuiSurface,*TzRect,*TzRect,*char)->int = widget[0].component_paint
-          if paint != 0:
-            bounds:TzRect
-            clipped:TzRect
-            tzgui.geometry._tree_screen_rect(tree, slot, &bounds)
-            if frame.tz_rect_intersect(&clipped, &bounds, &clip) != 0:
-              gui.gui_clip_set(surface, clipped.x, clipped.y, clipped.w, clipped.h)
-              result:int = paint(tree, widget[0].id, surface, &bounds, &clipped, widget[0].component_state)
-              gui.gui_clip_set(surface, clip.x, clip.y, clip.w, clip.h)
-              if result < 0:
-                gui.gui_clip_reset()
-                ret result
-          if tree[0].widgets[idxs[j]].scrollbar_size > 0:
-            _draw_scrollbar(tree, surface, idxs[j], 1)
-            _draw_scrollbar(tree, surface, idxs[j], 2)
-        tree[0].widgets[idxs[j]].dirty = 0
-        j = j + 1
-      gui.gui_clip_reset()
-    d_i = d_i + 1
-  frame.tz_damage_reset(tree[0].damage)
+  if n <= 0: ret 0
+  if frame.tz_damage_reset(&tree[0].paint_damage) < 0: ret -1
+  pending:TzDamage = tree[0].damage[0]
+  tree[0].damage[0] = tree[0].paint_damage
+  tree[0].paint_damage = pending
   tree[0].full_redraw_reason = tzgui.state._get_TZ_FULL_REDRAW_NONE()
+  tree[0].rendering = 1
+  revision:int = tree[0].render_revision
+  count:int = _build_display_list(tree)
+  bounds:TzRect = TzRect{}
+  status:int = 0
+  i:int = 0
+  while i < n && status == 0:
+    damaged:TzRect
+    if frame.tz_damage_take(&tree[0].paint_damage, i, &damaged) != 0:
+      frame.tz_rect_union(&bounds, &bounds, &damaged)
+      status = _paint_region(tree, surface, count, revision, &damaged)
+    i = i + 1
+  gui.gui_clip_reset()
+  tree[0].rendering = 0
+  if status != 0:
+    if tree[0].damage != 0:
+      tzgui.geometry.tree_request_full_redraw(tree, tzgui.state._get_TZ_FULL_REDRAW_TREE_RESET())
+    if status < 0: ret status
+    ret 0
+  tree[0].present_x = bounds.x
+  tree[0].present_y = bounds.y
+  tree[0].present_w = bounds.w
+  tree[0].present_h = bounds.h
   ret n
+
+fn _present_damage(tree:*TzWidgetTree, surface:*GuiSurface, timing:*int) -> int:
+  if tree[0].present_w > 0 && tree[0].present_h > 0 && os.fb_host_windowing() != 0:
+    status:int
+    if timing != 0:
+      status = gui_win.fb_present_timed(tree[0].present_x, tree[0].present_y, tree[0].present_w, tree[0].present_h, timing, 2)
+    else:
+      status = gui.gui_present_region(tree[0].present_x, tree[0].present_y, tree[0].present_w, tree[0].present_h)
+    if status == 0: ret 0
+  ret gui.gui_end(surface)
 
 fn tree_present_dirty(tree:*TzWidgetTree, surface:*GuiSurface) -> int:
   n:int = tree_render_dirty(tree, surface)
-  if n > 0:
-    if tree != 0 && tree[0].present_w > 0 && tree[0].present_h > 0 && os.fb_host_windowing() != 0:
-      if gui.gui_present_region(tree[0].present_x, tree[0].present_y, tree[0].present_w, tree[0].present_h) != 0:
-        gui.gui_end(surface)
-    else:
-      gui.gui_end(surface)
+  if n > 0 && _present_damage(tree, surface, 0 as *int) < 0: ret -1
   ret n
 
 // ── Retained Widget Animation Engine ──────────────────────────────────────

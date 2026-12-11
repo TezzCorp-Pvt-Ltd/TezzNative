@@ -3,6 +3,7 @@ import "gui"
 import "tzcss"
 import "tzgui"
 import "tzgui.app"
+import "tzgui.component"
 
 fn layout_clipping() -> int:
     unsafe:
@@ -76,10 +77,48 @@ fn rendered_text() -> int:
             ret 23
     ret 0
 
+fn repaint_once(tree:*TzWidgetTree, widget:int, surface:*GuiSurface, bounds:*TzRect, clip:*TzRect, context:*char) -> int:
+    unsafe:
+        paints:*int = context as *int
+        paints[0] = paints[0] + 1
+        if paints[0] == 1: ret tzgui.widget_mark_dirty(tree, widget)
+    ret 0
+
+fn moving_damage() -> int:
+    app:TzApp = TzApp{}
+    window:TzAppWindow = TzAppWindow{}
+    unsafe:
+        if tzgui.app.app_open(&app, &window, "Retained paint damage", 210, 120) != 0: ret 30
+        defer tzgui.app.app_deinit(&app)
+        tree:*TzWidgetTree = &window.tree
+        tzgui.tree_set_clear_color(tree, 0)
+        parent:TzWidgetSpec = TzWidgetSpec{kind:1, visible:1, x:10, y:10, w:14, h:14}
+        panel:int = tzgui.widget_add(tree, &parent)
+        child:TzWidgetSpec = TzWidgetSpec{kind:1, visible:1, parent:panel, x:20, y:0, w:14, h:14, bg:0xE24477}
+        item:int = tzgui.component_mount(tree, 1, &child)
+        paints:int = 0
+        if tzgui.component.component_borrow_state(tree, item, (&paints) as *char) != 0: ret 31
+        if tzgui.component.component_on_paint(tree, item, repaint_once) < 0: ret 31
+        if tzgui.app.app_step(&app) != 1 || paints != 1: ret 32
+        if tzgui.app.app_step(&app) != 1 || paints != 2: ret 33
+        if tzgui.app.app_step(&app) != 1 || paints != 2 || window.present_count != 2: ret 34
+        before:TzRect
+        after:TzRect
+        if tzgui.widget_get_bounds(tree, item, &before) != 0: ret 35
+        surface:*GuiSurface = &window.native.surf
+        if (gui.gui_getpixel(surface, before.x + before.w / 2, before.y + before.h / 2) & 0xFFFFFF) != child.bg: ret 35
+        if tzgui.widget_update_bounds(tree, panel, 80, 20, 14, 14) != 0 || tzgui.tree_layout(tree) < 0: ret 36
+        if tzgui.widget_get_bounds(tree, item, &after) != 0 || tzgui.app.app_step(&app) != 1: ret 37
+        if (gui.gui_getpixel(surface, before.x + before.w / 2, before.y + before.h / 2) & 0xFFFFFF) != 0: ret 38
+        if (gui.gui_getpixel(surface, after.x + after.w / 2, after.y + after.h / 2) & 0xFFFFFF) != child.bg: ret 39
+    ret 0
+
 fn main() -> int:
     layout:int = layout_clipping()
     if layout != 0: ret layout
     text:int = rendered_text()
     if text != 0: ret text
-    say("PASS layout, paint, hit testing and international text overflow")
+    damage:int = moving_damage()
+    if damage != 0: ret damage
+    say("PASS layout, paint, hit testing, international text overflow and deferred damage")
     ret 0

@@ -11,25 +11,34 @@ import "tzgui.widgets"
 fn _grow(tree:*TzWidgetTree, capacity:int) -> int:
   widgets:*TzWidget = malloc(sizeof(TzWidget) * capacity) as *TzWidget
   if widgets == 0: ret -2
-  scratch:*int = malloc(sizeof(int) * capacity * 5) as *int
+  scratch:*int = malloc(sizeof(int) * capacity * 6) as *int
   if scratch == 0:
+    free(widgets)
+    ret -2
+  render_items:*TzRenderItem = malloc(sizeof(TzRenderItem) * capacity) as *TzRenderItem
+  if render_items == 0:
+    free(scratch)
     free(widgets)
     ret -2
   if tree[0].widgets != 0:
     memcpy(widgets as *char, tree[0].widgets as *char, tree[0].capacity * sizeof(TzWidget))
     free(tree[0].widgets)
     free(tree[0].scratch)
+    free(tree[0].render_items)
   i:int = tree[0].capacity
   while i < capacity:
     widgets[i].alive = 0
     i = i + 1
   tree[0].widgets = widgets
   tree[0].scratch = scratch
+  tree[0].render_items = render_items
+  tree[0].render_revision = tree[0].render_revision + 1
   tree[0].capacity = capacity
   ret 0
 
 fn tree_init(out:*TzWidgetTree, width:int, height:int) -> int:
   if out == 0: ret -1
+  if out[0].rendering != 0: ret -1
   next:TzWidgetTree = TzWidgetTree{}
   next.width = width
   next.height = height
@@ -74,6 +83,7 @@ fn tree_resize(tree:*TzWidgetTree, width:int, height:int) -> int:
     ret 0 - 3
   if width == tree[0].width && height == tree[0].height:
     ret 0
+  tree[0].render_revision = tree[0].render_revision + 1
   font_num:int = width
   font_den:int = design_width
   if height * font_den < font_num * design_height:
@@ -141,7 +151,7 @@ fn tree_resize(tree:*TzWidgetTree, width:int, height:int) -> int:
   ret 1
 
 fn tree_deinit(tree:*TzWidgetTree) -> int:
-  if tree == 0: ret -1
+  if tree == 0 || tree[0].rendering != 0: ret -1
   if tree[0].widgets != 0:
     i:int = 0
     while i < tree[0].capacity:
@@ -150,6 +160,9 @@ fn tree_deinit(tree:*TzWidgetTree) -> int:
       i = i + 1
     free(tree[0].widgets)
   if tree[0].scratch != 0: free(tree[0].scratch)
+  if tree[0].render_items != 0: free(tree[0].render_items)
+  unsafe:
+    frame.tz_damage_deinit(&tree[0].paint_damage)
   if tree[0].damage != 0:
     frame.tz_damage_deinit(tree[0].damage)
     free(tree[0].damage)
@@ -210,6 +223,8 @@ fn widget_add(tree:*TzWidgetTree, spec:*TzWidgetSpec) -> int:
   tree[0].widgets[slot].access_name = 0 as str
   tree[0].widgets[slot].parent = spec[0].parent
   tree[0].widgets[slot].parent_slot = parent_slot
+  if parent_slot >= 0:
+    tree[0].widgets[parent_slot].child_count = tree[0].widgets[parent_slot].child_count + 1
   tree[0].widgets[slot].kind = kind
   tree[0].widgets[slot].x = spec[0].x
   tree[0].widgets[slot].y = spec[0].y
@@ -318,6 +333,7 @@ fn widget_add(tree:*TzWidgetTree, spec:*TzWidgetSpec) -> int:
     tree[0].widgets[slot].fg = 16777215
   tree[0].widgets[slot].text = spec[0].text as *char
   tree[0].widget_count = tree[0].widget_count + 1
+  tree[0].render_revision = tree[0].render_revision + 1
   if vis != 0:
     tzgui.geometry._tree_widget_mark_rect(tree, slot)
   ret wid

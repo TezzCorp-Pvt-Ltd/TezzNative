@@ -233,7 +233,7 @@ if os.name == "nt":
     memory_info = ctypes.WinDLL("psapi", use_last_error=True).GetProcessMemoryInfo
     memory_info.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessMemory), wintypes.DWORD]
 
-    def process_sample(pid):
+    def process_sample(pid, include_peak=False):
         handle = kernel.OpenProcess(0x410, False, pid)  # Query information and read the working set.
         if not handle:
             raise ProcessLookupError(pid)
@@ -245,14 +245,20 @@ if os.name == "nt":
             if not memory_info(handle, ctypes.byref(memory), memory.size):
                 raise ctypes.WinError(ctypes.get_last_error())
             seconds = sum((value.dwHighDateTime << 32) | value.dwLowDateTime for value in times[2:]) / 1e7
-            return seconds, memory.working_set / 2**20
+            sample = (seconds, memory.working_set / 2**20)
+            return (*sample, memory.peak_working_set / 2**20) if include_peak else sample
         finally:
             kernel.CloseHandle(handle)
 else:
-    def process_sample(pid):
+    def process_sample(pid, include_peak=False):
         fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
         seconds = (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
-        return seconds, int(fields[21]) * os.sysconf("SC_PAGE_SIZE") / 2**20
+        sample = (seconds, int(fields[21]) * os.sysconf("SC_PAGE_SIZE") / 2**20)
+        if include_peak:
+            status = Path(f"/proc/{pid}/status").read_text().splitlines()
+            peak_kib = int(next(line.split()[1] for line in status if line.startswith("VmHWM:")))
+            return (*sample, peak_kib / 1024)
+        return sample
 
 
 def probe(command, env, collect_idle):
