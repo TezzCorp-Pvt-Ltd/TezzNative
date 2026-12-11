@@ -12,8 +12,15 @@ runtime = Path(os.environ['XDG_RUNTIME_DIR'])
 sock, = runtime.glob('sway-ipc.*.sock')
 def sway(*args):
     return json.loads(subprocess.check_output(['swaymsg','-s',str(sock),*args],text=True))
-outputs = {round(item['scale'] * 96): item for item in sway('-t','get_outputs') if item.get('active')}
-assert set(outputs) == {120,144}, outputs
+same = mode == 'same-scale'
+active = [item for item in sway('-t','get_outputs') if item.get('active')]
+if same:
+    assert len(active) == 2 and all(round(item['scale'] * 96) == 120 for item in active), active
+    outputs = {item['rect']['x']: item for item in active}
+    assert set(outputs) == {0, 1024}, outputs
+else:
+    outputs = {round(item['scale'] * 96): item for item in active}
+    assert set(outputs) == {120,144}, outputs
 
 with subprocess.Popen([executable],env=dict(os.environ,TN_TEST_WAYLAND_DISPLAY_TRANSITION=mode),
                       stdout=subprocess.PIPE,text=True) as app:
@@ -27,7 +34,7 @@ with subprocess.Popen([executable],env=dict(os.environ,TN_TEST_WAYLAND_DISPLAY_T
 
     try:
         initial = expect('DISPLAY_READY')
-        other = 144 if initial == 120 else 120
+        other, = set(outputs) - {initial}
         if mode == 'overlay':
             start = outputs[initial]['rect']
             end = outputs[other]['rect']
@@ -47,7 +54,9 @@ with subprocess.Popen([executable],env=dict(os.environ,TN_TEST_WAYLAND_DISPLAY_T
     finally:
         if app.poll() is None:
             app.kill()
-if mode == 'overlay':
+if same:
+    print('PASS same-scale Wayland display-change events and reported geometry')
+elif mode == 'overlay':
     print('PASS overlay 125%/150% drag and recovery after output removal')
 else:
     print('PASS toplevel 125%/150% movement in both directions')

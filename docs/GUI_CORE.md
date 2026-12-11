@@ -135,6 +135,7 @@ portal and accessibility flags indicate compiled integration.
 | Capability | Win32 | Linux X11 or XWayland | Native Wayland |
 | --- | --- | --- | --- |
 | Window state query and requests | Yes | EWMH window managers | XDG toplevel. Maximize and restore report state after configure. Minimize is a request. |
+| Display information | Current monitor bounds and work area | RandR monitor bounds and EWMH work area when available | Output mode and XDG logical geometry when exposed by the compositor |
 | Native app menus | Windows menu bar | Retained context menu | Retained context menu |
 | Modeless transient windows | Owned Win32 windows | ICCCM transient hint | XDG toplevel parent |
 | Tray and desktop notifications | Explorer tray and Shell notifications | StatusNotifier watcher and Freedesktop notification service | StatusNotifier watcher and Freedesktop notification service |
@@ -155,6 +156,28 @@ queued maximize request does not guarantee that the compositor accepts it.
 Use the confirmed state for UI decisions.
 
 ### Desktop services and display changes
+
+Use `tzgui_native.window_display_info(&window, &info)` with a
+`TzDisplayInfo` to query the display associated with a window.
+`TZ_GUI_CAP_DISPLAY_INFO` reports API support and `info.dpi` is the
+window's effective DPI. Query again after `TZ_WINDOW_DISPLAY_CHANGED`
+or `TZ_WINDOW_DPI_CHANGED`, including when a window moves between
+displays at the same scale.
+
+| Field or flag | Meaning |
+| --- | --- |
+| `pixel_width`, `pixel_height` | Output dimensions reported by the backend. On XWayland these are X11 coordinates exposed by the compositor. |
+| `TZ_DISPLAY_BOUNDS` | `x`, `y`, `width`, and `height` give the display rectangle. Origins can be negative. |
+| `TZ_DISPLAY_LOGICAL` | The rectangle is in compositor logical units. Otherwise the rectangle uses the native desktop coordinate space. |
+| `TZ_DISPLAY_WORK_AREA` | `work_x`, `work_y`, `work_width`, and `work_height` give the usable area in the same coordinate space. X11 intersects the active workspace's EWMH work area with the selected monitor. Standard Wayland exposes no work area through this API. |
+| `TZ_DISPLAY_VIRTUAL_SCREEN` | X11 could obtain the root screen rectangle and has no per-monitor geometry for this result. |
+
+The query returns `0` on success, `-1` for invalid arguments or a closed
+window, `-3` on an unsupported backend, or `-4` while the current output
+is unavailable. Failed queries leave the result unchanged. Wayland
+overlays use their assigned output. For a toplevel that spans outputs,
+the runtime chooses the entered output with the highest advertised
+buffer scale. [Windows monitor positioning](https://learn.microsoft.com/en-us/windows/win32/gdi/positioning-objects-on-multiple-display-monitors) · [X11 work-area specification](https://specifications.freedesktop.org/wm/latest-single/) · [Wayland XDG output](https://wayland.app/protocols/xdg-output-unstable-v1)
 
 Use `tzgui_native.window_owner(&child, &owner)` for a modeless inspector or
 tool window created with `window_create`. Pass a null owner to detach. The
@@ -409,6 +432,10 @@ TN_TEST_SWAY_OUTPUTS=2 TN_TEST_SWAY_CONFIG="$PWD/TEZZ/tests/gui/sway-mixed.conf"
 TN_TEST_SWAY_OUTPUTS=2 TN_TEST_SWAY_CONFIG="$PWD/TEZZ/tests/gui/sway-mixed.conf" \
   sh TEZZ/tests/gui/desktop-session.sh sway python3 benchmarks/gui/wayland_display.py overlay <host_gui_wayland_smoke> <pointer-fixture>
 ```
+
+The harness also accepts `same-scale` in a session with both outputs set
+to 125%. It checks the display-change event and geometry while the
+window's DPI stays constant.
 
 Run the frame regression under Weston 14 with its development headers installed.
 It verifies client pointer coordinates, edge resizing, fixed size limits,
