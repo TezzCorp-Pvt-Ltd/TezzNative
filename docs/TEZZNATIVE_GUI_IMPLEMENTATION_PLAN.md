@@ -407,6 +407,12 @@ draggable overlays. The Xwayland checks cover two contacts, editor focus,
 focus cancellation, and overlay movement on ARM64 and Intel.
 See the [desktop services and display checks](GUI_CORE.md#desktop-services-and-display-changes).
 
+Windows, X11, and Wayland now expose desktop color, contrast, and motion
+preferences. The Desktop Starter reapplies TCSS to a running window when the
+appearance or motion value changes. Linux reads and watches the Settings portal
+through the desktop event loop.
+[Desktop preference API](GUI_CORE.md#desktop-color-contrast-and-motion-preferences)
+
 ### Phase 13 · Tooling, packaging, and desktop release
 
 **Status** · Implemented in the SDK. The VSIX passed its installed editor

@@ -195,6 +195,33 @@ The overlapping pixels survive a scale transition. Wayland uses
 globals are available and falls back to integer scaling otherwise.
 [Wayland fractional scaling](https://wayland.app/protocols/fractional-scale-v1)
 
+### Desktop color, contrast, and motion preferences
+
+Call `tzgui_native.window_preferences(&window)` to read and subscribe to the
+desktop preferences. The nonnegative result is a mask of `TZ_PREF_DARK`,
+`TZ_PREF_HIGH_CONTRAST`, and `TZ_PREF_REDUCED_MOTION`. A closed or invalid window
+returns `-1`. A build without a desktop backend returns `-3` at the host API.
+After the first successful read, the window receives
+`TZ_EVENT_WINDOW` / `TZ_WINDOW_PREFERENCES_CHANGED` with the latest mask in
+`event.data`. Identical effective values do not generate another event.
+
+`tzcss.css_window_environment(&window, width, height)` fills the TCSS
+environment with the window's DPI and preferences. The Desktop Starter uses
+that helper during its prepare callback and reapplies the stylesheet when the
+theme or motion value changes. High contrast uses the TCSS contrast palette.
+The existing TCSS motion conditions and retained transitions use the reduced
+motion value.
+
+Windows reads the theme, system contrast, and client-area animation settings.
+Linux resolves an initial fallback from the available desktop settings and reads
+the XDG Settings portal asynchronously on both X11 and Wayland. The window wakes
+when the portal sends a change, even if the user is idle. When the portal
+disappears, GNOME settings supply the fallback where available. An explicit
+`GTK_THEME` can choose a dark or light theme while desktop high contrast and
+motion preferences remain effective. Network Meter uses the same Linux
+preferences and switches to an opaque background in high contrast.
+[Win32 system parameters](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-systemparametersinfow) · [XDG Settings portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Settings.html)
+
 ### Reproduce desktop checks
 
 Build TEZZC with `BUILD_TESTING=ON` and install the compiler and matching
