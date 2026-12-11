@@ -295,8 +295,7 @@ methods where available. Test and document any compositor-specific limitation.
 
 ### Phase 11 · Rendering, animation, and low-end performance
 
-**Status** · Implemented and verified on the available ARM64 and Intel
-systems. The older 1080p laptop acceptance run remains open.
+**Status** · Complete. The Windows, Linux, and older 1080p laptop gates passed.
 
 - Measure layout, paint, text, upload, and presentation separately with
   repeatable traces. Cache ordered render candidates and layout and text
@@ -348,12 +347,20 @@ during concurrent verification work reached 18.43 ms p95. Both Windows
 sessions sampled 0% of one core during the short native Network Meter idle
 interval. Small CPU times are sensitive to Windows process timing granularity.
 
+The older-device gate used an HP Pavilion Gaming Laptop 15-ec2xxx with a
+Ryzen 5 5600H and integrated Radeon display controller. With the physical
+1920×1080 panel at 60 Hz, both releases used the same 1730×948 Workspace
+framebuffer and GDI software presentation. Across 380 warm scroll frames per
+release, p95 improved from 4.91 to 3.06 ms, within the 16.7 ms budget.
+Phase 11 reached its first frame in 332.9 ms on the first launch and 96.8 ms
+on the median subsequent launch. Peak working set fell from 32.0 to 29.8 MiB.
+Frame timings end at application submission and exclude panel scanout.
+
 The Linux ARM64 suite passed in headless X11 and Sway sessions under WSL.
-Stopping a nested Weston compositor closed the Wayland window safely. A new
-process then opened and presented through X11.
-The available Windows systems establish a measured reference for the 16.7 ms
-goal. A documented older laptop, its physical 1080p output, and display scanout
-remain separate acceptance measurements. macOS is outside this hardware run.
+Stopping a nested Weston compositor closed the Wayland window safely.
+A new process selected X11 with an unavailable Wayland socket. The extracted
+Linux ARM64 and x64 desktop SDKs built and ran the animation and overflow
+checks under X11. macOS is outside this hardware run.
 The repeatable commands are in the [rendering guide](GUI_CORE.md#rendering-and-animation).
 
 ### Phase 12 · Native desktop services and display parity
