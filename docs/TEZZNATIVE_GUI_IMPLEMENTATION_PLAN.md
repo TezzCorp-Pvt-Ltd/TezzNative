@@ -408,8 +408,13 @@ See the [desktop services and display checks](GUI_CORE.md#desktop-services-and-d
 
 ### Phase 13 · Tooling, packaging, and desktop release
 
-**Status** · Implemented in the SDK. Windows and Linux package verification
-is tracked per architecture.
+**Status** · Implemented in the SDK. The VSIX passed its installed editor
+checks. Windows ARM64, x64, and x86 MSIs passed extraction, launch, and
+in-app reload and inspector checks on Windows ARM64. The Debian 13 ARM64 DEB
+passed installation, X11 launch, upgrade, and removal. Linux amd64 and i386
+DEBs passed asset and runtime checks with QEMU. Windows MSI lifecycle
+verification and Linux x86-family package lifecycle checks on Intel remain
+open.
 
 - `tezz tcss check` and VS Code 2.2.0 share the runtime stylesheet parser.
   VS Code adds rule outlines, contextual suggestions, token definitions,

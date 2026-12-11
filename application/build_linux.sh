@@ -24,7 +24,6 @@ icon=utilities-system-monitor
 assets=
 extra_deps=
 if test "$#" -gt 0; then shift; fi
-custom=0
 if test "$#" -gt 0; then
     if test "$#" -lt 4 || test "$#" -gt 5; then
         echo "Usage: $0 ARCH [SOURCE.tn APP-ID DISPLAY-NAME VERSION [ASSETS-DIRECTORY]]" >&2
@@ -36,7 +35,6 @@ if test "$#" -gt 0; then
     display_name=$3
     version=$4
     assets=${5:-}
-    custom=1
     description="TezzNative desktop application"
     icon=application-x-executable
     extra_deps=${TN_APP_DEPENDS:+, $TN_APP_DEPENDS}
@@ -118,20 +116,18 @@ for elf in "$binary" "$private/libtnrt-native.so"; do
         exit 1
     fi
 done
-if test "$custom" = 1; then
-    if test -n "$assets"; then
-        mkdir "$private/assets"
-        cp -R -- "$assets/." "$private/assets/"
-    fi
-    cat > "$package/usr/bin/$package_id" <<EOF
-#!/bin/sh
-cd /usr/lib/$package_id || exit 1
-exec ./$package_id "\$@"
-EOF
-    chmod 755 "$package/usr/bin/$package_id"
-else
-    ln -s "../lib/$package_id/$package_id" "$package/usr/bin/$package_id"
+if test -n "$assets"; then
+    mkdir "$private/assets"
+    cp -R -- "$assets/." "$private/assets/"
 fi
+cat > "$package/usr/bin/$package_id" <<EOF
+#!/bin/sh
+app=/usr/lib/$package_id
+cd "\$app" || exit 1
+export LD_LIBRARY_PATH="\$app\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+exec "\$app/$package_id" "\$@"
+EOF
+chmod 755 "$package/usr/bin/$package_id"
 glibc=$(LC_ALL=C readelf --version-info "$binary" "$private/libtnrt-native.so" | sed -nE 's/.*Name: GLIBC_([0-9.]+).*/\1/p' | sort -V | tail -n 1)
 test -n "$glibc"
 fonts=
