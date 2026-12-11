@@ -21,7 +21,7 @@ if [ "${TN_X11_DRAG_LANGUAGE:-0}" = 1 ]; then
     ln -s "$native" "$scratch/sdk/bin"
     ln -s "$repo/TEZZ/lib" "$scratch/sdk/lib"
     export TEZZ_SDK_ROOT="$scratch/sdk"
-    contract="$here/wayland_drag_contract.tn"
+    contract="$here/file_drag_contract.tn"
     "$native/tezzc" buildexe "$contract" "$scratch/drag-app" --verify
     for execution in native bytecode; do
         if [ "$execution" = native ]; then set -- "$scratch/drag-app"
