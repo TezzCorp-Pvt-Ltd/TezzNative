@@ -104,10 +104,12 @@ portal and accessibility flags indicate compiled integration.
 
 | Capability | Win32 | Linux X11 or XWayland | Native Wayland |
 | --- | --- | --- | --- |
-| Window state query and requests | Yes | Unsupported through this API | XDG toplevel. Maximize and restore report state after a compositor configure. Minimize is a request, since the protocol does not report minimized state. |
-| Native app menus and tray | Yes | Unsupported through this API | Unsupported through this API |
+| Window state query and requests | Yes | EWMH window managers | XDG toplevel. Maximize and restore report state after configure. Minimize is a request. |
+| Native app menus | Windows menu bar | Retained context menu | Retained context menu |
+| Modeless transient windows | Owned Win32 windows | ICCCM transient hint | XDG toplevel parent |
+| Tray and desktop notifications | Explorer tray and Shell notifications | StatusNotifier watcher and Freedesktop notification service | StatusNotifier watcher and Freedesktop notification service |
 | File and folder dialog | Windows common dialog | XDG portal build | XDG portal build |
-| Clipboard and file drop | Both | Clipboard | Both with a Wayland data device. Setting clipboard data requires a recent input serial. |
+| Clipboard and file drop | Both | Clipboard and XDND copy transfers | Both with a Wayland data device. Clipboard writes require a recent input serial. |
 | Native editors and collections | Yes | Build with Pango and Cairo | Build with Pango and Cairo |
 | Accessibility bridge | UIA and MSAA | AT-SPI build | AT-SPI build |
 | Overlay | Win32 | X11. Alpha appearance requires compositor support. | Layer shell, subcompositor, and viewporter. |
@@ -119,6 +121,49 @@ input, a closed window or an operation failure, `-2` a capacity or size
 problem, and `-3` an unsupported backend feature. For Wayland, a successfully
 queued maximize request does not guarantee that the compositor accepts it.
 Use the confirmed state for UI decisions.
+
+### Desktop services and display changes
+
+Use `tzgui_native.window_owner(&child, &owner)` for a modeless inspector or
+tool window created with `window_create`. Pass a null owner to detach. The
+runtime rejects cycles and requires both windows to belong to the same
+desktop backend. Window ordering, activation, and decoration follow the
+active window manager. [EWMH window manager hints](https://specifications.freedesktop.org/wm/latest-single/) · [Wayland XDG shell](https://wayland.app/protocols/xdg-shell)
+
+Use `tzgui_native.window_tray(&window, title, true)` to register a tray item.
+`TZ_EVENT_TRAY` carries primary activation, secondary activation, or a
+context request in its `key` field. Passing `false` removes the item.
+`tzgui_native.window_notify(&window, title, message, timeout_ms)` submits
+a desktop notification. On Windows it uses an enabled tray icon and lets the
+Shell decide presentation and duration. On Linux the current session must
+provide the corresponding D-Bus service. A return of `-3` lets the app use an
+in-window status message. A successful return means the desktop accepted
+the request, and desktop notification preferences control visibility.
+[Freedesktop desktop notifications](https://xdg.pages.freedesktop.org/xdg-specs/notification/latest-single/)
+
+Applications can keep their native Windows menus and use
+`tzgui.context_menu` for custom menus on any hosted backend. Open the popup
+with an array of `TzMenuItem` values. The menu copies each displayed label
+and represents enabled and checked items in the retained accessibility tree.
+Forward events through `context_menu_event` before other handlers. A handled
+event returns `1`, and a nonzero command identifies the selected item.
+The popup supports pointer and touch selection, the keyboard, and assistive
+activation. It restores the earlier focus when it closes.
+
+Use `fb_drop_enable(1)` on a receiving window. When `TZ_EVENT_DROP` arrives,
+read each local file path through `fb_drop_read`. A buffer request with a
+null pointer and zero capacity reports the next path's byte length without
+advancing the queue. A short buffer returns `-2`. X11 supports both ordinary
+and incremental XDND selection transfers. Wayland uses its data-device
+protocol. [XDND protocol](https://www.freedesktop.org/specifications/xdnd/)
+
+When `TZ_WINDOW_DISPLAY_CHANGED` arrives, refresh layout decisions based on
+the current desktop. `TZ_WINDOW_DPI_CHANGED` reports the window's new DPI.
+After resizing, call `window_sync_resize` before writing to the framebuffer.
+The overlapping pixels survive a scale transition. Wayland uses
+`fractional-scale-v1` with viewporter for logical-size windows when both
+globals are available and falls back to integer scaling otherwise.
+[Wayland fractional scaling](https://wayland.app/protocols/fractional-scale-v1)
 
 ### Reproduce desktop checks
 
@@ -177,7 +222,7 @@ with `WAYLAND_DISPLAY` and no `DISPLAY` selects native Wayland for ordinary
 windows.
 
 The framebuffer API supports independent windows, shared-memory presentation,
-partial updates, integer output scaling, close guards, and keyboard, pointer,
+partial updates, fractional or integer output scaling, close guards, and keyboard, pointer,
 and touch input. Compositors that provide server-side decorations draw the
 title bar. Other compositors use a client title bar with drag and close.
 The clipboard requires a recent input event in the window that sets it.
@@ -203,11 +248,26 @@ that begin outside native controls reach the app as `TZ_EVENT_TOUCH` events.
 [Wayland touch input protocol](https://wayland.freedesktop.org/docs/html/apa.html#protocol-spec-wl_touch)
 
 Network Meter uses the native overlay layer when the Wayland compositor
-exposes layer shell and viewporter. The body accepts input and can be dragged
-within its output with a mouse or touchscreen. The rest of the output passes
-input to the windows underneath. Right-click the body to close the meter.
+exposes layer shell and viewporter. The body accepts mouse and touch drags.
+With XDG output geometry, a drag can move it to another display. If its
+output disappears, it moves to an available output. The rest of the output
+passes input to the windows underneath. Right-click the body or use the tray
+context action on a desktop with a tray to close the meter.
 The tint and reflective rim use alpha blending. When layer shell is absent,
 automatic mode can use X11 or XWayland if available. [Layer shell protocol](https://wayland.app/protocols/wlr-layer-shell-unstable-v1)
+
+The [mixed-display fixture](../benchmarks/gui/wayland_display.py) tests
+125% and 150% outputs. Build `host_gui_wayland_smoke` and a local virtual
+pointer client using [the pointer fixture](../TEZZC/tests/host_gui_wayland_pointer.c)
+with client bindings generated from `wlr-virtual-pointer-unstable-v1.xml`.
+Run each mode in its own headless Sway session.
+
+```sh
+TN_TEST_SWAY_OUTPUTS=2 TN_TEST_SWAY_CONFIG="$PWD/TEZZ/tests/gui/sway-mixed.conf" \
+  sh TEZZ/tests/gui/desktop-session.sh sway python3 benchmarks/gui/wayland_display.py window <host_gui_wayland_smoke> <pointer-fixture>
+TN_TEST_SWAY_OUTPUTS=2 TN_TEST_SWAY_CONFIG="$PWD/TEZZ/tests/gui/sway-mixed.conf" \
+  sh TEZZ/tests/gui/desktop-session.sh sway python3 benchmarks/gui/wayland_display.py overlay <host_gui_wayland_smoke> <pointer-fixture>
+```
 
 ## Linux X11 windows
 

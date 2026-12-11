@@ -1,0 +1,151 @@
+// Retained menu for desktops with no native application-menu service.
+import "event"
+import "gui"
+import "tzgui"
+import "tzgui.app"
+import "tzgui.accessibility"
+import "tzgui.state"
+import "str"
+
+struct TzMenuItem:
+    command:int
+    label:str
+    enabled:bool
+    checked:bool
+
+struct TzContextMenu:
+    window:*TzAppWindow
+    scope:TzFocusScope
+    panel:int
+    count:int
+    widgets:[int;32]
+    commands:[int;32]
+    pressed:int
+    touching:bool
+    touch_id:int
+
+fn context_menu_close(menu:*TzContextMenu) -> int:
+    if menu == 0: ret -1
+    if menu[0].panel == 0: ret 0
+    unsafe:
+        window:*TzAppWindow = menu[0].window
+        if window[0].app != 0:
+            if tzgui.focus_scope_pop(&menu[0].scope) != 0: ret -1
+            if tzgui.widget_remove(&window[0].tree, menu[0].panel) < 0: ret -1
+            tzgui.app.app_focus(window, tzgui.tree_focus_get(&window[0].tree))
+        menu[0] = TzContextMenu{}
+    ret 0
+
+fn context_menu_open(window:*TzAppWindow, menu:*TzContextMenu, items:*TzMenuItem, count:int, x:int, y:int, width:int) -> int:
+    if window == 0 || window[0].app == 0 || menu == 0 || items == 0 || count < 1 || count > 32 || width < 64: ret -1
+    if menu[0].panel != 0: ret -1
+    i:int = 0
+    while i < count:
+        if items[i].command <= 0 || items[i].label == 0: ret -1
+        i = i + 1
+    unsafe:
+        tree:*TzWidgetTree = &window[0].tree
+        row:int = 32
+        if tree[0].height < row * count + 8:
+            row = (tree[0].height - 8) / count
+        if row < 20: ret -2
+        if tree[0].width < 64: ret -2
+        if width > tree[0].width: width = tree[0].width
+        height:int = row * count + 8
+        if x > tree[0].width - width: x = tree[0].width - width
+        if x < 0: x = 0
+        if y > tree[0].height - height: y = tree[0].height - height
+        if y < 0: y = 0
+        panel:TzWidgetSpec = TzWidgetSpec{kind:1, visible:1, x:x, y:y, w:width, h:height, z:1000000, bg:0x182435}
+        id:int = tzgui.widget_add(tree, &panel)
+        if id <= 0: ret -1
+        i = 0
+        while i < count:
+            spec:TzWidgetSpec = TzWidgetSpec{kind:3, visible:1, parent:id, x:4, y:4+i*row, w:width-8, h:row, bg:0x182435, fg:0xF1F5F9}
+            widget:int = tzgui.widget_add(tree, &spec)
+            label:str = items[i].label
+            if items[i].checked: label = str.str_cat("✓ ",label)
+            status:int = -1
+            if widget > 0 && label != 0: status = tzgui.widget_set_text_copy(tree,widget,label)
+            if items[i].checked: free(label as *char)
+            if status != 0:
+                tzgui.widget_remove(tree, id)
+                menu[0] = TzContextMenu{}
+                ret -1
+            if !items[i].enabled: tzgui.widget_set_enabled(tree,widget,0)
+            if items[i].checked:
+                sem:TzSemantics = TzSemantics{role:TZ_ROLE_CHECK, state:TZ_ACCESS_CHECKED}
+                if items[i].enabled: sem.actions = tzgui.accessibility.access_action_mask(TZ_ACCESS_PRESS)
+                tzgui.accessibility.widget_set_semantics(tree,widget,&sem)
+                tzgui.accessibility.widget_set_accessible_name(tree,widget,items[i].label)
+            menu[0].widgets[i] = widget
+            if items[i].enabled: menu[0].commands[i] = items[i].command
+            i = i + 1
+        if tzgui.tree_layout(tree) < 0 || tzgui.focus_scope_push(tree,id,&menu[0].scope) != 0:
+            tzgui.widget_remove(tree,id)
+            menu[0] = TzContextMenu{}
+            ret -1
+        menu[0].window = window
+        menu[0].panel = id
+        menu[0].count = count
+        if tzgui.app.app_focus(window,tzgui.tree_focus_get(tree)) != 0:
+            tzgui.app.app_focus(window,0)
+    ret 0
+
+fn _choose(menu:*TzContextMenu, widget:int, command:*int) -> int:
+    i:int = 0
+    while i < menu[0].count:
+        if menu[0].widgets[i] == widget && menu[0].commands[i] != 0:
+            command[0] = menu[0].commands[i]
+            if context_menu_close(menu) != 0: ret -1
+            ret 1
+        i = i + 1
+    ret 1
+
+// Returns 1 when it handled the event. command remains zero until a choice is made.
+fn context_menu_event(menu:*TzContextMenu, event:*GuiEvent, command:*int) -> int:
+    if menu == 0 || event == 0 || command == 0: ret -1
+    command[0] = 0
+    if menu[0].panel == 0: ret 0
+    unsafe:
+        window:*TzAppWindow = menu[0].window
+        tree:*TzWidgetTree = &window[0].tree
+        if event[0].kind == TZ_EVENT_WINDOW && event[0].key == TZ_WINDOW_INPUT_CANCEL:
+            context_menu_close(menu)
+            ret 0
+        if event[0].kind == TZ_EVENT_KEY:
+            key:int = event[0].key
+            if key == tzgui.state._get_TZ_GUI_KEY_ESCAPE():
+                if context_menu_close(menu) != 0: ret -1
+            else:
+                if key == tzgui.state._get_TZ_GUI_KEY_UP() || key == tzgui.state._get_TZ_GUI_KEY_DOWN() || key == tzgui.state._get_TZ_GUI_KEY_TAB():
+                    tzgui.tree_focus_next(tree,(key == tzgui.state._get_TZ_GUI_KEY_UP() || (key == tzgui.state._get_TZ_GUI_KEY_TAB() && (event[0].mods & 1) != 0)) as int)
+                else:
+                    if key == tzgui.state._get_TZ_GUI_KEY_ENTER() || key == tzgui.state._get_TZ_GUI_KEY_SPACE():
+                        ret _choose(menu,tzgui.tree_focus_get(tree),command)
+            ret 1
+        if event[0].kind == TZ_EVENT_ACCESS && event[0].key == TZ_ACCESS_PRESS:
+            ret _choose(menu,event[0].data,command)
+        if event[0].kind == TZ_EVENT_BUTTON && event[0].key == 1:
+            id:int = tzgui.tree_hit_test(tree,event[0].x,event[0].y)
+            if (event[0].buttons & 1) != 0:
+                menu[0].pressed = id
+                if id == 0 && context_menu_close(menu) != 0: ret -1
+            else:
+                if id == menu[0].pressed: ret _choose(menu,id,command)
+                menu[0].pressed = 0
+            ret 1
+        if event[0].kind == TZ_EVENT_TOUCH:
+            if event[0].buttons == 1 && !menu[0].touching:
+                menu[0].touching = true
+                menu[0].touch_id = event[0].key
+                menu[0].pressed = tzgui.tree_hit_test(tree,event[0].x,event[0].y)
+                if menu[0].pressed == 0 && context_menu_close(menu) != 0: ret -1
+            else:
+                if event[0].buttons == 3 && menu[0].touching && menu[0].touch_id == event[0].key:
+                    menu[0].touching = false
+                    id:int = tzgui.tree_hit_test(tree,event[0].x,event[0].y)
+                    if id == menu[0].pressed: ret _choose(menu,id,command)
+                    menu[0].pressed = 0
+            ret 1
+    ret 0

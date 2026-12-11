@@ -43,9 +43,15 @@ if [ "$backend" = weston ]; then
         --shell=desktop-shell.so --socket=tezz-test "$config" >"$root/compositor.log" 2>&1 &
 else
     export TN_TEST_WAYLAND_LAYER_SHELL=1 TN_TEST_WAYLAND_NO_MAXIMIZE=1
-    export WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 WLR_HEADLESS_OUTPUTS=1
-    printf 'xwayland disable\noutput HEADLESS-1 mode 1280x800\nfor_window [app_id="."] floating enable\n' >"$root/sway.conf"
-    "${SWAY:-sway}" -c "$root/sway.conf" >"$root/compositor.log" 2>&1 &
+    export WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
+    export WLR_HEADLESS_OUTPUTS="${TN_TEST_SWAY_OUTPUTS:-1}"
+    if [ -n "${TN_TEST_SWAY_CONFIG:-}" ]; then
+        config=$TN_TEST_SWAY_CONFIG
+    else
+        config="$root/sway.conf"
+        printf 'xwayland disable\noutput HEADLESS-1 mode 1280x800\nfor_window [app_id="."] floating enable\n' >"$config"
+    fi
+    "${SWAY:-sway}" -c "$config" >"$root/compositor.log" 2>&1 &
 fi
 pid=$!
 

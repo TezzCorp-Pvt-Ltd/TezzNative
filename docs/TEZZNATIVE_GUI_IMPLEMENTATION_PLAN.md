@@ -365,8 +365,8 @@ The repeatable commands are in the [rendering guide](GUI_CORE.md#rendering-and-a
 
 ### Phase 12 · Native desktop services and display parity
 
-**Status** · Partial. Existing foreground windows, dialogs, clipboard, and overlays
-have backend-specific support.
+**Status** · Desktop services and compositor checks implemented. Physical
+mixed-monitor and touchscreen UX verification remain open.
 
 - Finish capability-backed menus, transient windows, drag and drop,
   notifications, tray, and clipboard integration. Test both usable fallbacks
@@ -380,6 +380,31 @@ have backend-specific support.
 **Acceptance** · Verify core flows on Windows, X11, and representative Wayland
 desktops. Use compositor fixtures for protocol edge cases and physical
 multi-monitor and touch devices for UX verification.
+
+#### Verification · December 11, 2026
+
+Windows and Linux share modeless window ownership, file-drop reads, tray
+events, desktop notification requests, and display-change events. The
+retained context menu supports keyboard, pointer, touch, and accessible
+activation on each hosted desktop. Windows also supplies its native menu bar.
+Linux tray and notification availability follows the session D-Bus services.
+
+X11 passed direct and incremental XDND file transfers, UTF-8 path decoding,
+short-buffer retry, and native maximize, minimize, and restore under Openbox.
+The Wayland fixture moved a window between 125% and 150% outputs, then
+dragged an overlay to a second output and removed that output. The overlay
+resumed on the original output and kept its framebuffer contents.
+Weston passed both the normal-window fallback without layer shell and
+touch-only focus, selection, scrolling, contact cancellation, and capture.
+The XDG portal and D-Bus fixture covered file pickers, notification submission,
+and tray activation. Windows checked transient ownership, tray activation,
+display-change events, and existing GUI behavior.
+
+The compositor checks use virtual outputs and injected input. Physical
+mixed-scale output moves and touchscreen UX need a session with those
+devices. X11 touch-capable desktops can supply pointer emulation. The
+runtime's raw touch event path is available on Win32 and native Wayland.
+See the [desktop services and display checks](GUI_CORE.md#desktop-services-and-display-changes).
 
 ### Phase 13 · Tooling, packaging, and desktop release
 
