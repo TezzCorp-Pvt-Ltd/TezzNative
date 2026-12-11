@@ -1,5 +1,121 @@
 # TezzNative GUI Core
 
+## Desktop application contract
+
+Import `tzgui` for retained widgets, layout, focus, and partial redraws.
+Import `tzcss` to load and apply `.tcss` styles. Use `tzgui_native` when
+you need independent windows or native controls. `gui` exposes low-level
+drawing and input, and `gui_win` continues to expose framebuffer imports on
+Windows and Linux. Existing `tzui`, `tnui`, `tezzui`, and `wm` applications
+can continue using those modules. To migrate a screen, keep its host window
+and events, create a retained `TzWidgetTree`, then connect layout and input
+through `tree_layout`, `tree_process_event`, and `tree_present_dirty`.
+
+`tzgui.api_version()` identifies this desktop contract as `0.1.0`. It is a
+pre-stable API version, independent of the compiler and SDK version. Use a
+compiler, standard library, and native runtime from the same SDK revision.
+Capability flags and backend IDs are additive. Existing bit values are
+reserved, and callers should test the flags they use.
+
+### Window and widget ownership
+
+- Zero-initialize `TzWindow` before creating it. Treat the window as the
+  sole owner of its handle. Keep create, pump, event, draw, and release calls
+  on the same GUI thread. `window_select` changes the target of low-level
+  drawing and native control calls.
+- Pump the thread once and consume each managed window's queue separately.
+  Read the queued close event before releasing its handle. Window input is
+  delivered through that window's queue. Do not depend on a global ordering
+  between windows. Mouse movement and resize notifications may coalesce,
+  and an input-loss event tells the consumer to reset gesture state.
+  The legacy `gui_event_next` queue also accepts synthetic events.
+- `GuiSurface.addr` borrows the window framebuffer. Refresh the surface
+  after resize and discard it after close. Native controls belong to their
+  creating window. A close guard can defer a user close until the owning
+  app answers it.
+- Initialize a `TzWidgetTree` before use and call `tree_deinit` when done.
+  IDs belong to their tree and expire on widget removal or tree
+  destruction. Use `widget_add_text` or `widget_set_text` to copy UTF-8
+  text into tree storage. Keep strings declared as borrowed by an API alive
+  for the duration of use, including a custom accessible name or font
+  family. Call layout after geometry changes and publish accessibility
+  when semantic state or clipped bounds change.
+
+### Backend and service discovery
+
+Read `tzgui_native.window_capabilities(&window)` on the owning GUI thread.
+It returns `0` if the window is closed or unavailable. For a live window,
+`tzgui.desktop_backend(caps)` returns a `TZ_GUI_BACKEND_*` ID and
+`tzgui.desktop_has(caps, features)` checks that all requested
+`TZ_GUI_CAP_*` bits are available. XWayland uses the X11 backend ID. The mask
+describes the active backend implementation and the protocols discovered
+so far. Operations can still require permission, a desktop service, user
+input, particular window roles, or supported hardware. In particular,
+portal and accessibility flags indicate compiled integration.
+
+| Capability | Win32 | Linux X11 or XWayland | Native Wayland |
+| --- | --- | --- | --- |
+| Window state query and requests | Yes | Unsupported through this API | XDG toplevel. Maximize and restore report state after a compositor configure. Minimize is a request, since the protocol does not report minimized state. |
+| Native app menus and tray | Yes | Unsupported through this API | Unsupported through this API |
+| File and folder dialog | Windows common dialog | XDG portal build | XDG portal build |
+| Clipboard and file drop | Both | Clipboard | Both with a Wayland data device. Setting clipboard data requires a recent input serial. |
+| Native editors and collections | Yes | Build with Pango and Cairo | Build with Pango and Cairo |
+| Accessibility bridge | UIA and MSAA | AT-SPI build | AT-SPI build |
+| Overlay | Win32 | X11. Alpha appearance requires compositor support. | Layer shell, subcompositor, and viewporter. |
+| GPU presentation | Opt-in Direct3D 11 with GDI fallback | Unsupported through this API | Unsupported through this API |
+| App-owned preedit snapshots | Native controls use Windows IME | XIM with preedit callbacks | `text-input-v3` |
+
+Service-specific APIs document their results. Typically `-1` reports invalid
+input, a closed window or an operation failure, `-2` a capacity or size
+problem, and `-3` an unsupported backend feature. For Wayland, a successfully
+queued maximize request does not guarantee that the compositor accepts it.
+Use the confirmed state for UI decisions.
+
+### Reproduce desktop checks
+
+Build TEZZC with `BUILD_TESTING=ON` and install the compiler and matching
+runtime into a staging SDK. The benchmark runner stages the checkout's
+`.tn` modules alongside that runtime. It runs the retained layout, tree,
+viewport, calculator arithmetic, and public desktop contract, followed by
+instrumented Calculator, Two Windows, and Network Meter runs in bytecode
+and native modes. It writes `baseline.json` under the chosen output path.
+
+Run on the active Windows desktop.
+
+```powershell
+ctest --test-dir <cmake-build> -C Release -R '^host_gui_smoke$' --output-on-failure --no-tests=error
+python benchmarks/gui/desktop_baseline.py <sdk>/bin/tezzc.exe build/gui-baseline --backend win32
+```
+
+Run on Linux with the desktop dependencies and the relevant compositor
+installed. Use the native test executable path reported by `ctest -N -V`.
+
+```sh
+ctest --test-dir <cmake-build> -R 'host_gui_(x11|portal)' --output-on-failure --no-tests=error
+sh TEZZ/tests/gui/desktop-session.sh weston <host_gui_wayland_smoke>
+sh TEZZ/tests/gui/desktop-session.sh sway <host_gui_wayland_smoke>
+sh TEZZ/tests/gui/desktop-session.sh x11 python3 benchmarks/gui/desktop_baseline.py <sdk>/bin/tezzc build/gui-x11 --backend x11
+sh TEZZ/tests/gui/desktop-session.sh weston python3 benchmarks/gui/desktop_baseline.py <sdk>/bin/tezzc build/gui-weston --backend wayland
+sh TEZZ/tests/gui/desktop-session.sh sway python3 benchmarks/gui/desktop_baseline.py <sdk>/bin/tezzc build/gui-sway --backend wayland
+```
+
+The Weston desktop shell checks maximize and restore. The Sway fixture
+checks layer shell and normal windows. Sway 1.11 acknowledged the maximize
+request with a normal state, so its overlay gate leaves the Weston
+maximize-and-restore checks enabled only in the Weston run. Network Meter
+runs on X11 and Sway. On Linux i386, the runner supports
+`--hosted-runtime <runtime-bin> --cflags=-m32` with an i386 toolchain and
+library dependencies.
+
+First-frame time measures process launch through the app's first present
+return. Calculator routes a synthetic digit through its normal text
+handler and records event-to-present time, dirty regions, and the bounding
+pixel area submitted. Network Meter records its first sample-to-present
+time and present count over two seconds. CPU use is relative to one core,
+and memory is the resident working set during that interval. These
+measurements describe the app and runtime pipeline. End-to-end display
+latency requires a compositor or hardware measurement.
+
 ## Native Linux Wayland windows
 
 Build with Wayland client and cursor development libraries, xkbcommon,

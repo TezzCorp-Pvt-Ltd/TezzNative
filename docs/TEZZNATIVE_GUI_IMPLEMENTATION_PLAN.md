@@ -1,6 +1,294 @@
 # TezzNative GUI implementation plan
 
-TezzNative applications define the widget tree, layout, interaction, rendering policy, and application logic in `.tn`. `.tcss` styles retained widgets through the standard library. The TEZZC runtime provides reusable operating-system primitives for windows, input, presentation, fonts, and native services.
+TezzNative will ship a first-party desktop UI stack. Applications write components,
+state, and event handlers in `.tn`, and use `.tcss` for visual design and layout.
+TezzNative owns the component API, layout, styles, event routing, accessibility
+semantics, and developer tools. TEZZC's C runtime adapts that stack to operating
+system windows, input methods, graphics, fonts, and assistive technologies.
+The Linux backend already uses platform libraries where available, including
+Wayland or X11 and optional Pango, Cairo, and GLib. The app author uses
+TezzNative APIs and can build with the TezzNative SDK.
+
+## Initial GUI audit · December 11, 2026
+
+| Area | Working today | What remains |
+| --- | --- | --- |
+| Desktop host | Win32, Linux X11, and native Wayland windows. Independent windows have their own framebuffers and input. Close guards, resize, and event waits exist. | One public window and capability contract. Backend selection, focus, lifecycle, popups, and platform fallbacks need consistent documentation and verification. The macOS GUI backend remains open. |
+| App structure | `tzgui` supplies a retained tree, widget identity, focus, events, damage tracking, and some geometry animation. Examples also use `gui_win` or `tzgui_native` directly. `tzui`, `tnui`, and `tezzui` expose other app and control APIs. | One recommended framework with typed component composition, reusable local state, event routing, app lifecycle, and UI-thread dispatch. The current retained tree uses 256 slots and 96 bytes per widget for copied text storage. |
+| Styles and layout | The retained engine handles absolute, Flex row and column, and Grid placement and spans. TCSS supports class rules, interaction states, colors, typography, spacing, and source-order overrides. | The on-disk sheet is limited to 64 rules, 64 KiB, and whole-pixel lengths. Add scalable rule storage, design tokens, responsive constraints, intrinsic text sizing, RTL, and source-aware diagnostics. Generic themes must also define which styles native child controls support. |
+| Controls and data | The retained core exposes panels, labels, and buttons. Other APIs provide more basic controls. Windows, X11, and Wayland share public APIs for text editing and lists and trees with selection and checkboxes. | Integrate controls into the same app, style, focus, and accessibility workflow. Add scalable data models, virtualized lists, trees and tables, forms, tabs, and menus. Existing controls should be reused wherever their behavior fits. |
+| Text and accessibility | Styled Unicode and color emoji have Windows and enabled Linux paths. Native edits cover Unicode selection and clipboard, rich text and RTF, and password fields. Linux has XIM or compositor-dependent IME support and AT-SPI. Windows has UI Automation and MSAA. | Join native and retained focus and semantics. Cover all first-party controls, value and selection changes, high contrast and reduced motion, grapheme-safe editing, bidi and RTL, and multiple real IMEs and screen readers. |
+| Rendering | CPU framebuffer rendering and dirty rectangles are in use. Windows has opt-in Direct3D 11 presentation and GPU layer primitives. Wayland uses shared-memory buffers. | The retained render loop scans widget slots and sorts intersecting widgets per dirty rectangle. Direct3D presentation uploads CPU-painted pixels. Profile this pipeline before adding accelerated retained rendering. Add frame pacing, cache budgets, and a deterministic software test renderer. |
+| Desktop integration | Native file and folder pickers are available through Windows or a Linux portal. Editors and lists can handle desktop input directly. Network Meter has a Wayland overlay when the compositor supports layer shell and viewporter. | Provide capability-backed APIs for menus, popups, drag and drop, notifications, tray, and clipboard formats. Exercise fractional DPI and mixed-scale monitors. Native Wayland overlay dragging currently stays within one output. |
+| Tools and distribution | The TezzNative VS Code extension handles `.tn` and `.tnx`. Build and package paths exist for GUI programs. Network Meter has Windows MSI and Linux DEB build scripts for ARM64, x64, and x86. | Add TCSS language support, a component catalog, an inspector, stylesheet reload, a project scaffold, and general-purpose app packaging. Document supported Linux dependency baselines and verify published artifacts. |
+
+Source entry points are the [public retained API](../TEZZ/lib/tzgui.tn),
+[widget storage](../TEZZ/lib/tzgui/state.tn), [retained renderer](../TEZZ/lib/tzgui/render.tn),
+[TCSS parser](../TEZZ/lib/tzcss/stylesheet.tn), [desktop runtime](../TEZZC/src/host_gui_backend.c),
+[editor configuration](../tezznative-vscode/package.json), and [backend guide](GUI_CORE.md).
+
+### Verification before Phase 6
+
+- Repository compiler checks passed for Calculator, Network Meter, Notification
+  Settings, Rich Notes, Retained Notes, Two Windows, and the accessibility demo.
+  Bytecode regressions passed for TCSS Grid, retained viewports, and the retained tree.
+- Windows host smoke tests passed on ARM64 and under x64 and x86 emulation.
+  Linux X11, X11 compositor scaling, and both portal smoke tests passed.
+  Headless Weston passed the Wayland window, editor, and collection tests in kiosk
+  mode. The packaged x64 Network Meter passed overlay placement, two-step drag,
+  close, transparency, and theme-change tests under Sway with x64 emulation.
+- The default WSL Wayland run failed its maximize-state assertion once and
+  passed when run again. Repeat the test on controlled compositor sessions and
+  track the request and configure events before using it as a stable release gate.
+- Physical x64 and x86 Windows and Linux retesting, real touch and assistive
+  technology coverage across desktops, and GUI performance on low-end hardware
+  remain open. macOS testing is deferred until suitable hardware is available.
+- The latest Network Meter packages exist locally. The last publication attempt
+  authenticated to Hostinger, then the server returned `/sbin/nologin` for shell
+  commands and closed SFTP. The public manifest still identifies the previous
+  build. Verify the manifest and artifact hashes after publication.
+
+### Framework references
+
+| Reference | What TezzNative should take from it | TezzNative direction |
+| --- | --- | --- |
+| C++ with Qt Quick | Reusable visual components, models and views, and a scene graph that supports animation. [Qt Quick](https://doc.qt.io/qt-6/qtquick-index.html) | Reuse the retained tree. Keep component logic and bindings in `.tn`. |
+| Java with JavaFX | A defined scene graph and clear UI behavior for nodes, layouts, and controls. [JavaFX scene graph](https://openjfx.io/javadoc/25/javafx.graphics/javafx/scene/package-summary.html) | Use `.tcss` as an authored TezzNative format with documented rules and a shared design system. |
+| Flutter | Component composition, state that survives appropriate rebuilds, a portable rendering model, and tools that expose layout and repaint costs. [Flutter architecture](https://docs.flutter.dev/resources/architectural-overview) · [Flutter Inspector](https://docs.flutter.dev/tools/devtools/inspector) | Provide typed components over stable retained handles, style reload, and a native inspector. Keep platform adapters for desktop services. |
+
+## Implementation phases
+
+Phases 1–5 delivered the desktop foundation below. Each subsequent phase
+has a scoped acceptance gate. Desktop promotion is per
+backend and architecture, with physical hardware, emulation, and headless
+verification recorded explicitly.
+
+### Phase 6 · Public API and desktop baseline
+
+**Status** · Complete for the Windows and Linux desktop baseline. The
+[desktop contract](GUI_CORE.md#desktop-application-contract) documents
+ownership, per-window event ordering, and backend-dependent services.
+The capability query works through bytecode, direct native binaries, and
+hosted C.
+
+The Linux x64 baseline exposed a compiler bug. ELF syscall stubs can change
+RSI and RDI, and the shared x64 emitter had treated them as preserved across
+calls. The ELF allocator now keeps live values out of those registers.
+The Two Windows benchmark exercises the regression by logging frame readiness
+and then closing one window while using the other.
+
+The i386 run also exposed a hosted C calling-convention bug. Compiler-lowered
+print calls now identify pointer arguments explicitly so the i386 native
+runtime reads the correct values. On Wayland, a configured resize can submit
+its buffer while the previous frame is pending. Weston maximize and restore
+passed on ARM64 and Intel, including confirmation of the restored size.
+The Sway gate exercises layer shell and regular windows.
+
+- Define `tzgui` as the public app framework entry point and `tzcss` as
+  the style API. Document how advanced use reaches `gui` and `tzgui_native`,
+  how existing `gui_win` and other UI imports continue to work, and how current
+  app authors migrate. Align the README, inventory, and GUI guide.
+- Establish semantic versions and contracts for windows and widget handles,
+  resource ownership, thread affinity, input ordering, and feature discovery.
+  Turn backend differences into queryable capabilities and documented results.
+- Make Win32, X11, Weston, and Sway smoke runs reproducible from the repository.
+  Record start-to-first-frame time, idle CPU and memory, event-to-present
+  latency, repaint work, and test hardware for the current apps. Investigate the
+  intermittent maximize result before treating it as deterministic.
+
+**Acceptance** · Calculator and a small two-window app run in bytecode and
+packaged native modes for each claimed target. The existing examples and
+imports still work. Publish the capability matrix and reproducible baseline.
+
+**Verification** · December 11, 2026. Win32 host smoke tests and the
+unmodified Calculator and Two Windows examples passed on Snapdragon X Elite
+ARM64 and on Intel Core i5-12400F Windows x64 and x86. The Intel x86
+executables ran on the 64-bit Windows desktop. Under WSL on the Intel PC, the
+Linux x64 and i386 native paths passed the X11 and Weston gates. Linux i386
+uses hosted C for the executable and the x64 compiler for bytecode. Linux
+ARM64 passed the X11, Weston, and Sway gates under WSL. These Linux runs used
+headless compositors. Sway also passed the Network Meter overlay interaction
+and appearance checks. Physical touch, broader desktop coverage, and
+macOS verification have their own later gates.
+
+#### Phase 6 performance baseline
+
+Times are medians of three runs unless indicated. First frame measures
+process launch to the first app present, including bytecode compilation
+when using the VM. Calculator's digit timing starts at the application
+event handler. These timings exclude display scanout.
+
+| Hardware and desktop session | Calculator first frame, native / bytecode | Calculator digit to present, native | Calculator native working set |
+| --- | ---: | ---: | ---: |
+| Intel Windows x64 | 39.9 / 155.4 ms | 1.93 ms | 16.4 MiB |
+| Intel Windows x86 | 52.7 / 182.0 ms | 1.79 ms | 14.3 MiB |
+| Intel WSL X11, Linux x64 | 55.2 / 107.7 ms | 0.30 ms | 26.2 MiB |
+| Intel WSL X11, Linux i386 | 58.0 ms / x64 VM | 0.94 ms | 23.1 MiB |
+| Intel WSL Weston, Linux x64 | 36.6 / 105.2 ms | 0.80 ms | 26.7 MiB |
+| Intel WSL Weston, Linux i386 | 43.4 ms / x64 VM | 1.00 ms | 23.9 MiB |
+| Snapdragon Windows ARM64 | 59.0 / 118.8 ms | 1.93 ms | 21.1 MiB |
+| Snapdragon WSL Weston, Linux ARM64 | 36.3 / 235.1 ms | 0.58 ms | 27.0 MiB |
+| Snapdragon WSL Sway, Linux ARM64 | 39.7 / 229.5 ms | 0.85 ms | 27.2 MiB |
+
+On Intel Windows x64, Calculator submitted one dirty region covering
+34,200 pixels for the digit update. Its native idle CPU use was below the
+sampling resolution over the measured interval. Native Network Meter
+presented its first frame in 116.4 ms, used 11.2 MiB, and averaged 0.88% of
+one core over the sample. It called present 11 times in two seconds.
+The [benchmark runner](../benchmarks/gui/desktop_baseline.py) records both
+execution modes, present counts, dirty bounds, and idle CPU and memory in
+JSON. [Verification commands](GUI_CORE.md#reproduce-desktop-checks)
+
+### Phase 7 · Components, application state, and event loop
+
+**Status** · Open. The retained implementation and per-window queues are the starting point.
+
+- Build typed `.tn` composition with stable keyed handles, owned text and
+  callbacks, scoped component state, and allocator-backed tree storage. Define
+  how state and focus survive updates, and what is disposed on unmount.
+- Provide one application event loop with timers, focus scopes, pointer
+  capture, and UI-thread task dispatch. Coalesce resize and repaint work and
+  cancel pending callbacks when a window or component closes.
+- Drive Calculator and Notification Settings through the public app API.
+  Provide a custom paint surface for apps such as Network Meter.
+
+**Acceptance** · A tree beyond the old 256-slot limit can add, move, and remove
+keyed components safely. Reordering preserves the intended focus and state.
+Background work, idle waits, two-window lifetimes, and shutdown pass tests.
+The reference apps compose their UI without direct framebuffer or manual
+event-queue code in each screen.
+
+### Phase 8 · Responsive TCSS and TezzNative design system
+
+**Status** · Open beyond the existing parser and Flex/Grid subset.
+
+- Specify the TCSS grammar and cascade. Add named design tokens, theme
+  variants, scoped component styles, and line-and-column diagnostics.
+  Preserve accepted existing stylesheets and remove fixed rule storage subject
+  to explicit resource limits.
+- Extend Flex with wrapping and intrinsic sizing. Add min and max constraints,
+  percentage and logical units, responsive breakpoints, and Grid track
+  constraints. Define deterministic handling of overflow, fractional pixels,
+  content measurement, spanning, and RTL.
+- Ship a coherent default style with typography, scalable icons, spacing,
+  interaction states, dark and light palettes, high contrast, and reduced
+  motion. Define which values map onto native text and collection controls.
+
+**Acceptance** · Notification Settings adapts to compact and wide windows,
+mixed scaling, longer translated strings, and RTL. All existing styles load.
+A larger sheet and live theme switch preserve widget and input state.
+Geometry and contrast checks cover the supported themes.
+
+### Phase 9 · Controls, navigation, and large data
+
+**Status** · Open as a unified component set. Basic and native controls already exist.
+
+- Ship retained buttons, toggles, checks, radio groups, sliders, progress,
+  text inputs, menus, dialogs, tabs, navigation, and form validation through
+  the shared API. Wrap the existing native controls where their editing or
+  platform behavior is appropriate.
+- Add model-backed lists, trees, and tables with viewport virtualization,
+  selection, sorting, filtering, inline editing, and stable identity.
+  Keep a reusable canvas for charts and custom controls.
+
+**Acceptance** · A reference workspace can open, search, sort, and edit a
+100,000-row fixture while creating only visible row controls plus bounded
+overscan. Keyboard shortcuts, selection, inline editing, dialogs, and labels
+work when moving between retained and native controls.
+
+### Phase 10 · Text, input, and accessibility parity
+
+**Status** · Open for release-level parity. Windows and Linux already have native editors
+and accessibility providers.
+
+- Unify the semantics contract across retained and native controls. Define
+  roles, names, values, state changes, focus, live announcements, and actions.
+  Publish semantics automatically from the app rather than requiring callers
+  to manually synchronize every view.
+- Test grapheme selection, logical and visual caret positions, international
+  shaping, fallback fonts and emoji, composition, and clipboard round trips.
+  Keep password text and preedit context private. Cover keyboard-only use,
+  pointer capture, focus restoration, touch cancellation, and text scaling.
+
+**Acceptance** · External accessibility clients and manual Narrator and Orca
+sessions can complete the reference form and List/Tree workflows. IME tests
+cover composition, cancellation, replacement, and undo with real input
+methods where available. Test and document any compositor-specific limitation.
+
+### Phase 11 · Rendering, animation, and low-end performance
+
+**Status** · Open for the shared retained pipeline. Dirty painting and Windows
+GPU presentation are implemented.
+
+- Measure layout, paint, text, upload, and presentation separately with
+  repeatable traces. Cache ordered render candidates and layout and text
+  results where profiling shows repeated work. Preserve clipping and correct
+  the invalidation of old and new bounds.
+- Use a display list with a deterministic software path, reusable asset and
+  glyph caches, frame-clock animations, and capability-based hardware
+  acceleration where measured to help. Verify fallback after a graphics
+  device or compositor connection is lost.
+
+**Acceptance** · Compare Calculator startup and first frame, Network Meter
+idle use, and workspace scrolling against Phase 6 on physical ARM64 and Intel
+hardware. On a documented older laptop at 1080p, target a p95 frame time within
+16.7 ms for continuous reference scrolling on a 60 Hz display. Verify that a
+static window does not repaint continuously. Record cold and warm results,
+memory peaks, and the software fallback separately.
+
+### Phase 12 · Native desktop services and display parity
+
+**Status** · Partial. Existing foreground windows, dialogs, clipboard, and overlays
+have backend-specific support.
+
+- Finish capability-backed menus, transient windows, drag and drop,
+  notifications, tray, and clipboard integration. Test both usable fallbacks
+  and unsupported results. Honor native window decorations and OS accessibility
+  preferences.
+- Cover fractional scaling, output hot-plug, mixed-scale monitor moves,
+  and pointer and touch. For Wayland overlays, implement cross-output movement
+  where the compositor exposes the required capabilities. Keep normal windows
+  usable on compositors that offer no overlay protocol.
+
+**Acceptance** · Verify core flows on Windows, X11, and representative Wayland
+desktops. Use compositor fixtures for protocol edge cases and physical
+multi-monitor and touch devices for UX verification.
+
+### Phase 13 · Tooling, packaging, and desktop release
+
+**Status** · Open as a general SDK workflow. Standalone Network Meter builders exist.
+
+- Add TCSS syntax support, validation, completion, and source navigation to
+  the VS Code extension and language tooling. Add a widget and style inspector
+  with layout bounds, focus, repaint, and timing diagnostics.
+- Ship a GUI app template, a browsable component catalog, and style and asset
+  reload that preserves app state. Treat native code hot reload as a separate
+  milestone after component ownership and debugging are stable.
+- Generalize the verified MSI and DEB workflow to arbitrary TezzNative GUI
+  apps. Include assets and matched runtimes, define the supported Linux
+  distribution baseline, and test installation, upgrade, uninstall, runtime
+  resolution, and public checksums on each released architecture.
+
+**Acceptance** · A developer can start from the SDK template, edit `.tn` and
+`.tcss`, inspect the running app, and package the same project for the
+supported Windows and Linux targets. A clean system can install and launch
+each published package without the source tree.
+
+### Phase 14 · macOS desktop backend
+
+**Status** · Deferred pending macOS hardware. The public desktop contract applies.
+
+Implement an AppKit platform adapter for windows, event dispatch, text and
+IME, menus, dialogs, clipboard, accessibility, and presentation. Keep
+component and application logic in `.tn`. Add installation and upgrade checks
+once macOS testing is possible. Mobile and web would need separate target
+plans because their windowing, input, packaging, and lifecycle differ.
+
+**Acceptance** · The same reference desktop apps pass the shared contract
+and platform checks on a real Mac, including VoiceOver, multiple displays,
+and the packaged app launch.
+
+## Desktop foundation · Phases 1–5
 
 | Phase | Work | Acceptance |
 | --- | --- | --- |
@@ -10,27 +298,27 @@ TezzNative applications define the widget tree, layout, interaction, rendering p
 | 4. Application framework | Extend reusable controls, theming, text and IME, dialogs, clipboard, accessibility, and multi-window support through the shared API. | Run representative TezzNative apps and accessibility checks per supported backend. Publish platform capabilities and limitations. |
 | 5. Distribution | Package matched native runtimes and application assets. Publish only verified artifacts with checksums. | Fresh Windows MSI and Linux package installs launch from desktop menus. Keep installed SDK and standalone packages independently usable. |
 
-## Current status
+### Foundation delivery notes
 
-### Phase 1 complete
+#### Phase 1 complete
 
 `.tcss` is the on-disk stylesheet format. The loader bounds input and reports
 read or syntax errors. The SDK stages `.tcss` with the examples.
 
-### Phase 2 complete for the documented TCSS subset
+#### Phase 2 complete for the documented TCSS subset
 
 Grid track sizing, placement, spans, and nested Flex run in TezzNative. Tests
 check cascade order, invalid placement, sizing, resize, and pointer interaction
 in the themed notification settings example.
 
-### Phase 3 complete for Windows and the Linux X11 baseline
+#### Phase 3 complete for Windows and the Linux X11 baseline
 
 Network Meter shares one `.tn` source across both operating systems. The
 Linux desktop runtime supplies framebuffer presentation, input, resize,
 overlay appearance, and native adapter counters. The standalone C application
 has been retired. XWayland uses a reflective rim without desktop sampling.
 
-### Phase 4 · Shared desktop features and platform gaps
+#### Phase 4 · Shared desktop features and platform gaps
 
 Linux X11 now supports independent windows on the same GUI thread. Each
 window owns its framebuffer, input queue, resize state, and close guard.
@@ -121,8 +409,9 @@ the fallback on desktops without the required Wayland protocols.
 Broader Wayland compositor coverage, cross-output overlay movement, and
 the macOS backend remain open. macOS verification is deferred.
 
-### Phase 5 standalone distribution verified
+#### Phase 5 standalone distribution verified locally
 
 The Windows and Linux packages carry the matched runtime. The Linux 32-bit
-package uses hosted C lowering from the same `.tn` entry point. Complete Phase
-4 platform gates before promoting those APIs in a full SDK release.
+package uses hosted C lowering from the same `.tn` entry point. The current
+Linux Network Meter packages require glibc 2.43 or newer. Broader SDK packaging
+and release promotion are tracked in Phase 13.

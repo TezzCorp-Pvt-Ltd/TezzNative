@@ -82,6 +82,13 @@ support notes.
   native Wayland editors, with one-step undo and password privacy.
 - Added native Wayland overlays with layer shell, including Network Meter's
   rounded translucent body, desktop appearance, and mouse or touch dragging.
+- Documented the TezzNative desktop API version and added per-window capability
+  discovery for Win32, X11, and Wayland. Added reproducible desktop checks and
+  a reference-app performance baseline.
+- Fixed native Linux x64 code generation across syscall-backed calls and
+  corrected the pointer arguments for print calls lowered through hosted C.
+  Wayland now submits resized buffers without waiting on an old frame and
+  restores the previous window size when the compositor leaves it unspecified.
 - Added Windows color emoji rendering for styled framebuffer text and native
   text layers through DirectWrite and Direct2D.
 - Enabled native Windows x86 GUI executables with the matching 32-bit SDK.
