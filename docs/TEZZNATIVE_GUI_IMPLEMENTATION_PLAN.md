@@ -435,6 +435,14 @@ offers, timeout, and cancellation when a receiver disables drops or closes.
 The public desktop API can start an outbound copy drag on native Wayland
 from a pointer press or touch gesture. It reports delivery or cancellation,
 encodes absolute UTF-8 paths, and supports app cancellation. The compositor
+Display changes keep X11 resize limits in 96-DPI units. Windows collection
+captions and bodies stay aligned through live resize and DPI-only changes.
+The XWayland touch fixture verifies that overlays stay under the finger
+when DPI changes mid-drag. The managed app loop repaints retained widgets
+and custom canvases even when a DPI change leaves the framebuffer size
+unchanged.
+[Display and input behavior](GUI_CORE.md#windows-input-events)
+
 tests verify a separate drop target, and the language contract exercises the
 native and bytecode entry points.
 [File drag API and test commands](GUI_CORE.md#desktop-services-and-display-changes)

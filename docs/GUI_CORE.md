@@ -696,10 +696,12 @@ The [two-window example](../TEZZ/examples/dx/native_two_windows.tn)
 composites a label over its gradient panel. Use native edit controls for
 editable text.
 
-Regular Windows apps can call `fb_window_limits(min_w, min_h, max_w, max_h)`
-to bound interactive client resizing in 96-DPI units. Zero disables the
-corresponding application bound. The host scales the bounds for the monitor
-and accounts for the window frame and menu. `fb_window_title(title)` updates
+Call `fb_window_limits(min_w, min_h, max_w, max_h)` to bound interactive
+client resizing in 96-DPI units on Windows, X11 and Wayland. Zero disables the
+corresponding application bound. Windows includes the frame and menu in
+the outer-window constraints. X11 refreshes its pixel size hints when DPI
+changes, including for windows opened with pixel dimensions. Wayland
+passes logical limits to the compositor. `fb_window_title(title)` updates
 the UTF-8 caption. Read or change the window state with
 `fb_window_state()` and `fb_window_show(state)`. The supported values are
 `TZ_WINDOW_NORMAL`, `TZ_WINDOW_MINIMIZED`, and `TZ_WINDOW_MAXIMIZED`.
@@ -1315,6 +1317,9 @@ Coordinates outside the framebuffer indicate that the pointer left it.
 Windows supplies a suggested window position and size on per-monitor DPI
 changes. The backend applies that rectangle. Use `fb_sync_resize` after
 processing the queued input and refresh layout for the new framebuffer.
+Native collection captions keep their DPI-scaled height during the
+transition. The managed `tzgui.app` loop runs layout and repaints on a
+DPI change even when the framebuffer dimensions stay the same.
 
 The [Windows touch check](../TEZZ/tests/gui/native_touch_windows.ps1)
 injects a contact through Windows on an interactive desktop. It verifies
@@ -1323,8 +1328,9 @@ suppression of the corresponding mouse button events.
 
 The [Xwayland touch check](../TEZZ/tests/gui/xwayland_touch_session.sh)
 uses Weston 14 to send two contacts through XInput. It also checks native
-editor focus, cancellation on focus loss, overlay dragging, and file drops
-to an independent XDND target. Set `TN_X11_DRAG_LANGUAGE=1` to verify
+editor focus, cancellation on focus loss, the overlay grip during a DPI
+change, and file drops to an independent XDND target. Set
+`TN_X11_DRAG_LANGUAGE=1` to verify
 the native and bytecode API with the same touch fixture. Pass the
 directory containing `libtnrt-native.so` and run with permission to create
 mount and network namespaces. The fixture uses an isolated X server.
