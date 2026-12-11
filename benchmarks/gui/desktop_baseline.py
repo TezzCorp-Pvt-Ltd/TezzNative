@@ -180,6 +180,33 @@ def workspace(source):
 """)
 
 
+def compact_workspace(source):
+    source = replace(source, '"TezzNative Workspace", 920, 650', '"TezzNative Workspace", 190, 210')
+    return replace(source, "        ret tzgui.app.app_run(&app)", """        if tzgui.app.app_step(&app) != 1: ret 60
+        tree:*TzWidgetTree = &window.tree
+        pane:TzRect
+        field:TzRect
+        edit:TzRect
+        if tzgui.widget_get_bounds(tree, work.records, &pane) != 0 || pane.x + pane.w > tree[0].width: ret 61
+        if tzgui.widget_get_bounds(tree, work.search.anchor, &field) != 0 || tzgui.widget_get_bounds(tree, work.edit_button, &edit) != 0: ret 62
+        if field.x + field.w > pane.x + pane.w || edit.y < field.y + field.h: ret 63
+        if tzgui.navigation.navigation_show(tree, &work.tabs, 3, true) != 1 || tzgui.app.app_step(&app) != 1: ret 64
+        if tzgui.widget_get_bounds(tree, work.form, &pane) != 0 || pane.y + pane.h > tree[0].height: ret 65
+        if tzgui.app.app_focus(&window, work.form) != 0: ret 66
+        page:GuiEvent = GuiEvent{kind:TZ_EVENT_KEY, key:35}
+        if tzgui.app.app_send_event(&window, &page) != 0 || tzgui.app.app_step(&app) != 1: ret 67
+        scroll_x:int
+        scroll_y:int
+        if tzgui.widget_scroll_get(tree, work.form, &scroll_x, &scroll_y) != 0 || scroll_x != 0 || scroll_y <= 0: ret 68
+        if tzgui.widget_get_bounds(tree, work.chart, &edit) != 0 || edit.y + edit.h != pane.y + pane.h: ret 69
+        page.key = 36
+        if tzgui.app.app_send_event(&window, &page) != 0 || tzgui.app.app_step(&app) != 1: ret 70
+        if tzgui.app.app_focus(&window, work.name.anchor) != 0 || gui_win.fb_edit_focused() != work.name.handle: ret 71
+        say("PASS Compact Workspace reflow, keyboard scrolling and native editor")
+        ret 0
+""")
+
+
 
 def process_output(stream, output):
     for line in stream:
@@ -355,9 +382,12 @@ def main():
     workspace_source = args.output / "workspace_probe.tn"
     workspace_source.write_text(workspace((EXAMPLES / "workspace.tn").read_text(encoding="utf-8")),
                                 encoding="utf-8")
+    compact = args.output / "compact_workspace_probe.tn"
+    compact.write_text(compact_workspace((EXAMPLES / "workspace.tn").read_text(encoding="utf-8")),
+                       encoding="utf-8")
     for source in (TESTS / "desktop_framework.tn", TESTS / "desktop_work.tn",
                    regression / "tzgui_data_index.tn",
-                   regression / "tzcss_responsive.tn", settings, workspace_source):
+                   regression / "tzcss_responsive.tn", TESTS / "overflow.tn", settings, workspace_source, compact):
         for command in ([args.compiler, "run", source, "--bc"], [build(source)]):
             print(run(command).strip(), flush=True)
 

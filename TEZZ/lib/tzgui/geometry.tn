@@ -153,9 +153,13 @@ fn _tree_scrollbar(tree:*TzWidgetTree, slot:int, axis:int, track:*TzRect, thumb:
   ret 1
 
 fn _tree_clip_ancestors(tree:*TzWidgetTree, slot:int, bounds:*TzRect) -> int:
+  window:TzRect = TzRect{w:tree[0].width, h:tree[0].height}
+  if frame.tz_rect_intersect(bounds, bounds, &window) == 0: ret 0
   current:int = tree[0].widgets[slot].parent_slot
   while current >= 0:
-    if tree[0].widgets[current].responsive.clip > 0 || tree[0].widgets[current].scroll_width > 0 || tree[0].widgets[current].scroll_height > 0:
+    parent:*TzWidget = &tree[0].widgets[current]
+    clip_layout:bool = parent[0].responsive.dpi > 0 && parent[0].layout_mode != 0 && parent[0].responsive.clip != 0
+    if clip_layout || parent[0].responsive.clip > 0 || parent[0].scroll_width > 0 || parent[0].scroll_height > 0:
       viewport:TzRect
       _tree_screen_rect(tree, current, &viewport)
       _tree_viewport_size(&tree[0].widgets[current], &viewport)
@@ -359,7 +363,9 @@ fn _text_break(byte:int) -> bool:
 fn _text_advance(text:str, buffer:*char, bytes:int, size:int, weight:int, family:str) -> int:
   memcpy(buffer, text as *char, bytes)
   buffer[bytes] = 0 as char
-  advance:int = gui.gui_text_measure(buffer, size, weight, family)
+  ink:[int;4]
+  advance:int = gui.gui_text_bounds(buffer, size, weight, family, &ink[0])
+  if advance >= 0 && ink[2] - ink[0] > advance: advance = ink[2] - ink[0]
   if advance > 0 || bytes == 0: ret advance
   // Measurement can run before a hosted window exists.
   glyphs:int = 0
@@ -379,7 +385,8 @@ fn _responsive_text(tree:*TzWidgetTree, slot:int, available:int, surface:*GuiSur
   step:int = (size * 5 + 3) / 4
   lines:int = 0
   buffer:[char;4097]
-  while text[0] != 0 && (surface == 0 || lines * step < rect[0].h):
+  if available <= 0: ret 0
+  while text[0] != 0 && (surface == 0 || lines * step + step <= rect[0].h || lines == 0):
     i:int = 0
     best:int = 0
     while text[i] != 0 && text[i] != 10 && text[i] != 13 && i < 4092:
@@ -388,25 +395,28 @@ fn _responsive_text(tree:*TzWidgetTree, slot:int, available:int, surface:*GuiSur
         if _text_advance(text, &buffer[0], i, size, weight, family) > available: break
         best = i
     if best == 0 && i > 0:
-      // Binary search the bytes to find a fitting UTF-8 scalar boundary.
+      // Inspect the first scalar as well when the byte midpoint lands
+      // inside a multi-byte sequence at the start of the line.
       low:int = 0
       high:int = i
       while high - low > 1:
         mid:int = (low + high) / 2
         while mid > low && (text[mid] as int & 192) == 128:
           mid = mid - 1
-        if mid == low: break
+        if mid == low:
+          mid = _text_next(text, low)
+          if mid >= high: break
         if _text_advance(text, &buffer[0], mid, size, weight, family) <= available: low = mid
         else: high = mid
       best = low
       if best == 0: best = _text_next(text, 0)
     if surface != 0 && best > 0:
-      width:int = _text_advance(text, &buffer[0], best, size, weight, family)
-      x:int = rect[0].x
-      align:int = _text_alignment(widget)
-      if align == 1: x = x + (available - width) / 2
-      if align == 2: x = x + available - width
-      gui.gui_text_style(surface, x, rect[0].y + lines * step, &buffer[0], color, size, weight, family)
+      memcpy(&buffer[0], text as *char, best)
+      buffer[best] = 0 as char
+      line:TzRect = TzRect{x:rect[0].x, y:rect[0].y + lines * step, w:available, h:step}
+      placed:TzWidgetTextPlacement
+      if _text_placement(&buffer[0], &line, _text_alignment(widget), size, weight, family, &placed) > 0:
+        gui.gui_text_style(surface, placed.x, placed.y, &buffer[0], color, size, weight, family)
     text = (text as *char + best) as str
     while text[0] == ' ' || text[0] == 9:
       text = (text as *char + 1) as str
@@ -445,13 +455,9 @@ struct TzWidgetTextPlacement:
   family:str
   ink:TzRect
 
-fn _tree_text_placement(tree:*TzWidgetTree, slot:int, rect:*TzRect, out:*TzWidgetTextPlacement) -> int:
-  text:str = tree[0].widgets[slot].text as str
-  if text == 0 || text[0] == 0 as char:
+fn _text_placement(text:str, rect:*TzRect, align:int, size:int, weight:int, family:str, out:*TzWidgetTextPlacement) -> int:
+  if rect[0].w <= 0 || rect[0].h <= 0 || text == 0 || text[0] == 0 as char:
     ret 0
-  size:int = _tree_font_size(tree, slot)
-  weight:int = _tree_font_weight(tree, slot)
-  family:str = _tree_font_family(tree, slot)
   ink:[int;4]
   advance:int = gui.gui_text_bounds(text, size, weight, family, &ink[0])
   if advance < 0:
@@ -462,17 +468,14 @@ fn _tree_text_placement(tree:*TzWidgetTree, slot:int, rect:*TzRect, out:*TzWidge
     ink[3] = size
   if ink[2] <= ink[0] || ink[3] <= ink[1]:
     ret 0
-  x:int = rect[0].x + tree[0].widgets[slot].pad_left
-  y:int = rect[0].y + tree[0].widgets[slot].pad_top
-  w:int = rect[0].w - tree[0].widgets[slot].pad_left - tree[0].widgets[slot].pad_right
   ink_width:int = ink[2] - ink[0]
   ink_height:int = ink[3] - ink[1]
-  if _text_alignment(&tree[0].widgets[slot]) == 1:
-    x = x + (w - ink_width) / 2 - ink[0]
-  if _text_alignment(&tree[0].widgets[slot]) == 2:
-    x = x + w - ink[2]
-  if tree[0].widgets[slot].pad_top == 0 && tree[0].widgets[slot].pad_bottom == 0:
-    y = y + (rect[0].h - ink_height) / 2 - ink[1]
+  x:int = rect[0].x - ink[0]
+  y:int = rect[0].y - ink[1]
+  slack:int = rect[0].w - ink_width
+  if align == 1 && slack > 0: x = x + slack / 2
+  if align == 2: x = x + slack
+  if rect[0].h > ink_height: y = y + (rect[0].h - ink_height) / 2
   out[0].x = x
   out[0].y = y
   out[0].size = size
@@ -484,30 +487,30 @@ fn _tree_text_placement(tree:*TzWidgetTree, slot:int, rect:*TzRect, out:*TzWidge
   out[0].ink.h = ink_height
   ret 1
 
+fn _tree_content_rect(widget:*TzWidget, rect:*TzRect) -> TzRect:
+  ret TzRect{x:rect[0].x + widget[0].pad_left, y:rect[0].y + widget[0].pad_top, w:rect[0].w - widget[0].pad_left - widget[0].pad_right, h:rect[0].h - widget[0].pad_top - widget[0].pad_bottom}
+
 fn _tree_draw_text(tree:*TzWidgetTree, surface:*GuiSurface, slot:int, rect:*TzRect, color:int, clip:*TzRect) -> int:
   widget:*TzWidget = &tree[0].widgets[slot]
-  if widget[0].responsive.dpi > 0:
-    content:TzRect = TzRect{x:rect[0].x + widget[0].pad_left, y:rect[0].y + widget[0].pad_top, w:rect[0].w - widget[0].pad_left - widget[0].pad_right, h:rect[0].h - widget[0].pad_top - widget[0].pad_bottom}
-    clipped:TzRect
-    if frame.tz_rect_intersect(&clipped, &content, clip) == 0: ret 0
-    gui.gui_clip_set(surface, clipped.x, clipped.y, clipped.w, clipped.h)
-    defer gui.gui_clip_set(surface, clip[0].x, clip[0].y, clip[0].w, clip[0].h)
-    if widget[0].responsive.text_wrap > 0:
-      if widget[0].kind == tzgui.state._get_TZ_WIDGET_BUTTON() && widget[0].pad_top == 0 && widget[0].pad_bottom == 0:
-        height:int = _responsive_text(tree, slot, content.w, 0 as *GuiSurface, 0 as *TzRect, 0)
-        if height < content.h:
-          content.y = content.y + (content.h - height) / 2
-          content.h = height
-      _responsive_text(tree, slot, content.w, surface, &content, color)
-      ret 0
-    ret _tree_draw_single_text(tree, surface, slot, rect, color)
-  ret _tree_draw_single_text(tree, surface, slot, rect, color)
-
-fn _tree_draw_single_text(tree:*TzWidgetTree, surface:*GuiSurface, slot:int, rect:*TzRect, color:int) -> int:
-  placed:TzWidgetTextPlacement
-  if _tree_text_placement(tree, slot, rect, &placed) == 0:
+  text:str = widget[0].text as str
+  if text == 0 || text[0] == 0: ret 0
+  content:TzRect = _tree_content_rect(widget, rect)
+  clipped:TzRect
+  if frame.tz_rect_intersect(&clipped, &content, clip) == 0: ret 0
+  gui.gui_clip_set(surface, clipped.x, clipped.y, clipped.w, clipped.h)
+  defer gui.gui_clip_set(surface, clip[0].x, clip[0].y, clip[0].w, clip[0].h)
+  if widget[0].responsive.text_wrap > 0:
+    if widget[0].kind == tzgui.state._get_TZ_WIDGET_BUTTON():
+      height:int = _responsive_text(tree, slot, content.w, 0 as *GuiSurface, 0 as *TzRect, 0)
+      if height < content.h:
+        content.y = content.y + (content.h - height) / 2
+        content.h = height
+    _responsive_text(tree, slot, content.w, surface, &content, color)
     ret 0
-  ret gui.gui_text_style(surface, placed.x, placed.y, tree[0].widgets[slot].text as str, color, placed.size, placed.weight, placed.family)
+  placed:TzWidgetTextPlacement
+  if _text_placement(text, &content, _text_alignment(widget), _tree_font_size(tree, slot), _tree_font_weight(tree, slot), _tree_font_family(tree, slot), &placed) == 0:
+    ret 0
+  ret gui.gui_text_style(surface, placed.x, placed.y, text, color, placed.size, placed.weight, placed.family)
 
 fn _tree_draw_system_icon(surface:*GuiSurface, x:int, y:int, size:int, icon_id:int, color:int) -> int:
   if surface[0].addr == 0 || surface[0].addr != os.fb_addr() || os.fb_host_windowing() == 0:
@@ -720,11 +723,16 @@ fn _tree_widget_text_bounds(tree:*TzWidgetTree, slot:int, out:*TzRect) -> int:
     ret 0
   rect:TzRect
   _tree_screen_rect(tree, slot, &rect)
+  widget:*TzWidget = &tree[0].widgets[slot]
+  content:TzRect = _tree_content_rect(widget, &rect)
+  out[0] = TzRect{}
+  if widget[0].text[0] == 0 || content.w <= 0 || content.h <= 0: ret 0
+  if widget[0].responsive.text_wrap > 0:
+    out[0] = content
+    ret _tree_clip_ancestors(tree, slot, out)
   placed:TzWidgetTextPlacement
-  if _tree_text_placement(tree, slot, &rect, &placed) == 0:
-    out[0] = TzRect{}
-    ret 0
-  out[0] = placed.ink
+  if _text_placement(widget[0].text as str, &content, _text_alignment(widget), _tree_font_size(tree, slot), _tree_font_weight(tree, slot), _tree_font_family(tree, slot), &placed) == 0: ret 0
+  if frame.tz_rect_intersect(out, &placed.ink, &content) == 0: ret 0
   ret _tree_clip_ancestors(tree, slot, out)
 
 fn _tree_widget_render_bounds(tree:*TzWidgetTree, slot:int, out:*TzRect) -> int:
@@ -740,12 +748,4 @@ fn _tree_widget_render_bounds(tree:*TzWidgetTree, slot:int, out:*TzRect) -> int:
   out[0].y = out[0].y - extent
   out[0].w = out[0].w + extent * 2
   out[0].h = out[0].h + extent * 2
-  text_rect:TzRect
-  if _tree_widget_text_bounds(tree, slot, &text_rect) > 0:
-    combined:TzRect
-    frame.tz_rect_union(&combined, out, &text_rect)
-    out[0].x = combined.x
-    out[0].y = combined.y
-    out[0].w = combined.w
-    out[0].h = combined.h
   ret _tree_clip_ancestors(tree, slot, out)

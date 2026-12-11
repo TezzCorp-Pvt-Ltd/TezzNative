@@ -1,0 +1,85 @@
+import "frame"
+import "gui"
+import "tzcss"
+import "tzgui"
+import "tzgui.app"
+
+fn layout_clipping() -> int:
+    unsafe:
+        tree:TzWidgetTree
+        if tzgui.tree_init(&tree, 160, 80) != 0: ret 1
+        defer tzgui.tree_deinit(&tree)
+        sheet:TzCssSheet = TzCssSheet{}
+        defer tzcss.css_sheet_deinit(&sheet)
+        source:str = ".flex { display: flex; align-items: center; } .grid { display: grid; grid-template-columns: 100px; } .escape { overflow: visible; } .button { min-width: 80px; }"
+        diagnostic:TzCssDiagnostic
+        if tzcss.css_sheet_replace(&sheet, source, &diagnostic) != 0:
+            say("Stylesheet error at ", diagnostic.offset)
+            ret 2
+        spec:TzWidgetSpec = TzWidgetSpec{kind:1, visible:1, x:10, y:10, w:40, h:24}
+        panel:int = tzgui.widget_add(&tree, &spec)
+        spec = TzWidgetSpec{kind:3, visible:1, parent:panel, w:100, h:60, text:"Overflow test"}
+        button:int = tzgui.widget_add(&tree, &spec)
+        env:TzCssEnvironment = TzCssEnvironment{width:160, height:80, dpi:96}
+        if tzcss.css_sheet_apply_in(&sheet, &tree, panel, "flex", "", &env) != 1: ret 3
+        if tzcss.css_sheet_apply_in(&sheet, &tree, button, "button", "", &env) != 1: ret 4
+        if tzgui.tree_layout(&tree) < 0: ret 5
+        bounds:TzRect
+        if tzgui.widget_get_bounds(&tree, button, &bounds) != 0 || bounds.y != 10 || bounds.h != 24: ret 6
+        if tzgui.tree_hit_test(&tree, 30, 15) != button || tzgui.tree_hit_test(&tree, 55, 15) == button: ret 7
+        if tzcss.css_sheet_apply_in(&sheet, &tree, panel, "grid", "", &env) != 1 || tzgui.tree_layout(&tree) < 0: ret 8
+        if tzgui.tree_hit_test(&tree, 55, 15) == button: ret 9
+        if tzcss.css_sheet_apply_in(&sheet, &tree, panel, "grid escape", "", &env) != 2 || tzgui.tree_layout(&tree) < 0: ret 10
+        if tzgui.tree_hit_test(&tree, 55, 15) != button: ret 11
+        if tzgui.widget_update_bounds(&tree, panel, 150, 0, 40, 22) != 0 || tzgui.tree_layout(&tree) < 0: ret 12
+        if tzgui.tree_hit_test(&tree, 155, 10) != button || tzgui.tree_hit_test(&tree, 161, 10) != 0: ret 13
+    ret 0
+
+fn rendered_text() -> int:
+    app:TzApp = TzApp{}
+    window:TzAppWindow = TzAppWindow{}
+    unsafe:
+        if tzgui.app.app_open(&app, &window, "Retained text overflow", 250, 120) != 0: ret 20
+        defer tzgui.app.app_deinit(&app)
+        tree:*TzWidgetTree = &window.tree
+        tzgui.tree_set_clear_color(tree, 0)
+        style:TzWidgetStyle
+        tzgui.widget_style_init(&style, 0, 0xFFFFFF)
+        style.font_size = 20
+        style.text_align = 1
+        spec:TzWidgetSpec = TzWidgetSpec{kind:2, visible:1, x:14, y:12, w:68, h:36, text:"Long international caption · العربية · 仮名"}
+        caption:int = tzgui.widget_add(tree, &spec)
+        tzgui.widget_set_style(tree, caption, &style)
+        if tzgui.app.app_step(&app) != 1: ret 21
+        bounds:TzRect
+        if tzgui.widget_get_bounds(tree, caption, &bounds) != 0: ret 21
+        surface:*GuiSurface = &window.native.surf
+        pixels:int = 0
+        top:int = surface[0].height
+        bottom:int = -1
+        y:int = 0
+        while y < surface[0].height:
+            x:int = 0
+            while x < surface[0].width:
+                if (gui.gui_getpixel(surface, x, y) & 0xFFFFFF) != 0:
+                    if x < bounds.x || x >= bounds.x + bounds.w || y < bounds.y || y >= bounds.y + bounds.h:
+                        say("Unexpected ink at ", x, ", ", y, " outside ", bounds.x, ", ", bounds.y, ", ", bounds.w, ", ", bounds.h)
+                        ret 22
+                    pixels = pixels + 1
+                    if y < top: top = y
+                    if y > bottom: bottom = y
+                x = x + 1
+            y = y + 1
+        center_error:int = top + bottom - 2 * bounds.y - bounds.h
+        if pixels < 20 || center_error < -5 || center_error > 5:
+            say("Unexpected ink count or center ", pixels, " ", top, " ", bottom)
+            ret 23
+    ret 0
+
+fn main() -> int:
+    layout:int = layout_clipping()
+    if layout != 0: ret layout
+    text:int = rendered_text()
+    if text != 0: ret text
+    say("PASS layout, paint, hit testing and international text overflow")
+    ret 0

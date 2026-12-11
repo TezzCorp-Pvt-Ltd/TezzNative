@@ -246,9 +246,17 @@ work when moving between retained and native controls.
 
 ### Phase 10 · Text, input, and accessibility parity
 
-**Status** · The shared semantics and automated desktop checks are implemented.
-Manual Narrator and Orca walkthroughs and an installed Windows IME candidate
-session remain open.
+**Status** · Shared text and input geometry, retained overflow handling,
+and automated accessibility checks are implemented. Orca's Weston speech log
+confirms the spoken expansion state of a Workspace tree item. Full Narrator
+and Orca walkthroughs and an installed Windows IME candidate session remain
+open.
+
+Labels and table cells clip to their content boxes. Responsive Flex and Grid
+clip descendants by default and preserve explicit `overflow: visible`.
+Workspace and Notification Settings reflow and scroll in compact windows.
+Desktop gates exercise pixel clipping, hit testing, keyboard scrolling, and
+native editor focus in a compact window.
 
 The app loop publishes retained roles, names, range values, states, virtual
 rows, and live status. Native text controls expose their own editing

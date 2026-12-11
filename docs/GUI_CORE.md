@@ -605,7 +605,17 @@ is a length or `fr`. Extra rows size automatically, up to 256 rows. Explicit
 cells reserve space first. Grid and flex allocate fractional shares in source
 order. RTL mirrors horizontal geometry while preserving widget identity,
 tab order, and explicit grid numbering. Minimum sizes can cause overflow.
-`overflow: hidden` clips descendants to the container on paint and hit-test.
+Responsive Flex and Grid containers clip descendants by default.
+`overflow: hidden` also applies this clipping to absolute containers.
+`overflow: visible` permits a child to extend beyond its container.
+The window and scroll viewports bound painting, hit testing, focus, and
+native input geometry. Retained text stays within its own padded content
+box, including inside a container with `overflow: visible`. For oversized
+content that needs to remain reachable, set a content extent with
+`widget_set_viewport` and enable scrollbars with `widget_set_scrollbars`.
+Flex and Grid size their tracks using the area inside the scrollbar gutters.
+The Workspace and Notification Settings examples use vertical scrolling
+for short windows and reflow their controls at narrow widths.
 Overlapping explicit Grid cells and out-of-range placements return `-2`
 from layout.
 
@@ -755,8 +765,9 @@ protocol fixture verifies composition cancellation, UTF-8 replacement as one
 undo step, and surrounding-text privacy. X11 also exercises XIM composition.
 Wayland input methods depend on compositor support for `text-input-v3`. The
 protocol fixture supplies a deterministic input method through Weston.
-Manual spoken-output walkthroughs with Narrator and Orca and an installed
-Windows IME candidate session are open.
+Orca's speech log on Weston confirms the spoken expanded state during the
+Workspace tree check. Full spoken-output walkthroughs with Narrator and
+Orca and an installed Windows IME candidate session are open.
 
 ```powershell
 powershell -NoProfile -File TEZZ/tests/gui/semantics_windows.ps1 -Compiler <tezzc.exe> -SdkRoot <sdk> -Output build/gui-semantics
