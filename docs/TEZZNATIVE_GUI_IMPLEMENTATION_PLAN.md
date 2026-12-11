@@ -246,15 +246,13 @@ work when moving between retained and native controls.
 
 ### Phase 10 · Text, input, and accessibility parity
 
-**Status** · Shared text and input geometry, retained overflow handling,
-and automated accessibility checks are implemented. Windows UI Automation
-and Linux AT-SPI both receive Workspace error and success announcements.
-Orca's Weston logs include tree navigation and spoken validation. Live
-Fcitx5/Mozc on X11 passes composition, cancellation, replacement, and undo.
-Narrator read the Workspace name field label. The Windows host regression
-verifies that a native editor keeps composition keystrokes and that window
-shortcuts resume afterward. The full Narrator and Orca walkthroughs and
-the Windows IME candidate session remain open.
+**Status** · Complete on the tested Windows and Linux desktops. Live
+Narrator and Orca sessions verified the Workspace form label, validation
+messages, list selection, and tree navigation. External UI Automation and
+AT-SPI checks verify the same accessibility interfaces. Microsoft Japanese
+IME on Intel Windows and Fcitx5/Mozc on X11 verify composition,
+cancellation, selection replacement, and a single undo. The Windows host
+regression also verifies that window shortcuts resume after composition.
 
 Labels and table cells clip to their content boxes. Responsive Flex and Grid
 clip descendants by default and preserve explicit `overflow: visible`.

@@ -94,6 +94,7 @@ try {
         if ($probePath) {
             $probeLog = Join-Path $outputPath 'uia-notifications.log'
             $probe = Start-Process -WindowStyle Hidden -FilePath $probePath -ArgumentList ([string]$app.Id) -RedirectStandardOutput $probeLog -PassThru
+            $null = $probe.Handle
             $null = Wait-Node { (Get-Content -LiteralPath $probeLog -Raw -ErrorAction SilentlyContinue) -match 'listener ready' } 'UIA event listener'
         }
         $table = Wait-Node { $root.Find('Task records') } 'Task records'
@@ -140,7 +141,10 @@ try {
                 $events = Get-Content -LiteralPath $probeLog -Raw -ErrorAction SilentlyContinue
                 $events -match '(?m)^UI Automation notification: Required\.' -and $events -match '(?m)^UI Automation notification: Name accepted\.'
             } 'both UIA notifications'
-            'PASS external UI Automation received the error and success notifications'
+            if (!$probe.WaitForExit(5000) -or $probe.ExitCode -ne 0) {
+                throw "UI Automation probe failed to verify the native editor. See $probeLog"
+            }
+            'PASS external UI Automation verified the named edit and received both validation notifications'
         }
         'PASS external MSAA table, tree, range, labeled native editor and form'
     } finally {

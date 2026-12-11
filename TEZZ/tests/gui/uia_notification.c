@@ -42,6 +42,36 @@ static BOOL CALLBACK find_workspace(HWND window, LPARAM context) {
     return FALSE;
 }
 
+static int named_workspace_edit(IUIAutomation5 *uia, IUIAutomationElement *window) {
+    VARIANT type;
+    VariantInit(&type);
+    V_VT(&type) = VT_I4;
+    V_I4(&type) = UIA_EditControlTypeId;
+    IUIAutomationCondition *condition = NULL;
+    if (FAILED(IUIAutomation5_CreatePropertyCondition(uia, UIA_ControlTypePropertyId, type, &condition))) return 0;
+    IUIAutomationElementArray *edits = NULL;
+    HRESULT status = IUIAutomationElement_FindAll(window, TreeScope_Descendants, condition, &edits);
+    IUIAutomationCondition_Release(condition);
+    if (FAILED(status) || !edits) return 0;
+    int count = 0;
+    IUIAutomationElement *edit = NULL;
+    IUIAutomationElementArray_get_Length(edits, &count);
+    if (count == 1) IUIAutomationElementArray_GetElement(edits, 0, &edit);
+    IUIAutomationElementArray_Release(edits);
+    if (!edit) return 0;
+    BSTR name = NULL;
+    IUnknown *pattern = NULL;
+    BOOL focusable = FALSE;
+    IUIAutomationElement_get_CurrentName(edit, &name);
+    IUIAutomationElement_get_CurrentIsKeyboardFocusable(edit, &focusable);
+    IUIAutomationElement_GetCurrentPattern(edit, UIA_ValuePatternId, &pattern);
+    int passed = name && !wcscmp(name, L"Workspace name") && focusable && pattern;
+    if (pattern) IUnknown_Release(pattern);
+    SysFreeString(name);
+    IUIAutomationElement_Release(edit);
+    return passed;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 1;
     WindowSearch search = { .pid = (DWORD)strtoul(argv[1], NULL, 10) };
@@ -67,8 +97,10 @@ int main(int argc, char **argv) {
     fflush(stdout);
     for (int i = 0; i < 100 && mentions != 3; ++i) Sleep(100);
     IUIAutomation5_RemoveNotificationEventHandler(uia,element,&handler);
+    int edit_ok = mentions == 3 && named_workspace_edit(uia,element);
+    if (edit_ok) puts("UI Automation found the named native edit and its value pattern");
     IUIAutomationElement_Release(element);
     IUIAutomation5_Release(uia);
     CoUninitialize();
-    return mentions == 3 ? 0 : 6;
+    return mentions != 3 ? 6 : (edit_ok ? 0 : 7);
 }

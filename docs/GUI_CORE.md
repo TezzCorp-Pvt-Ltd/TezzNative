@@ -756,7 +756,10 @@ still report UTF-16 offsets. Linux AT-SPI interfaces report Unicode character
 offsets. Composition previews remain separate from committed editor text.
 On Windows, native editors keep keystrokes during IME composition so that
 window shortcuts cannot interrupt candidate selection. Shortcuts resume when
-the composition ends. The Windows host test covers both cases.
+the composition ends. Plain-text editors preserve selected text during
+composition and replace it in one undoable step when the user commits a
+candidate. The Windows host test covers shortcut routing, and the Microsoft
+Japanese IME check covers cancellation, replacement, and undo.
 Password controls mask accessible text, suppress copy, cut, and undo, and
 withhold surrounding text from the Wayland input method.
 
@@ -769,14 +772,12 @@ undo step, and surrounding-text privacy. X11 also exercises XIM composition.
 Wayland input methods depend on compositor support for `text-input-v3`. The
 protocol fixture supplies a deterministic input method through Weston.
 The Workspace form publishes both error and success notifications. AT-SPI
-receives polite announcements on X11 and Wayland, and Windows UI Automation
-receives both form messages. Orca spoke tree items and expansion in the X11
-and Weston checks and spoke a validation message in a Weston check.
-Narrator read the native Workspace name field label. Live Fcitx5/Mozc tests
-verify Japanese composition, cancellation, selection replacement, and undo
-on X11. The full Narrator and Orca walkthroughs remain open. The automated
-Windows Japanese input session did not open a candidate list in Workspace or
-in a standard Windows Forms text box under the same setup.
+receives polite announcements on X11 and Wayland. Windows UI Automation
+receives both messages and exposes the named native editor and its value
+pattern. Live Narrator and Orca sessions spoke the Workspace name field label,
+both validation messages, and items from the list and tree. Live Microsoft
+Japanese IME on Intel Windows and Fcitx5/Mozc on X11 verified composition,
+cancellation, selection replacement, and a single undo.
 [ATK notification signal](https://gnome.pages.gitlab.gnome.org/at-spi2-core/atk/signal.Object.notification.html) · [Windows UI Automation events](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-eventsoverview)
 
 Apps can use the built-in English TezzVoice through `import "tts"`.
@@ -793,8 +794,8 @@ powershell -NoProfile -File TEZZ/tests/gui/semantics_windows.ps1 -Compiler <tezz
 ```
 
 Pass `-NotificationProbe` with the compiled `TEZZ/tests/gui/uia_notification.c`
-probe to verify Windows notification delivery. Link the probe with
-`ole32`, `oleaut32`, and `uuid`.
+probe to verify Windows notification delivery and the native editor. Link the
+probe with `ole32`, `oleaut32`, and `uuid`.
 
 ```sh
 dbus-run-session -- python3 benchmarks/gui/semantics_atspi.py ./workspace
@@ -805,8 +806,27 @@ sh TEZZ/tests/gui/xim_mozc.sh ./workspace
 The AT-SPI check needs PyGObject and pyatspi in a graphical session with
 the accessibility bus. The IME fixture needs Weston 14, libweston and
 Wayland development files, the protocol XML, and a matching SDK runtime.
-The [Workspace](../TEZZ/examples/dx/workspace.tn) provides the form,
-list/tree, and value-change workflows for a manual screen-reader walkthrough.
+
+Run Workspace and Orca on the same accessibility bus to check spoken output.
+In an isolated X11 session, Orca 50.3 with AT-SPI 2.60.4 uses the legacy
+keyboard device to avoid XInput errors from the virtual display. Wait for
+Orca to announce the Workspace window before running the probe. The
+`script` command gives Orca a terminal so its debug log is written line by
+line. Start Orca in one terminal and run the probe in another.
+
+```sh
+ATSPI_USE_LEGACY_DEVICE=1 script -q -f -c 'orca --debug --debug-file=/dev/tty' /tmp/tezz-orca.log
+python3 benchmarks/gui/orca_workspace.py /tmp/tezz-orca.log
+```
+
+On Windows, use Workspace's Controls and Collections tabs to read the form,
+both validation messages, and items in Folders and Bookmarks with Narrator.
+For the IME check, enable Microsoft Japanese IME and switch to Hiragana.
+Select existing text in the Workspace name field, type a phrase such as
+`kyou`, and use Space to convert it. Cancel the composition and check that
+the original text is still there. Repeat the conversion, commit it with
+Enter, and press Ctrl+Z once to restore the original text.
+[Microsoft Japanese IME](https://support.microsoft.com/en-gb/windows/hardware/input-devices/microsoft-japanese-ime) · [Narrator commands](https://support.microsoft.com/en-us/accessibility/windows/narrator/appendix-b-narrator-keyboard-commands-and-touch-gestures)
 
 ## Fonts, icons, and presentation
 
