@@ -1,0 +1,70 @@
+import "event"
+import "gui_win"
+import "io"
+import "str"
+import "tzgui"
+import "tzgui_native"
+
+fn copy_payload(window:*TzWindow, format:int, bytes:*u8, size:int) -> int:
+    unsafe:
+        ev:GuiEvent
+        until:int = gui_win.fb_time_us() + 10000000
+        while gui_win.fb_time_us() < until:
+            gui_win.fb_pump_events()
+            while tzgui_native.window_event_next(window, &ev) == 1:
+                if ev.kind == TZ_EVENT_KEY:
+                    if tzgui_native.window_clipboard_set_data(window, format, bytes, size, "TezzNative clipboard sample") != 0: ret 5
+                    if tzgui_native.window_clipboard_get_data(window, format, 0 as *u8, 0) != size: ret 6
+                    say("CLIPBOARD_COPIED")
+                    until = gui_win.fb_time_us() + 4000000
+                    while gui_win.fb_time_us() < until:
+                        gui_win.fb_pump_events()
+                        gui_win.fb_wait_events_ms(10)
+                    ret 0
+            gui_win.fb_wait_events_ms(20)
+        ret 7
+
+fn paste_payload(window:*TzWindow, format:int, bytes:*u8, size:int) -> int:
+    unsafe:
+        let deadline = gui_win.fb_time_us() + 3000000
+        let length = -4
+        while length == -4 && gui_win.fb_time_us() < deadline:
+            gui_win.fb_pump_events()
+            length = tzgui_native.window_clipboard_get_data(window, format, 0 as *u8, 0)
+            if length == -4: gui_win.fb_wait_events_ms(20)
+        if length != size:
+            say("Clipboard size ", length, ", expected ", size)
+            ret 8
+        let output = malloc(size) as *u8
+        if output == 0: ret 9
+        defer free(output)
+        output[0] = 77
+        if tzgui_native.window_clipboard_get_data(window, format, output, 1) != -2 || output[0] != 77: ret 10
+        if tzgui_native.window_clipboard_get_data(window, format, output, size) != size: ret 11
+        let i = 0
+        while i < size:
+            if bytes[i] != output[i]: ret 12
+            i = i + 1
+        say("CLIPBOARD_PASTED")
+        ret 0
+
+fn main() -> int:
+    unsafe:
+        if args_count() != 3: ret 1
+        let input = io.open_rb(arg(2))
+        if input == 0: ret 2
+        defer io.file_close(input)
+        let buffer = malloc(1048576) as *u8
+        if buffer == 0: ret 3
+        defer free(buffer)
+        let bytes = io.file_read(input, buffer as *char, 1048576)
+        if bytes < 2 || bytes >= 1048576: ret 4
+        let format = TZ_CLIP_HTML as int
+        if str.str_eq(arg(1), "png"): format = TZ_CLIP_PNG
+        window:TzWindow = TzWindow{}
+        if tzgui_native.window_create(&window, "TezzNative clipboard test", 240, 120, 0) != 0: ret 13
+        defer tzgui_native.window_close(&window)
+        if !tzgui.desktop_has(tzgui_native.window_capabilities(&window), TZ_GUI_CAP_CLIPBOARD_DATA): ret 14
+        if tzgui_native.window_present(&window) != 0: ret 15
+        if str.str_eq(arg(0), "copy"): ret copy_payload(&window, format, buffer, bytes)
+        ret paste_payload(&window, format, buffer, bytes)

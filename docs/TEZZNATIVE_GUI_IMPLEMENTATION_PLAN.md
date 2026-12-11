@@ -413,6 +413,12 @@ appearance or motion value changes. Linux reads and watches the Settings portal
 through the desktop event loop.
 [Desktop preference API](GUI_CORE.md#desktop-color-contrast-and-motion-preferences)
 
+The public clipboard API now transfers PNG and HTML on Windows, X11, and
+Wayland. Windows also exchanges native bitmaps and retains alpha for supported
+DIBV5 images. The tests exercise independent clipboard clients, Unicode
+fallback text, bounded reads, and large transfers.
+[Clipboard API and test commands](GUI_CORE.md#exchange-images-and-html-on-the-clipboard)
+
 ### Phase 13 · Tooling, packaging, and desktop release
 
 **Status** · Implemented in the SDK. The VSIX passed its installed editor

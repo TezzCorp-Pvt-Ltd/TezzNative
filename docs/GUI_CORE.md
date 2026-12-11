@@ -140,6 +140,7 @@ portal and accessibility flags indicate compiled integration.
 | Tray and desktop notifications | Explorer tray and Shell notifications | StatusNotifier watcher and Freedesktop notification service | StatusNotifier watcher and Freedesktop notification service |
 | File and folder dialog | Windows common dialog | XDG portal build | XDG portal build |
 | Clipboard and file drop | Both | Clipboard and XDND copy transfers | Both with a Wayland data device. Clipboard writes require a recent input serial. |
+| Clipboard PNG and HTML | PNG, DIB, and Windows HTML Format | X11 selection targets with incremental transfers | PNG and HTML MIME offers |
 | Native editors and collections | Yes | Build with Pango and Cairo | Build with Pango and Cairo |
 | Accessibility bridge | UIA and MSAA | AT-SPI build | AT-SPI build |
 | Overlay | Win32 | X11. Alpha appearance requires compositor support. | Layer shell, subcompositor, and viewporter. |
@@ -194,6 +195,40 @@ The overlapping pixels survive a scale transition. Wayland uses
 `fractional-scale-v1` with viewporter for logical-size windows when both
 globals are available and falls back to integer scaling otherwise.
 [Wayland fractional scaling](https://wayland.app/protocols/fractional-scale-v1)
+
+### Exchange images and HTML on the clipboard
+
+Check `TZ_GUI_CAP_CLIPBOARD_DATA` and call
+`tzgui_native.window_clipboard_set_data(&window, format, data, size, fallback)`.
+Use `TZ_CLIP_PNG` for the bytes of a PNG file or `TZ_CLIP_HTML` for a UTF-8 HTML
+fragment. Pass a plain-text fallback for apps that only accept text, or a null
+`str` to omit it. The runtime copies the specified bytes before returning.
+On Wayland, copy in response to a recent input event from the same window.
+
+`tzgui_native.window_clipboard_get_data` returns the number of bytes in the
+requested format. First pass a null buffer and zero capacity to query the size.
+Then provide a buffer of that exact size or larger. The result contains no
+terminator. Treat the clipboard as external input and handle changes between
+the two calls.
+
+The limit is 16 MiB per format and 16,777,216 PNG pixels. A write returns
+`0` on success. A read returns `-4` if the format is absent. Both operations
+return `-2` when a size limit applies, `-3` when the backend cannot provide the
+service, and `-1` for invalid data or an OS failure. A short read buffer stays
+untouched.
+
+Windows publishes PNG with a DIBV5 bitmap for native consumers and converts
+bitmap-only copies to PNG. Compatible 32-bit DIBV5 images retain alpha.
+Linux uses `image/png` and `text/html`. The Windows adapter translates the
+byte offsets of the native HTML format to and from the UTF-8 fragment. X11
+uses incremental transfers for large payloads. [Windows clipboard formats](https://learn.microsoft.com/en-us/windows/win32/dataxchg/clipboard-formats) · [Windows HTML clipboard format](https://learn.microsoft.com/en-us/windows/win32/dataxchg/html-clipboard-format) · [Wayland data offers](https://wayland.app/protocols/wayland#wl_data_offer)
+
+Build `TEZZ/tests/gui/clipboard_contract.tn` and pass its executable to
+`benchmarks/gui/clipboard_interop.py` inside an Xvfb or Sway session. The
+runner exchanges PNG and UTF-8 HTML with `xclip` or `wl-clipboard`. On Windows,
+the `host_gui_clipboard_win` CTest uses a private window station and checks
+native PNG, DIBV5, bitmap-only sources, and HTML without using the user's
+clipboard.
 
 ### Desktop color, contrast, and motion preferences
 
