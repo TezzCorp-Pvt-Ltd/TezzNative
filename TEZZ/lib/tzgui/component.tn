@@ -1,5 +1,6 @@
 // Keyed composition over the retained widget tree.
 import "gui"
+import "frame"
 import "tzgui.state"
 import "tzgui.geometry"
 import "tzgui.interaction"
@@ -63,3 +64,59 @@ fn component_dispatch(tree:*TzWidgetTree, id:int, ev:*GuiEvent) -> int:
     callback:fn(*TzWidgetTree,int,*GuiEvent,*char)->int = tree[0].widgets[slot].component_event
     if callback == 0: ret 0
     ret callback(tree, id, ev, tree[0].widgets[slot].component_state)
+
+fn _borrowed_release(state:*char) -> int:
+    ret 0
+
+// Mount a component with state that outlives its widget, such as an app model.
+fn component_borrow_state(tree:*TzWidgetTree, id:int, state:*char) -> int:
+    ret component_set_state(tree, id, state, _borrowed_release)
+
+// Input receives eligible events before default tree traversal. Return 1 to consume.
+fn component_on_input(tree:*TzWidgetTree, id:int, input:fn(*TzWidgetTree,int,*GuiEvent,*char)->int) -> int:
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+    if slot < 0 || tree[0].widgets[slot].component_key == 0: ret -1
+    tree[0].widgets[slot].component_input = input
+    ret 0
+
+fn component_input(tree:*TzWidgetTree, id:int, ev:*GuiEvent) -> int:
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+    if slot < 0: ret 0
+    widget:*TzWidget = &tree[0].widgets[slot]
+    input:fn(*TzWidgetTree,int,*GuiEvent,*char)->int = widget[0].component_input
+    if input == 0 || tzgui.geometry._tree_effective_visible(tree, slot) == 0 || tzgui.geometry._tree_effective_enabled(tree, slot) == 0: ret 0
+    if !tzgui.geometry._tree_is_within(tree, slot, tree[0].focus_scope): ret 0
+    ret input(tree, id, ev, widget[0].component_state)
+
+fn component_on_paint(tree:*TzWidgetTree, id:int, paint:fn(*TzWidgetTree,int,*GuiSurface,*TzRect,*TzRect,*char)->int) -> int:
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+    if slot < 0 || tree[0].widgets[slot].component_key == 0: ret -1
+    tree[0].widgets[slot].component_paint = paint
+    ret tzgui.geometry._tree_widget_mark_rect(tree, slot)
+
+fn component_invalidate(tree:*TzWidgetTree, id:int) -> int:
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+    if slot < 0: ret -1
+    ret tzgui.geometry._tree_widget_mark_rect(tree, slot)
+
+fn component_on_activate(tree:*TzWidgetTree, id:int, callback:fn(*TzWidgetTree,int,*char)->int) -> int:
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+    if slot < 0 || tree[0].widgets[slot].component_key == 0: ret -1
+    tree[0].widgets[slot].component_activate = callback
+    ret 0
+
+fn component_activate(tree:*TzWidgetTree, id:int) -> int:
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+    if slot < 0: ret 0
+    callback:fn(*TzWidgetTree,int,*char)->int = tree[0].widgets[slot].component_activate
+    if callback == 0: ret 0
+    ret callback(tree, id, tree[0].widgets[slot].component_state)
+
+fn component_editor(tree:*TzWidgetTree, editor:int) -> int:
+    if editor <= 0: ret 0
+    i:int = 0
+    while i < tree[0].capacity:
+        if tree[0].widgets[i].alive != 0 && tree[0].widgets[i].native_editor == editor:
+            ret tree[0].widgets[i].id
+        i = i + 1
+    ret 0

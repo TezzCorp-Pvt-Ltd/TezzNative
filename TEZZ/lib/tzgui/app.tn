@@ -201,6 +201,20 @@ fn _wait_ms(app:*TzApp) -> int:
     if cleaning && delay > 16: ret 16
     ret delay
 
+fn _apply_editor_focus(tree:*TzWidgetTree) -> int:
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, tree[0].focus_id)
+    editor:int = 0
+    if slot >= 0: editor = tree[0].widgets[slot].native_editor
+    if gui_win.fb_edit_focused() != editor: gui_win.fb_edit_focus(editor)
+    ret 0
+
+fn app_focus(window:*TzAppWindow, widget:int) -> int:
+    if window == 0: ret -1
+    unsafe:
+        if tzgui_native.window_select(&window[0].native) != 0: ret -1
+        if tzgui.interaction.tree_focus_set(&window[0].tree, widget) != 0: ret -1
+        ret _apply_editor_focus(&window[0].tree)
+
 fn _dispatch(window:*TzAppWindow, ev:*GuiEvent) -> int:
     unsafe:
         if ev[0].kind == TZ_EVENT_WINDOW && ev[0].key == TZ_WINDOW_CLOSED:
@@ -212,16 +226,42 @@ fn _dispatch(window:*TzAppWindow, ev:*GuiEvent) -> int:
             if result < 0: ret result
             if result > 0 || window[0].closing != 0: ret 0
         tree:*TzWidgetTree = &window[0].tree
+        if ev[0].kind == TZ_EVENT_EDIT && (ev[0].key == TZ_EDIT_FOCUSED || ev[0].key == TZ_EDIT_TAB):
+            anchor:int = tzgui.component.component_editor(tree, ev[0].data)
+            if anchor > 0:
+                tzgui.interaction.tree_focus_set(tree, anchor)
+                if ev[0].key == TZ_EDIT_TAB:
+                    tzgui.interaction.tree_focus_next(tree, ev[0].mods & 1)
+                    _apply_editor_focus(tree)
+                ret 0
         target:int = 0
-        if ev[0].kind == TZ_EVENT_POINTER || ev[0].kind == TZ_EVENT_BUTTON:
+        if ev[0].kind == TZ_EVENT_POINTER || ev[0].kind == TZ_EVENT_BUTTON || ev[0].kind == TZ_EVENT_TOUCH:
             target = tzgui.interaction.tree_pointer_captured(tree)
             if target == 0: target = tzgui.interaction.tree_hit_test(tree, ev[0].x, ev[0].y)
+        if ev[0].kind == TZ_EVENT_SCROLL:
+            target = tzgui.interaction.tree_hit_test(tree, ev[0].x, ev[0].y)
+        if ev[0].kind == TZ_EVENT_KEY || ev[0].kind == TZ_EVENT_TEXT:
+            target = tzgui.interaction.tree_focus_get(tree)
         if ev[0].kind == TZ_EVENT_WINDOW && ev[0].key == TZ_WINDOW_INPUT_CANCEL:
             target = tzgui.interaction.tree_pointer_captured(tree)
+        if target > 0:
+            handled:int = tzgui.component.component_input(tree, target, ev)
+            if handled < 0: ret handled
+            if handled > 0: ret 0
+        // Ordinary component activation retains the existing post-dispatch contract.
+        if ev[0].kind != TZ_EVENT_POINTER && ev[0].kind != TZ_EVENT_BUTTON && !(ev[0].kind == TZ_EVENT_WINDOW && ev[0].key == TZ_WINDOW_INPUT_CANCEL):
+            target = 0
+        old_focus:int = tree[0].focus_id
         activated:int = tzgui.interaction.tree_process_event(tree, ev)
+        if tree[0].focus_id != old_focus:
+            previous:int = tzgui.geometry._tree_widget_slot_by_id(tree, old_focus)
+            focused:int = tzgui.geometry._tree_widget_slot_by_id(tree, tree[0].focus_id)
+            if (previous >= 0 && tree[0].widgets[previous].native_editor != 0) || (focused >= 0 && tree[0].widgets[focused].native_editor != 0):
+                _apply_editor_focus(tree)
         if activated < 0: ret activated
         if activated > 0:
             target = activated
+            if tzgui.component.component_activate(tree, activated) < 0: ret -1
             activate:fn(*TzAppWindow,int)->int = window[0].handlers.activate
             if activate != 0 && activate(window, activated) < 0: ret -1
         if target > 0 && window[0].closing == 0:

@@ -21,19 +21,21 @@ fn _widget_dispose(tree:*TzWidgetTree, slot:int) -> int:
     free(payload)
   ret 0
 
+fn _widget_replace_text(tree:*TzWidgetTree, slot:int, text:*char) -> int:
+  tree[0].widgets[slot].text = text
+  tree[0].widgets[slot].dirty = 1
+  if tree[0].widgets[slot].visible != 0:
+    tzgui.geometry._tree_widget_mark_rect(tree, slot)
+  ret 0
+
 fn widget_set_text(tree:*TzWidgetTree, widget_id:int, text:str) -> int:
   slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, widget_id)
   if slot < 0:
     ret 0 - 1
   if tree[0].widgets[slot].visible != 0:
     tzgui.geometry._tree_widget_mark_rect(tree, slot)
-  // Text is borrowed to avoid copying through the module boundary. Callers
-  // keep dynamic strings alive until replacing the text or deinitializing tree.
-  tree[0].widgets[slot].text = text as *char
-  tree[0].widgets[slot].dirty = 1
-  if tree[0].widgets[slot].visible != 0:
-    tzgui.geometry._tree_widget_mark_rect(tree, slot)
-  ret 0
+  // Borrowed text must live until it is replaced or the tree is deinitialized.
+  ret _widget_replace_text(tree, slot, text as *char)
 
 // Copy transient text into tree-owned storage. Use this for formatted values,
 // temporary buffers, and any text whose lifetime ends before the next frame.
@@ -49,17 +51,20 @@ fn widget_set_text_copy(tree:*TzWidgetTree, widget_id:int, text:str) -> int:
     while same < n && dst[same] != 0 && dst[same] == text[same]:
       same = same + 1
     if same == n && dst[n] == 0: ret 0
+  next:*char = dst
   if n >= tree[0].widgets[slot].text_capacity:
-    next:*char = malloc(n + 1)
+    next = malloc(n + 1)
     if next == 0: ret -2
-    memcpy(next, text as *char, n + 1)
+  // The old pixels may extend beyond the widget. Measure the old text
+  // before overwriting its bytes or releasing its backing storage.
+  if tree[0].widgets[slot].visible != 0:
+    tzgui.geometry._tree_widget_mark_rect(tree, slot)
+  memmove(next, text as *char, n + 1)
+  if next != dst:
     if dst != 0: free(dst)
-    dst = next
     tree[0].widgets[slot].owned_text = next
     tree[0].widgets[slot].text_capacity = n + 1
-  else:
-    memmove(dst, text as *char, n + 1)
-  ret widget_set_text(tree, widget_id, dst as str)
+  ret _widget_replace_text(tree, slot, next)
 
 fn widget_set_colors(tree:*TzWidgetTree, widget_id:int, bg:int, fg:int) -> int:
   slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, widget_id)

@@ -214,7 +214,22 @@ Geometry and contrast checks cover the supported themes.
 
 ### Phase 9 · Controls, navigation, and large data
 
-**Status** · Open as a unified component set. Basic and native controls already exist.
+**Status** · Complete on the verified desktop targets. The shared APIs
+provide retained controls, native text input and dialogs, form validation,
+tab and history navigation, and a reusable component canvas.
+
+The Workspace opens a deterministic 100,000-row fixture with 29 retained
+widgets across the application. The table paints only the visible rows and
+uses one native editor for inline edits. The desktop gate checks searching,
+stable sort and selection, edit rejection and commit, model replacement,
+tree expansion and ancestor filtering, keyboard navigation, native-to-retained
+Tab focus, form validation, and control value changes. It runs in bytecode
+and native output on Windows ARM64, x64, and x86 and on Linux X11 and Wayland
+on ARM64, x86-64, and i386. macOS is awaiting hardware.
+
+Fixture edits live in memory. Production applications supply the model,
+its comparison and write policies, and any persistence they need.
+[Control and data guide](GUI_CORE.md#controls-navigation-and-large-data)
 
 - Ship retained buttons, toggles, checks, radio groups, sliders, progress,
   text inputs, menus, dialogs, tabs, navigation, and form validation through

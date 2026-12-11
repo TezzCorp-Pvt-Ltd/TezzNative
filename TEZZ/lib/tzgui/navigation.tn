@@ -1,0 +1,80 @@
+import "tzgui.geometry"
+import "tzgui.interaction"
+import "tzgui.state"
+import "tzgui.widgets"
+
+struct TzNavPage:
+    key:int
+    panel:int
+    tab:int
+    focus:int
+
+struct TzNavigation:
+    count:int
+    current:int
+    history_count:int
+    pages:[TzNavPage;32]
+    history:[int;32]
+
+fn _page(nav:*TzNavigation, key:int) -> int:
+    i:int = 0
+    while i < nav[0].count:
+        if nav[0].pages[i].key == key: ret i
+        i = i + 1
+    ret -1
+
+fn navigation_add(tree:*TzWidgetTree, nav:*TzNavigation, key:int, panel:int, tab:int) -> int:
+    if nav == 0 || key <= 0 || nav[0].count >= 32 || _page(nav, key) >= 0: ret -1
+    if tzgui.geometry._tree_widget_slot_by_id(tree, panel) < 0: ret -1
+    if tab != 0 && tzgui.geometry._tree_widget_slot_by_id(tree, tab) < 0: ret -1
+    i:int = 0
+    while i < nav[0].count:
+        if nav[0].pages[i].panel == panel || (tab != 0 && nav[0].pages[i].tab == tab): ret -1
+        i = i + 1
+    nav[0].pages[i] = TzNavPage{key:key, panel:panel, tab:tab}
+    nav[0].count = i + 1
+    if nav[0].current == 0: nav[0].current = key
+    else: tzgui.widgets.widget_set_visible(tree, panel, 0)
+    ret 0
+
+fn navigation_show(tree:*TzWidgetTree, nav:*TzNavigation, key:int, remember:bool) -> int:
+    if nav == 0: ret -1
+    next:int = _page(nav, key)
+    old:int = _page(nav, nav[0].current)
+    if next < 0 || old < 0: ret -1
+    if next == old: ret 0
+    if remember && nav[0].history_count == 32: ret -2
+    previous:*TzNavPage = &nav[0].pages[old]
+    page:*TzNavPage = &nav[0].pages[next]
+    if tzgui.geometry._tree_widget_slot_by_id(tree, previous[0].panel) < 0 || tzgui.geometry._tree_widget_slot_by_id(tree, page[0].panel) < 0: ret -1
+    focus:int = tzgui.interaction.tree_focus_get(tree)
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, focus)
+    moved_from_page:bool = slot >= 0 && tzgui.geometry._tree_is_within(tree, slot, previous[0].panel)
+    if moved_from_page: previous[0].focus = focus
+    tzgui.widgets.widget_set_visible(tree, previous[0].panel, 0)
+    tzgui.widgets.widget_set_visible(tree, page[0].panel, 1)
+    if remember:
+        nav[0].history[nav[0].history_count] = nav[0].current
+        nav[0].history_count = nav[0].history_count + 1
+    nav[0].current = key
+    if moved_from_page:
+        if page[0].focus == 0 || tzgui.interaction.tree_focus_set(tree, page[0].focus) < 0:
+            tzgui.interaction.tree_focus_set(tree, page[0].tab)
+    ret 1
+
+fn navigation_tab(tree:*TzWidgetTree, nav:*TzNavigation, widget:int) -> int:
+    if nav == 0 || widget <= 0: ret -1
+    i:int = 0
+    while i < nav[0].count:
+        if nav[0].pages[i].tab == widget:
+            ret navigation_show(tree, nav, nav[0].pages[i].key, false)
+        i = i + 1
+    ret 0
+
+fn navigation_back(tree:*TzWidgetTree, nav:*TzNavigation) -> int:
+    if nav == 0: ret -1
+    if nav[0].history_count == 0: ret 0
+    i:int = nav[0].history_count - 1
+    status:int = navigation_show(tree, nav, nav[0].history[i], false)
+    if status >= 0: nav[0].history_count = i
+    ret status

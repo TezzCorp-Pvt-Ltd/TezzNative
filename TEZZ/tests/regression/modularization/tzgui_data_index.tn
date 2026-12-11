@@ -1,0 +1,64 @@
+import "str"
+import "tzgui.data"
+
+struct Rows:
+    keys:[int;6]
+    labels:[str;6]
+    parents:[int;6]
+    used:int
+
+fn read_label(context:*char, row:int, column:int, out:*char, capacity:int) -> int:
+    unsafe:
+        rows:*Rows = context as *Rows
+        label:str = rows[0].labels[row]
+        bytes:int = len(label)
+        if bytes >= capacity: ret -1
+        memcpy(out, label as *char, bytes + 1)
+        ret bytes
+
+fn model_key(context:*char, row:int) -> int:
+    unsafe:
+        ret (context as *Rows)[0].keys[row]
+
+fn model_locate(context:*char, key:int) -> int:
+    unsafe:
+        rows:*Rows = context as *Rows
+        i:int = 0
+        while i < rows[0].used:
+            if key == rows[0].keys[i]: ret i
+            i = i + 1
+    ret -1
+
+fn model_parent(context:*char, row:int) -> int:
+    unsafe:
+        ret (context as *Rows)[0].parents[row]
+
+fn main() -> int:
+    unsafe:
+        index:TzDataIndex = TzDataIndex{}
+        defer tzgui.data.data_deinit(&index)
+        rows:Rows = Rows{keys:[10,13,17,19,23,29], labels:["Alpha", "Beta", "Beta", "Foxtrot", "Lower", "Last"], parents:[-1,0,0,-1,3,4], used:6}
+        source:TzDataSource = TzDataSource{rows:6, columns:1, context:(&rows) as *char, read:read_label, key:model_key, locate:model_locate, parent:model_parent}
+        if tzgui.data.data_init(&index, &source) != 0 || index.count != 2: ret 1
+        if tzgui.data.data_expand(&index, 10, true) != 4: ret 2
+        if tzgui.data.data_sort(&index, 0, true) != 4 || index.order[0] != 3 || index.order[2] != 1 || index.order[3] != 2: ret 3
+        if tzgui.data.data_select(&index, 29) != 0 || tzgui.data.data_position(&index, 29) != -1: ret 4
+        if tzgui.data.data_filter(&index, "LAST") != 3 || index.order[0] != 3 || index.order[1] != 4 || index.order[2] != 5: ret 5
+        if tzgui.data.data_filter(&index, "") != 4 || tzgui.data.data_position(&index, 29) != -1: ret 6
+        next:Rows = Rows{keys:[19,23,29,10,13,17], labels:["Foxtrot", "Lower", "Last", "Alpha", "Beta", "Beta"], parents:[-1,0,1,-1,3,3], used:6}
+        source.context = (&next) as *char
+        if tzgui.data.data_replace(&index, &source) != 0 || index.selected != 29 || index.count != 4 || index.order[3] != 5: ret 7
+        if tzgui.data.data_expand(&index, 19, true) != 5 || tzgui.data.data_expand(&index, 23, true) != 6: ret 8
+        if tzgui.data.data_position(&index, 29) != 2: ret 9
+        invalid:Rows = next
+        invalid.parents[0] = 2
+        source.context = (&invalid) as *char
+        if tzgui.data.data_replace(&index, &source) != -1 || index.count != 6 || index.selected != 29: ret 10
+        invalid.parents[0] = -1
+        invalid.keys[1] = invalid.keys[0]
+        if tzgui.data.data_replace(&index, &source) != -1 || index.selected != 29: ret 11
+        source.context = (&next) as *char
+        source.rows = 0
+        if tzgui.data.data_replace(&index, &source) != 0 || index.count != 0 || index.selected != 0 || tzgui.data.data_row(&index, 0) != -1: ret 12
+    say("PASS data index stable siblings, ancestor filtering, replacement and identity validation")
+    ret 0

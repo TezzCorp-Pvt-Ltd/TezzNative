@@ -113,6 +113,73 @@ def notification_settings(source):
 """)
 
 
+def workspace(source):
+    return replace(source, "        ret tzgui.app.app_run(&app)", """        if tzgui.app.app_step(&app) != 1: ret 20
+        area:TzRect
+        if tzgui.widget_get_bounds(&window.tree, work.table.widget, &area) != 0: ret 21
+        visible:int = (area.h - work.table.style.header_height + work.table.style.row_height - 1) / work.table.style.row_height
+        if work.index.count != 100000 || work.rows.reads > 4 * visible || window.tree.widget_count > 40: ret 22
+        if work.table.last_painted < 1 || work.table.last_painted > visible: ret 23
+        say("WORKSPACE initial records ", work.index.count, " widgets ", window.tree.widget_count, " painted rows ", work.table.last_painted)
+        key:int = row_key(0 as *char, 99999)
+        if tzgui.data_view.data_view_select(&work.table, key, 1) < 0 || work.table.offset < 99900: ret 23
+        if tzgui.app.app_step(&app) != 1 || work.table.last_painted > visible: ret 24
+
+        wheel:GuiEvent = GuiEvent{kind:TZ_EVENT_SCROLL, x:area.x + 20, y:area.y + 65, data:120}
+        previous_offset:int = work.table.offset
+        if tzgui.app.app_send_event(&window, &wheel) != 0 || work.table.offset != previous_offset - 3: ret 25
+        header:GuiEvent = GuiEvent{kind:TZ_EVENT_BUTTON, x:area.x + 20, y:area.y + 5, buttons:1}
+        if tzgui.app.app_send_event(&window, &header) != 0 || tzgui.app.app_send_event(&window, &header) != 0: ret 26
+        if work.index.sort_column != 0 || !work.index.descending || work.index.order[0] != 99999 || work.index.selected != key: ret 27
+
+        shortcut:GuiEvent = GuiEvent{kind:TZ_EVENT_KEY, key:70, mods:2}
+        if tzgui.app.app_send_event(&window, &shortcut) != 0 || gui_win.fb_edit_focused() != work.search.handle: ret 28
+        if tzgui.controls.text_input_set(&work.search, "task 100000") != 0: ret 29
+        search:GuiEvent = GuiEvent{kind:TZ_EVENT_EDIT, key:TZ_EDIT_CHANGED, data:work.search.handle}
+        if tzgui.app.app_send_event(&window, &search) != 0 || work.index.count != 1 || work.index.selected != key: ret 30
+        search.key = TZ_EDIT_SUBMIT
+        if tzgui.app.app_send_event(&window, &search) != 0 || tzgui.tree_focus_get(&window.tree) != work.table.widget: ret 31
+        if tzgui.data_view.data_view_select(&work.table, key, 1) < 0: ret 32
+        edit:GuiEvent = GuiEvent{kind:TZ_EVENT_KEY, key:113}
+        if tzgui.app.app_send_event(&window, &edit) != 0 || work.table.editor <= 0: ret 33
+        if gui_win.fb_edit_set_text(work.table.editor, "") != 0: ret 34
+        submit:GuiEvent = GuiEvent{kind:TZ_EVENT_EDIT, key:TZ_EDIT_SUBMIT, data:work.table.editor}
+        if tzgui.app.app_send_event(&window, &submit) != 0 || !work.table.rejected || work.table.editor <= 0: ret 35
+        if gui_win.fb_edit_set_text(work.table.editor, "Edited from the workspace") != 0: ret 36
+        if tzgui.app.app_send_event(&window, &submit) != 0 || work.table.editor != 0 || work.index.selected != key || work.index.count != 0: ret 37
+        value:[char;96]
+        if tzgui.data.data_read(&work.index, 99999, 1, &value[0], 96) < 0 || !str.str_eq(&value[0], "Edited from the workspace"): ret 38
+        if tzgui.controls.text_input_set(&work.search, "") != 0: ret 39
+        search.key = TZ_EDIT_CHANGED
+        if tzgui.app.app_send_event(&window, &search) != 0 || work.index.count != 100000 || work.index.selected != key: ret 40
+
+        if tzgui.navigation.navigation_show(&window.tree, &work.tabs, 2, true) != 1 || tzgui.app.app_step(&app) != 1: ret 41
+        if tzgui.data.data_expand(&work.tree_index, 1, false) != 2 || tzgui.data.data_filter(&work.tree_index, "roadmap") != 2: ret 42
+        if work.tree_index.order[0] != 0 || work.tree_index.order[1] != 2 || work.list_index.count != 4: ret 43
+        if tzgui.navigation.navigation_show(&window.tree, &work.tabs, 3, true) != 1 || tzgui.app.app_step(&app) != 1: ret 44
+        if workspace_action(&window, work.validate_button) != 0 || gui_win.fb_edit_focused() != work.name.handle: ret 45
+        tab:GuiEvent = GuiEvent{kind:TZ_EVENT_EDIT, key:TZ_EDIT_TAB, data:work.name.handle}
+        if tzgui.app.app_send_event(&window, &tab) != 0 || tzgui.tree_focus_get(&window.tree) != work.validate_button || gui_win.fb_edit_focused() != 0: ret 46
+        if tzgui.controls.text_input_set(&work.name, "Research workspace") != 0 || workspace_action(&window, work.validate_button) != 0: ret 47
+        error_slot:int = tzgui._tree_widget_slot_by_id(&window.tree, work.error)
+        if !str.str_eq(window.tree.widgets[error_slot].text, "Name accepted."): ret 48
+        if tzgui.app.app_focus(&window, work.enabled.widget) != 0: ret 49
+        press:GuiEvent = GuiEvent{kind:TZ_EVENT_KEY, key:32}
+        if tzgui.app.app_send_event(&window, &press) != 0 || work.enabled.value != 0: ret 50
+        if tzgui.app.app_focus(&window, work.alerts.widget) != 0 || tzgui.app.app_send_event(&window, &press) != 0 || work.alerts.value != 1: ret 51
+        if tzgui.app.app_focus(&window, work.manual_radio.widget) != 0 || tzgui.app.app_send_event(&window, &press) != 0: ret 52
+        if tzgui.controls.control_value(&work.auto_radio) != 0 || tzgui.controls.control_value(&work.manual_radio) != 1: ret 53
+        if tzgui.app.app_focus(&window, work.speed.widget) != 0: ret 54
+        press.key = 39
+        if tzgui.app.app_send_event(&window, &press) != 0 || work.speed.value != 60 || work.progress.value != 60: ret 55
+        if tzgui.navigation.navigation_back(&window.tree, &work.tabs) != 1 || work.tabs.current != 2: ret 56
+        if tzgui.navigation.navigation_back(&window.tree, &work.tabs) != 1 || work.tabs.current != 1: ret 57
+        say("PASS Workspace filtering, stable sorting, virtual rows, edits, native focus, navigation and form controls")
+        ret 0
+""")
+
+
+
 def process_output(stream, output):
     for line in stream:
         output.put(line.rstrip())
@@ -284,7 +351,12 @@ def main():
     settings = args.output / "notification_settings_probe.tn"
     settings.write_text(notification_settings((EXAMPLES / "native_theme.tn").read_text(encoding="utf-8")),
                         encoding="utf-8")
-    for source in (TESTS / "desktop_framework.tn", TESTS / "desktop_work.tn", regression / "tzcss_responsive.tn", settings):
+    workspace_source = args.output / "workspace_probe.tn"
+    workspace_source.write_text(workspace((EXAMPLES / "workspace.tn").read_text(encoding="utf-8")),
+                                encoding="utf-8")
+    for source in (TESTS / "desktop_framework.tn", TESTS / "desktop_work.tn",
+                   regression / "tzgui_data_index.tn",
+                   regression / "tzcss_responsive.tn", settings, workspace_source):
         for command in ([args.compiler, "run", source, "--bc"], [build(source)]):
             print(run(command).strip(), flush=True)
 

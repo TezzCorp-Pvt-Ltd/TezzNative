@@ -1,0 +1,413 @@
+import "event"
+import "gui"
+import "gui_win"
+import "str"
+import "tzcss"
+import "tzgui"
+import "tzgui.app"
+import "tzgui.component"
+import "tzgui.controls"
+import "tzgui.data"
+import "tzgui.data_view"
+import "tzgui.navigation"
+
+let WORKSPACE_ROWS:int = 100000
+let WORKSPACE_HELP:int = 901
+let WORKSPACE_SEARCH:int = 902
+
+struct WorkspaceRows:
+    edits:**char
+    reads:int
+
+struct Workspace:
+    rows:WorkspaceRows
+    index:TzDataIndex
+    tree_index:TzDataIndex
+    list_index:TzDataIndex
+    table:TzDataView
+    folders:TzDataView
+    bookmarks:TzDataView
+    tabs:TzNavigation
+    search:TzTextInput
+    name:TzTextInput
+    status:int
+    label:int
+    section_search:int
+    records:int
+    collections:int
+    form:int
+    edit_button:int
+    help_button:int
+    validate_button:int
+    chart:int
+    error:int
+    dark_palette:TzCssSheet
+    speed:TzControl
+    progress:TzControl
+    enabled:TzControl
+    alerts:TzControl
+    auto_radio:TzControl
+    manual_radio:TzControl
+    radio:TzRadioGroup
+
+fn copy_text(out:*char, capacity:int, value:str) -> int:
+    unsafe:
+        bytes:int = len(value)
+        if bytes >= capacity: ret -1
+        memcpy(out, value as *char, bytes + 1)
+        ret bytes
+
+fn write_digits(out:*char, number:int, digits:int) -> int:
+    unsafe:
+        i:int = digits - 1
+        while i >= 0:
+            out[i] = (48 + number % 10) as char
+            number = number / 10
+            i = i - 1
+        out[digits] = 0 as char
+    ret digits
+
+fn row_key(context:*char, row:int) -> int:
+    ret 1000001 + row * 3
+
+fn row_locate(context:*char, key:int) -> int:
+    if key < 1000001 || (key - 1000001) % 3 != 0: ret -1
+    ret (key - 1000001) / 3
+
+fn row_team(row:int) -> str:
+    if row % 4 == 0: ret "Engineering"
+    if row % 4 == 1: ret "Design"
+    if row % 4 == 2: ret "Operations"
+    ret "Support"
+
+fn row_state(row:int) -> str:
+    if row % 3 == 0: ret "Waiting"
+    if row % 3 == 1: ret "In progress"
+    ret "Ready"
+
+fn read_row(context:*char, row:int, col:int, out:*char, capacity:int) -> int:
+    unsafe:
+        model:*WorkspaceRows = context as *WorkspaceRows
+        model[0].reads = model[0].reads + 1
+        if col == 0 && capacity >= 7: ret write_digits(out, row + 1, 6)
+        if col == 1:
+            if model[0].edits[row] != 0: ret copy_text(out, capacity, model[0].edits[row])
+            if capacity < 17: ret -1
+            copy_text(out, capacity, "Task ")
+            ret 5 + write_digits(out + 5, row + 1, 6)
+        if col == 2: ret copy_text(out, capacity, row_team(row))
+        if col == 3: ret copy_text(out, capacity, row_state(row))
+    ret -1
+
+fn compare_rows(context:*char, a:int, b:int, col:int) -> int:
+    if col == 0: ret a - b
+    if col == 2: ret str.str_cmp(row_team(a), row_team(b))
+    if col == 3: ret str.str_cmp(row_state(a), row_state(b))
+    unsafe:
+        model:*WorkspaceRows = context as *WorkspaceRows
+        if model[0].edits[a] == 0 && model[0].edits[b] == 0: ret a - b
+        left:[char;128]
+        right:[char;128]
+        read_row(context, a, col, &left[0], 128)
+        read_row(context, b, col, &right[0], 128)
+        ret str.str_cmp(&left[0], &right[0])
+
+fn write_row(context:*char, row:int, col:int, value:str) -> int:
+    if col != 1 || len(value) < 1 || len(value) > 96: ret 1
+    unsafe:
+        model:*WorkspaceRows = context as *WorkspaceRows
+        copy:*char = str.str_dup(value)
+        if copy == 0: ret -1
+        if model[0].edits[row] != 0: free(model[0].edits[row])
+        model[0].edits[row] = copy
+    ret 0
+
+fn folder_parent(context:*char, row:int) -> int:
+    if row == 0 || row == 3: ret -1
+    if row <= 2: ret 0
+    ret 3
+
+fn read_folder(context:*char, row:int, col:int, out:*char, capacity:int) -> int:
+    names:[str;6] = ["Planning", "Ideas", "Roadmap", "Delivery", "In progress", "Completed"]
+    ret copy_text(out, capacity, names[row])
+
+fn read_bookmark(context:*char, row:int, col:int, out:*char, capacity:int) -> int:
+    names:[str;4] = ["Assigned to me", "Recently edited", "Needs triage", "Completed this week"]
+    ret copy_text(out, capacity, names[row])
+
+fn teardown(work:*Workspace) -> int:
+    unsafe:
+        tzgui.data.data_deinit(&work[0].index)
+        tzgui.data.data_deinit(&work[0].tree_index)
+        tzgui.data.data_deinit(&work[0].list_index)
+        tzcss.css_sheet_deinit(&work[0].dark_palette)
+        if work[0].rows.edits != 0:
+            i:int = 0
+            while i < WORKSPACE_ROWS:
+                if work[0].rows.edits[i] != 0: free(work[0].rows.edits[i])
+                i = i + 1
+            free(work[0].rows.edits)
+            work[0].rows.edits = 0 as **char
+    ret 0
+
+fn open_fixture(work:*Workspace) -> int:
+    unsafe:
+        work[0].rows.edits = malloc(WORKSPACE_ROWS * sizeof(*char)) as **char
+        if work[0].rows.edits == 0: ret -1
+        i:int = 0
+        while i < WORKSPACE_ROWS:
+            work[0].rows.edits[i] = 0 as *char
+            i = i + 1
+        source:TzDataSource = TzDataSource{rows:WORKSPACE_ROWS, columns:4, context:(&work[0].rows) as *char, read:read_row, compare:compare_rows, key:row_key, locate:row_locate, write:write_row}
+        if tzgui.data.data_init(&work[0].index, &source) < 0: ret -1
+        source = TzDataSource{rows:6, columns:1, read:read_folder, parent:folder_parent}
+        if tzgui.data.data_init(&work[0].tree_index, &source) < 0: ret -1
+        tzgui.data.data_expand(&work[0].tree_index, 1, true)
+        source = TzDataSource{rows:4, columns:1, read:read_bookmark}
+        if tzgui.data.data_init(&work[0].list_index, &source) < 0: ret -1
+    ret 0
+
+fn node(tree:*TzWidgetTree, key:int, parent:int, kind:int, text:str) -> int:
+    spec:TzWidgetSpec = TzWidgetSpec{kind:kind, parent:parent, visible:1, w:1, h:1, bg:0x121F30, fg:0xF4F7FB, z:2, text:text}
+    unsafe:
+        ret tzgui.component.component_mount(tree, key, &spec)
+
+fn style_widget(work:*Workspace, tree:*TzWidgetTree, id:int, classes:str) -> int:
+    unsafe:
+        env:TzCssEnvironment = TzCssEnvironment{width:tree[0].width, height:tree[0].height, theme:2, dpi:96}
+        ret tzcss.css_sheet_apply_in(&work[0].dark_palette, tree, id, classes, "", &env)
+
+fn make_control(work:*Workspace, tree:*TzWidgetTree, key:int, parent:int, label:str, control:*TzControl) -> int:
+    spec:TzWidgetSpec = TzWidgetSpec{parent:parent, visible:1, w:1, h:1, bg:0x263E54, fg:0xF3F8FF, z:3, text:label}
+    id:int
+    unsafe:
+        id = tzgui.controls.control_mount(tree, key, &spec, control)
+    unsafe:
+        classes:str = "tz-button"
+        if control[0].kind >= TZ_CONTROL_TOGGLE && control[0].kind <= TZ_CONTROL_RADIO: classes = "tz-button indicator"
+        if id > 0 && style_widget(work, tree, id, classes) < 0: ret -1
+    ret id
+
+fn update_status(work:*Workspace, tree:*TzWidgetTree) -> int:
+    unsafe:
+        number:*char = str.int_to_str(work[0].index.count) as *char
+        if number == 0: ret -1
+        defer free(number)
+        value:*char = str.str_cat(number, " records  |  Ctrl+F Search  |  F2 Edit") as *char
+        if value == 0: ret -1
+        defer free(value)
+        ret tzgui.widget_set_text_copy(tree, work[0].status, value)
+
+fn chart_paint(tree:*TzWidgetTree, id:int, surface:*GuiSurface, bounds:*TzRect, clip:*TzRect, context:*char) -> int:
+    unsafe:
+        work:*Workspace = context as *Workspace
+        width:int = (bounds[0].w - 50) / 5
+        height:int = bounds[0].h - 45
+        if width < 8 || height < 16: ret 0
+        baseline:int = bounds[0].y + bounds[0].h - 18
+        gui.gui_line(surface, bounds[0].x + 18, baseline, bounds[0].x + bounds[0].w - 18, baseline, 0x7188A4, 1)
+        i:int = 0
+        while i < 5:
+            pixels:int = height * (work[0].speed.value + 15 * i) / 165
+            if pixels > 0: gui.gui_round_rect(surface, bounds[0].x + 24 + i * width, baseline - pixels, width - 6, pixels, 0x83EFCB, 3)
+            i = i + 1
+    ret 0
+
+fn speed_changed(tree:*TzWidgetTree, id:int, value:int, context:*char) -> int:
+    unsafe:
+        work:*Workspace = context as *Workspace
+        if tzgui.controls.control_set(tree, &work[0].progress, value) < 0: ret -1
+        ret tzgui.component.component_invalidate(tree, work[0].chart)
+
+fn name_error(value:str, context:*char) -> str:
+    if len(value) < 3: ret "Enter at least three characters."
+    ret ""
+
+fn layout_workspace(window:*TzAppWindow, resized:bool) -> int:
+    unsafe:
+        work:*Workspace = window[0].context as *Workspace
+        tree:*TzWidgetTree = &window[0].tree
+        if resized:
+            width:int = tree[0].width
+            height:int = tree[0].height
+            if width < 520: width = 520
+            if height < 480: height = 480
+            tzgui.widget_update_bounds(tree, work[0].label, 20, 12, width - 190, 42)
+            tzgui.widget_update_bounds(tree, work[0].help_button, width - 112, 15, 92, 34)
+            p:int = 0
+            while p < work[0].tabs.count:
+                tab:*TzNavPage = &work[0].tabs.pages[p]
+                tzgui.widget_update_bounds(tree, tab[0].tab, 20 + p * 126, 63, 116, 40)
+                tzgui.widget_update_bounds(tree, tab[0].panel, 20, 115, width - 40, height - 136)
+                p = p + 1
+            tzgui.widget_update_bounds(tree, work[0].section_search, 0, 3, 70, 36)
+            tzgui.widget_update_bounds(tree, work[0].search.anchor, 72, 3, width - 230, 36)
+            tzgui.widget_update_bounds(tree, work[0].edit_button, width - 146, 3, 106, 36)
+            tzgui.widget_update_bounds(tree, work[0].table.widget, 0, 49, width - 40, height - 221)
+            tzgui.widget_update_bounds(tree, work[0].status, 0, height - 168, width - 40, 26)
+            split:int = (width - 54) / 2
+            tzgui.widget_update_bounds(tree, work[0].folders.widget, 0, 3, split, height - 146)
+            tzgui.widget_update_bounds(tree, work[0].bookmarks.widget, split + 14, 3, width - 54 - split, height - 146)
+            tzgui.widget_update_bounds(tree, work[0].name.anchor, 0, 24, width - 149, 36)
+            tzgui.widget_update_bounds(tree, work[0].validate_button, width - 142, 24, 102, 36)
+            tzgui.widget_update_bounds(tree, work[0].error, 0, 63, width - 40, 24)
+            tzgui.widget_update_bounds(tree, work[0].enabled.widget, 0, 98, 145, 40)
+            tzgui.widget_update_bounds(tree, work[0].alerts.widget, 155, 98, 145, 40)
+            tzgui.widget_update_bounds(tree, work[0].auto_radio.widget, 0, 146, 145, 40)
+            tzgui.widget_update_bounds(tree, work[0].manual_radio.widget, 155, 146, 145, 40)
+            tzgui.widget_update_bounds(tree, work[0].speed.widget, 0, 210, split, 38)
+            tzgui.widget_update_bounds(tree, work[0].progress.widget, split + 14, 210, width - 54 - split, 38)
+            tzgui.widget_update_bounds(tree, work[0].chart, 0, 270, width - 40, height - 414)
+            if tzgui.tree_layout(tree) < 0: ret -1
+        if tzgui.controls.text_input_sync(&work[0].search) < 0 || tzgui.controls.text_input_sync(&work[0].name) < 0: ret -1
+        ret tzgui.data_view.data_view_sync(&work[0].table)
+
+fn workspace_action(window:*TzAppWindow, id:int) -> int:
+    unsafe:
+        work:*Workspace = window[0].context as *Workspace
+        tree:*TzWidgetTree = &window[0].tree
+        if id == work[0].help_button:
+            result:int = tzgui.controls.message_dialog(window, "Workspace help", "Search with Ctrl+F. Select a task name and press F2. Enter saves a valid edit.", TZ_MESSAGE_INFO)
+            if result < 0: ret -1
+        else if id == work[0].validate_button:
+            field:TzFormField = TzFormField{input:&work[0].name, required:true, validate:name_error, error_widget:work[0].error}
+            invalid:int = tzgui.controls.form_validate(tree, &field, 1)
+            if invalid < 0: ret -1
+            if invalid > 0: ret tzgui.app.app_focus(window, invalid)
+            ret tzgui.widget_set_text(tree, work[0].error, "Name accepted.")
+        else if id == work[0].edit_button:
+            if tzgui.data.data_position(&work[0].index, work[0].index.selected) < 0 && work[0].index.count > 0:
+                tzgui.data_view.data_view_select(&work[0].table, tzgui.data.data_key(&work[0].index, work[0].index.order[0]), 1)
+            if work[0].index.selected == 0: ret 0
+            if tzgui.data_view.data_view_select(&work[0].table, work[0].index.selected, 1) < 0: ret -1
+            if tzgui.app.app_focus(window, work[0].table.widget) < 0: ret -1
+            if tzgui.data_view.data_view_edit_start(&work[0].table) < 0: ret -1
+        else:
+            ret tzgui.navigation.navigation_tab(tree, &work[0].tabs, id)
+    ret 0
+
+fn workspace_event(window:*TzAppWindow, event:*GuiEvent) -> int:
+    unsafe:
+        work:*Workspace = window[0].context as *Workspace
+        tree:*TzWidgetTree = &window[0].tree
+        result:int = tzgui.data_view.data_view_editor_event(&work[0].table, event)
+        if result < 0: ret result
+        if result > 0:
+            if work[0].table.rejected: tzgui.widget_set_text(tree, work[0].status, "Edit a task name using 1 to 96 UTF-8 bytes.")
+            else: update_status(work, tree)
+            ret 1
+        if (event[0].kind == TZ_EVENT_KEY && (event[0].mods & 2) != 0 && event[0].key == 70) || (event[0].kind == TZ_EVENT_MENU && event[0].data == WORKSPACE_SEARCH):
+            if tzgui.navigation.navigation_show(tree, &work[0].tabs, 1, false) < 0 || layout_workspace(window, false) < 0: ret -1
+            if tzgui.app.app_focus(window, work[0].search.anchor) < 0: ret -1
+            gui_win.fb_edit_select(work[0].search.handle, 0, -1)
+            ret 1
+        if event[0].kind == TZ_EVENT_MENU && event[0].data == WORKSPACE_HELP:
+            if workspace_action(window, work[0].help_button) < 0: ret -1
+            ret 1
+        if event[0].kind == TZ_EVENT_EDIT && event[0].data == work[0].search.handle:
+            if event[0].key == TZ_EDIT_CHANGED:
+                query:[char;257]
+                if tzgui.controls.text_input_get(&work[0].search, &query[0], 257) < 0: ret -1
+                if tzgui.data.data_filter(&work[0].index, &query[0]) < 0 || tzgui.data_view.data_view_scroll(&work[0].table, 0) < 0: ret -1
+                if update_status(work, tree) < 0: ret -1
+            if event[0].key == TZ_EDIT_SUBMIT:
+                if tzgui.app.app_focus(window, work[0].table.widget) < 0: ret -1
+                ret 1
+        if event[0].kind == TZ_EVENT_EDIT && event[0].data == work[0].name.handle && event[0].key == TZ_EDIT_SUBMIT:
+            if workspace_action(window, work[0].validate_button) < 0: ret -1
+            ret 1
+    ret 0
+
+fn mount_workspace(window:*TzAppWindow, work:*Workspace) -> int:
+    unsafe:
+        tree:*TzWidgetTree = &window[0].tree
+        error:int
+        if tzcss.css_sheet_parse(&work[0].dark_palette, "@design; .indicator { padding-inline-start: 32px; text-align: start; font-size: 14px; }", &error) != 0: ret -1
+        tzgui.tree_set_clear_color(tree, 0x121F30)
+        work[0].label = node(tree, 1, 0, 2, "TezzNative Workspace")
+        work[0].help_button = node(tree, 2, 0, 3, "Help")
+        work[0].records = node(tree, 3, 0, 1, "")
+        work[0].collections = node(tree, 4, 0, 1, "")
+        work[0].form = node(tree, 5, 0, 1, "")
+        tab_records:int = node(tree, 6, 0, 3, "Records")
+        tab_folders:int = node(tree, 7, 0, 3, "Collections")
+        tab_controls:int = node(tree, 8, 0, 3, "Controls")
+        if tzgui.navigation.navigation_add(tree, &work[0].tabs, 1, work[0].records, tab_records) != 0 || tzgui.navigation.navigation_add(tree, &work[0].tabs, 2, work[0].collections, tab_folders) != 0 || tzgui.navigation.navigation_add(tree, &work[0].tabs, 3, work[0].form, tab_controls) != 0: ret -1
+        work[0].section_search = node(tree, 9, work[0].records, 2, "Search")
+        anchor:int = node(tree, 10, work[0].records, 1, "")
+        work[0].edit_button = node(tree, 11, work[0].records, 3, "Edit name")
+        work[0].status = node(tree, 12, work[0].records, 2, "")
+        label:int = node(tree, 13, work[0].form, 2, "Workspace name")
+        form_anchor:int = node(tree, 14, work[0].form, 1, "")
+        work[0].validate_button = node(tree, 15, work[0].form, 3, "Validate")
+        work[0].error = node(tree, 16, work[0].form, 2, "")
+        speed_label:int = node(tree, 17, work[0].form, 2, "Processing speed")
+        status_label:int = node(tree, 18, work[0].form, 2, "Progress")
+        chart_label:int = node(tree, 19, work[0].form, 2, "Workload preview")
+        work[0].chart = node(tree, 20, work[0].form, 1, "")
+        tzgui.widget_update_bounds(tree, label, 0, 0, 200, 22)
+        tzgui.widget_update_bounds(tree, speed_label, 0, 190, 200, 20)
+        tzgui.widget_update_bounds(tree, status_label, (tree[0].width - 54) / 2 + 14, 190, 200, 20)
+        tzgui.widget_update_bounds(tree, chart_label, 0, 250, 200, 20)
+        style_widget(work, tree, work[0].label, "tz-title")
+        style_widget(work, tree, work[0].status, "tz-body")
+        style_widget(work, tree, work[0].help_button, "tz-button")
+        style_widget(work, tree, work[0].edit_button, "tz-button tz-primary")
+        style_widget(work, tree, work[0].validate_button, "tz-button tz-primary")
+        style_widget(work, tree, tab_records, "tz-button")
+        style_widget(work, tree, tab_folders, "tz-button")
+        style_widget(work, tree, tab_controls, "tz-button")
+        work[0].enabled = TzControl{kind:TZ_CONTROL_TOGGLE, value:1, accent:0x83EFCB}
+        work[0].alerts = TzControl{kind:TZ_CONTROL_CHECK, value:0, accent:0x83EFCB}
+        work[0].auto_radio = TzControl{kind:TZ_CONTROL_RADIO, value:1, radio:&work[0].radio, accent:0x83EFCB}
+        work[0].manual_radio = TzControl{kind:TZ_CONTROL_RADIO, radio:&work[0].radio, accent:0x83EFCB}
+        work[0].speed = TzControl{kind:TZ_CONTROL_SLIDER, value:55, minimum:0, maximum:100, step:5, accent:0x83EFCB, changed:speed_changed, context:work as *char}
+        work[0].progress = TzControl{kind:TZ_CONTROL_PROGRESS, value:55, minimum:0, maximum:100, accent:0x83EFCB}
+        if make_control(work, tree, 21, work[0].form, "Background work", &work[0].enabled) <= 0: ret -1
+        if make_control(work, tree, 22, work[0].form, "Send alerts", &work[0].alerts) <= 0: ret -1
+        if make_control(work, tree, 23, work[0].form, "Automatic", &work[0].auto_radio) <= 0: ret -1
+        if make_control(work, tree, 24, work[0].form, "Manual", &work[0].manual_radio) <= 0: ret -1
+        if make_control(work, tree, 25, work[0].form, "", &work[0].speed) <= 0: ret -1
+        if make_control(work, tree, 26, work[0].form, "", &work[0].progress) <= 0: ret -1
+        tzgui.widget_set_accessible_name(tree, work[0].speed.widget, "Processing speed")
+        tzgui.component.component_borrow_state(tree, work[0].chart, work as *char)
+        tzgui.component.component_on_paint(tree, work[0].chart, chart_paint)
+        spec:TzWidgetSpec = TzWidgetSpec{parent:work[0].records, visible:1, w:1, h:1, z:2}
+        theme:TzDataViewStyle = tzgui.data_view.data_view_style()
+        if tzgui.data_view.data_view_mount(&work[0].table, window, 27, &spec, &work[0].index, &theme) <= 0: ret -1
+        work[0].table.headers[0] = "ID"
+        work[0].table.headers[1] = "Task name"
+        work[0].table.headers[2] = "Team"
+        work[0].table.headers[3] = "Status"
+        work[0].table.weights[0] = 1
+        work[0].table.weights[1] = 4
+        work[0].table.weights[2] = 2
+        work[0].table.weights[3] = 2
+        spec.parent = work[0].collections
+        if tzgui.data_view.data_view_mount(&work[0].folders, window, 28, &spec, &work[0].tree_index, &theme) <= 0: ret -1
+        if tzgui.data_view.data_view_mount(&work[0].bookmarks, window, 29, &spec, &work[0].list_index, &theme) <= 0: ret -1
+        work[0].folders.headers[0] = "Folders"
+        work[0].bookmarks.headers[0] = "Bookmarks"
+        if tzgui.controls.text_input_open(&work[0].search, window, anchor, 0, 64) != 0 || tzgui.controls.text_input_open(&work[0].name, window, form_anchor, 0, 96) != 0: ret -1
+        if update_status(work, tree) < 0: ret -1
+        menu:int = tzgui.controls.menu_group(window, 0, "Workspace")
+        if menu > 0:
+            tzgui.controls.menu_item(window, menu, WORKSPACE_SEARCH, "Search records", 70, 2)
+            tzgui.controls.menu_item(window, menu, WORKSPACE_HELP, "Help", 112, 0)
+        ret layout_workspace(window, true)
+
+fn main() -> int:
+    unsafe:
+        work:Workspace = Workspace{}
+        defer teardown(&work)
+        if open_fixture(&work) != 0: ret 1
+        app:TzApp = TzApp{}
+        window:TzAppWindow = TzAppWindow{}
+        if tzgui.app.app_open(&app, &window, "TezzNative Workspace", 920, 650) != 0: ret 2
+        defer tzgui.app.app_deinit(&app)
+        window.context = (&work) as *char
+        window.handlers.prepare = layout_workspace
+        window.handlers.event = workspace_event
+        window.handlers.activate = workspace_action
+        if mount_workspace(&window, &work) != 0: ret 3
+        ret tzgui.app.app_run(&app)

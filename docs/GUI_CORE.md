@@ -635,6 +635,90 @@ tezzc buildexe TEZZ/examples/dx/native_theme.tn native_theme.exe --windows-gui -
 .\native_theme.exe
 ```
 
+## Controls, navigation, and large data
+
+Build a retained screen from `tzgui.controls`, `tzgui.navigation`, and
+`tzgui.data_view`. The [Workspace example](../TEZZ/examples/dx/workspace.tn)
+opens a deterministic 100,000-record fixture and demonstrates the shared
+control APIs on the same application loop used by Notification Settings.
+
+### Retained controls and native editing
+
+- Set the kind on an application-owned `TzControl` and call `control_mount`
+  with a key and widget spec. Buttons, toggles, checks, radios, sliders, and
+  progress controls support retained painting and TCSS styling. Point all
+  members of an exclusive radio group at the same `TzRadioGroup`. Sliders
+  support pointer and touch dragging and keyboard steps, Home, and End.
+- Read a value with `control_value` and assign it with `control_set`. User
+  changes call the optional `changed` handler. Programmatic assignments update
+  presentation without recursively invoking the handler.
+- `text_input_open` places a native editor over a retained anchor.
+  Call `text_input_sync` after layout or visibility changes and
+  `text_input_close` before removing the anchor. The app loop routes Tab and
+  Shift+Tab between retained widgets and native editors. Use
+  `tzgui.app.app_focus` for explicit focus changes. Use native editing flags
+  for multiline, read-only, password, and rich text where appropriate.
+- `form_validate` takes text inputs, error label IDs and optional validators.
+  It copies error messages into the labels and returns the first invalid
+  input's anchor ID, zero for a valid form, or a negative error. Callers can
+  move focus to the invalid anchor with `app_focus`.
+- `menu_group`, `menu_item`, `message_dialog`, and `path_dialog`
+  select the owning window and forward to desktop services. Handle commands
+  through `TZ_EVENT_MENU`. Use the desktop capability query for provider
+  availability and handle negative errors from the native service.
+- `navigation_add` registers a keyed panel and an optional tab button.
+  `navigation_tab` handles a tab activation. Use `navigation_show` with
+  history enabled and `navigation_back` for a separate navigation flow.
+  The navigation object supports 32 pages and 32 history entries. Keep its
+  state and the mounted panel IDs valid for the lifetime of the navigation.
+  A previously focused widget in a page can regain focus on return.
+
+### Virtual lists, trees, and tables
+
+`TzDataSource` specifies the row count, cell count, and callbacks. Supply one
+column for a list, multiple columns for a table, and a parent callback for
+a tree. Parent row slots come before their children. A source without custom
+keys uses row slot plus one. When supplying custom keys, also provide the
+inverse lookup and keep the positive keys unique and stable across snapshots.
+
+| Need | API and behavior |
+| --- | --- |
+| Format a cell | The `read` callback writes complete UTF-8 bytes into a caller-owned buffer and returns the byte count. The renderer reads up to 511 bytes per cell. |
+| Sort | `data_sort` performs a stable sort, preserving source order for ties. Trees sort siblings within each branch. Supply `compare` for numeric or domain-specific order. The default compares displayed text. |
+| Search | `data_filter` searches displayed cells with ASCII case folding and retains matching descendants' ancestors. Queries allow up to 256 UTF-8 bytes. An empty query restores the unfiltered projection. |
+| Replace rows | `data_replace` validates a new snapshot before replacing the old index. It preserves surviving key selection and expanded branches. Both source contexts stay valid during replacement. Use `data_refresh` when values change within the same slots. |
+| Edit | Supply `write` to enable an inline native editor. Return zero to commit, a positive value to reject while keeping the draft, or a negative error. Forward native edit events with `data_view_editor_event`. |
+| Navigate | Use arrow and page keys, Home and End, the mouse wheel, touch, or the scrollbar. A signed viewport offset and an independent selected key keep scrolling separate from selection. |
+
+Initialize `TzDataIndex` with `data_init`, then mount `TzDataView` with
+`data_view_mount`. Set column headers and optional relative weights on the
+view. Allocate up to 16 columns and one million model rows. The index uses
+linear storage for row metadata. Painting and hit testing operate on
+visible rows through a single retained canvas, with at most one native
+editor open in the view. Remove the view with `data_view_remove` before
+deinitializing its index. The window also closes its native editors when
+the application loop tears it down. State changes and model callbacks run
+on the GUI thread.
+
+Call `component_on_paint` on a keyed retained widget to implement a chart or
+custom control. The callback receives the full widget bounds and the
+intersection of the widget, viewport, and dirty region. Use
+`component_invalidate` when its model changes. The Workspace's chart changes
+with the slider alongside an ordinary retained progress control.
+
+From the repository root, run the Workspace by opening Records, Collections,
+or Controls. Use Ctrl+F to search the generated fixture, click a header to
+sort, and select a task name before pressing F2 or clicking **Edit name**.
+Enter commits a valid edit. Fixture edits live in memory.
+
+```powershell
+tezzc buildexe TEZZ/examples/dx/workspace.tn workspace.exe --windows-gui --verify
+.\workspace.exe
+```
+
+On Linux, use `tezzc buildexe TEZZ/examples/dx/workspace.tn workspace --verify`
+and run `./workspace`.
+
 ## Fonts, icons, and presentation
 
 On Windows, `gui_text_style` and `gui_text_measure` share the GDI font and

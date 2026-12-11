@@ -1,0 +1,339 @@
+import "str"
+
+let TZ_DATA_MAX_ROWS:int = 1000000
+let TZ_DATA_MAX_COLUMNS:int = 16
+let TZ_DATA_CELL_BYTES:int = 512
+
+// Fixed row slots for the lifetime of an index. Supply key and locate together
+// when identity differs from row + 1. A tree parent must precede its children.
+struct TzDataSource:
+    rows:int
+    columns:int
+    context:*char
+    read:fn(*char,int,int,*char,int)->int
+    compare:fn(*char,int,int,int)->int
+    key:fn(*char,int)->int
+    locate:fn(*char,int)->int
+    parent:fn(*char,int)->int
+    write:fn(*char,int,int,str)->int
+
+struct TzDataIndex:
+    source:TzDataSource
+    sorted:*int
+    scratch:*int
+    order:*int
+    positions:*int
+    parent:*int
+    child:*int
+    next:*int
+    depth:*int
+    expanded:*u8
+    matches:*u8
+    count:int
+    selected:int
+    sort_column:int
+    descending:bool
+    query:[char;257]
+
+fn data_deinit(index:*TzDataIndex) -> int:
+    if index == 0: ret -1
+    unsafe:
+        if index[0].sorted != 0: free(index[0].sorted)
+        if index[0].expanded != 0: free(index[0].expanded)
+    index[0] = TzDataIndex{}
+    ret 0
+
+fn data_key(index:*TzDataIndex, row:int) -> int:
+    if index == 0 || row < 0 || row >= index[0].source.rows: ret 0
+    key:fn(*char,int)->int = index[0].source.key
+    if key == 0: ret row + 1
+    ret key(index[0].source.context, row)
+
+fn data_locate(index:*TzDataIndex, key:int) -> int:
+    if index == 0 || key <= 0: ret -1
+    row:int = key - 1
+    locate:fn(*char,int)->int = index[0].source.locate
+    if locate != 0: row = locate(index[0].source.context, key)
+    if row < 0 || row >= index[0].source.rows || data_key(index, row) != key: ret -1
+    ret row
+
+fn data_select(index:*TzDataIndex, key:int) -> int:
+    if index == 0 || (key != 0 && data_locate(index, key) < 0): ret -1
+    index[0].selected = key
+    ret 0
+
+fn data_position(index:*TzDataIndex, key:int) -> int:
+    row:int = data_locate(index, key)
+    if row < 0: ret -1
+    ret index[0].positions[row]
+
+fn data_row(index:*TzDataIndex, position:int) -> int:
+    if index == 0 || position < 0 || position >= index[0].count: ret -1
+    ret index[0].order[position]
+
+// read writes at most capacity - 1 UTF-8 bytes and returns their length.
+fn data_read(index:*TzDataIndex, row:int, col:int, out:*char, capacity:int) -> int:
+    if index == 0 || row < 0 || row >= index[0].source.rows || col < 0 || col >= index[0].source.columns || out == 0 || capacity < 1: ret -1
+    read:fn(*char,int,int,*char,int)->int = index[0].source.read
+    bytes:int = read(index[0].source.context, row, col, out, capacity)
+    if bytes < 0 || bytes >= capacity:
+        out[0] = 0 as char
+        ret -1
+    out[bytes] = 0 as char
+    ret bytes
+
+fn _ascii_lower(ch:int) -> int:
+    if ch >= 'A' && ch <= 'Z': ret ch + 32
+    ret ch
+
+fn _contains(text:str, needle:str) -> bool:
+    first:int = _ascii_lower(needle[0] as int)
+    i:int = 0
+    while text[i] != 0:
+        if _ascii_lower(text[i] as int) == first:
+            j:int = 1
+            while needle[j] != 0 && text[i + j] != 0 && _ascii_lower(text[i + j] as int) == _ascii_lower(needle[j] as int):
+                j = j + 1
+            if needle[j] == 0: ret true
+        i = i + 1
+    ret false
+
+fn _data_matches(index:*TzDataIndex, row:int) -> bool:
+    if index[0].query[0] == 0: ret true
+    value:[char;512]
+    col:int = 0
+    while col < index[0].source.columns:
+        if data_read(index, row, col, &value[0], TZ_DATA_CELL_BYTES) >= 0 && _contains(&value[0], &index[0].query[0]): ret true
+        col = col + 1
+    ret false
+
+fn _data_before(index:*TzDataIndex, a:int, b:int) -> bool:
+    cmp:fn(*char,int,int,int)->int = index[0].source.compare
+    result:int
+    col:int = index[0].sort_column
+    if cmp == 0:
+        left:[char;512]
+        right:[char;512]
+        data_read(index, a, col, &left[0], TZ_DATA_CELL_BYTES)
+        data_read(index, b, col, &right[0], TZ_DATA_CELL_BYTES)
+        result = str.str_cmp(&left[0], &right[0])
+    else:
+        result = cmp(index[0].source.context, a, b, col)
+    if index[0].descending: ret result >= 0
+    ret result <= 0
+
+// Bottom-up stable merge with no per-row allocations and no recursion.
+fn _data_order(index:*TzDataIndex) -> int:
+    rows:int = index[0].source.rows
+    i:int = 0
+    while i < rows:
+        index[0].sorted[i] = i
+        i = i + 1
+    if index[0].sort_column < 0: ret 0
+    read:*int = index[0].sorted
+    write:*int = index[0].scratch
+    width:int = 1
+    while width < rows:
+        start:int = 0
+        while start < rows:
+            middle:int = start + width
+            end:int = middle + width
+            if middle > rows: middle = rows
+            if end > rows: end = rows
+            a:int = start
+            b:int = middle
+            i = start
+            while i < end:
+                if a < middle && (b == end || _data_before(index, read[a], read[b])):
+                    write[i] = read[a]
+                    a = a + 1
+                else:
+                    write[i] = read[b]
+                    b = b + 1
+                i = i + 1
+            start = end
+        temp:*int = read
+        read = write
+        write = temp
+        width = width * 2
+    if read != index[0].sorted:
+        memcpy(index[0].sorted as *char, read as *char, rows * sizeof(int))
+    ret 0
+
+fn _data_emit(index:*TzDataIndex, row:int) -> int:
+    count:int = index[0].count
+    index[0].order[count] = row
+    index[0].positions[row] = count
+    index[0].count = count + 1
+    ret 0
+
+fn _data_scan(index:*TzDataIndex) -> int:
+    rows:int = index[0].source.rows
+    i:int = 0
+    while i < rows:
+        index[0].matches[i] = _data_matches(index, i) as u8
+        i = i + 1
+    if index[0].source.parent != 0 && index[0].query[0] != 0:
+        i = rows - 1
+        while i >= 0:
+            parent:int = index[0].parent[i]
+            if parent >= 0 && index[0].matches[i] != 0: index[0].matches[parent] = 1 as u8
+            i = i - 1
+    ret 0
+
+fn _data_project(index:*TzDataIndex) -> int:
+    index[0].count = 0
+    rows:int = index[0].source.rows
+    i:int = 0
+    while i < rows:
+        index[0].positions[i] = -1
+        i = i + 1
+    if index[0].source.parent == 0:
+        i = 0
+        while i < rows:
+            row:int = index[0].sorted[i]
+            if index[0].matches[row] != 0: _data_emit(index, row)
+            i = i + 1
+        ret index[0].count
+    i = 0
+    while i <= rows:
+        index[0].child[i] = -1
+        i = i + 1
+    i = rows - 1
+    while i >= 0:
+        row:int = index[0].sorted[i]
+        parent:int = index[0].parent[row] + 1
+        index[0].next[row] = index[0].child[parent]
+        index[0].child[parent] = row
+        i = i - 1
+    // Filtering temporarily shows matching branches without changing expansion.
+    filtering:bool = index[0].query[0] != 0
+    row:int = index[0].child[0]
+    while row >= 0:
+        show:bool = index[0].matches[row] != 0
+        if show: _data_emit(index, row)
+        child:int = index[0].child[row + 1]
+        if show && child >= 0 && (filtering || index[0].expanded[row] != 0):
+            row = child
+            continue
+        while row >= 0 && index[0].next[row] < 0:
+            row = index[0].parent[row]
+        if row >= 0: row = index[0].next[row]
+    ret index[0].count
+
+fn data_init(index:*TzDataIndex, source:*TzDataSource) -> int:
+    if index == 0 || index[0].sorted != 0 || source == 0: ret -1
+    if source[0].rows < 0 || source[0].rows > TZ_DATA_MAX_ROWS || source[0].columns < 1 || source[0].columns > TZ_DATA_MAX_COLUMNS || source[0].read == 0: ret -1
+    if (source[0].key == 0) != (source[0].locate == 0): ret -1
+    key:fn(*char,int)->int = source[0].key
+    locate:fn(*char,int)->int = source[0].locate
+    if key != 0:
+        row:int = 0
+        while row < source[0].rows:
+            identity:int = key(source[0].context, row)
+            if identity <= 0 || locate(source[0].context, identity) != row: ret -1
+            row = row + 1
+    source_copy:TzDataSource = source[0]
+    next:TzDataIndex = TzDataIndex{source:source_copy, sort_column:-1}
+    size:int = source[0].rows + 1
+    fields:int = 4
+    if source[0].parent != 0: fields = 8
+    unsafe:
+        storage:*int = malloc(fields * size * sizeof(int)) as *int
+        if storage == 0: ret -2
+        flags:*u8 = malloc(2 * size) as *u8
+        if flags == 0:
+            free(storage)
+            ret -2
+        i:int = 0
+        while i < size:
+            flags[i] = 0 as u8
+            i = i + 1
+        next.sorted = storage
+        next.scratch = storage + size
+        next.order = storage + 2 * size
+        next.positions = storage + 3 * size
+        next.expanded = flags
+        next.matches = flags + size
+        parent:fn(*char,int)->int = source[0].parent
+        if parent != 0:
+            next.parent = storage + 4 * size
+            next.child = storage + 5 * size
+            next.next = storage + 6 * size
+            next.depth = storage + 7 * size
+            row:int = 0
+            while row < source[0].rows:
+                above:int = parent(source[0].context, row)
+                if above < -1 || above >= row:
+                    data_deinit(&next)
+                    ret -1
+                next.parent[row] = above
+                next.depth[row] = 0
+                if above >= 0: next.depth[row] = next.depth[above] + 1
+                row = row + 1
+    index[0] = next
+    data_refresh(index)
+    ret 0
+
+fn data_refresh(index:*TzDataIndex) -> int:
+    if index == 0 || index[0].sorted == 0: ret -1
+    _data_order(index)
+    _data_scan(index)
+    ret _data_project(index)
+
+fn data_sort(index:*TzDataIndex, column:int, descending:bool) -> int:
+    if index == 0 || index[0].sorted == 0 || column < -1 || column >= index[0].source.columns: ret -1
+    if index[0].sort_column == column && index[0].descending == descending: ret index[0].count
+    index[0].sort_column = column
+    index[0].descending = descending
+    _data_order(index)
+    ret _data_project(index)
+
+fn data_filter(index:*TzDataIndex, query:str) -> int:
+    if index == 0 || index[0].sorted == 0 || query == 0: ret -1
+    bytes:int = len(query)
+    if bytes > 256: ret -1
+    if str.str_eq(query, &index[0].query[0]): ret index[0].count
+    memcpy(&index[0].query[0], query as *char, bytes + 1)
+    _data_scan(index)
+    ret _data_project(index)
+
+fn data_expand(index:*TzDataIndex, key:int, expanded:bool) -> int:
+    row:int = data_locate(index, key)
+    if row < 0 || index[0].source.parent == 0: ret -1
+    if index[0].expanded[row] == (expanded as u8): ret index[0].count
+    index[0].expanded[row] = expanded as u8
+    ret _data_project(index)
+
+fn data_write(index:*TzDataIndex, key:int, column:int, value:str) -> int:
+    row:int = data_locate(index, key)
+    if row < 0 || column < 0 || column >= index[0].source.columns || value == 0 || index[0].source.write == 0: ret -1
+    write:fn(*char,int,int,str)->int = index[0].source.write
+    result:int = write(index[0].source.context, row, column, value)
+    if result == 0: data_refresh(index)
+    ret result
+
+// Replace row slots transactionally. Stable keys carry selection and expanded
+// branches into the new snapshot while both source contexts are still valid.
+fn data_replace(index:*TzDataIndex, source:*TzDataSource) -> int:
+    if index == 0 || index[0].sorted == 0: ret -1
+    next:TzDataIndex = TzDataIndex{}
+    status:int = data_init(&next, source)
+    if status != 0: ret status
+    if index[0].parent != 0 && next.parent != 0:
+        old:int = 0
+        while old < index[0].source.rows:
+            if index[0].expanded[old] != 0:
+                row:int = data_locate(&next, data_key(index, old))
+                if row >= 0: next.expanded[row] = 1 as u8
+            old = old + 1
+    if data_locate(&next, index[0].selected) >= 0: next.selected = index[0].selected
+    if index[0].sort_column < next.source.columns:
+        next.sort_column = index[0].sort_column
+        next.descending = index[0].descending
+    bytes:int = len(&index[0].query[0])
+    memcpy(&next.query[0], &index[0].query[0], bytes + 1)
+    data_refresh(&next)
+    data_deinit(index)
+    index[0] = next
+    ret 0

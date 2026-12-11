@@ -1,0 +1,463 @@
+import "event"
+import "frame"
+import "gui"
+import "gui_win"
+import "tzgui.app"
+import "tzgui.component"
+import "tzgui.data"
+import "tzgui.geometry"
+import "tzgui.interaction"
+import "tzgui.layout"
+import "tzgui.state"
+import "tzgui.widgets"
+import "tzgui_native"
+
+struct TzDataViewStyle:
+    row_height:int
+    header_height:int
+    font_size:int
+    header:int
+    background:int
+    stripe:int
+    border:int
+    selection:int
+    selection_text:int
+    text:int
+
+struct TzDataView:
+    window:*TzAppWindow
+    index:*TzDataIndex
+    widget:int
+    style:TzDataViewStyle
+    headers:[str;16]
+    weights:[int;16]
+    offset:int
+    column:int
+    last_painted:int
+    editor:int
+    edit_key:int
+    edit_column:int
+    rejected:bool
+    touch_y:int
+    touch_offset:int
+    touching:bool
+    touch_id:int
+    thumb_dragging:bool
+    touch_moved:bool
+
+fn data_view_style() -> TzDataViewStyle:
+    ret TzDataViewStyle{row_height:32, header_height:38, font_size:15, header:0x20334B, background:0x121F30, stripe:0x17263A, border:0x516780, selection:0x96DAC9, selection_text:0x102C26, text:0xF4F7FB}
+
+fn _panel(view:*TzDataView, out:*TzRect) -> int:
+    unsafe:
+        tree:*TzWidgetTree = &view[0].window[0].tree
+        slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, view[0].widget)
+        if slot < 0: ret -1
+        ret tzgui.geometry._tree_screen_rect(tree, slot, out)
+
+fn _page_size(view:*TzDataView, bounds:*TzRect) -> int:
+    rows:int = (bounds[0].h - view[0].style.header_height) / view[0].style.row_height
+    if rows < 1: ret 1
+    ret rows
+
+fn _max_offset(view:*TzDataView, bounds:*TzRect) -> int:
+    value:int = view[0].index[0].count - _page_size(view, bounds)
+    if value < 0: ret 0
+    ret value
+
+fn _limit_offset(view:*TzDataView, bounds:*TzRect) -> int:
+    max_offset:int = _max_offset(view, bounds)
+    if view[0].offset > max_offset: view[0].offset = max_offset
+    if view[0].offset < 0: view[0].offset = 0
+    ret 0
+
+fn _column_edges(view:*TzDataView, bounds:*TzRect, edges:*int) -> int:
+    cols:int = view[0].index[0].source.columns
+    gap:int = 12
+    if bounds[0].w < 24: gap = 0
+    width:int = bounds[0].w - gap
+    weight:int = 0
+    col:int = 0
+    while col < cols:
+        part:int = view[0].weights[col]
+        if part < 1 || part > 1000: part = 1
+        weight = weight + part
+        col = col + 1
+    col = 0
+    used:int = 0
+    edges[0] = bounds[0].x
+    while col < cols:
+        part:int = view[0].weights[col]
+        if part < 1 || part > 1000: part = 1
+        used = used + part
+        edges[col + 1] = bounds[0].x + used * width / weight
+        col = col + 1
+    ret cols
+
+fn _cell_text(surface:*GuiSurface, region:*TzRect, damage:*TzRect, indent:int, text:str, color:int, font:int, weight:int) -> int:
+    if text == 0 || text[0] == 0: ret 0
+    clipped:TzRect
+    if frame.tz_rect_intersect(&clipped, region, damage) == 0: ret 0
+    gui.gui_clip_set(surface, clipped.x, clipped.y, clipped.w, clipped.h)
+    ink:[int;4]
+    advance:int = gui.gui_text_bounds(text, font, weight, "system-ui", &ink[0])
+    y:int = region[0].y + (region[0].h - font) / 2
+    if advance > 0: y = region[0].y + (region[0].h - (ink[3] - ink[1])) / 2 - ink[1]
+    gui.gui_text_style(surface, region[0].x + indent, y, text, color, font, weight, "system-ui")
+    gui.gui_clip_set(surface, damage[0].x, damage[0].y, damage[0].w, damage[0].h)
+    ret 0
+
+fn _branch(view:*TzDataView, row:int) -> bool:
+    ret row >= 0 && view[0].index[0].child != 0 && view[0].index[0].child[row + 1] >= 0
+
+fn _tree_indent(view:*TzDataView, row:int, width:int) -> int:
+    if view[0].index[0].depth == 0: ret 10
+    inset:int = 10 + view[0].index[0].depth[row] * 14
+    if inset > width / 2: inset = width / 2
+    ret inset
+
+fn _paint(tree:*TzWidgetTree, id:int, surface:*GuiSurface, bounds:*TzRect, clip:*TzRect, context:*char) -> int:
+    view:*TzDataView = context as *TzDataView
+    style:*TzDataViewStyle = &view[0].style
+    index:*TzDataIndex = view[0].index
+    _limit_offset(view, bounds)
+    view[0].last_painted = 0
+    gui.gui_rect(surface, bounds[0].x, bounds[0].y, bounds[0].w, bounds[0].h, style[0].background)
+    edges:[int;17]
+    cols:int = _column_edges(view, bounds, &edges[0])
+    header:int = style[0].header_height
+    if header > 0:
+        gui.gui_rect(surface, bounds[0].x, bounds[0].y, bounds[0].w, header, style[0].header)
+        c:int = 0
+        while c < cols:
+            area:TzRect = TzRect{x:edges[c], y:bounds[0].y, w:edges[c + 1] - edges[c], h:header}
+            _cell_text(surface, &area, clip, 10, view[0].headers[c], style[0].text, style[0].font_size, 650)
+            if c == index[0].sort_column && area.w >= 32:
+                mark:int = area.x + area.w - 12
+                y:int = area.y + header / 2
+                dir:int = 1
+                if index[0].descending: dir = -1
+                gui.gui_line(surface, mark - 4, y + 2 * dir, mark, y - 2 * dir, style[0].text, 1)
+                gui.gui_line(surface, mark, y - 2 * dir, mark + 4, y + 2 * dir, style[0].text, 1)
+            c = c + 1
+    body:int = bounds[0].y + header
+    end:int = clip[0].y + clip[0].h
+    y:int = body
+    position:int = view[0].offset
+    if clip[0].y > body:
+        above:int = (clip[0].y - body) / style[0].row_height
+        position = position + above
+        y = body + above * style[0].row_height
+    text:[char;512]
+    while y < end && position < index[0].count:
+        row:int = index[0].order[position]
+        selected:bool = index[0].selected > 0 && index[0].selected == tzgui.data.data_key(index, row)
+        fill:int = style[0].background
+        fg:int = style[0].text
+        if (position & 1) != 0: fill = style[0].stripe
+        if selected:
+            fill = style[0].selection
+            fg = style[0].selection_text
+        gui.gui_rect(surface, edges[0], y, edges[cols] - edges[0], style[0].row_height, fill)
+        c:int = 0
+        while c < cols:
+            area:TzRect = TzRect{x:edges[c], y:y, w:edges[c + 1] - edges[c], h:style[0].row_height}
+            indent:int = 10
+            if index[0].depth != 0 && c == 0:
+                indent = _tree_indent(view, row, area.w)
+                if _branch(view, row):
+                    glyph:str = "+"
+                    if index[0].expanded[row] != 0 || index[0].query[0] != 0: glyph = "-"
+                    _cell_text(surface, &area, clip, indent, glyph, fg, style[0].font_size, 700)
+                indent = indent + 16
+            if tzgui.data.data_read(index, row, c, &text[0], 512) >= 0:
+                _cell_text(surface, &area, clip, indent, &text[0], fg, style[0].font_size, 400)
+            if selected && c == view[0].column && tree[0].focus_id == id && area.w > 2:
+                gui.gui_line(surface, area.x, area.y, area.x + area.w - 1, area.y, fg, 1)
+                gui.gui_line(surface, area.x, area.y + area.h - 1, area.x + area.w - 1, area.y + area.h - 1, fg, 1)
+            c = c + 1
+        view[0].last_painted = view[0].last_painted + 1
+        position = position + 1
+        y = y + style[0].row_height
+    track:int = bounds[0].h - header - 4
+    max_offset:int = _max_offset(view, bounds)
+    if max_offset > 0 && track > 8 && bounds[0].w >= 24:
+        length:int = _page_size(view, bounds) * track / index[0].count
+        if length < 12: length = 12
+        if length > track: length = track
+        thumb:int = body + 2 + view[0].offset * (track - length) / max_offset
+        gui.gui_round_rect(surface, edges[cols] + 3, thumb, 6, length, style[0].border, 3)
+    ret 0
+
+fn data_view_sync(view:*TzDataView) -> int:
+    if view == 0 || view[0].widget <= 0: ret -1
+    if view[0].editor == 0: ret 0
+    unsafe:
+        window:*TzAppWindow = view[0].window
+        if tzgui_native.window_select(&window[0].native) != 0: ret -1
+        tree:*TzWidgetTree = &window[0].tree
+        position:int = tzgui.data.data_position(view[0].index, view[0].edit_key) - view[0].offset
+        bounds:TzRect
+        if _panel(view, &bounds) < 0: ret -1
+        slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, view[0].widget)
+        clip:TzRect = bounds
+        clip.y = clip.y + view[0].style.header_height
+        clip.h = clip.h - view[0].style.header_height
+        if position < 0 || position >= _page_size(view, &bounds) + 1 || tzgui.geometry._tree_effective_visible(tree, slot) == 0 || tzgui.geometry._tree_clip_ancestors(tree, slot, &clip) == 0:
+            ret gui_win.fb_edit_state(view[0].editor, 0, 1, 0)
+        edges:[int;17]
+        _column_edges(view, &bounds, &edges[0])
+        column:int = view[0].edit_column
+        cell:TzRect = TzRect{x:edges[column], y:bounds.y + view[0].style.header_height + position * view[0].style.row_height, w:edges[column + 1] - edges[column], h:view[0].style.row_height}
+        visible:TzRect
+        if frame.tz_rect_intersect(&visible, &cell, &clip) == 0: ret gui_win.fb_edit_state(view[0].editor, 0, 1, 0)
+        if gui_win.fb_edit_place(view[0].editor, (&cell) as *int, (&visible) as *int) != 0: ret -1
+        ret gui_win.fb_edit_state(view[0].editor, 1, 1, 0)
+
+fn data_view_invalidate(view:*TzDataView) -> int:
+    if view == 0 || view[0].widget <= 0: ret -1
+    bounds:TzRect
+    if _panel(view, &bounds) < 0: ret -1
+    _limit_offset(view, &bounds)
+    if data_view_sync(view) < 0: ret -1
+    unsafe:
+        ret tzgui.component.component_invalidate(&view[0].window[0].tree, view[0].widget)
+
+fn data_view_scroll(view:*TzDataView, offset:int) -> int:
+    if view == 0 || view[0].widget <= 0: ret -1
+    view[0].offset = offset
+    ret data_view_invalidate(view)
+
+fn data_view_select(view:*TzDataView, key:int, column:int) -> int:
+    if view == 0 || view[0].widget <= 0 || column < 0 || column >= view[0].index[0].source.columns: ret -1
+    if tzgui.data.data_select(view[0].index, key) < 0: ret -1
+    view[0].column = column
+    bounds:TzRect
+    if _panel(view, &bounds) < 0: ret -1
+    position:int = tzgui.data.data_position(view[0].index, key)
+    page:int = _page_size(view, &bounds)
+    if position >= 0 && position < view[0].offset: view[0].offset = position
+    if position >= view[0].offset + page: view[0].offset = position - page + 1
+    ret data_view_invalidate(view)
+
+fn data_view_edit_cancel(view:*TzDataView) -> int:
+    if view == 0 || view[0].widget <= 0: ret -1
+    if view[0].editor == 0: ret 0
+    unsafe:
+        if tzgui_native.window_select(&view[0].window[0].native) != 0: ret -1
+    owned_focus:bool = gui_win.fb_edit_focused() == view[0].editor
+    if gui_win.fb_edit_remove(view[0].editor) < 0: ret -1
+    view[0].editor = 0
+    view[0].edit_key = 0
+    view[0].rejected = false
+    if owned_focus: gui_win.fb_edit_focus(0)
+    ret data_view_invalidate(view)
+
+fn data_view_edit_start(view:*TzDataView) -> int:
+    if view == 0 || view[0].widget <= 0: ret -1
+    if view[0].editor != 0: ret 1
+    index:*TzDataIndex = view[0].index
+    if index[0].source.write == 0: ret 0
+    row:int = tzgui.data.data_locate(index, index[0].selected)
+    if row < 0 || index[0].positions[row] < 0: ret 0
+    if data_view_select(view, index[0].selected, view[0].column) < 0: ret -1
+    text:[char;512]
+    if tzgui.data.data_read(index, row, view[0].column, &text[0], 512) < 0: ret -1
+    unsafe:
+        if tzgui_native.window_select(&view[0].window[0].native) != 0: ret -1
+    editor:int = gui_win.fb_edit_add(0, 0, 1, 1, 0, 511)
+    if editor <= 0: ret editor
+    view[0].editor = editor
+    view[0].edit_key = index[0].selected
+    view[0].edit_column = view[0].column
+    if gui_win.fb_edit_set_text(editor, &text[0]) < 0 || data_view_sync(view) < 0 || gui_win.fb_edit_focus(editor) < 0:
+        data_view_edit_cancel(view)
+        ret -1
+    gui_win.fb_edit_select(editor, 0, -1)
+    ret 1
+
+fn data_view_edit_commit(view:*TzDataView) -> int:
+    if view == 0 || view[0].editor <= 0: ret -1
+    unsafe:
+        if tzgui_native.window_select(&view[0].window[0].native) != 0: ret -1
+    text:[char;512]
+    if gui_win.fb_edit_get_text(view[0].editor, &text[0], 512) < 0: ret -1
+    result:int = tzgui.data.data_write(view[0].index, view[0].edit_key, view[0].edit_column, &text[0])
+    if result != 0:
+        view[0].rejected = result > 0
+        ret result
+    if data_view_edit_cancel(view) < 0: ret -1
+    ret data_view_select(view, view[0].index[0].selected, view[0].column)
+
+fn data_view_editor_event(view:*TzDataView, event:*GuiEvent) -> int:
+    if view == 0 || event == 0 || view[0].editor == 0: ret 0
+    if event[0].kind == TZ_EVENT_KEY && event[0].key == 27:
+        if data_view_edit_cancel(view) < 0: ret -1
+        ret 1
+    if event[0].kind != TZ_EVENT_EDIT || event[0].data != view[0].editor: ret 0
+    if event[0].key == TZ_EDIT_SUBMIT || event[0].key == TZ_EDIT_TAB:
+        next:int = view[0].column
+        if event[0].key == TZ_EDIT_TAB:
+            next = next + 1
+            if (event[0].mods & 1) != 0: next = next - 2
+            if next < 0 || next >= view[0].index[0].source.columns: next = view[0].column
+        status:int = data_view_edit_commit(view)
+        if status < 0: ret status
+        if status == 0: data_view_select(view, view[0].index[0].selected, next)
+        ret 1
+    ret 0
+
+fn _pointer(view:*TzDataView, bounds:*TzRect, x:int, y:int) -> int:
+    index:*TzDataIndex = view[0].index
+    edges:[int;17]
+    cols:int = _column_edges(view, bounds, &edges[0])
+    if x < bounds[0].x || y < bounds[0].y || y >= bounds[0].y + bounds[0].h: ret 0
+    column:int = 0
+    while column < cols && x >= edges[column + 1]:
+        column = column + 1
+    header:int = view[0].style.header_height
+    if column == cols && y >= bounds[0].y + header && x < bounds[0].x + bounds[0].w:
+        target:int = (y - bounds[0].y - header) * _max_offset(view, bounds) / (bounds[0].h - header)
+        ret data_view_scroll(view, target)
+    if column >= cols: ret 0
+    if view[0].editor > 0:
+        updated:int = data_view_edit_commit(view)
+        if updated != 0: ret updated
+    part:int = y - bounds[0].y
+    if part < header:
+        direction:bool = index[0].sort_column == column && !index[0].descending
+        if tzgui.data.data_sort(index, column, direction) < 0: ret -1
+        if index[0].selected != 0: ret data_view_select(view, index[0].selected, column)
+        ret data_view_scroll(view, 0)
+    position:int = view[0].offset + (part - header) / view[0].style.row_height
+    row:int = tzgui.data.data_row(index, position)
+    if row < 0: ret 0
+    key:int = tzgui.data.data_key(index, row)
+    if column == 0 && _branch(view, row) && x < edges[0] + _tree_indent(view, row, edges[1] - edges[0]) + 16:
+        if tzgui.data.data_expand(index, key, index[0].expanded[row] == 0) < 0: ret -1
+    ret data_view_select(view, key, column)
+
+fn _key(view:*TzDataView, bounds:*TzRect, key:int) -> int:
+    index:*TzDataIndex = view[0].index
+    position:int = tzgui.data.data_position(index, index[0].selected)
+    row:int = tzgui.data.data_row(index, position)
+    column:int = view[0].column
+    if key == 13 || key == 113:
+        if data_view_edit_start(view) < 0: ret -1
+        ret 1
+    if key == 37 || key == 39:
+        if column == 0 && row >= 0 && index[0].parent != 0:
+            if key == 37:
+                if _branch(view, row) && index[0].expanded[row] != 0 && index[0].query[0] == 0:
+                    if tzgui.data.data_expand(index, index[0].selected, false) < 0 || data_view_invalidate(view) < 0: ret -1
+                else if index[0].parent[row] >= 0:
+                    if data_view_select(view, tzgui.data.data_key(index, index[0].parent[row]), 0) < 0: ret -1
+            else if _branch(view, row):
+                if index[0].expanded[row] == 0 && index[0].query[0] == 0:
+                    if tzgui.data.data_expand(index, index[0].selected, true) < 0 || data_view_invalidate(view) < 0: ret -1
+                else if position + 1 < index[0].count && index[0].parent[index[0].order[position + 1]] == row:
+                    if data_view_select(view, tzgui.data.data_key(index, index[0].order[position + 1]), 0) < 0: ret -1
+            ret 1
+        if key == 39 && column + 1 < index[0].source.columns: column = column + 1
+        if key == 37 && column > 0: column = column - 1
+    else if key == 38: position = position - 1
+    else if key == 40: position = position + 1
+    else if key == 33: position = position - _page_size(view, bounds)
+    else if key == 34: position = position + _page_size(view, bounds)
+    else if key == 36: position = 0
+    else if key == 35: position = index[0].count - 1
+    else: ret 0
+    if index[0].count <= 0: ret 1
+    if position < 0: position = 0
+    if position >= index[0].count: position = index[0].count - 1
+    if data_view_select(view, tzgui.data.data_key(index, index[0].order[position]), column) < 0: ret -1
+    ret 1
+
+fn _input(tree:*TzWidgetTree, id:int, event:*GuiEvent, context:*char) -> int:
+    view:*TzDataView = context as *TzDataView
+    bounds:TzRect
+    if _panel(view, &bounds) < 0: ret -1
+    if event[0].kind == TZ_EVENT_KEY: ret _key(view, &bounds, event[0].key)
+    if event[0].kind == TZ_EVENT_SCROLL:
+        delta:int = event[0].data / 120
+        if delta == 0 && event[0].data > 0: delta = 1
+        if delta == 0 && event[0].data < 0: delta = -1
+        if data_view_scroll(view, view[0].offset - delta * 3) < 0: ret -1
+        ret 1
+    if event[0].kind == TZ_EVENT_WINDOW && event[0].key == TZ_WINDOW_INPUT_CANCEL:
+        view[0].touching = false
+        view[0].thumb_dragging = false
+        ret 0
+    if event[0].kind == TZ_EVENT_TOUCH:
+        if view[0].touching && event[0].key != view[0].touch_id: ret 1
+        if event[0].buttons == 1:
+            view[0].touch_id = event[0].key
+            view[0].touching = true
+            view[0].touch_moved = false
+            view[0].touch_y = event[0].y
+            view[0].touch_offset = view[0].offset
+            tree[0].pointer_buttons = 1
+            tzgui.interaction.tree_capture_pointer(tree, id)
+            tzgui.interaction.tree_focus_set(tree, id)
+        if view[0].touching && event[0].buttons >= 2:
+            motion:int = view[0].touch_y - event[0].y
+            if motion >= 6 || motion <= -6: view[0].touch_moved = true
+            if view[0].touch_moved && data_view_scroll(view, view[0].touch_offset + motion / view[0].style.row_height) < 0: ret -1
+            if event[0].buttons == 3:
+                view[0].touching = false
+                tree[0].pointer_buttons = 0
+                tzgui.interaction.tree_capture_pointer(tree, 0)
+                if !view[0].touch_moved && _pointer(view, &bounds, event[0].x, event[0].y) < 0: ret -1
+        ret 1
+    mouse:bool = event[0].kind == TZ_EVENT_BUTTON || event[0].kind == TZ_EVENT_POINTER
+    primary:bool = (event[0].buttons & 1) != 0
+    if mouse && view[0].thumb_dragging:
+        if !primary:
+            view[0].thumb_dragging = false
+            tree[0].pointer_buttons = 0
+            tzgui.interaction.tree_capture_pointer(tree, 0)
+        body:int = bounds.y + view[0].style.header_height
+        span:int = bounds.y + bounds.h - body
+        if span > 0 && data_view_scroll(view, (event[0].y - body) * _max_offset(view, &bounds) / span) < 0: ret -1
+        ret 1
+    if event[0].kind == TZ_EVENT_BUTTON && primary:
+        if bounds.w >= 24 && event[0].x >= bounds.x + bounds.w - 12 && event[0].y >= bounds.y + view[0].style.header_height:
+            view[0].thumb_dragging = true
+            tree[0].pointer_buttons = 1
+            tzgui.interaction.tree_capture_pointer(tree, id)
+        tzgui.interaction.tree_focus_set(tree, id)
+        if gui_win.fb_edit_focused() > 0 && view[0].editor == 0: gui_win.fb_edit_focus(0)
+        if _pointer(view, &bounds, event[0].x, event[0].y) < 0: ret -1
+        ret 1
+    ret 0
+
+fn data_view_mount(view:*TzDataView, window:*TzAppWindow, key:int, spec:*TzWidgetSpec, index:*TzDataIndex, style:*TzDataViewStyle) -> int:
+    if view == 0 || view[0].widget != 0 || window == 0 || spec == 0 || index == 0 || index[0].sorted == 0 || style == 0: ret -1
+    if style[0].row_height < 12 || style[0].row_height > 256 || style[0].header_height < 0 || style[0].header_height > 256 || style[0].font_size < 8 || style[0].font_size > 128: ret -1
+    unsafe:
+        tree:*TzWidgetTree = &window[0].tree
+        if tzgui.component.component_find(tree, spec[0].parent, key) > 0: ret -1
+        initial:TzWidgetSpec = spec[0]
+        initial.kind = 1
+        id:int = tzgui.component.component_mount(tree, key, &initial)
+        if id <= 0: ret id
+        if tzgui.component.component_borrow_state(tree, id, view as *char) != 0:
+            tzgui.widgets.widget_remove(tree, id)
+            ret -1
+        view[0].window = window
+        view[0].index = index
+        view[0].style = style[0]
+        view[0].widget = id
+        tzgui.interaction.widget_set_focusable(tree, id, 1)
+        tzgui.layout.widget_set_hit_testable(tree, id, 1)
+        tzgui.component.component_on_paint(tree, id, _paint)
+        tzgui.component.component_on_input(tree, id, _input)
+        ret id
+
+fn data_view_remove(view:*TzDataView) -> int:
+    if view == 0 || view[0].widget <= 0: ret -1
+    if data_view_edit_cancel(view) < 0: ret -1
+    unsafe:
+        if tzgui.widgets.widget_remove(&view[0].window[0].tree, view[0].widget) < 0: ret -1
+    view[0] = TzDataView{}
+    ret 0
