@@ -754,6 +754,9 @@ determines the visual direction of caret movement. X11 and Wayland editors
 use Pango's cursor stops and visual movement. The low-level selection APIs
 still report UTF-16 offsets. Linux AT-SPI interfaces report Unicode character
 offsets. Composition previews remain separate from committed editor text.
+On Windows, native editors keep keystrokes during IME composition so that
+window shortcuts cannot interrupt candidate selection. Shortcuts resume when
+the composition ends. The Windows host test covers both cases.
 Password controls mask accessible text, suppress copy, cut, and undo, and
 withhold surrounding text from the Wayland input method.
 
@@ -767,11 +770,14 @@ Wayland input methods depend on compositor support for `text-input-v3`. The
 protocol fixture supplies a deterministic input method through Weston.
 The Workspace form publishes both error and success notifications. AT-SPI
 receives polite announcements on X11 and Wayland, and Windows UI Automation
-receives both form messages. Orca on Weston spoke tree items, expansion,
-and validation output in the automated checks. Live Fcitx5/Mozc tests verify
-Japanese composition, cancellation, selection replacement, and undo on X11.
-The full Narrator and Orca walkthroughs and the Windows IME candidate
-session remain open. [ATK notification signal](https://gnome.pages.gitlab.gnome.org/at-spi2-core/atk/signal.Object.notification.html) · [Windows UI Automation events](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-eventsoverview)
+receives both form messages. Orca spoke tree items and expansion in the X11
+and Weston checks and spoke a validation message in a Weston check.
+Narrator read the native Workspace name field label. Live Fcitx5/Mozc tests
+verify Japanese composition, cancellation, selection replacement, and undo
+on X11. The full Narrator and Orca walkthroughs remain open. The automated
+Windows Japanese input session did not open a candidate list in Workspace or
+in a standard Windows Forms text box under the same setup.
+[ATK notification signal](https://gnome.pages.gitlab.gnome.org/at-spi2-core/atk/signal.Object.notification.html) · [Windows UI Automation events](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-eventsoverview)
 
 Apps can use the built-in English TezzVoice through `import "tts"`.
 `tts_set_rate(engine, 1.0)` sets the normal speaking rate. Values such as

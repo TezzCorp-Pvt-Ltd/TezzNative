@@ -251,8 +251,10 @@ and automated accessibility checks are implemented. Windows UI Automation
 and Linux AT-SPI both receive Workspace error and success announcements.
 Orca's Weston logs include tree navigation and spoken validation. Live
 Fcitx5/Mozc on X11 passes composition, cancellation, replacement, and undo.
-The full Narrator and Orca walkthroughs and the Windows IME candidate
-session remain open.
+Narrator read the Workspace name field label. The Windows host regression
+verifies that a native editor keeps composition keystrokes and that window
+shortcuts resume afterward. The full Narrator and Orca walkthroughs and
+the Windows IME candidate session remain open.
 
 Labels and table cells clip to their content boxes. Responsive Flex and Grid
 clip descendants by default and preserve explicit `overflow: visible`.
