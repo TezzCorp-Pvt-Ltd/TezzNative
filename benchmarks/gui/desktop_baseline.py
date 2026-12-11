@@ -77,21 +77,40 @@ def two_windows(source):
 
 
 def notification_settings(source):
-    source = replace(source, 'import "tzgui.app"', 'import "tzgui.app"\nimport "event"\nimport "gui"')
-    return replace(source, "        ret tzgui.app.app_run(&app)", """        if tzgui.app.app_step(&app) != 1: ret 6
+    source = replace(source, 'import "tzgui.app"',
+                     'import "tzgui.app"\nimport "event"\nimport "gui_win"\nimport "str"')
+    return replace(source, "        ret tzgui.app.app_run(&app)", """        if tzgui.app.app_step(&app) != 1: ret 20
         bounds:TzRect
-        if tzgui.widget_get_bounds(tree, toggle, &bounds) != 0: ret 7
-        ev:GuiEvent = GuiEvent{kind:TZ_EVENT_BUTTON, buttons:1, x:bounds.x + 1, y:bounds.y + 1}
-        if tzgui.app.app_send_event(&window, &ev) != 0: ret 8
+        if tzgui.widget_get_bounds(tree, toggle, &bounds) != 0: ret 21
+        ev:GuiEvent = GuiEvent{kind:TZ_EVENT_BUTTON, buttons:1, x:bounds.x + bounds.w / 2, y:bounds.y + bounds.h / 2}
+        if tzgui.app.app_send_event(&window, &ev) != 0: ret 22
         ev.buttons = 0
-        if tzgui.app.app_send_event(&window, &ev) != 0 || view.enabled != 0: ret 9
-        ev.buttons = 1
-        if tzgui.app.app_send_event(&window, &ev) != 0: ret 10
-        ev.buttons = 0
-        if tzgui.app.app_send_event(&window, &ev) != 0 || view.enabled != 1: ret 11
-        if tzgui.app.app_step(&app) != 1: ret 12
-        say("PASS Notification Settings toggled using the application event route")
-        ret 0""")
+        if tzgui.app.app_send_event(&window, &ev) != 0 || view.enabled != 0: ret 23
+
+        editor:int = gui_win.fb_edit_add(20, 360, 180, 30, 0, 100)
+        if editor <= 0 || gui_win.fb_edit_set_text(editor, "Draft notification") < 0: ret 24
+        if gui_win.fb_edit_focus(editor) < 0 || gui_win.fb_edit_select(editor, 2, 5) < 0: ret 25
+        if notification_action(&window, view.theme_button) != 0 || tzgui.app.app_step(&app) != 1: ret 26
+        if view.applied.theme != 3 || view.enabled != 0: ret 27
+        text:[char;64]
+        selection:[int;2]
+        if gui_win.fb_edit_get_text(editor, &text[0], 64) < 0 || !str.str_eq(&text[0], "Draft notification"): ret 28
+        if gui_win.fb_edit_selection(editor, &selection[0], 2) < 0 || selection[0] != 2 || selection[1] != 5: ret 29
+        if gui_win.fb_edit_remove(editor) < 0: ret 30
+
+        if notification_action(&window, view.language) != 0 || tzgui.app.app_step(&app) != 1: ret 31
+        if view.locale != 1: ret 32
+        if notification_action(&window, view.language) != 0 || tzgui.app.app_step(&app) != 1: ret 33
+        if view.locale != 2: ret 34
+        first:TzRect
+        second:TzRect
+        if tzgui.widget_get_bounds(tree, toggle, &first) != 0 || tzgui.widget_get_bounds(tree, preview, &second) != 0: ret 35
+        if first.y == second.y && first.x <= second.x: ret 36
+        if notification_action(&window, view.motion_button) != 0 || tzgui.app.app_step(&app) != 1: ret 37
+        if view.applied.reduced_motion != 1: ret 38
+        say("PASS Notification Settings theme, localization, RTL and native editor state")
+    ret 0
+""")
 
 
 def process_output(stream, output):
@@ -249,7 +268,7 @@ def main():
 
     regression = ROOT / "TEZZ/tests/regression/modularization"
     for source in (TESTS / "tzcalc_backend.tn", *(regression / (name + ".tn") for name in
-                   ("tzcss_grid", "tzgui_tree", "tzgui_viewport"))):
+                   ("tzcss_grid", "tzcss_stylesheet", "tzgui_tree", "tzgui_viewport"))):
         run([args.compiler, "run", source, "--bc"])
     contract = TESTS / "desktop_contract.tn"
     expected_backend = {"win32": 1, "x11": 2, "wayland": 3}[args.backend]
@@ -265,7 +284,7 @@ def main():
     settings = args.output / "notification_settings_probe.tn"
     settings.write_text(notification_settings((EXAMPLES / "native_theme.tn").read_text(encoding="utf-8")),
                         encoding="utf-8")
-    for source in (TESTS / "desktop_framework.tn", TESTS / "desktop_work.tn", settings):
+    for source in (TESTS / "desktop_framework.tn", TESTS / "desktop_work.tn", regression / "tzcss_responsive.tn", settings):
         for command in ([args.compiler, "run", source, "--bc"], [build(source)]):
             print(run(command).strip(), flush=True)
 

@@ -1,0 +1,158 @@
+import "str"
+import "tzcss"
+import "tzgui"
+
+static let bindings:[TzCssBinding;4]
+
+// sRGB luminance in millionths. The fifth root gives x^2.4 without
+// depending on floating-point rounding decisions in the threshold checks.
+fn channel_luminance(value:int) -> int:
+    if value <= 10: ret value * 100000000 / 329460
+    x:int = (value * 1000 + 14025) * 1000000 / 269025
+    square:int = x * x / 1000000
+    low:int = 0
+    high:int = 1000001
+    while high - low > 1:
+        mid:int = (low + high) / 2
+        power:int = mid * mid / 1000000
+        power = power * power / 1000000 * mid / 1000000
+        if power <= square: low = mid
+        else: high = mid
+    ret square * low / 1000000
+
+fn luminance(color:int) -> int:
+    ret (channel_luminance(color >> 16 & 255) * 2126 + channel_luminance(color >> 8 & 255) * 7152 + channel_luminance(color & 255) * 722) / 10000
+
+fn contrast(foreground:int, background:int) -> int:
+    a:int = luminance(foreground) + 50000
+    b:int = luminance(background) + 50000
+    if a > b: ret a * 10 / b
+    ret b * 10 / a
+
+fn palette_ok(sheet:*TzCssSheet, env:*TzCssEnvironment) -> bool:
+    style:TzCollectionStyle = tzcss.css_collection_style(sheet, env)
+    if style.background < 0 || style.row_height != 36: ret false
+    if contrast(style.text, style.background) < 45: ret false
+    if contrast(style.selection_text, style.selection_background) < 45: ret false
+    if contrast(style.disabled_text, tzcss.css_color(sheet, "disabled", env, -1)) < 45: ret false
+    if contrast(style.text, tzcss.css_color(sheet, "hover", env, -1)) < 45: ret false
+    if contrast(style.text, tzcss.css_color(sheet, "active", env, -1)) < 45: ret false
+    if contrast(style.selection_text, tzcss.css_color(sheet, "accent-hover", env, -1)) < 45: ret false
+    if contrast(style.selection_text, tzcss.css_color(sheet, "accent-active", env, -1)) < 45: ret false
+    ret contrast(tzcss.css_color(sheet, "focus", env, -1), style.background) >= 30
+
+fn large_sheet(sheet:*TzCssSheet, diagnostic:*TzCssDiagnostic) -> bool:
+    unsafe:
+        rule:str = ".large { color: #345; }"
+        bytes:int = len(rule)
+        source:*char = malloc(bytes * 4100 + 1)
+        if source == 0: ret false
+        defer free(source)
+        i:int = 0
+        while i < 4100:
+            memcpy(source + i * bytes, rule as *char, bytes)
+            i = i + 1
+        source[1000 * bytes] = 0 as char
+        if tzcss.css_sheet_replace(sheet, source, diagnostic) != 0 || sheet[0].count != 1000: ret false
+        source[1000 * bytes] = rule[0]
+        source[4100 * bytes] = 0 as char
+        if tzcss.css_sheet_replace(sheet, source, diagnostic) != -2 || sheet[0].count != 1000: ret false
+        ret diagnostic[0].offset == 4096 * bytes
+
+fn bounded_grid() -> int:
+    unsafe:
+        sheet:TzCssSheet = TzCssSheet{}
+        defer tzcss.css_sheet_deinit(&sheet)
+        source:str = ".grid { display: grid; direction: rtl; width: 100%; height: 100%; grid-template-columns: minmax(40dp, 60dp) minmax(80dp, 1fr) 2fr; grid-template-rows: 30dp 1fr; gap: 5dp; align-items: stretch; } .span { grid-column: 1 / span 2; grid-row: 2; }"
+        if tzcss.css_sheet_parse(&sheet, source, 0 as *int) != 0: ret 1
+        tree:TzWidgetTree
+        if tzgui.tree_init(&tree, 400, 230) != 0: ret 2
+        defer tzgui.tree_deinit(&tree)
+        env:TzCssEnvironment = TzCssEnvironment{width:400, height:230, dpi:144, theme:1}
+        spec:TzWidgetSpec = TzWidgetSpec{kind:1, visible:1, w:400, h:230}
+        root:int = tzgui.widget_add(&tree, &spec)
+        spec = TzWidgetSpec{kind:1, visible:1, parent:root, w:20, h:20}
+        first:int = tzgui.widget_add(&tree, &spec)
+        second:int = tzgui.widget_add(&tree, &spec)
+        third:int = tzgui.widget_add(&tree, &spec)
+        span:int = tzgui.widget_add(&tree, &spec)
+        if tzcss.css_sheet_apply_in(&sheet, &tree, root, "grid", "", &env) != 1: ret 3
+        if tzcss.css_sheet_apply_in(&sheet, &tree, span, "span", "", &env) != 1: ret 4
+        if tzgui.tree_layout(&tree) < 0: ret 5
+        a:TzRect
+        b:TzRect
+        c:TzRect
+        d:TzRect
+        if tzgui.widget_get_bounds(&tree, first, &a) != 0 || tzgui.widget_get_bounds(&tree, second, &b) != 0 || tzgui.widget_get_bounds(&tree, third, &c) != 0 || tzgui.widget_get_bounds(&tree, span, &d) != 0: ret 6
+        if a.w != 90 || a.h != 45 || a.x != 310 || c.x != 0 || b.w < 120: ret 7
+        if d.x != b.x || d.y != 53 || d.w != a.w + b.w + 8 || d.h != 177: ret 8
+    ret 0
+
+fn main() -> int:
+    unsafe:
+        sheet:TzCssSheet = TzCssSheet{}
+        diagnostic:TzCssDiagnostic
+        defer tzcss.css_sheet_deinit(&sheet)
+        if !large_sheet(&sheet, &diagnostic): ret 1
+        source:str = "
+@design;
+.stage { width: 100%; height: 100%; display: flex; flex-wrap: wrap; align-items: start; padding: 10dp; gap: 10dp; }
+.stage .item { width: 45%; min-inline-size: 110dp; max-width: 130dp; height: 37.5dp; margin-inline-start: 2dp; }
+.caption { width: 100%; height: auto; }
+.rtl { direction: rtl; }
+@media (min-width: 300dp) { .stage .item { height: 42dp; } }
+@theme dark { .stage .item { border-color: #32aabb; } }
+@motion reduce { .stage { gap: 6dp; } }
+"
+        if tzcss.css_sheet_replace(&sheet, source, &diagnostic) != 0: ret 2
+        if tzcss.css_sheet_replace(&sheet, "/*é*/\r\n.item {\r\n color: ?\r\n}", &diagnostic) != -2: ret 3
+        if diagnostic.line != 3 || diagnostic.column != 9 || diagnostic.offset != 25: ret 4
+        if tzcss.css_sheet_replace(&sheet, "@tokens { --notice: #fff; } .item { color: var(--notice); } @theme dark { @tokens { --notice: 9dp; } }", &diagnostic) != -2: ret 5
+
+        tree:TzWidgetTree
+        if tzgui.tree_init(&tree, 240, 300) != 0: ret 6
+        defer tzgui.tree_deinit(&tree)
+        spec:TzWidgetSpec = TzWidgetSpec{kind:1, visible:1, w:240, h:300}
+        parent:int = tzgui.widget_add(&tree, &spec)
+        spec = TzWidgetSpec{kind:3, visible:1, parent:parent, w:80, h:36, text:"Persistent input"}
+        first:int = tzgui.widget_add(&tree, &spec)
+        spec.text = "Second"
+        second:int = tzgui.widget_add(&tree, &spec)
+        spec.kind = 2
+        spec.text = "Benachrichtigungen für dieses Gerät sind automatisch eingeschaltet."
+        label:int = tzgui.widget_add(&tree, &spec)
+        if tzcss.css_bind(&bindings[0], &tree, parent, "stage", "") != 0: ret 7
+        if tzcss.css_bind(&bindings[1], &tree, first, "tz-button item", "stage") != 0: ret 8
+        if tzcss.css_bind(&bindings[2], &tree, second, "tz-button item", "stage") != 0: ret 9
+        if tzcss.css_bind(&bindings[3], &tree, label, "tz-body caption", "stage") != 0: ret 10
+        a:*TzWidget = &tree.widgets[tzgui._tree_widget_slot_by_id(&tree, first)]
+        b:*TzWidget = &tree.widgets[tzgui._tree_widget_slot_by_id(&tree, second)]
+        caption:*TzWidget = &tree.widgets[tzgui._tree_widget_slot_by_id(&tree, label)]
+        env:TzCssEnvironment = TzCssEnvironment{width:240, height:300, dpi:96, theme:1}
+        if tzcss.css_refresh(&sheet, &tree, &bindings[0], 4, &env) < 0: ret 11
+        if a[0].x != 12 || a[0].y != 10 || a[0].w != 110 || a[0].h != 46: ret 12
+        if b[0].x != a[0].x || b[0].y != 66 || caption[0].h < 38: ret 13
+        if !palette_ok(&sheet, &env): ret 14
+        if tzgui.tree_focus_set(&tree, first) < 0: ret 15
+        if tzgui.widget_set_enabled(&tree, second, 0) < 0: ret 16
+        baseline:int = a[0].border_color
+
+        env = TzCssEnvironment{width:630, height:450, dpi:144, theme:2, reduced_motion:1}
+        bindings[0].classes = "stage rtl"
+        if tzgui.tree_resize(&tree, env.width, env.height) < 0: ret 17
+        if tzcss.css_refresh(&sheet, &tree, &bindings[0], 4, &env) < 0: ret 18
+        if a[0].x <= b[0].x || a[0].y != b[0].y || a[0].w != 195 || a[0].h != 69 || a[0].font_size != 23: ret 19
+        if a[0].border_color != 0x32AABB || b[0].enabled != 0 || a[0].margin_right != 3: ret 20
+        if tzgui.tree_focus_get(&tree) != first || !str.str_eq(a[0].text, "Persistent input") || !palette_ok(&sheet, &env): ret 21
+        env.theme = 1
+        bindings[1].scope = "other"
+        if tzcss.css_refresh(&sheet, &tree, &bindings[0], 4, &env) < 0 || a[0].border_color == 0x32AABB || a[0].responsive.width >= 0: ret 22
+        env.theme = 3
+        bindings[1].scope = "stage"
+        if tzcss.css_refresh(&sheet, &tree, &bindings[0], 4, &env) < 0 || a[0].border_color == baseline || !palette_ok(&sheet, &env): ret 23
+        if a[0].border_width != 3 || a[0].focus_color != 0xFFFF00: ret 24
+        if tzgui.widget_animate_bounds(&tree, first, 4, 5, 80, 36, 300, 2) < 0 || a[0].anim_active != 0: ret 25
+    grid:int = bounded_grid()
+    if grid != 0: ret 30 + grid
+    say("PASS responsive TCSS cascade, input identity, scale, RTL, limits and palette contrast")
+    ret 0

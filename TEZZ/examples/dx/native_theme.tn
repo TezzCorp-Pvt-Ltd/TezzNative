@@ -1,22 +1,68 @@
 import "tzgui.app"
 import "tzcss"
 import "tzgui"
+import "tzgui_native"
 
 static let sheet:TzCssSheet
+static let bindings:[TzCssBinding;12]
 
 struct NotificationView:
     enabled:int
     status:int
     toggle:int
     preview:int
+    heading:int
+    theme_button:int
+    language:int
+    motion_button:int
+    theme:int
+    locale:int
+    reduced_motion:int
+    binding_count:int
+    applied:TzCssEnvironment
 
-fn add_styled(tree:*TzWidgetTree, key:int, spec:*TzWidgetSpec, text:str, classes:str) -> int:
+fn add_styled(tree:*TzWidgetTree, view:*NotificationView, key:int, spec:*TzWidgetSpec, text:str, classes:str, scope:str) -> int:
     unsafe:
         spec[0].text = text
-        let id = tzgui.component_mount(tree, key, spec)
-        if id <= 0 || tzcss.css_sheet_apply(&sheet, tree, id, classes) <= 0:
-            ret -1
+        id:int = tzgui.component_mount(tree, key, spec)
+        index:int = view[0].binding_count
+        if id <= 0 || index >= 12 || tzcss.css_bind(&bindings[index], tree, id, classes, scope) != 0: ret -1
+        view[0].binding_count = index + 1
         ret id
+
+fn notification_text(tree:*TzWidgetTree, view:*NotificationView, preview:bool) -> int:
+    unsafe:
+        enabled:bool = view[0].enabled != 0
+        title:str = "Notifications"
+        status:str = "Notifications are enabled."
+        toggle_text:str = "Disable notifications"
+        preview_text:str = "Preview notification"
+        if !enabled:
+            status = "Notifications are disabled."
+            toggle_text = "Enable notifications"
+        if preview: status = "Preview received."
+        if view[0].locale == 1:
+            title = "Benachrichtigungen"
+            status = "Benachrichtigungen für dieses Gerät sind eingeschaltet."
+            toggle_text = "Benachrichtigungen ausschalten"
+            preview_text = "Beispielbenachrichtigung anzeigen"
+            if !enabled:
+                status = "Benachrichtigungen für dieses Gerät sind ausgeschaltet."
+                toggle_text = "Benachrichtigungen einschalten"
+            if preview: status = "Die Beispielbenachrichtigung wurde empfangen."
+        if view[0].locale == 2:
+            title = "الإشعارات"
+            status = "تم تفعيل الإشعارات على هذا الجهاز."
+            toggle_text = "إيقاف الإشعارات"
+            preview_text = "معاينة الإشعار"
+            if !enabled:
+                status = "تم إيقاف الإشعارات على هذا الجهاز."
+                toggle_text = "تفعيل الإشعارات"
+            if preview: status = "تم استلام الإشعار التجريبي."
+        tzgui.widget_set_text(tree, view[0].heading, title)
+        tzgui.widget_set_text(tree, view[0].toggle, toggle_text)
+        tzgui.widget_set_text(tree, view[0].status, status)
+        ret tzgui.widget_set_text(tree, view[0].preview, preview_text)
 
 fn notification_action(window:*TzAppWindow, action:int) -> int:
     unsafe:
@@ -25,51 +71,92 @@ fn notification_action(window:*TzAppWindow, action:int) -> int:
         if action == view[0].toggle:
             view[0].enabled = 1 - view[0].enabled
             tzgui.widget_set_enabled(tree, view[0].preview, view[0].enabled)
-            if view[0].enabled != 0:
-                tzgui.widget_set_text(tree, view[0].toggle, "Disable notifications")
-                tzgui.widget_set_text(tree, view[0].status, "Notifications are enabled.")
-            else:
-                tzgui.widget_set_text(tree, view[0].toggle, "Enable notifications")
-                tzgui.widget_set_text(tree, view[0].status, "Notifications are disabled.")
-        else if action == view[0].preview:
-            tzgui.widget_set_text(tree, view[0].status, "Preview received.")
+        else if action == view[0].theme_button:
+            view[0].theme = view[0].theme % 3 + 1
+            theme_text:str = "Theme · Light"
+            if view[0].theme == 2: theme_text = "Theme · Dark"
+            if view[0].theme == 3: theme_text = "Theme · High contrast"
+            tzgui.widget_set_text(tree, action, theme_text)
+        else if action == view[0].language:
+            view[0].locale = (view[0].locale + 1) % 3
+            language:str = "English"
+            if view[0].locale == 1: language = "Deutsch"
+            if view[0].locale == 2: language = "العربية"
+            tzgui.widget_set_text(tree, action, language)
+        else if action == view[0].motion_button:
+            view[0].reduced_motion = 1 - view[0].reduced_motion
+            motion:str = "Motion · Normal"
+            if view[0].reduced_motion != 0: motion = "Motion · Reduced"
+            tzgui.widget_set_text(tree, action, motion)
+        notification_text(tree, view, action == view[0].preview)
+        view[0].applied.width = 0
+    ret 0
+
+fn notification_prepare(window:*TzAppWindow, resized:bool) -> int:
+    unsafe:
+        view:*NotificationView = window[0].context as *NotificationView
+        tree:*TzWidgetTree = &window[0].tree
+        dpi:int = tzgui_native.window_dpi(&window[0].native)
+        if dpi < 1: dpi = 96
+        env:TzCssEnvironment = TzCssEnvironment{width:tree[0].width, height:tree[0].height, dpi:dpi, theme:view[0].theme, reduced_motion:view[0].reduced_motion}
+        if view[0].applied.width == env.width && view[0].applied.height == env.height && view[0].applied.dpi == env.dpi: ret 0
+        bindings[0].classes = "tz-surface settings"
+        if view[0].locale == 2: bindings[0].classes = "tz-surface settings rtl"
+        tzgui.tree_set_clear_color(tree, tzcss.css_color(&sheet, "canvas", &env, 0))
+        if tzcss.css_refresh(&sheet, tree, &bindings[0], view[0].binding_count, &env) < 0: ret -1
+        view[0].applied = env
     ret 0
 
 fn main() -> int:
     app:TzApp = TzApp{}
     window:TzAppWindow = TzAppWindow{}
-    view:NotificationView = NotificationView{enabled:1}
+    view:NotificationView = NotificationView{enabled:1, theme:2}
     unsafe:
-        let error:i64
-        let parsed:i64 = tzcss.tcss_load(&sheet, "TEZZ/examples/dx/native_theme.tcss", &error)
+        diagnostic:TzCssDiagnostic
+        parsed:int = tzcss.tcss_reload(&sheet, "TEZZ/examples/dx/native_theme.tcss", &diagnostic)
         if parsed == -3:
-            parsed = tzcss.tcss_load(&sheet, "examples/dx/native_theme.tcss", &error)
+            parsed = tzcss.tcss_reload(&sheet, "examples/dx/native_theme.tcss", &diagnostic)
         if parsed == -2:
-            say("Stylesheet error at byte ", error)
+            say("Stylesheet error at line ", diagnostic.line, ", column ", diagnostic.column)
             ret 2
         if parsed != 0:
             say("Run the theme example from the repository or SDK root.")
             ret 1
-        if tzgui.app.app_open(&app, &window, "TezzNative | Notification settings", 500, 255) != 0:
-            ret 3
+        defer tzcss.css_sheet_deinit(&sheet)
+        if tzgui.app.app_open(&app, &window, "TezzNative | Notification settings", 680, 400) != 0: ret 3
         defer tzgui.app.app_deinit(&app)
         window.handlers.activate = notification_action
+        window.handlers.prepare = notification_prepare
         window.context = (&view) as *char
         tree:*TzWidgetTree = &window.tree
-        tzgui.tree_set_clear_color(tree, 923683)
-        let spec:TzWidgetSpec = TzWidgetSpec{kind: 1, visible: 1, x: 20, y: 20, w: 460, h: 215}
-        let panel:i64 = add_styled(tree, 1, &spec, "", "settings")
-        spec = TzWidgetSpec{kind: 2, visible: 1, parent: panel, z: 1, w: 300, h: 40}
-        let heading:i64 = add_styled(tree, 2, &spec, "Notifications", "heading")
-        let status:i64 = add_styled(tree, 3, &spec, "Notifications are enabled.", "status")
+        spec:TzWidgetSpec = TzWidgetSpec{kind:1, visible:1, w:680, h:400}
+        panel:int = add_styled(tree, &view, 1, &spec, "", "tz-surface settings", "")
+        spec = TzWidgetSpec{kind:1, visible:1, parent:panel, z:1, w:300, h:46}
+        header:int = add_styled(tree, &view, 2, &spec, "", "tz-surface header", "settings")
+        spec.kind = 2
+        status:int = add_styled(tree, &view, 3, &spec, "Notifications are enabled.", "tz-body status", "settings")
         spec.kind = 1
-        let row:i64 = add_styled(tree, 4, &spec, "", "actions")
-        spec = TzWidgetSpec{kind: 3, visible: 1, parent: row, z: 2, w: 170, h: 44}
-        let toggle:i64 = add_styled(tree, 5, &spec, "Disable notifications", "button primary")
-        let preview:i64 = add_styled(tree, 6, &spec, "Preview notification", "button")
-        if panel <= 0 || heading <= 0 || status <= 0 || row <= 0 || toggle <= 0 || preview <= 0:
+        row:int = add_styled(tree, &view, 4, &spec, "", "tz-surface actions", "settings")
+        preferences:int = add_styled(tree, &view, 5, &spec, "", "tz-surface preferences", "settings")
+        spec = TzWidgetSpec{kind:2, visible:1, parent:header, z:2, w:36, h:40}
+        icon:int = add_styled(tree, &view, 6, &spec, "", "tz-icon", "header settings")
+        tzgui.widget_set_icon(tree, icon, 7, 22, 0xFFFFFF)
+        heading:int = add_styled(tree, &view, 7, &spec, "Notifications", "tz-title heading", "header settings")
+        spec = TzWidgetSpec{kind:3, visible:1, parent:row, z:2, w:170, h:46}
+        toggle:int = add_styled(tree, &view, 8, &spec, "Disable notifications", "tz-button tz-primary", "actions settings")
+        preview:int = add_styled(tree, &view, 9, &spec, "Preview notification", "tz-button", "actions settings")
+        spec.parent = preferences
+        theme:int = add_styled(tree, &view, 10, &spec, "Theme · Dark", "tz-button", "preferences settings")
+        language:int = add_styled(tree, &view, 11, &spec, "English", "tz-button", "preferences settings")
+        motion:int = add_styled(tree, &view, 12, &spec, "Motion · Normal", "tz-button", "preferences settings")
+        if panel <= 0 || header <= 0 || status <= 0 || row <= 0 || preferences <= 0 || icon <= 0 || heading <= 0 || toggle <= 0 || preview <= 0 || theme <= 0 || language <= 0 || motion <= 0:
             ret 5
+        view.heading = heading
         view.status = status
         view.toggle = toggle
         view.preview = preview
+        view.theme_button = theme
+        view.language = language
+        view.motion_button = motion
+        if notification_prepare(&window, true) < 0: ret 6
         ret tzgui.app.app_run(&app)

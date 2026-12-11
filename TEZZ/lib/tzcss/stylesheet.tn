@@ -1,21 +1,65 @@
 // Compiled class rules for the retained GUI. The sheet owns the rule data.
 import "str"
+import "tzcss.design"
+import "tzgui_native"
+import "gui_win"
 import "tzgui"
+import "tzgui.geometry"
 import "io"
+
+// Zero-initialize a sheet before its first use and release it with sheet_deinit.
+let CSS_RULE_LIMIT:int = 4096
+let CSS_TOKEN_LIMIT:int = 1024
+let CSS_SOURCE_LIMIT:int = 1048576
+let CSS_TOKEN_REF:int = 1099511627776
+
+struct TzCssEnvironment:
+    width:int
+    height:int
+    dpi:int
+    theme:int
+    reduced_motion:int
+
+struct TzCssCondition:
+    minimum:int
+    maximum:int
+    theme:int
+    motion:int
+
+struct TzCssDiagnostic:
+    code:int
+    offset:int
+    line:int
+    column:int
+
+struct TzCssToken:
+    condition:TzCssCondition
+    name:[char;32]
+    value:[char;64]
+    offset:int
+    next:int
+    validated:int
 
 struct TzCssRule:
     name:[char;32]
-    values:[int;36]
+    scope:[char;32]
+    condition:TzCssCondition
+    values:[int;57]
     columns:TzGridTracks
     rows:TzGridTracks
 
 struct TzCssSheet:
-    rules:[TzCssRule;64]
+    rules:*TzCssRule
     count:int
+    capacity:int
+    tokens:*TzCssToken
+    token_count:int
+    token_capacity:int
 
 struct TzCssCursor:
     source:str
     pos:int
+    sheet:*TzCssSheet
 
 enum TzCssProperty:
     CSS_BACKGROUND = 0
@@ -54,6 +98,27 @@ enum TzCssProperty:
     CSS_GRID_ROW = 33
     CSS_GRID_COLUMN_SPAN = 34
     CSS_GRID_ROW_SPAN = 35
+    CSS_MIN_WIDTH = 36
+    CSS_MAX_WIDTH = 37
+    CSS_MIN_HEIGHT = 38
+    CSS_MAX_HEIGHT = 39
+    CSS_WRAP = 40
+    CSS_FLOW = 41
+    CSS_TEXT_WRAP = 42
+    CSS_PADDING_START = 43
+    CSS_PADDING_END = 44
+    CSS_MARGIN_START = 45
+    CSS_MARGIN_END = 46
+    CSS_ICON_SIZE = 47
+    CSS_ICON_COLOR = 48
+    CSS_INLINE_SIZE = 49
+    CSS_BLOCK_SIZE = 50
+    CSS_MIN_INLINE_SIZE = 51
+    CSS_MAX_INLINE_SIZE = 52
+    CSS_MIN_BLOCK_SIZE = 53
+    CSS_MAX_BLOCK_SIZE = 54
+    CSS_DISABLED_COLOR = 55
+    CSS_OVERFLOW = 56
 
 fn _css_byte(c:*TzCssCursor) -> int:
     ret c[0].source[c[0].pos] as int
@@ -117,18 +182,13 @@ fn _css_hex(c:*TzCssCursor) -> int:
     if count == 6: ret value
     ret -1
 
-fn _css_number(c:*TzCssCursor, max_value:int, pixels:bool) -> int:
+fn _css_number(c:*TzCssCursor, max_value:int) -> int:
     if !_css_digit(_css_byte(c)): ret -1
     value:int = 0
     while _css_digit(_css_byte(c)):
         value = value * 10 + _css_byte(c) - 48
         if value > max_value: ret -1
         c[0].pos = c[0].pos + 1
-    if pixels:
-        if _css_byte(c) == 112 && c[0].source[c[0].pos + 1] == 'x':
-            c[0].pos = c[0].pos + 2
-        else if value != 0:
-            ret -1
     ret value
 
 fn _css_property(name:str) -> int:
@@ -162,6 +222,26 @@ fn _css_property(name:str) -> int:
     if str.str_eq(name, "margin-right"): ret CSS_MARGIN_RIGHT
     if str.str_eq(name, "margin-bottom"): ret CSS_MARGIN_BOTTOM
     if str.str_eq(name, "margin-left"): ret CSS_MARGIN_LEFT
+    if str.str_eq(name, "min-width"): ret CSS_MIN_WIDTH
+    if str.str_eq(name, "max-width"): ret CSS_MAX_WIDTH
+    if str.str_eq(name, "min-height"): ret CSS_MIN_HEIGHT
+    if str.str_eq(name, "max-height"): ret CSS_MAX_HEIGHT
+    if str.str_eq(name, "overflow"): ret CSS_OVERFLOW
+    if str.str_eq(name, "flex-wrap"): ret CSS_WRAP
+    if str.str_eq(name, "direction"): ret CSS_FLOW
+    if str.str_eq(name, "text-wrap"): ret CSS_TEXT_WRAP
+    if str.str_eq(name, "padding-inline-start"): ret CSS_PADDING_START
+    if str.str_eq(name, "padding-inline-end"): ret CSS_PADDING_END
+    if str.str_eq(name, "margin-inline-start"): ret CSS_MARGIN_START
+    if str.str_eq(name, "margin-inline-end"): ret CSS_MARGIN_END
+    if str.str_eq(name, "icon-size"): ret CSS_ICON_SIZE
+    if str.str_eq(name, "icon-color"): ret CSS_ICON_COLOR
+    if str.str_eq(name, "inline-size"): ret CSS_INLINE_SIZE
+    if str.str_eq(name, "block-size"): ret CSS_BLOCK_SIZE
+    if str.str_eq(name, "min-inline-size"): ret CSS_MIN_INLINE_SIZE
+    if str.str_eq(name, "max-inline-size"): ret CSS_MAX_INLINE_SIZE
+    if str.str_eq(name, "min-block-size"): ret CSS_MIN_BLOCK_SIZE
+    if str.str_eq(name, "max-block-size"): ret CSS_MAX_BLOCK_SIZE
     ret -1
 
 fn _css_state_property(name:str, state:int) -> int:
@@ -171,6 +251,7 @@ fn _css_state_property(name:str, state:int) -> int:
     if state == 1 && p == CSS_BORDER_COLOR: ret CSS_HOVER_BORDER
     if state == 2 && p == CSS_BACKGROUND: ret CSS_ACTIVE_BACKGROUND
     if state == 3 && str.str_eq(name, "outline-color"): ret CSS_FOCUS_OUTLINE
+    if state == 4 && p == CSS_COLOR: ret CSS_DISABLED_COLOR
     if state == 4 && p == CSS_BACKGROUND: ret CSS_DISABLED_BACKGROUND
     ret -1
 
@@ -189,7 +270,22 @@ fn _css_keyword(c:*TzCssCursor, property:int) -> int:
         if str.str_eq(value, "system-ui") || str.str_eq(value, "sans-serif"): ret 0
         if str.str_eq(value, "monospace"): ret 1
         if str.str_eq(value, "serif"): ret 2
+    else if property == CSS_OVERFLOW:
+        if str.str_eq(value, "visible"): ret 0
+        if str.str_eq(value, "hidden"): ret 1
+    else if property == CSS_WRAP:
+        if str.str_eq(value, "nowrap"): ret 0
+        if str.str_eq(value, "wrap"): ret 1
+    else if property == CSS_TEXT_WRAP:
+        if str.str_eq(value, "nowrap"): ret 0
+        if str.str_eq(value, "wrap"): ret 1
+    else if property == CSS_FLOW:
+        if str.str_eq(value, "inherit"): ret 0
+        if str.str_eq(value, "ltr"): ret 1
+        if str.str_eq(value, "rtl"): ret 2
     else if property == CSS_TEXT_ALIGN:
+        if str.str_eq(value, "start"): ret 3
+        if str.str_eq(value, "end"): ret 4
         if str.str_eq(value, "left"): ret 0
         if str.str_eq(value, "center"): ret 1
         if str.str_eq(value, "right"): ret 2
@@ -202,12 +298,50 @@ fn _css_keyword(c:*TzCssCursor, property:int) -> int:
         if property == CSS_ALIGN_SELF && str.str_eq(value, "auto"): ret 4
     ret -1
 
-fn _css_value(c:*TzCssCursor, p:int) -> int:
-    if p <= CSS_BORDER_COLOR || (p >= CSS_HOVER_BACKGROUND && p <= CSS_DISABLED_BACKGROUND):
+// A length is a legacy integer px, a fixed-point px/dp/percent, or intrinsic.
+fn _css_length(c:*TzCssCursor, maximum:int, percent:bool, intrinsic:bool) -> int:
+    if intrinsic && _css_ident(_css_byte(c)):
+        word:[char;32]
+        if !_css_word(c, &word[0]): ret -1
+        if str.str_eq(&word[0], "auto"): ret 17179869184
+        if str.str_eq(&word[0], "max-content"): ret 21474836480
+        if str.str_eq(&word[0], "min-content"): ret 25769803776
+        ret -1
+    whole:int = _css_number(c, maximum)
+    if whole < 0: ret -1
+    fraction:int = 0
+    digits:int = 0
+    if _css_byte(c) == '.':
+        c[0].pos = c[0].pos + 1
+        while _css_digit(_css_byte(c)) && digits < 3:
+            fraction = fraction * 10 + _css_byte(c) - 48
+            digits = digits + 1
+            c[0].pos = c[0].pos + 1
+        if digits == 0 || _css_digit(_css_byte(c)): ret -1
+        while digits < 3:
+            fraction = fraction * 10
+            digits = digits + 1
+    if whole == maximum && fraction > 0: ret -1
+    ch:int = _css_byte(c)
+    if percent && ch == '%':
+        c[0].pos = c[0].pos + 1
+        ret 12884901888 + whole * 1000 + fraction
+    if ch == 'p' && c[0].source[c[0].pos + 1] == 'x':
+        c[0].pos = c[0].pos + 2
+        if digits == 0: ret whole
+        ret 4294967296 + whole * 1000 + fraction
+    if ch == 'd' && c[0].source[c[0].pos + 1] == 'p':
+        c[0].pos = c[0].pos + 2
+        ret 8589934592 + whole * 1000 + fraction
+    if whole == 0 && digits == 0: ret 0
+    ret -1
+
+fn _css_scalar(c:*TzCssCursor, p:int) -> int:
+    if p <= CSS_BORDER_COLOR || p == CSS_ICON_COLOR || p == CSS_DISABLED_COLOR || (p >= CSS_HOVER_BACKGROUND && p <= CSS_DISABLED_BACKGROUND):
         ret _css_hex(c)
     if p == CSS_FONT_WEIGHT:
         if _css_digit(_css_byte(c)):
-            weight:int = _css_number(c, 900, false)
+            weight:int = _css_number(c, 900)
             if weight >= 100: ret weight
             ret -1
         word:[char;32]
@@ -215,21 +349,44 @@ fn _css_value(c:*TzCssCursor, p:int) -> int:
         if str.str_eq(&word[0], "normal"): ret 400
         if str.str_eq(&word[0], "bold"): ret 700
         ret -1
-    if p == CSS_GROW || p == CSS_SHRINK: ret _css_number(c, 1024, false)
-    if p == CSS_DISPLAY || p == CSS_DIRECTION || p == CSS_TEXT_ALIGN || p == CSS_FONT_FAMILY || (p >= CSS_JUSTIFY && p <= CSS_ALIGN_SELF):
+    if p == CSS_GROW || p == CSS_SHRINK: ret _css_number(c, 1024)
+    if p == CSS_OVERFLOW || p == CSS_WRAP || p == CSS_TEXT_WRAP || p == CSS_FLOW || p == CSS_DISPLAY || p == CSS_DIRECTION || p == CSS_TEXT_ALIGN || p == CSS_FONT_FAMILY || (p >= CSS_JUSTIFY && p <= CSS_ALIGN_SELF):
         ret _css_keyword(c, p)
     max_value:int = 16384
     if p == CSS_RADIUS: max_value = 4096
     if p == CSS_BORDER_WIDTH: max_value = 256
     if p == CSS_FONT_SIZE: max_value = 192
-    size:int = _css_number(c, max_value, true)
-    if size == 0 && (p == CSS_WIDTH || p == CSS_HEIGHT || p == CSS_FONT_SIZE): ret -1
+    dimension:bool = p == CSS_WIDTH || p == CSS_HEIGHT || (p >= CSS_MIN_WIDTH && p <= CSS_MAX_HEIGHT) || p >= CSS_INLINE_SIZE
+    size:int = _css_length(c, max_value, dimension, dimension)
+    if size == 0 && (p == CSS_WIDTH || p == CSS_HEIGHT || p == CSS_FONT_SIZE || p == CSS_MAX_WIDTH || p == CSS_MAX_HEIGHT || p == CSS_MAX_INLINE_SIZE || p == CSS_MAX_BLOCK_SIZE): ret -1
     ret size
+
+fn _css_token_name(c:*TzCssCursor, out:*char) -> bool:
+    if _css_byte(c) != '-' || c[0].source[c[0].pos + 1] != '-': ret false
+    c[0].pos = c[0].pos + 2
+    ret _css_word(c, out)
+
+fn _css_value(c:*TzCssCursor, p:int) -> int:
+    if _css_byte(c) != 'v': ret _css_scalar(c, p)
+    word:[char;32]
+    if !_css_word(c, &word[0]) || !str.str_eq(&word[0], "var") || _css_byte(c) != '(': ret -1
+    c[0].pos = c[0].pos + 1
+    if !_css_skip(c) || !_css_token_name(c, &word[0]) || !_css_skip(c) || _css_byte(c) != ')': ret -1
+    c[0].pos = c[0].pos + 1
+    sheet:*TzCssSheet = c[0].sheet
+    i:int = 0
+    while i < sheet[0].token_count:
+        token:*TzCssToken = &sheet[0].tokens[i]
+        base:TzCssCondition = token[0].condition
+        if base.minimum == 0 && base.maximum == 0 && base.theme == 0 && base.motion == 0 && str.str_eq(&word[0], &token[0].name[0]):
+            ret CSS_TOKEN_REF + i
+        i = i + 1
+    ret -1
 
 fn _css_box(c:*TzCssCursor, rule:*TzCssRule, p:int) -> bool:
     sides:[int;4]
     n:int = 0
-    while n < 4 && _css_digit(_css_byte(c)):
+    while n < 4 && (_css_digit(_css_byte(c)) || _css_byte(c) == 'v'):
         side:int = _css_value(c, p)
         if side < 0: ret false
         sides[n] = side
@@ -247,25 +404,49 @@ fn _css_box(c:*TzCssCursor, rule:*TzCssRule, p:int) -> bool:
         i = i + 1
     ret true
 
+fn _css_track_value(c:*TzCssCursor) -> int:
+    if _css_digit(_css_byte(c)):
+        start:int = c[0].pos
+        amount:int = _css_number(c, 16384)
+        if amount < 0: ret -65536
+        if _css_byte(c) == 'f' && c[0].source[c[0].pos + 1] == 'r':
+            if amount == 0 || amount > 1024: ret -65536
+            c[0].pos = c[0].pos + 2
+            ret 0 - amount
+        c[0].pos = start
+        length:int = _css_length(c, 16384, true, false)
+        if length < 0: ret -65536
+        ret length
+    word:[char;32]
+    if _css_word(c, &word[0]) && str.str_eq(&word[0], "auto"): ret 0
+    ret -65536
+
 fn _css_tracks(c:*TzCssCursor, tracks:*TzGridTracks) -> bool:
     tracks[0].count = 0
     while tracks[0].count < 16:
+        index:int = tracks[0].count
+        tracks[0].minimums[index] = 0
+        tracks[0].maximums[index] = 0
         value:int = 0
-        if _css_digit(_css_byte(c)):
-            size:int = _css_number(c, 16384, false)
-            if size < 0: ret false
-            if _css_byte(c) == 'p' && c[0].source[c[0].pos + 1] == 'x' && size > 0:
-                value = size
-            else if _css_byte(c) == 'f' && c[0].source[c[0].pos + 1] == 'r' && size > 0 && size <= 1024:
-                value = 0 - size
-            else:
-                ret false
-            c[0].pos = c[0].pos + 2
-        else:
+        if _css_byte(c) == 'm':
             word:[char;32]
-            if !_css_word(c, &word[0]) || !str.str_eq(&word[0], "auto"): ret false
-        tracks[0].sizes[tracks[0].count] = value
-        tracks[0].count = tracks[0].count + 1
+            if !_css_word(c, &word[0]) || !str.str_eq(&word[0], "minmax") || !_css_expect(c, '('): ret false
+            minimum:int = _css_track_value(c)
+            if minimum < 0 || !_css_expect(c, ','): ret false
+            maximum:int = _css_track_value(c)
+            if maximum == 0 || maximum < -1024 || !_css_skip(c) || _css_byte(c) != ')': ret false
+            c[0].pos = c[0].pos + 1
+            if minimum == 0: minimum = -1
+            tracks[0].minimums[index] = minimum
+            value = maximum
+            if maximum > 0:
+                tracks[0].maximums[index] = maximum
+                value = -1
+        else:
+            value = _css_track_value(c)
+            if value < -1024: ret false
+        tracks[0].sizes[index] = value
+        tracks[0].count = index + 1
         before:int = c[0].pos
         if !_css_skip(c): ret false
         if _css_byte(c) == ';' || _css_byte(c) == '}': ret true
@@ -276,7 +457,7 @@ fn _css_grid_item(c:*TzCssCursor, rule:*TzCssRule, p:int, limit:int) -> bool:
     start:int = 0
     word:[char;32]
     if _css_digit(_css_byte(c)):
-        start = _css_number(c, limit, false)
+        start = _css_number(c, limit)
         if start < 1: ret false
     else if !_css_word(c, &word[0]) || !str.str_eq(&word[0], "auto"):
         ret false
@@ -286,7 +467,7 @@ fn _css_grid_item(c:*TzCssCursor, rule:*TzCssRule, p:int, limit:int) -> bool:
         c[0].pos = c[0].pos + 1
         if !_css_skip(c) || !_css_word(c, &word[0]) || !str.str_eq(&word[0], "span"): ret false
         if !_css_skip(c): ret false
-        span = _css_number(c, limit, false)
+        span = _css_number(c, limit)
         if span < 1 || (start > 0 && start + span - 1 > limit): ret false
     rule[0].values[p] = start
     rule[0].values[p + 2] = span
@@ -304,7 +485,7 @@ fn _css_declaration(c:*TzCssCursor, rule:*TzCssRule, state:int) -> bool:
         if str.str_eq(property, "grid-column"): ret _css_grid_item(c, rule, CSS_GRID_COLUMN, 16)
         if str.str_eq(property, "grid-row"): ret _css_grid_item(c, rule, CSS_GRID_ROW, 256)
     if state == 0 && str.str_eq(property, "border"):
-        if !_css_digit(_css_byte(c)):
+        if !_css_digit(_css_byte(c)) && _css_byte(c) != 'v':
             if !_css_word(c, &word[0]) || !str.str_eq(&word[0], "none"): ret false
             rule[0].values[CSS_BORDER_WIDTH] = 0
             ret true
@@ -312,7 +493,7 @@ fn _css_declaration(c:*TzCssCursor, rule:*TzCssRule, state:int) -> bool:
         end_width:int = c[0].pos
         if width < 0 || !_css_skip(c) || c[0].pos == end_width: ret false
         if !_css_word(c, &word[0]) || !str.str_eq(&word[0], "solid") || !_css_skip(c): ret false
-        color:int = _css_hex(c)
+        color:int = _css_value(c, CSS_BORDER_COLOR)
         if color < 0: ret false
         rule[0].values[CSS_BORDER_WIDTH] = width
         rule[0].values[CSS_BORDER_COLOR] = color
@@ -330,6 +511,17 @@ fn _css_rule(c:*TzCssCursor, rule:*TzCssRule) -> bool:
     if _css_byte(c) != 46: ret false
     c[0].pos = c[0].pos + 1
     if !_css_word(c, &rule[0].name[0]): ret false
+    rule[0].scope[0] = 0 as char
+    before:int = c[0].pos
+    if !_css_skip(c): ret false
+    if c[0].pos > before && _css_byte(c) == '.':
+        i:int = 0
+        while rule[0].name[i] != 0:
+            rule[0].scope[i] = rule[0].name[i]
+            i = i + 1
+        rule[0].scope[i] = 0 as char
+        c[0].pos = c[0].pos + 1
+        if !_css_word(c, &rule[0].name[0]): ret false
     state:int = 0
     if _css_byte(c) == 58:
         c[0].pos = c[0].pos + 1
@@ -345,7 +537,7 @@ fn _css_rule(c:*TzCssCursor, rule:*TzCssRule) -> bool:
     i:int = 0
     rule[0].columns.count = 0
     rule[0].rows.count = 0
-    while i < 36:
+    while i < 57:
         rule[0].values[i] = -1
         i = i + 1
     if !_css_skip(c): ret false
@@ -359,50 +551,259 @@ fn _css_rule(c:*TzCssCursor, rule:*TzCssRule) -> bool:
     c[0].pos = c[0].pos + 1
     ret true
 
+fn _css_reserve(sheet:*TzCssSheet, token:bool) -> bool:
+    unsafe:
+        if token:
+            capacity:int = sheet[0].token_capacity
+            if sheet[0].token_count < capacity: ret true
+            if capacity >= CSS_TOKEN_LIMIT: ret false
+            next:int = 16
+            if capacity > 0: next = capacity * 2
+            tokens:*TzCssToken = malloc(next * sizeof(TzCssToken)) as *TzCssToken
+            if tokens == 0: ret false
+            if capacity > 0:
+                memcpy(tokens as *char, sheet[0].tokens as *char, capacity * sizeof(TzCssToken))
+                free(sheet[0].tokens)
+            sheet[0].tokens = tokens
+            sheet[0].token_capacity = next
+        else:
+            capacity:int = sheet[0].capacity
+            if sheet[0].count < capacity: ret true
+            if capacity >= CSS_RULE_LIMIT: ret false
+            next:int = 16
+            if capacity > 0: next = capacity * 2
+            rules:*TzCssRule = malloc(next * sizeof(TzCssRule)) as *TzCssRule
+            if rules == 0: ret false
+            if capacity > 0:
+                memcpy(rules as *char, sheet[0].rules as *char, capacity * sizeof(TzCssRule))
+                free(sheet[0].rules)
+            sheet[0].rules = rules
+            sheet[0].capacity = next
+    ret true
+
+fn sheet_deinit(sheet:*TzCssSheet) -> int:
+    if sheet == 0: ret -1
+    unsafe:
+        if sheet[0].rules != 0: free(sheet[0].rules)
+        if sheet[0].tokens != 0: free(sheet[0].tokens)
+    sheet[0] = TzCssSheet{}
+    ret 0
+
+fn _css_expect(c:*TzCssCursor, byte:int) -> bool:
+    if !_css_skip(c) || _css_byte(c) != byte: ret false
+    c[0].pos = c[0].pos + 1
+    ret _css_skip(c)
+
+fn _css_token_block(c:*TzCssCursor, condition:*TzCssCondition) -> bool:
+    sheet:*TzCssSheet = c[0].sheet
+    while _css_byte(c) != '}':
+        if !_css_reserve(sheet, true): ret false
+        token:*TzCssToken = &sheet[0].tokens[sheet[0].token_count]
+        if !_css_token_name(c, &token[0].name[0]) || !_css_expect(c, ':'): ret false
+        token[0].condition = condition[0]
+        token[0].offset = c[0].pos
+        token[0].next = 0
+        token[0].validated = 0
+        previous:int = sheet[0].token_count - 1
+        while previous >= 0:
+            if str.str_eq(&sheet[0].tokens[previous].name[0], &token[0].name[0]):
+                sheet[0].tokens[previous].next = sheet[0].token_count + 1
+                break
+            previous = previous - 1
+        count:int = 0
+        ch:int = _css_byte(c)
+        while ch != 0 && ch != ';' && ch != '}' && !_css_space(ch) && ch != '/':
+            if count == 63: ret false
+            token[0].value[count] = ch as char
+            count = count + 1
+            c[0].pos = c[0].pos + 1
+            ch = _css_byte(c)
+        if count == 0 || !_css_skip(c): ret false
+        token[0].value[count] = 0 as char
+        sheet[0].token_count = sheet[0].token_count + 1
+        if _css_byte(c) != '}' && !_css_expect(c, ';'): ret false
+    c[0].pos = c[0].pos + 1
+    ret true
+
+fn _css_group(c:*TzCssCursor, condition:*TzCssCondition, depth:int) -> bool:
+    sheet:*TzCssSheet = c[0].sheet
+    while _css_skip(c):
+        byte:int = _css_byte(c)
+        if byte == 0: ret depth == 0
+        if byte == '}' && depth > 0:
+            c[0].pos = c[0].pos + 1
+            ret true
+        if byte != '@':
+            if !_css_reserve(sheet, false): ret false
+            rule:*TzCssRule = &sheet[0].rules[sheet[0].count]
+            rule[0].condition = condition[0]
+            if !_css_rule(c, rule): ret false
+            sheet[0].count = sheet[0].count + 1
+            continue
+        if depth >= 8: ret false
+        c[0].pos = c[0].pos + 1
+        name:[char;32]
+        if !_css_word(c, &name[0]) || !_css_skip(c): ret false
+        next:TzCssCondition = condition[0]
+        if str.str_eq(&name[0], "design"):
+            if depth != 0 || sheet[0].count != 0 || sheet[0].token_count != 0 || _css_byte(c) != ';': ret false
+            c[0].pos = c[0].pos + 1
+            design:TzCssCursor = TzCssCursor{source:tzcss.design.design_source(), sheet:sheet}
+            if !_css_group(&design, condition, 0): ret false
+            continue
+        if str.str_eq(&name[0], "tokens"):
+            if !_css_expect(c, '{') || !_css_token_block(c, &next): ret false
+            continue
+        if str.str_eq(&name[0], "theme"):
+            if next.theme != 0 || !_css_word(c, &name[0]): ret false
+            if str.str_eq(&name[0], "light"): next.theme = 1
+            else if str.str_eq(&name[0], "dark"): next.theme = 2
+            else if str.str_eq(&name[0], "contrast"): next.theme = 3
+            else: ret false
+        else if str.str_eq(&name[0], "motion"):
+            if next.motion != 0 || !_css_word(c, &name[0]): ret false
+            if str.str_eq(&name[0], "reduce"): next.motion = 1
+            else if str.str_eq(&name[0], "normal"): next.motion = 2
+            else: ret false
+        else if str.str_eq(&name[0], "media"):
+            if !_css_expect(c, '(') || !_css_word(c, &name[0]) || !_css_expect(c, ':'): ret false
+            value:int = _css_length(c, 16384, false, false)
+            if value <= 8589934592 || value >= 12884901888 || !_css_expect(c, ')'): ret false
+            bound:int = value - 8589934592
+            if str.str_eq(&name[0], "min-width"):
+                if bound > next.minimum: next.minimum = bound
+            else if str.str_eq(&name[0], "max-width"):
+                if next.maximum == 0 || bound < next.maximum: next.maximum = bound
+            else: ret false
+            if next.maximum > 0 && next.maximum < next.minimum: ret false
+        else:
+            ret false
+        if !_css_expect(c, '{') || !_css_group(c, &next, depth + 1): ret false
+    ret false
+
+fn _css_conditions_match(test:*TzCssCondition, env:*TzCssEnvironment) -> bool:
+    if test[0].theme != 0 && test[0].theme != env[0].theme: ret false
+    if test[0].motion == 1 && env[0].reduced_motion == 0: ret false
+    if test[0].motion == 2 && env[0].reduced_motion != 0: ret false
+    logical:int = env[0].width * 96000
+    if logical < test[0].minimum * env[0].dpi: ret false
+    ret test[0].maximum == 0 || logical <= test[0].maximum * env[0].dpi
+
+fn _css_token_scalar(token:*TzCssToken, property:int) -> int:
+    c:TzCssCursor = TzCssCursor{source:&token[0].value[0]}
+    value:int = _css_scalar(&c, property)
+    if _css_byte(&c) != 0: ret -1
+    ret value
+
+fn _css_verify_tokens(sheet:*TzCssSheet, offset:*int) -> bool:
+    r:int = 0
+    while r < sheet[0].count:
+        p:int = 0
+        while p < 57:
+            ref:int = sheet[0].rules[r].values[p] - CSS_TOKEN_REF
+            if ref >= 0:
+                base:*TzCssToken = &sheet[0].tokens[ref]
+                mask:int = 1 << p
+                if (base[0].validated & mask) == 0:
+                    i:int = ref + 1
+                    while i > 0:
+                        candidate:*TzCssToken = &sheet[0].tokens[i - 1]
+                        if _css_token_scalar(candidate, p) < 0:
+                            offset[0] = candidate[0].offset
+                            ret false
+                        i = candidate[0].next
+                    base[0].validated = base[0].validated | mask
+            p = p + 1
+        r = r + 1
+    ret true
+
 fn sheet_parse(sheet:*TzCssSheet, source:str, error_offset:*int) -> int:
     if error_offset != 0: error_offset[0] = -1
     if sheet == 0: ret -1
     sheet[0].count = 0
+    sheet[0].token_count = 0
     if source == 0: ret -1
-    c:TzCssCursor = TzCssCursor{source:source, pos:0}
+    if len(source) > CSS_SOURCE_LIMIT: ret -3
+    c:TzCssCursor = TzCssCursor{source:source, sheet:sheet}
     if len(source) >= 3 && (source[0] as int & 255) == 239 && (source[1] as int & 255) == 187 && (source[2] as int & 255) == 191:
         c.pos = 3
-    while _css_skip(&c):
-        if _css_byte(&c) == 0: ret 0
-        count:int = sheet[0].count
-        if count >= 64 || !_css_rule(&c, &sheet[0].rules[count]): break
-        sheet[0].count = count + 1
+    base:TzCssCondition = TzCssCondition{}
+    if _css_group(&c, &base, 0) && _css_verify_tokens(sheet, &c.pos): ret 0
     if error_offset != 0: error_offset[0] = c.pos
     sheet[0].count = 0
+    sheet[0].token_count = 0
     ret -2
 
-// Keep file loads bounded and distinguish filesystem errors from parse errors.
+fn sheet_diagnostic(source:str, code:int, offset:int, out:*TzCssDiagnostic) -> int:
+    if out == 0: ret -1
+    out[0] = TzCssDiagnostic{code:code, offset:offset}
+    if source == 0 || offset < 0: ret code
+    out[0].line = 1
+    out[0].column = 1
+    i:int = 0
+    if offset >= 3 && (source[0] as int & 255) == 239 && (source[1] as int & 255) == 187 && (source[2] as int & 255) == 191:
+        i = 3
+    while i < offset && source[i] != 0:
+        byte:int = source[i] as int & 255
+        if byte == 13 || (byte == 10 && (i == 0 || source[i - 1] != 13)):
+            out[0].line = out[0].line + 1
+            out[0].column = 1
+        else if byte != 10 && (byte & 192) != 128:
+            out[0].column = out[0].column + 1
+        i = i + 1
+    ret code
+
+// A transactional update keeps the usable sheet if parsing fails.
+fn sheet_replace(sheet:*TzCssSheet, source:str, diagnostic:*TzCssDiagnostic) -> int:
+    if sheet == 0: ret sheet_diagnostic(source, -1, -1, diagnostic)
+    next:TzCssSheet = TzCssSheet{}
+    offset:int
+    code:int = sheet_parse(&next, source, &offset)
+    if diagnostic != 0: sheet_diagnostic(source, code, offset, diagnostic)
+    if code != 0:
+        sheet_deinit(&next)
+        ret code
+    sheet_deinit(sheet)
+    sheet[0] = next
+    ret 0
+
+fn _sheet_load(sheet:*TzCssSheet, path:str, offset:*int, diagnostic:*TzCssDiagnostic) -> int:
+    if path == 0 || len(path) < 6: ret -1
+    suffix:int = len(path) - 5
+    if !str.str_eq(path + suffix, ".tcss"): ret -1
+    file:*File = io.open_rb(path)
+    if file == 0: ret -3
+    defer io.file_close(file)
+    unsafe:
+        source:*char = malloc(CSS_SOURCE_LIMIT + 1) as *char
+        if source == 0: ret -3
+        defer free(source)
+        size:int = io.file_read(file, source, CSS_SOURCE_LIMIT + 1)
+        if size < 0 || size > CSS_SOURCE_LIMIT || io.file_eof(file) == 0: ret -3
+        source[size] = 0 as char
+        i:int = 0
+        while i < size:
+            if source[i] == 0:
+                if offset != 0: offset[0] = i
+                if diagnostic != 0: sheet_diagnostic(source, -2, i, diagnostic)
+                ret -2
+            i = i + 1
+        if diagnostic != 0: ret sheet_replace(sheet, source, diagnostic)
+        ret sheet_parse(sheet, source, offset)
+
 fn sheet_load(sheet:*TzCssSheet, path:str, error_offset:*int) -> int:
     if error_offset != 0: error_offset[0] = -1
     if sheet == 0: ret -1
     sheet[0].count = 0
-    if path == 0 || len(path) < 6: ret -1
-    suffix:int = len(path) - 5
-    if path[suffix] != '.' || path[suffix + 1] != 't' || path[suffix + 2] != 'c' || path[suffix + 3] != 's' || path[suffix + 4] != 's': ret -1
-    file:*File = io.open_rb(path)
-    if file == 0: ret -3
-    defer io.file_close(file)
-    limit:int = 65536
-    unsafe:
-        source:*char = malloc(limit + 1) as *char
-        if source == 0: ret -3
-        defer free(source)
-        size:int = io.file_read(file, source, limit + 1)
-        if size < 0 || io.file_eof(file) == 0: ret -3
-        if size > limit: ret -3
-        i:int = 0
-        while i < size:
-            if source[i] == 0:
-                if error_offset != 0: error_offset[0] = i
-                ret -2
-            i = i + 1
-        source[size] = 0 as char
-        ret sheet_parse(sheet, source, error_offset)
+    sheet[0].token_count = 0
+    ret _sheet_load(sheet, path, error_offset, 0 as *TzCssDiagnostic)
+
+fn sheet_reload(sheet:*TzCssSheet, path:str, diagnostic:*TzCssDiagnostic) -> int:
+    if sheet == 0 || diagnostic == 0: ret -1
+    diagnostic[0] = TzCssDiagnostic{offset:-1}
+    code:int = _sheet_load(sheet, path, 0 as *int, diagnostic)
+    diagnostic[0].code = code
+    ret code
 
 fn _css_has_class(classes:str, name:str) -> bool:
     i:int = 0
@@ -484,36 +885,70 @@ fn _css_has_value(values:*int, first:int, last:int) -> bool:
         i = i + 1
     ret false
 
-fn sheet_apply(sheet:*TzCssSheet, tree:*TzWidgetTree, widget_id:int, classes:str) -> int:
-    if sheet == 0 || sheet[0].count < 0 || sheet[0].count > 64 || classes == 0: ret -1
+fn _css_token_resolve(sheet:*TzCssSheet, ref:int, p:int, env:*TzCssEnvironment) -> int:
+    base:*TzCssToken = &sheet[0].tokens[ref]
+    selected:*TzCssToken = base
+    i:int = base[0].next
+    while i > 0:
+        token:*TzCssToken = &sheet[0].tokens[i - 1]
+        if _css_conditions_match(&token[0].condition, env): selected = token
+        i = token[0].next
+    ret _css_token_scalar(selected, p)
+
+fn _css_apply_responsive(widget:*TzWidget, values:*int, env:*TzCssEnvironment) -> int:
+    layout:*TzResponsiveStyle = &widget[0].responsive
+    layout[0] = TzResponsiveStyle{ width:values[CSS_WIDTH], height:values[CSS_HEIGHT], min_width:values[CSS_MIN_WIDTH], max_width:values[CSS_MAX_WIDTH], min_height:values[CSS_MIN_HEIGHT], max_height:values[CSS_MAX_HEIGHT], dpi:env[0].dpi, wrap:values[CSS_WRAP], direction:values[CSS_FLOW], text_wrap:values[CSS_TEXT_WRAP], clip:values[CSS_OVERFLOW], reduced_motion:env[0].reduced_motion, padding_start:values[CSS_PADDING_START], padding_end:values[CSS_PADDING_END], margin_start:values[CSS_MARGIN_START], margin_end:values[CSS_MARGIN_END] }
+    ret 0
+
+fn _css_length_is_dpi(p:int) -> bool:
+    ret p == CSS_BORDER_WIDTH || p == CSS_RADIUS || p == CSS_FONT_SIZE || p == CSS_GAP || (p >= CSS_PADDING_TOP && p <= CSS_MARGIN_LEFT) || (p >= CSS_PADDING_START && p <= CSS_ICON_SIZE)
+
+fn _css_alias(p:int) -> int:
+    if p < CSS_INLINE_SIZE || p > CSS_MAX_BLOCK_SIZE: ret p
+    if p <= CSS_BLOCK_SIZE: ret CSS_WIDTH + p - CSS_INLINE_SIZE
+    ret CSS_MIN_WIDTH + p - CSS_MIN_INLINE_SIZE
+
+fn _sheet_apply(sheet:*TzCssSheet, tree:*TzWidgetTree, widget_id:int, classes:str, scope:str, env:*TzCssEnvironment, legacy:bool) -> int:
+    if sheet == 0 || classes == 0 || scope == 0 || env == 0 || env[0].dpi < 1 || env[0].dpi > 960: ret -1
     slot:int = tzgui._tree_widget_slot_by_id(tree, widget_id)
     if slot < 0: ret -1
-    values:[int;36]
+    values:[int;57]
     columns:*TzGridTracks = 0 as *TzGridTracks
     rows:*TzGridTracks = 0 as *TzGridTracks
     i:int = 0
-    while i < 36:
+    while i < 57:
         values[i] = -1
         i = i + 1
     matched:int = 0
     r:int = 0
     while r < sheet[0].count:
         rule:*TzCssRule = &sheet[0].rules[r]
-        if _css_has_class(classes, &rule[0].name[0]):
+        if _css_conditions_match(&rule[0].condition, env) && _css_has_class(classes, &rule[0].name[0]) && (rule[0].scope[0] == 0 || _css_has_class(scope, &rule[0].scope[0])):
             matched = matched + 1
             i = 0
             if rule[0].columns.count > 0: columns = &rule[0].columns
             if rule[0].rows.count > 0: rows = &rule[0].rows
-            while i < 36:
-                if rule[0].values[i] >= 0: values[i] = rule[0].values[i]
+            while i < 57:
+                value:int = rule[0].values[i]
+                if value >= 0:
+                    if value >= CSS_TOKEN_REF: value = _css_token_resolve(sheet, value - CSS_TOKEN_REF, i, env)
+                    if _css_length_is_dpi(i):
+                        value = tzgui.geometry._responsive_length(value, env[0].dpi, 0, 0, 0)
+                    values[_css_alias(i)] = value
+                    if i >= CSS_INLINE_SIZE && i <= CSS_MAX_BLOCK_SIZE: values[i] = value
                 i = i + 1
         r = r + 1
     if matched == 0: ret 0
     widget:*TzWidget = &tree[0].widgets[slot]
     if _css_has_value(&values[0], CSS_BACKGROUND, CSS_DISABLED_BACKGROUND):
         _css_apply_paint(tree, widget, &values[0])
-    if _css_has_value(&values[0], CSS_WIDTH, CSS_HEIGHT):
+    extended:bool = !legacy || _css_has_value(&values[0], CSS_MIN_WIDTH, CSS_OVERFLOW) || values[CSS_WIDTH] >= 4294967296 || values[CSS_HEIGHT] >= 4294967296
+    if extended:
+        _css_apply_responsive(widget, &values[0], env)
+    else if _css_has_value(&values[0], CSS_WIDTH, CSS_HEIGHT):
         tzgui.widget_set_preferred_size(tree, widget_id, values[CSS_WIDTH], values[CSS_HEIGHT])
+    if values[CSS_ICON_SIZE] >= 0 || values[CSS_ICON_COLOR] >= 0:
+        tzgui.widget_set_icon(tree, widget_id, widget[0].icon_id, _css_get(&values[0], CSS_ICON_SIZE, widget[0].icon_size), _css_get(&values[0], CSS_ICON_COLOR, widget[0].icon_color))
     if _css_has_value(&values[0], CSS_DISPLAY, CSS_ALIGN) || _css_has_value(&values[0], CSS_PADDING_TOP, CSS_PADDING_LEFT):
         _css_apply_layout(tree, widget, &values[0])
     if columns != 0 || rows != 0:
@@ -535,4 +970,153 @@ fn sheet_apply(sheet:*TzCssSheet, tree:*TzWidgetTree, widget_id:int, classes:str
         tzgui.widget_set_flex(tree, widget_id, _css_get(&values[0], CSS_GROW, widget[0].grow), _css_get(&values[0], CSS_SHRINK, widget[0].shrink))
     if _css_has_value(&values[0], CSS_MARGIN_TOP, CSS_MARGIN_LEFT):
         tzgui.widget_set_margin(tree, widget_id, _css_get(&values[0], CSS_MARGIN_TOP, widget[0].margin_top), _css_get(&values[0], CSS_MARGIN_RIGHT, widget[0].margin_right), _css_get(&values[0], CSS_MARGIN_BOTTOM, widget[0].margin_bottom), _css_get(&values[0], CSS_MARGIN_LEFT, widget[0].margin_left))
+    if values[CSS_DISABLED_COLOR] >= 0: widget[0].disabled_fg = values[CSS_DISABLED_COLOR]
+    if extended:
+        widget[0].responsive.pad_left = widget[0].pad_left
+        widget[0].responsive.pad_right = widget[0].pad_right
+        widget[0].responsive.margin_left = widget[0].margin_left
+        widget[0].responsive.margin_right = widget[0].margin_right
+        tzgui.tree_request_full_redraw(tree, 3)
     ret matched
+
+fn sheet_apply(sheet:*TzCssSheet, tree:*TzWidgetTree, widget_id:int, classes:str) -> int:
+    if tree == 0: ret -1
+    env:TzCssEnvironment = TzCssEnvironment{width:tree[0].width, height:tree[0].height, dpi:96, theme:1}
+    ret _sheet_apply(sheet, tree, widget_id, classes, "", &env, true)
+
+fn sheet_apply_in(sheet:*TzCssSheet, tree:*TzWidgetTree, id:int, classes:str, scope:str, env:*TzCssEnvironment) -> int:
+    ret _sheet_apply(sheet, tree, id, classes, scope, env, false)
+
+
+struct TzCssBinding:
+    widget:int
+    classes:str
+    scope:str
+    baseline:TzWidget
+
+// Selectors and any baseline font name are borrowed until the binding is discarded.
+fn sheet_bind(binding:*TzCssBinding, tree:*TzWidgetTree, id:int, classes:str, scope:str) -> int:
+    if binding == 0 || classes == 0 || scope == 0: ret -1
+    slot:int = tzgui._tree_widget_slot_by_id(tree, id)
+    if slot < 0: ret -1
+    binding[0].widget = id
+    binding[0].classes = classes
+    binding[0].scope = scope
+    binding[0].baseline = tree[0].widgets[slot]
+    ret 0
+
+fn _css_restore(widget:*TzWidget, base:*TzWidget) -> int:
+    widget[0].bg = base[0].bg
+    widget[0].fg = base[0].fg
+    widget[0].border_color = base[0].border_color
+    widget[0].border_width = base[0].border_width
+    widget[0].radius = base[0].radius
+    widget[0].design_border_width = base[0].design_border_width
+    widget[0].design_radius = base[0].design_radius
+    widget[0].text_align = base[0].text_align
+    widget[0].hover_bg = base[0].hover_bg
+    widget[0].pressed_bg = base[0].pressed_bg
+    widget[0].disabled_bg = base[0].disabled_bg
+    widget[0].disabled_fg = base[0].disabled_fg
+    widget[0].focus_color = base[0].focus_color
+    widget[0].hover_border = base[0].hover_border
+    widget[0].font_size = base[0].font_size
+    widget[0].font_weight = base[0].font_weight
+    widget[0].font_family = base[0].font_family
+    widget[0].design_font_size = base[0].design_font_size
+    widget[0].icon_size = base[0].icon_size
+    widget[0].design_icon_size = base[0].design_icon_size
+    widget[0].icon_color = base[0].icon_color
+    widget[0].layout_mode = base[0].layout_mode
+    widget[0].layout_gap = base[0].layout_gap
+    widget[0].layout_justify = base[0].layout_justify
+    widget[0].layout_align = base[0].layout_align
+    widget[0].design_layout_gap = base[0].design_layout_gap
+    widget[0].pad_top = base[0].pad_top
+    widget[0].pad_right = base[0].pad_right
+    widget[0].pad_bottom = base[0].pad_bottom
+    widget[0].pad_left = base[0].pad_left
+    widget[0].design_pad_top = base[0].design_pad_top
+    widget[0].design_pad_right = base[0].design_pad_right
+    widget[0].design_pad_bottom = base[0].design_pad_bottom
+    widget[0].design_pad_left = base[0].design_pad_left
+    widget[0].grow = base[0].grow
+    widget[0].shrink = base[0].shrink
+    widget[0].align_self = base[0].align_self
+    widget[0].margin_top = base[0].margin_top
+    widget[0].margin_right = base[0].margin_right
+    widget[0].margin_bottom = base[0].margin_bottom
+    widget[0].margin_left = base[0].margin_left
+    widget[0].design_margin_top = base[0].design_margin_top
+    widget[0].design_margin_right = base[0].design_margin_right
+    widget[0].design_margin_bottom = base[0].design_margin_bottom
+    widget[0].design_margin_left = base[0].design_margin_left
+    widget[0].grid_columns = base[0].grid_columns
+    widget[0].grid_rows = base[0].grid_rows
+    widget[0].grid_item = base[0].grid_item
+    widget[0].responsive = base[0].responsive
+    widget[0].limit_w_min = base[0].limit_w_min
+    widget[0].limit_w_max = base[0].limit_w_max
+    widget[0].limit_h_min = base[0].limit_h_min
+    widget[0].limit_h_max = base[0].limit_h_max
+    ret 0
+
+fn sheet_refresh(sheet:*TzCssSheet, tree:*TzWidgetTree, bindings:*TzCssBinding, count:int, env:*TzCssEnvironment) -> int:
+    if sheet == 0 || tree == 0 || bindings == 0 || count < 0 || env == 0 || env[0].dpi < 1 || env[0].dpi > 960: ret -1
+    i:int = 0
+    while i < count:
+        if tzgui._tree_widget_slot_by_id(tree, bindings[i].widget) < 0: ret -1
+        i = i + 1
+    i = 0
+    while i < count:
+        binding:*TzCssBinding = &bindings[i]
+        slot:int = tzgui._tree_widget_slot_by_id(tree, binding[0].widget)
+        _css_restore(&tree[0].widgets[slot], &binding[0].baseline)
+        result:int = sheet_apply_in(sheet, tree, binding[0].widget, binding[0].classes, binding[0].scope, env)
+        if result < 0: ret result
+        tree[0].widgets[slot].responsive.reduced_motion = env[0].reduced_motion
+        i = i + 1
+    tzgui.tree_request_full_redraw(tree, 2)
+    ret tzgui.tree_layout(tree)
+
+fn _css_named_value(sheet:*TzCssSheet, name:str, env:*TzCssEnvironment, property:int, fallback:int) -> int:
+    if sheet == 0 || name == 0 || env == 0: ret fallback
+    value:int = fallback
+    i:int = 0
+    while i < sheet[0].token_count:
+        token:*TzCssToken = &sheet[0].tokens[i]
+        if _css_conditions_match(&token[0].condition, env) && str.str_eq(&token[0].name[0], name):
+            scalar:int = _css_token_scalar(token, property)
+            if scalar >= 0: value = scalar
+        i = i + 1
+    ret value
+
+fn sheet_color(sheet:*TzCssSheet, name:str, env:*TzCssEnvironment, fallback:int) -> int:
+    ret _css_named_value(sheet, name, env, CSS_COLOR, fallback)
+
+fn _css_native_dp(sheet:*TzCssSheet, name:str, env:*TzCssEnvironment, fallback:int) -> int:
+    length:int = _css_named_value(sheet, name, env, CSS_FONT_SIZE, fallback)
+    ret tzgui.geometry._responsive_length(length, 96, 0, fallback, 0)
+
+fn sheet_rich_selection_style(sheet:*TzCssSheet, env:*TzCssEnvironment, editor:int) -> int:
+    if editor <= 0 || sheet == 0 || env == 0: ret -1
+    color:int = sheet_color(sheet, "text", env, -1)
+    points:int = (_css_native_dp(sheet, "body", env, 15) * 3 + 2) / 4
+    ret gui_win.fb_edit_format(editor, 0, 0, color, points)
+
+fn sheet_collection_style(sheet:*TzCssSheet, env:*TzCssEnvironment) -> TzCollectionStyle:
+    style:TzCollectionStyle = tzgui_native.collection_style_default()
+    style.background = sheet_color(sheet, "surface", env, -1)
+    style.text = sheet_color(sheet, "text", env, -1)
+    style.selection_background = sheet_color(sheet, "accent", env, -1)
+    style.selection_text = sheet_color(sheet, "on-accent", env, -1)
+    style.disabled_text = sheet_color(sheet, "disabled-text", env, -1)
+    style.caption_background = sheet_color(sheet, "canvas", env, -1)
+    style.caption_text = style.text
+    style.tree_lines = sheet_color(sheet, "border", env, -1)
+    style.font_size = _css_native_dp(sheet, "body", env, 15)
+    style.font_weight = 400
+    style.row_height = _css_native_dp(sheet, "collection-row", env, 36)
+    style.caption_height = _css_native_dp(sheet, "collection-caption", env, 28)
+    style.list_padding = _css_native_dp(sheet, "collection-inset", env, 8)
+    ret style

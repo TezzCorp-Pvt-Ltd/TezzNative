@@ -507,83 +507,128 @@ in z-order preserves overlapping widgets without repainting the whole frame.
 Use `focus_color = -1` to disable a widget's focus outline; RGB value `0` is
 available for a black state color.
 
-### Style retained widgets with TCSS
+### Build responsive themes with TCSS
 
-Use `tzcss.tcss_load(&sheet, path, &error_offset)` for `.tcss` files up to
-64 KiB, or `tzcss.css_sheet_parse(&sheet, source, &error_offset)` for an in-memory
-stylesheet. The sheet owns its rules. Parsing returns `0` on success and `-2`
-for invalid syntax. The optional error pointer receives the byte offset.
-File loading also returns `-1` for invalid arguments or extension and `-3`
-for a read failure or size limit. A failed load or parse leaves the sheet empty.
-The sheet holds up to 64 rules with case-sensitive ASCII class names up to 31 bytes.
+The SDK embeds a TezzNative design system. Put `@design;` before the first
+rule to use its tokens and classes. An application can override those tokens
+or supply its own.
 
 ```css
-.toolbar {
+@design;
+@tokens { --card-inset: 20dp; }
+@theme contrast { @tokens { --card-inset: 24dp; } }
+
+.surface {
     display: flex;
-    gap: 12px;
-    align-items: center;
-    padding: 12px 16px;
+    flex-wrap: wrap;
+    width: 100%;
+    padding: var(--card-inset);
+    gap: var(--space);
+    overflow: hidden;
 }
 
-.dashboard {
-    display: grid;
-    grid-template-columns: 180px 1fr 2fr;
-    grid-template-rows: auto 1fr;
-    gap: 12px;
+.surface .action {
+    inline-size: max-content;
+    min-inline-size: 120dp;
+    max-inline-size: 100%;
+    margin-inline-end: 4dp;
 }
 
-.summary { grid-column: 1 / span 3; grid-row: 1; }
-
-.button {
-    background: #2f485d;
-    color: #fff;
-    border: 1px solid #55738a;
-    border-radius: 8px;
-    font-size: 16px;
-    font-weight: 600;
-    text-align: center;
+@media (max-width: 560dp) {
+    .surface .action { width: 100%; }
 }
-
-.button:hover { background: #3e5f78; }
-.button:active { background: #253e52; }
-.button:focus { outline-color: #8af2ce; }
-.button:disabled { background: #364858; }
 ```
 
-After adding a widget, call
-`tzcss.css_sheet_apply(&sheet, &tree, widget_id, "button primary")`.
-The return value is the number of rules that matched, or `-1` for invalid
-arguments. Matching declarations apply in stylesheet order. Call
-`tzgui.tree_layout(&tree)` once after styling the screen. The renderer
-chooses the state colors from the current hover, press, focus, and enabled
-state as the application runs.
+The grammar accepts `/* comments */`, one class per rule, an optional
+scope class separated by whitespace, and an optional state suffix on the last
+class. Identifiers are case-sensitive ASCII and hold up to 31 bytes. Names in
+`@tokens` and `var()` begin with `--` before the identifier. The caller supplies
+the widget class list and its enclosing component scopes as whitespace-separated
+strings. TCSS does not search arbitrary parents or interpret browser selectors.
+
+Matching declarations override earlier declarations for the same property and
+state, in source order. Scope, state, and conditional groups filter matches
+without adding specificity. Declare a base token before its first use. The last
+matching token value wins, and every variant must be valid for each property that
+uses it. Tokens accept single scalars. Use separate longhand declarations for
+multiple tokens or a border where both width and color are tokens.
+
+Conditional groups support `@theme light|dark|contrast`, `@motion normal|reduce`,
+and `@media (min-width: 560dp)` or `@media (max-width: 560dp)`. Width bounds are
+inclusive. Nested conditions must all match. Pass the actual framebuffer width
+and height, window DPI, theme ID (1 light, 2 dark, 3 high contrast), and reduced
+motion flag in a `TzCssEnvironment`. Breakpoints use logical width at 96 DPI.
+The host application supplies the theme and motion preference.
 
 | Area | Supported declarations |
 | --- | --- |
-| Paint | `background` and `background-color` with RGB hex colors, `color`, `border-color`, `border-width`, `border-radius`, and `border: 1px solid #abc` or `border: none` |
-| Typography | `font-size`, `font-weight` from 100 to 900 or `normal` / `bold`, generic `font-family`, and `text-align` |
-| Box | `width`, `height`, one-to-four-value `padding` and `margin`, and their individual sides |
-| Flex | `display: flex`, `flex-direction`, `gap`, `justify-content`, `align-items`, `align-self`, `flex-grow`, and `flex-shrink` |
+| Paint | RGB hex `background`, `color`, `border-color`, `border-width`, `border-radius`, and `border` shorthand |
+| Typography and icons | `font-size`, `font-weight`, generic `font-family`, `text-align` including logical `start` and `end`, `text-wrap: wrap`, `icon-size`, and `icon-color` |
+| Box | `width`, `height`, their min/max variants, equivalent `inline-size` and `block-size` forms, `padding`, `margin`, physical edges and inline start/end edges |
+| Flex | `display: flex`, `flex-direction`, `flex-wrap`, `gap`, `justify-content`, `align-items`, `align-self`, `flex-grow`, and `flex-shrink` |
 | Grid | `display: grid`, `grid-template-columns`, `grid-template-rows`, `grid-column`, `grid-row`, `gap`, `align-items`, and `align-self` |
-| Absolute | `display: block` uses each child's requested bounds |
-| States | `:hover` supports background and border color, `:active` and `:disabled` support background, and `:focus` supports `outline-color` |
+| Flow | `direction: inherit\|ltr\|rtl`, `overflow: visible\|hidden`. `display: block` uses requested child positions. |
+| States | `:hover` sets background and border color, `:active` sets background, `:disabled` sets background and foreground, and `:focus` sets the outline color. |
 
-Lengths use nonnegative whole pixels. Unitless zero is valid for spacing.
-Grid templates accept up to 16 tracks per axis using whole `px`, positive whole
-`fr` weights, or `auto` sizes. Additional rows use `auto`. Use 1-based positions
-or `auto` and an optional `/ span N` for grid items. Explicit cells reserve
-their space first. The remaining widgets fill available cells in row-major
-order. `tree_layout` returns `-2` for overlapping explicit items or a placement
-outside the grid's 16-column and 256-row limits.
-Rules use one class with an optional state. Inheritance, complex selectors,
-percentages, and styling of separate native Windows child controls are
-beyond this stylesheet subset. The existing style API provides additional
-native painting features. [W3C selectors](https://www.w3.org/TR/selectors-4/) · [W3C flex layout](https://www.w3.org/TR/css-flexbox-1/)
+Zero-initialize `TzCssSheet` before first use and call `css_sheet_deinit` when
+finished. Sheets allow up to 1 MiB of source, 4,096 rules, 1,024 token entries,
+eight levels of conditional groups, and 63 bytes per token scalar.
+`css_sheet_parse` and `tcss_load` report a byte offset and empty the rule set on
+failure. `css_sheet_replace` and `tcss_reload` preserve the previous sheet on
+failure and fill a `TzCssDiagnostic` with a zero-based byte offset and one-based
+UTF-8 line and column. Status is `0` on success, `-1` for invalid arguments or
+extension, `-2` for an invalid stylesheet or a rule-storage limit, and `-3` for
+a read failure or the source byte limit.
 
-The [notification settings example](../TEZZ/examples/dx/native_theme.tn)
-loads its [theme](../TEZZ/examples/dx/native_theme.tcss) from disk. It nests a
-grid of actions inside a flex column. Run it
-from the repository root to try mouse, keyboard, and disabled states.
+Use `css_sheet_apply` for one-time application with default display metrics or
+`css_sheet_apply_in` for one-time application with a supplied context. Apply
+the styles, then call `tzgui.tree_layout`. For live restyling, capture the base
+styles with `css_bind` after mounting the widgets. Call `css_refresh` for those
+bindings on viewport, DPI, stylesheet, or preference changes. It restores the
+baseline styling before applying the current cascade and runs layout once.
+Widget IDs, text, enabled state, component payloads, and focus survive the refresh.
+Keep class strings, scope strings, and baseline font names valid for the life
+of their bindings.
+
+Responsive lengths accept `px`, `dp`, and unitless zero where a zero value is
+meaningful. Dimensions and Grid tracks also accept percentages against the
+parent content axis. Fractional lengths support three decimal places and round
+half up to device pixels. The one-time legacy path keeps proportional sizing
+for whole-pixel rules when the stylesheet uses the original declarations alone.
+Text widgets can use `min-content` for the longest word and `max-content` for
+the longest unwrapped line. Block intrinsic sizing measures wrapped text at the
+assigned width. Text wraps at whitespace with a UTF-8 scalar fallback for
+long unbroken text. Native text services perform shaping. Text exceeding its
+content rectangle is clipped. Logical inline edges take precedence over the
+corresponding physical edge.
+
+Flex wrapping makes a new line when the next item, its margins, and the gap
+exceed the available main axis. Grow and shrink respect min/max sizes and
+redistribute an unused share. Grid accepts 16 explicit tracks per axis using
+fixed lengths, `auto`, positive whole `fr` weights, and `minmax(min, max)`.
+The lower limit is a length or automatic intrinsic size, and the upper limit
+is a length or `fr`. Extra rows size automatically, up to 256 rows. Explicit
+cells reserve space first. Grid and flex allocate fractional shares in source
+order. RTL mirrors horizontal geometry while preserving widget identity,
+tab order, and explicit grid numbering. Minimum sizes can cause overflow.
+`overflow: hidden` clips descendants to the container on paint and hit-test.
+Overlapping explicit Grid cells and out-of-range placements return `-2`
+from layout.
+
+The design system supplies `.tz-surface`, `.tz-title`, `.tz-body`,
+`.tz-icon`, `.tz-button`, and `.tz-primary`. Semantic tokens cover typography,
+spacing, outlines, palettes, and control states. Reduced motion makes retained
+bounds animations complete immediately. Pass `css_collection_style` to
+`tzgui_native.collection_set_style` to map semantic colors, row sizing and
+typography to native collections. Native editors use platform chrome and
+editing behavior. `css_rich_selection_style` applies the design text color and
+size to a rich editor's current selection when the app explicitly requests it.
+
+Resize [Notification Settings](../TEZZ/examples/dx/native_theme.tn) or switch
+between English, German and Arabic, light, dark and high contrast, and normal
+and reduced motion. Its [TCSS source](../TEZZ/examples/dx/native_theme.tcss)
+shows a responsive Grid nested in Flex. Run the example from the repository
+or SDK root so it can load its stylesheet.
 
 ```powershell
 tezzc buildexe TEZZ/examples/dx/native_theme.tn native_theme.exe --windows-gui --verify

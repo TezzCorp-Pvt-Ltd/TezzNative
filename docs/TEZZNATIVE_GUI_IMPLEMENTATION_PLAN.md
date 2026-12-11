@@ -179,7 +179,21 @@ deferred. [Framework contract](GUI_CORE.md#components-and-the-application-loop) 
 
 ### Phase 8 · Responsive TCSS and TezzNative design system
 
-**Status** · Open beyond the existing parser and Flex/Grid subset.
+**Status** · Complete on the verified desktop targets. The SDK embeds the
+TezzNative design system and ships the responsive Notification Settings
+example in English, German, and Arabic.
+
+A shared contract checks transactional reload, UTF-8 diagnostics, 1,000-rule
+stylesheets and the 4,096-rule limit, scoped cascade, 96 and 144 DPI geometry,
+compact and wide layouts, RTL, bounded Grid tracks and spans, focus retention,
+reduced motion, and palette contrast. The hosted Notification Settings probe
+also preserves a draft and selection in a native editor during a live theme
+switch. Windows ARM64, x64, and x86 and Linux X11 and Wayland on ARM64,
+x86-64, and i386 ran the desktop checks. macOS is awaiting hardware.
+
+The application supplies theme and motion preferences. Native controls retain
+their platform behavior, with explicit design-token mapping for collections and
+rich-text selections. [TCSS guide](GUI_CORE.md#build-responsive-themes-with-tcss)
 
 - Specify the TCSS grammar and cascade. Add named design tokens, theme
   variants, scoped component styles, and line-and-column diagnostics.

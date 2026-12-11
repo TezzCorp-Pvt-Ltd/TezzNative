@@ -155,7 +155,7 @@ fn _tree_scrollbar(tree:*TzWidgetTree, slot:int, axis:int, track:*TzRect, thumb:
 fn _tree_clip_ancestors(tree:*TzWidgetTree, slot:int, bounds:*TzRect) -> int:
   current:int = tree[0].widgets[slot].parent_slot
   while current >= 0:
-    if tree[0].widgets[current].scroll_width > 0 || tree[0].widgets[current].scroll_height > 0:
+    if tree[0].widgets[current].responsive.clip > 0 || tree[0].widgets[current].scroll_width > 0 || tree[0].widgets[current].scroll_height > 0:
       viewport:TzRect
       _tree_screen_rect(tree, current, &viewport)
       _tree_viewport_size(&tree[0].widgets[current], &viewport)
@@ -330,6 +330,113 @@ fn _tree_font_family(tree:*TzWidgetTree, slot:int) -> str:
     ret "Segoe UI"
   ret family as str
 
+fn _responsive_length(value:int, dpi:int, span:int, fallback:int, intrinsic:int) -> int:
+  if value < 0: ret fallback
+  unit:int = value >> 32
+  amount:int = value & 4294967295
+  if unit == 1: ret (amount + 500) / 1000
+  if unit == 2: ret (amount * dpi + 48000) / 96000
+  if unit == 3: ret (amount * span + 50000) / 100000
+  if unit == 4: ret fallback
+  if unit >= 5: ret intrinsic
+  ret amount
+
+fn _text_alignment(widget:*TzWidget) -> int:
+  align:int = widget[0].text_align
+  if align < 3: ret align
+  if (align == 3 && widget[0].resolved_direction == 2) || (align == 4 && widget[0].resolved_direction != 2): ret 2
+  ret 0
+
+fn _text_next(text:str, i:int) -> int:
+  i = i + 1
+  while (text[i] as int & 192) == 128:
+    i = i + 1
+  ret i
+
+fn _text_break(byte:int) -> bool:
+  ret byte == 0 || byte == 10 || byte == 13 || byte == 32 || byte == 9
+
+fn _text_advance(text:str, buffer:*char, bytes:int, size:int, weight:int, family:str) -> int:
+  memcpy(buffer, text as *char, bytes)
+  buffer[bytes] = 0 as char
+  advance:int = gui.gui_text_measure(buffer, size, weight, family)
+  if advance > 0 || bytes == 0: ret advance
+  // Measurement can run before a hosted window exists.
+  glyphs:int = 0
+  i:int = 0
+  while i < bytes:
+    glyphs = glyphs + 1
+    i = _text_next(buffer, i)
+  ret (glyphs * size * 3 + 4) / 5
+
+fn _responsive_text(tree:*TzWidgetTree, slot:int, available:int, surface:*GuiSurface, rect:*TzRect, color:int) -> int:
+  widget:*TzWidget = &tree[0].widgets[slot]
+  text:str = widget[0].text as str
+  if text == 0 || text[0] == 0: ret 0
+  size:int = _tree_font_size(tree, slot)
+  weight:int = _tree_font_weight(tree, slot)
+  family:str = _tree_font_family(tree, slot)
+  step:int = (size * 5 + 3) / 4
+  lines:int = 0
+  buffer:[char;4097]
+  while text[0] != 0 && (surface == 0 || lines * step < rect[0].h):
+    i:int = 0
+    best:int = 0
+    while text[i] != 0 && text[i] != 10 && text[i] != 13 && i < 4092:
+      i = _text_next(text, i)
+      if _text_break(text[i] as int):
+        if _text_advance(text, &buffer[0], i, size, weight, family) > available: break
+        best = i
+    if best == 0 && i > 0:
+      // Binary search the bytes to find a fitting UTF-8 scalar boundary.
+      low:int = 0
+      high:int = i
+      while high - low > 1:
+        mid:int = (low + high) / 2
+        while mid > low && (text[mid] as int & 192) == 128:
+          mid = mid - 1
+        if mid == low: break
+        if _text_advance(text, &buffer[0], mid, size, weight, family) <= available: low = mid
+        else: high = mid
+      best = low
+      if best == 0: best = _text_next(text, 0)
+    if surface != 0 && best > 0:
+      width:int = _text_advance(text, &buffer[0], best, size, weight, family)
+      x:int = rect[0].x
+      align:int = _text_alignment(widget)
+      if align == 1: x = x + (available - width) / 2
+      if align == 2: x = x + available - width
+      gui.gui_text_style(surface, x, rect[0].y + lines * step, &buffer[0], color, size, weight, family)
+    text = (text as *char + best) as str
+    while text[0] == ' ' || text[0] == 9:
+      text = (text as *char + 1) as str
+    if text[0] == 13:
+      text = (text as *char + 1) as str
+    if text[0] == 10:
+      text = (text as *char + 1) as str
+    lines = lines + 1
+  ret lines * step
+
+fn _intrinsic_width(tree:*TzWidgetTree, slot:int, minimum:bool) -> int:
+  widget:*TzWidget = &tree[0].widgets[slot]
+  text:str = widget[0].text as str
+  if text == 0 || text[0] == 0: ret widget[0].requested_w
+  size:int = _tree_font_size(tree, slot)
+  weight:int = _tree_font_weight(tree, slot)
+  family:str = _tree_font_family(tree, slot)
+  width:int = 0
+  buffer:[char;4097]
+  while text[0] != 0:
+    i:int = 0
+    while text[i] != 0 && text[i] != 10 && text[i] != 13 && i < 4092 && (!minimum || !_text_break(text[i] as int)):
+      i = _text_next(text, i)
+    if i > 0:
+      measured:int = _text_advance(text, &buffer[0], i, size, weight, family)
+      if measured > width: width = measured
+    if i == 0: i = _text_next(text, 0)
+    text = (text as *char + i) as str
+  ret width + widget[0].pad_left + widget[0].pad_right
+
 struct TzWidgetTextPlacement:
   x:int
   y:int
@@ -360,9 +467,9 @@ fn _tree_text_placement(tree:*TzWidgetTree, slot:int, rect:*TzRect, out:*TzWidge
   w:int = rect[0].w - tree[0].widgets[slot].pad_left - tree[0].widgets[slot].pad_right
   ink_width:int = ink[2] - ink[0]
   ink_height:int = ink[3] - ink[1]
-  if tree[0].widgets[slot].text_align == 1:
+  if _text_alignment(&tree[0].widgets[slot]) == 1:
     x = x + (w - ink_width) / 2 - ink[0]
-  if tree[0].widgets[slot].text_align == 2:
+  if _text_alignment(&tree[0].widgets[slot]) == 2:
     x = x + w - ink[2]
   if tree[0].widgets[slot].pad_top == 0 && tree[0].widgets[slot].pad_bottom == 0:
     y = y + (rect[0].h - ink_height) / 2 - ink[1]
@@ -377,7 +484,26 @@ fn _tree_text_placement(tree:*TzWidgetTree, slot:int, rect:*TzRect, out:*TzWidge
   out[0].ink.h = ink_height
   ret 1
 
-fn _tree_draw_text(tree:*TzWidgetTree, surface:*GuiSurface, slot:int, rect:*TzRect, color:int) -> int:
+fn _tree_draw_text(tree:*TzWidgetTree, surface:*GuiSurface, slot:int, rect:*TzRect, color:int, clip:*TzRect) -> int:
+  widget:*TzWidget = &tree[0].widgets[slot]
+  if widget[0].responsive.dpi > 0:
+    content:TzRect = TzRect{x:rect[0].x + widget[0].pad_left, y:rect[0].y + widget[0].pad_top, w:rect[0].w - widget[0].pad_left - widget[0].pad_right, h:rect[0].h - widget[0].pad_top - widget[0].pad_bottom}
+    clipped:TzRect
+    if frame.tz_rect_intersect(&clipped, &content, clip) == 0: ret 0
+    gui.gui_clip_set(surface, clipped.x, clipped.y, clipped.w, clipped.h)
+    defer gui.gui_clip_set(surface, clip[0].x, clip[0].y, clip[0].w, clip[0].h)
+    if widget[0].responsive.text_wrap > 0:
+      if widget[0].kind == tzgui.state._get_TZ_WIDGET_BUTTON() && widget[0].pad_top == 0 && widget[0].pad_bottom == 0:
+        height:int = _responsive_text(tree, slot, content.w, 0 as *GuiSurface, 0 as *TzRect, 0)
+        if height < content.h:
+          content.y = content.y + (content.h - height) / 2
+          content.h = height
+      _responsive_text(tree, slot, content.w, surface, &content, color)
+      ret 0
+    ret _tree_draw_single_text(tree, surface, slot, rect, color)
+  ret _tree_draw_single_text(tree, surface, slot, rect, color)
+
+fn _tree_draw_single_text(tree:*TzWidgetTree, surface:*GuiSurface, slot:int, rect:*TzRect, color:int) -> int:
   placed:TzWidgetTextPlacement
   if _tree_text_placement(tree, slot, rect, &placed) == 0:
     ret 0
@@ -506,7 +632,7 @@ fn _tree_draw_icon(surface:*GuiSurface, x:int, y:int, w:int, h:int, icon_id:int,
     ret 0
   ret 0
 
-fn _tree_draw_widget(tree:*TzWidgetTree, surface:*GuiSurface, slot:int, draw_text:int) -> int:
+fn _tree_draw_widget(tree:*TzWidgetTree, surface:*GuiSurface, slot:int, draw_text:int, clip:*TzRect) -> int:
   if tree == 0 || surface == 0:
     ret 0 - 1
   if slot < 0 || slot >= tree[0].capacity:
@@ -525,7 +651,8 @@ fn _tree_draw_widget(tree:*TzWidgetTree, surface:*GuiSurface, slot:int, draw_tex
   fg:int = tree[0].widgets[slot].fg
   if _tree_effective_enabled(tree, slot) == 0:
     bg = tree[0].widgets[slot].disabled_bg
-    fg = _tree_color_scale(fg, 70)
+    fg = tree[0].widgets[slot].disabled_fg
+    if fg < 0: fg = _tree_color_scale(tree[0].widgets[slot].fg, 70)
   else:
     if tree[0].pressed_id == tree[0].widgets[slot].id && tree[0].hovered_id == tree[0].widgets[slot].id:
       bg = tree[0].widgets[slot].pressed_bg
@@ -538,7 +665,7 @@ fn _tree_draw_widget(tree:*TzWidgetTree, surface:*GuiSurface, slot:int, draw_tex
       ret 0
     if tree[0].widgets[slot].icon_id > 0:
       _tree_draw_icon(surface, x, y, w, h, tree[0].widgets[slot].icon_id, tree[0].widgets[slot].icon_size, tree[0].widgets[slot].icon_color)
-    ret _tree_draw_text(tree, surface, slot, &rect, fg)
+    ret _tree_draw_text(tree, surface, slot, &rect, fg, clip)
 
   shadow:int = tree[0].widgets[slot].shadow_size
   radius:int = tree[0].widgets[slot].radius
@@ -583,7 +710,7 @@ fn _tree_draw_widget(tree:*TzWidgetTree, surface:*GuiSurface, slot:int, draw_tex
       icon_color = _tree_color_scale(icon_color, 65)
     _tree_draw_icon(surface, x, y, w, h, tree[0].widgets[slot].icon_id, tree[0].widgets[slot].icon_size, icon_color)
   if draw_text != 0:
-    ret _tree_draw_text(tree, surface, slot, &rect, fg)
+    ret _tree_draw_text(tree, surface, slot, &rect, fg, clip)
   ret 0
 
 fn _tree_widget_text_bounds(tree:*TzWidgetTree, slot:int, out:*TzRect) -> int:
