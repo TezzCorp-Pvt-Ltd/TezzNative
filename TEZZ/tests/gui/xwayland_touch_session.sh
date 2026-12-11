@@ -15,13 +15,24 @@ ${WESTON_CC:-cc} $weston_flags -Wall -Wextra -Werror -O2 -shared -fPIC \
 ${CC:-cc} ${CFLAGS:-} -Wall -Wextra -Werror -I"$repo/TEZZC/src" \
     "$repo/TEZZC/tests/host_gui_x11_touch.c" "$native/libtnrt-native.so" \
     -lX11 -Wl,-rpath,"$native" ${LDFLAGS:-} -o "$scratch/touch-check"
+${CC:-cc} ${CFLAGS:-} ${X11_TEST_CFLAGS:-$(pkg-config --cflags x11 xtst)} -Wall -Wextra -Werror \
+    "$repo/TEZZC/tests/host_gui_x11_drag.c" "$native/libtnrt-native.so" -Wl,-rpath,"$native" \
+    ${X11_TEST_LIBS:-$(pkg-config --libs x11 xtst)} ${LDFLAGS:-} -o "$scratch/drag-check"
+if [ "${TN_X11_DRAG_LANGUAGE:-0}" = 1 ]; then
+    mkdir "$scratch/sdk"
+    ln -s "$native" "$scratch/sdk/bin"
+    ln -s "$repo/TEZZ/lib" "$scratch/sdk/lib"
+    TEZZ_SDK_ROOT="$scratch/sdk" "$native/tezzc" buildexe "$here/file_drag_contract.tn" "$scratch/drag-app" --verify
+fi
 
-timeout 15s unshare --mount --net --propagation private sh -c '
+timeout 45s unshare --mount --net --propagation private sh -c '
     set -eu
     mount -t tmpfs -o mode=1777 tmpfs /tmp
     fixture=$1
     weston=$2
     xwayland=$3
+    native=$4
+    contract=$5
     export XDG_RUNTIME_DIR=$(mktemp -d)
     export WAYLAND_DISPLAY=tezz-x11-touch
     export TEZZ_GUI_PLATFORM=x11
@@ -56,4 +67,20 @@ timeout 15s unshare --mount --net --propagation private sh -c '
     test -s "$XDG_RUNTIME_DIR/display"
     export DISPLAY=":$(cat "$XDG_RUNTIME_DIR/display")"
     "$fixture/touch-check"
-' xwayland-touch "$scratch" "$weston" "$xwayland"
+    for case in 13 14 15; do "$fixture/drag-check" "$case"; done
+    printf "PASS XWayland touch file dragging, cancellation, and contact isolation\n"
+    if [ -x "$fixture/drag-app" ]; then
+        export TEZZ_SDK_ROOT="$fixture/sdk"
+        for execution in native bytecode; do
+            if [ "$execution" = native ]; then set -- "$fixture/drag-app"
+            else set -- "$native/tezzc" run --bc "$contract"; fi
+            timeout 10s "$@" >"$XDG_RUNTIME_DIR/app.log" 2>&1 &
+            app=$!
+            if ! timeout 10s "$fixture/drag-check" 16 || ! wait "$app"; then
+                cat "$XDG_RUNTIME_DIR/app.log"
+                exit 1
+            fi
+            grep "PASS TezzNative file-drag API" "$XDG_RUNTIME_DIR/app.log"
+        done
+    fi
+' xwayland-touch "$scratch" "$weston" "$xwayland" "$native" "$here/file_drag_contract.tn"

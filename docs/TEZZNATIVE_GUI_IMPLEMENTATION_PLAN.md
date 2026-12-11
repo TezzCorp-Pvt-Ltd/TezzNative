@@ -439,18 +439,21 @@ tests verify a separate drop target, and the language contract exercises the
 native and bytecode entry points.
 [File drag API and test commands](GUI_CORE.md#desktop-services-and-display-changes)
 
-X11 and XWayland can start copy drags from a primary pointer press. The
+X11 and XWayland can start copy drags from a primary pointer press or a
+single XInput2 touch contact. The
 backend negotiates XDND 3 through 5, supports proxy targets and incremental
 file lists, and handles cancellation, selection changes, and slowly
 responding targets. The X11 fixture checks the native and bytecode entry
 points.
 [X11 file-drag fixture](GUI_CORE.md#linux-x11-windows)
 
-Win32 can start copy drags from a primary mouse press through OLE. It
+Win32 can start copy drags from a primary mouse press or a single touch
+contact through OLE. It
 publishes Unicode file lists, respects target rejection and cancellation,
 and receives OLE drops through the shared file-drop queue. The Windows
 fixture covers an independent drop target and a TezzNative receiver.
-Direct X11 and Win32 touch-initiated file drags remain open.
+Synthetic touch runs cover copying, cancellation, and touch-to-mouse
+handoff. Physical touchscreen and mixed-DPI monitor testing remain open.
 [Desktop file-drag contract](GUI_CORE.md#desktop-services-and-display-changes)
 
 ### Phase 13 · Tooling, packaging, and desktop release

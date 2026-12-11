@@ -140,7 +140,7 @@ portal and accessibility flags indicate compiled integration.
 | Tray and desktop notifications | Explorer tray and Shell notifications | StatusNotifier watcher and Freedesktop notification service | StatusNotifier watcher and Freedesktop notification service |
 | File and folder dialog | Windows common dialog | XDG portal build | XDG portal build |
 | Clipboard and file drop | Both | Clipboard and XDND copy transfers | Both with a Wayland data device. Clipboard writes require a recent input serial. |
-| Start a native file drag | Copy-only OLE with an active primary mouse press on an OLE-compatible GUI thread. | Copy-only XDND with an active primary pointer press. | Copy-only. Requires a Wayland data device version 3 or later and an active pointer or touch gesture. |
+| Start a native file drag | Copy-only OLE with a primary mouse press or a single touch contact on an OLE-compatible GUI thread. | Copy-only XDND with a primary pointer press or a single XInput2 contact. Touch requires XInput 2.2 or later. | Copy-only. Requires a Wayland data device version 3 or later and an active pointer or touch gesture. |
 | Clipboard PNG and HTML | PNG, DIB, and Windows HTML Format | X11 selection targets with incremental transfers | PNG and HTML MIME offers |
 | Native editors and collections | Yes | Build with Pango and Cairo | Build with Pango and Cairo |
 | Accessibility bridge | UIA and MSAA | AT-SPI build | AT-SPI build |
@@ -196,8 +196,8 @@ disables drops, or when the receiving window closes. [XDND protocol](https://www
 Apps can start a native copy drag with
 `tzgui_native.window_drag_files(&window, &paths[0], count)`. Test
 `TZ_GUI_CAP_FILE_DRAG` first. Call it during a primary pointer gesture
-that began inside the window. Native Wayland also accepts a single touch
-gesture. Build a fixed array of
+or a single touch contact that began inside the window. Use
+`TZ_GUI_CAP_TOUCH` to detect the touch event API. Build a fixed array of
 absolute UTF-8 file paths. Use an initial slash on Linux and a fully
 qualified drive or UNC path on Windows. The runtime
 copies and encodes the list before returning. The limit is 16 paths and
@@ -211,17 +211,21 @@ A return of `0` means the request was queued. `TZ_EVENT_DRAG` carries
 list. The receiving application decides how to use each file. The start
 call returns `-1` for invalid paths or gestures, `-2` for size limits,
 `-3` for an unavailable backend, and `-4` while another file drag is active.
-Win32 offers Unicode `CF_HDROP` with a copy effect. OLE runs its native modal
-message loop on the next event pump. Escape or closing the source cancels
-an active drag. An app can withdraw a queued drag with `window_drag_cancel`.
+Win32 offers Unicode `CF_HDROP` with a copy effect. The event pump hands
+the drag to OLE once Windows starts a mouse drag. For touch, continue to
+move the finger to start the system drag. Lifting it as a stationary tap
+cancels the queued drag. Escape or closing the source cancels an active
+drag. An app can withdraw a queued drag with `window_drag_cancel`.
 Win32 file-drop receivers accept OLE file lists and legacy shell drops.
 X11 and XWayland negotiate copy with XDND 3 through 5. They handle proxy
 windows and use ICCCM incremental transfers for large lists. The app keeps
 pumping events while the target receives the list. Escape cancels an X11
-drag while the pointer is held. [Win32 OLE drag and drop](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-dodragdrop) · [Wayland drag source](https://wayland.app/protocols/wayland#wl_data_source) · [XDND protocol](https://www.freedesktop.org/specifications/xdnd/)
+drag while the pointer or original touch contact is held. Touch drags
+use XInput2 coordinates from the original contact. [Win32 OLE drag and drop](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-dodragdrop) · [Wayland drag source](https://wayland.app/protocols/wayland#wl_data_source) · [XDND protocol](https://www.freedesktop.org/specifications/xdnd/)
 
-Run the Win32 drag regression from an interactive desktop. It uses a separate
-OLE client and a second TezzNative process to verify both sides.
+Run the Win32 drag regression from an interactive desktop. It uses native
+mouse and touch injection, a separate OLE client, and a second TezzNative
+process to verify both sides.
 
 ```powershell
 ctest --test-dir <windows-build-dir> -C Release -R host_gui_win_drag --output-on-failure
@@ -1319,7 +1323,9 @@ suppression of the corresponding mouse button events.
 
 The [Xwayland touch check](../TEZZ/tests/gui/xwayland_touch_session.sh)
 uses Weston 14 to send two contacts through XInput. It also checks native
-editor focus, cancellation on focus loss, and overlay dragging. Pass the
+editor focus, cancellation on focus loss, overlay dragging, and file drops
+to an independent XDND target. Set `TN_X11_DRAG_LANGUAGE=1` to verify
+the native and bytecode API with the same touch fixture. Pass the
 directory containing `libtnrt-native.so` and run with permission to create
 mount and network namespaces. The fixture uses an isolated X server.
 
