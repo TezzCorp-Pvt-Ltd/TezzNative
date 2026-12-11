@@ -425,6 +425,13 @@ controls and respect the app's close guard. The frame follows desktop color and
 contrast preferences while preserving window content bounds and input coordinates.
 [Wayland support and regression command](GUI_CORE.md#native-linux-wayland-windows)
 
+Native Wayland receives file-drop lists through the desktop event loop. Slow
+sources keep the GUI responsive, move-only offers leave files untouched, and
+accepted drops report the pointer position in the receiving client area.
+The regression covers ordinary and delayed copies, malformed or oversized
+offers, timeout, and cancellation when a receiver disables drops or closes.
+[Wayland file-drop contract](GUI_CORE.md#desktop-services-and-display-changes)
+
 ### Phase 13 · Tooling, packaging, and desktop release
 
 **Status** · Implemented in the SDK. The VSIX passed its installed editor

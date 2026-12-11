@@ -186,7 +186,11 @@ read each local file path through `fb_drop_read`. A buffer request with a
 null pointer and zero capacity reports the next path's byte length without
 advancing the queue. A short buffer returns `-2`. X11 supports both ordinary
 and incremental XDND selection transfers. Wayland uses its data-device
-protocol. [XDND protocol](https://www.freedesktop.org/specifications/xdnd/)
+protocol to receive local file paths as a copy operation. The event reports
+the drop position in client pixels. The GUI can continue to receive input
+and repaint while the source sends the list. Wayland accepts up to 1 MiB
+per list and cancels a pending transfer after 2.5 seconds, when the app
+disables drops, or when the receiving window closes. [XDND protocol](https://www.freedesktop.org/specifications/xdnd/) · [Wayland data device](https://wayland.app/protocols/wayland#wl_data_device)
 
 When `TZ_WINDOW_DISPLAY_CHANGED` arrives, refresh layout decisions based on
 the current desktop. `TZ_WINDOW_DPI_CHANGED` reports the window's new DPI.
@@ -374,6 +378,14 @@ mouse and touch close.
 
 ```sh
 sh TEZZ/tests/gui/wayland_frame_session.sh <native-sdk/bin>
+```
+
+The file-drop regression uses a separate Wayland client to send file lists
+through the compositor. It covers delayed transfers, exact drop coordinates,
+UTF-8 filenames, short buffers, unsupported offers, and cancellation.
+
+```sh
+sh TEZZ/tests/gui/wayland_frame_session.sh <native-sdk/bin> drop
 ```
 
 ## Linux X11 windows
