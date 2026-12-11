@@ -1166,6 +1166,11 @@ Windows supplies a suggested window position and size on per-monitor DPI
 changes. The backend applies that rectangle. Use `fb_sync_resize` after
 processing the queued input and refresh layout for the new framebuffer.
 
+The [Windows touch check](../TEZZ/tests/gui/native_touch_windows.ps1)
+injects a contact through Windows on an interactive desktop. It verifies
+down, move, and up with a stable contact ID, one widget activation, and
+suppression of the corresponding mouse button events.
+
 ```tn
 import "gui"
 import "tzgui"

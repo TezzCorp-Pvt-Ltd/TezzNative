@@ -409,13 +409,13 @@ See the [desktop services and display checks](GUI_CORE.md#desktop-services-and-d
 ### Phase 13 · Tooling, packaging, and desktop release
 
 **Status** · Implemented in the SDK. The VSIX passed its installed editor
-checks. On Intel, Windows x64 and x86 passed MSI installation, asset upgrade,
-downgrade rejection, and removal. The Linux amd64 and i386 DEBs passed
-installation, runtime resolution, asset upgrade, and removal on Intel.
-ARM64 Linux passed the same DEB checks on Debian 13. Windows ARM64 passed
-MSI extraction, launch, asset reload, and inspector checks. Its
-per-machine install, upgrade, and removal gate still needs an elevated ARM64
-Windows session.
+checks. Windows x64 and x86 passed install, runtime loading, upgrade, repair,
+downgrade rejection, and removal on Intel in both MSI scopes. ARM64 passed
+the same checks with the current-user MSI under a standard account. Its
+all-users MSI passed extraction, launch, asset reload, and inspector checks.
+Testing all-users installation, upgrade, and removal still requires an
+elevated ARM64 Windows session. Linux amd64, i386, and ARM64 passed
+installation, runtime resolution, asset upgrade, and removal.
 
 - `tezz tcss check` and VS Code 2.2.0 share the runtime stylesheet parser.
   VS Code adds rule outlines, contextual suggestions, token definitions,
@@ -428,6 +428,9 @@ Windows session.
 - SDK [package builders](../application/README.md#package-a-desktop-project)
   accept application metadata and assets for MSI and DEB output. Existing
   Network Meter build commands use the same entry points.
+- The Windows desktop builder can target the current user. It packages the
+  runtime and assets under the user's profile and checks upgrades within
+  that scope.
 - The [package lifecycle checks](../application/README.md#verify-a-desktop-package-release)
   exercise two versions of the same starter. The native Linux x64 SDK was
   built on Intel and checked on Debian 13. The i386 package was tested with

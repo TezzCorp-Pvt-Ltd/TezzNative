@@ -61,6 +61,13 @@ It writes the MSI and SHA-256 sidecar to `application/windows/`. Override
 that destination with `-OutputDir`. Use a distinct app ID when distributing
 independently installed variants. The MSI uses an app-ID-based upgrade code.
 
+The builder defaults to `-InstallScope AllUsers`. Add
+`-InstallScope CurrentUser` to build a `-user.msi` for accounts without
+administrator privileges. It installs under `%LOCALAPPDATA%\<app-id>` and
+adds a shortcut to that user's Start menu. Current-user and all-users
+packages have separate upgrade identities. Give the variants distinct
+display names when distributing both.
+
 Debian-based Linux:
 
 ```sh
@@ -84,12 +91,16 @@ assets for version `1.0.1`. Keep both packages and their SHA-256 sidecars
 in the same directory.
 
 Run the appropriate gate from the source checkout on a test system where
-the desktop starter is absent. Windows requires an elevated session.
-Linux requires a disposable system or chroot with the package's
+the desktop starter is absent. Use an elevated Windows session for the
+all-users MSI. To test the current-user MSI with a standard account, build
+both versions with `-InstallScope CurrentUser` and the display name
+`TezzNative Desktop Starter (Current User)`. Pass the same scope to the
+test. Linux requires a disposable system or chroot with the package's
 dependencies available.
 
 ```powershell
 ./TEZZ/tests/gui/desktop_package_windows.ps1 -Architecture x64 -PackageDirectory application/windows
+./TEZZ/tests/gui/desktop_package_windows.ps1 -Architecture arm64 -PackageDirectory application/windows -InstallScope CurrentUser
 ```
 
 ```sh
@@ -98,4 +109,5 @@ sh TEZZ/tests/gui/desktop_package_linux.sh amd64 application/linux
 
 The gates check the installed launcher, private runtime and assets, asset
 replacement during an upgrade, and removal. The Windows gate also checks
-the Start menu working directory and downgrade rejection.
+the Start menu working directory, repair of a missing runtime DLL, and
+downgrade rejection.

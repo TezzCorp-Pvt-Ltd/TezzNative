@@ -1,12 +1,16 @@
 param(
     [Parameter(Mandatory)][ValidateSet('arm64', 'x64', 'x86')][string]$Architecture,
-    [Parameter(Mandatory)][string]$PackageDirectory
+    [Parameter(Mandatory)][string]$PackageDirectory,
+    [ValidateSet('AllUsers', 'CurrentUser')][string]$InstallScope = 'AllUsers'
 )
 
 $ErrorActionPreference = 'Stop'
 $id = 'tezz-desktop-starter'
 $name = 'TezzNative Desktop Starter'
 $packages = (Resolve-Path -LiteralPath $PackageDirectory).Path
+$suffix = ''
+$menuFolder = 'CommonPrograms'
+$context = 4
 $programs = $env:ProgramFiles
 if ($Architecture -eq 'x86' -and ${env:ProgramFiles(x86)}) {
     $programs = ${env:ProgramFiles(x86)}
@@ -14,20 +18,32 @@ if ($Architecture -eq 'x86' -and ${env:ProgramFiles(x86)}) {
 if ($Architecture -ne 'x86' -and $env:ProgramW6432) {
     $programs = $env:ProgramW6432
 }
+if ($InstallScope -eq 'CurrentUser') {
+    $name += ' (Current User)'
+    $suffix = '-user'
+    $menuFolder = 'Programs'
+    $context = 3
+    $programs = $env:LOCALAPPDATA
+}
 $install = Join-Path $programs $id
-$shortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) "$name.lnk"
+$shortcut = Join-Path ([Environment]::GetFolderPath($menuFolder)) "$name.lnk"
 $installer = Join-Path $env:WINDIR 'System32/msiexec.exe'
+$engine = New-Object -ComObject WindowsInstaller.Installer
 
 function Product-Version {
-    Get-ItemProperty 'HKLM:/Software/Microsoft/Windows/CurrentVersion/Uninstall/*',
-        'HKLM:/Software/WOW6432Node/Microsoft/Windows/CurrentVersion/Uninstall/*' -ErrorAction SilentlyContinue |
-        Where-Object DisplayName -eq $name |
-        ForEach-Object DisplayVersion
+    $products = $engine.GetType().InvokeMember('ProductsEx', 'GetProperty', $null, $engine, @('', '', $context))
+    foreach ($product in $products) {
+        $type = $product.GetType()
+        $title = $type.InvokeMember('InstallProperty', 'GetProperty', $null, $product, @('ProductName'))
+        if ($title -eq $name) {
+            $type.InvokeMember('InstallProperty', 'GetProperty', $null, $product, @('VersionString'))
+        }
+    }
 }
 
 function Run-Msi([string]$Action, [string]$Version, [string]$Step) {
-    $package = Join-Path $packages "$id-$Version-windows-$Architecture.msi"
-    $log = Join-Path $packages "desktop-$Architecture-$Step.log"
+    $package = Join-Path $packages "$id-$Version-windows-$Architecture$suffix.msi"
+    $log = Join-Path $packages "desktop-$Architecture$suffix-$Step.log"
     $arguments = '{0} "{1}" /quiet /norestart /l*v "{2}"' -f $Action, $package, $log
     (Start-Process $installer -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden).ExitCode
 }
@@ -68,7 +84,7 @@ if (@(Product-Version).Count -or (Test-Path -LiteralPath $install) -or (Test-Pat
     throw 'Use a test system without a registered Desktop Starter or its installation files.'
 }
 foreach ($version in '1.0.0', '1.0.1') {
-    $file = Join-Path $packages "$id-$version-windows-$Architecture.msi"
+    $file = Join-Path $packages "$id-$version-windows-$Architecture$suffix.msi"
     $hash = ((Get-Content -LiteralPath "$file.sha256" -Raw) -split '\s+')[0]
     if ($hash -ne (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash) {
         throw "Checksum mismatch for $file"
@@ -80,8 +96,11 @@ try {
     Confirm-Installed '1.0.0' 'Desktop Starter'
     if ((Run-Msi '/i' '1.0.1' 'upgrade') -ne 0) { throw 'Desktop starter upgrade failed' }
     Confirm-Installed '1.0.1' 'Desktop Starter Upgrade'
+    Remove-Item -LiteralPath (Join-Path $install 'tnrt.dll')
+    if ((Run-Msi '/fa' '1.0.1' 'repair') -ne 0) { throw 'Desktop starter repair failed' }
+    Confirm-Installed '1.0.1' 'Desktop Starter Upgrade'
     if ((Run-Msi '/i' '1.0.0' 'downgrade') -ne 1603) { throw 'Expected MSI to reject the downgrade' }
-    $downgradeLog = Join-Path $packages "desktop-$Architecture-downgrade.log"
+    $downgradeLog = Join-Path $packages "desktop-$Architecture$suffix-downgrade.log"
     if (!(Select-String -LiteralPath $downgradeLog -SimpleMatch 'A newer version of this application is already installed.' -Quiet)) {
         throw 'MSI failed for a reason other than its downgrade rule'
     }
@@ -90,7 +109,10 @@ try {
     if (@(Product-Version).Count -or (Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $shortcut)) {
         throw 'Desktop starter files or registration remained after uninstall'
     }
-    Write-Output "PASS $Architecture install, runtime, asset upgrade, downgrade rejection, and uninstall"
+    if ($context -eq 3 -and (Test-Path -LiteralPath "HKCU:/Software/TezzNative/DesktopApps/$id")) {
+        throw 'Current-user component registry keys remained after uninstall'
+    }
+    Write-Output "PASS $Architecture $InstallScope install, runtime, upgrade, repair, downgrade rejection, and uninstall"
 } finally {
     foreach ($remaining in @(Product-Version)) {
         if ($remaining -eq '1.0.0' -or $remaining -eq '1.0.1') {

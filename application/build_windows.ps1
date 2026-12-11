@@ -7,7 +7,8 @@ param(
     [string]$AppVersion,
     [string]$Assets,
     [string]$OutputDir = (Join-Path $PSScriptRoot "windows"),
-    [string]$WixBin = (Join-Path $env:LOCALAPPDATA "TezzNative/build-tools/wix-3.14.1")
+    [string]$WixBin = (Join-Path $env:LOCALAPPDATA "TezzNative/build-tools/wix-3.14.1"),
+    [ValidateSet("AllUsers", "CurrentUser")][string]$InstallScope = "AllUsers"
 )
 
 $ErrorActionPreference = "Stop"
@@ -25,6 +26,7 @@ $compiler = Join-Path $native "tezzc.exe"
 $runtime = Join-Path $native "tnrt.dll"
 $version = [string]((Get-Content -LiteralPath (Join-Path $root "version.json") -Raw | ConvertFrom-Json).version)
 $custom = [bool]$Source
+$perUser = $InstallScope -eq "CurrentUser"
 $requiredTools = @("candle.exe", "light.exe")
 if ($custom) {
     if ($AppId -cnotmatch '^[a-z][a-z0-9-]{1,62}$' -or $AppId -match '^(con|prn|aux|nul|com[1-9]|lpt[1-9])$') {
@@ -51,8 +53,8 @@ if ($custom) {
         }
     }
     $requiredTools += "heat.exe"
-} elseif ($AppId -or $DisplayName -or $AppVersion -or $Assets) {
-    throw "Supply -Source when setting application metadata or assets."
+} elseif ($AppId -or $DisplayName -or $AppVersion -or $Assets -or $perUser) {
+    throw "Supply -Source when setting application metadata, assets, or current-user scope."
 }
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "MSI requires a three-part version." }
 foreach ($file in (@($compiler, $runtime) + @($requiredTools | ForEach-Object { Join-Path $WixBin $_ }))) {
@@ -74,6 +76,40 @@ function Assert-Pe([string]$path, [bool]$Gui) {
         ($Gui -and [BitConverter]::ToUInt16($bytes, $pe + 92) -ne 2)) {
         throw "Unexpected machine or subsystem for $path"
     }
+}
+
+function Get-DesktopGuid([string]$Identity) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $bytes = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Identity)) }
+    finally { $sha.Dispose() }
+    [guid]::new([byte[]]$bytes[0..15])
+}
+
+function Set-CurrentUserPayload([string]$Path, [string]$Id, [string]$Identity) {
+    $xml = [xml](Get-Content -LiteralPath $Path -Raw)
+    $namespace = $xml.DocumentElement.NamespaceURI
+    $namespaces = [Xml.XmlNamespaceManager]::new($xml.NameTable)
+    $namespaces.AddNamespace("w", $namespace)
+    foreach ($component in $xml.SelectNodes("//w:Component", $namespaces)) {
+        $file = $component.SelectSingleNode("w:File", $namespaces)
+        $file.RemoveAttribute("KeyPath")
+        $filePath = $file.Source.ToLowerInvariant()
+        $guid = Get-DesktopGuid "${Identity}:file:$filePath"
+        $component.SetAttribute("Guid", $guid.ToString())
+        $key = $xml.CreateElement("RegistryValue", $namespace)
+        $key.SetAttribute("Root", "HKCU")
+        $key.SetAttribute("Key", "Software\TezzNative\DesktopApps\$Id")
+        $key.SetAttribute("Name", $guid.ToString("N"))
+        $key.SetAttribute("Value", "[#$($file.Id)]")
+        $key.SetAttribute("Type", "string")
+        $key.SetAttribute("KeyPath", "yes")
+        [void]$component.AppendChild($key)
+        $remove = $xml.CreateElement("RemoveFolder", $namespace)
+        $remove.SetAttribute("Id", "remove_$($component.Id)")
+        $remove.SetAttribute("On", "uninstall")
+        [void]$component.AppendChild($remove)
+    }
+    $xml.Save($Path)
 }
 
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
@@ -111,7 +147,10 @@ try {
     Copy-Item -LiteralPath (Join-Path $root "LICENSE.txt") -Destination $work
     Copy-Item -LiteralPath $runtimeLicense -Destination (Join-Path $work "TEZZC-LICENSE.txt")
     $name = "network-meter-$version-windows-$Architecture.msi"
-    if ($custom) { $name = "$AppId-$version-windows-$Architecture.msi" }
+    if ($custom) {
+        $suffix = if ($perUser) { "-user" } else { "" }
+        $name = "$AppId-$version-windows-$Architecture$suffix.msi"
+    }
     $msi = Join-Path $work $name
     $definitions = @("-dPayloadRoot=$work", "-dProductVersion=$version", "-dProductArch=$Architecture")
     if ($custom) {
@@ -124,12 +163,18 @@ try {
         $fragment = Join-Path $work "DesktopFiles.wxs"
         Run-Checked (Join-Path $WixBin "heat.exe") @("dir", $support, "-nologo", "-scom", "-sreg", "-srd",
             "-sfrag", "-ag", "-cg", "DesktopFiles", "-dr", "DesktopInstall", "-var", "var.SupportRoot", "-out", $fragment)
-        $sha = [Security.Cryptography.SHA256]::Create()
-        try { $idBytes = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes("tezznative:desktop:$AppId")) }
-        finally { $sha.Dispose() }
-        $upgradeCode = [guid]::new([byte[]]$idBytes[0..15])
+        $productId = "tezznative:desktop:$AppId"
+        $scope = "no"
+        if ($perUser) {
+            $productId += ":user"
+            $identity = "${productId}:${Architecture}"
+            Set-CurrentUserPayload $fragment $AppId $identity
+            $definitions += "-dExeGuid=$(Get-DesktopGuid "${identity}:executable")"
+            $scope = "yes"
+        }
+        $upgradeCode = Get-DesktopGuid $productId
         $definitions += @("-dAppId=$AppId", "-dAppTitle=$([Security.SecurityElement]::Escape($DisplayName))",
-            "-dUpgradeCode=$upgradeCode", "-dSupportRoot=$support")
+            "-dUpgradeCode=$upgradeCode", "-dSupportRoot=$support", "-dPerUser=$scope")
         $sources = @((Join-Path $PSScriptRoot "DesktopApp.wxs"), $fragment)
         $objects = @((Join-Path $work "DesktopApp.wixobj"), (Join-Path $work "DesktopFiles.wixobj"))
     } else {
@@ -139,7 +184,10 @@ try {
     for ($i = 0; $i -lt $sources.Count; $i++) {
         Run-Checked (Join-Path $WixBin "candle.exe") (@("-nologo", "-arch", $Architecture, "-out", $objects[$i]) + $definitions + @($sources[$i]))
     }
-    Run-Checked (Join-Path $WixBin "light.exe") (@("-nologo", "-out", $msi) + $objects)
+    $link = @("-nologo", "-out", $msi)
+    # This package intentionally uses LocalAppData regardless of ALLUSERS.
+    if ($perUser) { $link += "-sice:ICE91" }
+    Run-Checked (Join-Path $WixBin "light.exe") ($link + $objects)
     $hash = (Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash.ToLowerInvariant()
     [IO.File]::WriteAllText("$msi.sha256", "$hash  $name" + [char]10, [Text.Encoding]::ASCII)
     Move-Item -LiteralPath $msi -Destination $output -Force
