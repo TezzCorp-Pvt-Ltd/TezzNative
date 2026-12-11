@@ -408,7 +408,21 @@ See the [desktop services and display checks](GUI_CORE.md#desktop-services-and-d
 
 ### Phase 13 · Tooling, packaging, and desktop release
 
-**Status** · Open as a general SDK workflow. Standalone Network Meter builders exist.
+**Status** · Implemented in the SDK. Windows and Linux package verification
+is tracked per architecture.
+
+- `tezz tcss check` and VS Code 2.2.0 share the runtime stylesheet parser.
+  VS Code adds rule outlines, contextual suggestions, token definitions,
+  and navigation from a TezzNative stylesheet path.
+- `tezz init --template gui` creates a retained GUI with responsive TCSS and
+  a caption asset. **Reload assets** keeps the running counter and widget
+  state. **Inspect** captures layout, focus, applied style fields, and frame
+  repaint and timing metrics. The [component catalog](GUI_COMPONENT_CATALOG.md)
+  links working examples.
+- SDK [package builders](../application/README.md#package-a-desktop-project)
+  accept application metadata and assets for MSI and DEB output. Existing
+  Network Meter build commands use the same entry points.
+- Native code hot reload remains a separate milestone.
 
 - Add TCSS syntax support, validation, completion, and source navigation to
   the VS Code extension and language tooling. Add a widget and style inspector

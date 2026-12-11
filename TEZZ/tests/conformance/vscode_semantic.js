@@ -22,9 +22,9 @@ function hoverText(hovers) {
 async function run() {
     const extension = vscode.extensions.getExtension('TezzCorpPvtLtd.tezznative-vscode');
     assert.ok(extension, 'Install the VSIX into the VS Code test profile first');
-    assert.equal(extension.packageJSON.version, '2.1.1');
+    assert.equal(extension.packageJSON.version, '2.2.0');
     const root = vscode.workspace.workspaceFolders[0].uri.fsPath;
-    assert.match(extension.extensionPath, /tezzcorp.*tezznative-vscode-2\.1\.1/i);
+    assert.match(extension.extensionPath, /tezzcorp.*tezznative-vscode-2\.2\.0/i);
     await fs.mkdir(path.join(root, 'lib'), { recursive: true });
     const helper = vscode.Uri.file(path.join(root, 'lib', 'helper.tn'));
     const file = vscode.Uri.file(path.join(root, 'app.tn'));
@@ -99,7 +99,33 @@ async function run() {
         () => vscode.commands.executeCommand('vscode.executeCompletionItemProvider', file, new vscode.Position(5, 13)),
         value => value?.items.some(item => item.label === 'triple'));
     assert.ok(recovery.items.some(item => item.label === 'triple'));
-    await fs.writeFile(path.join(root, 'phase6-result.txt'), 'PASS installed VSIX semantic LSP integration\n');
+    const theme = vscode.Uri.file(path.join(root, 'theme.tcss'));
+    const valid = '@tokens { --accent: #00abcd; }\n.panel { display: grid; color: var(--accent); }\n';
+    await fs.writeFile(theme.fsPath, valid);
+    const stylesheet = await vscode.workspace.openTextDocument(theme);
+    assert.equal(stylesheet.languageId, 'tezzcss');
+    await vscode.window.showTextDocument(stylesheet);
+    const values = await vscode.commands.executeCommand('vscode.executeCompletionItemProvider', theme,
+        new vscode.Position(1, '.panel { display: gr'.length));
+    assert.ok(values.items.some(item => item.label === 'grid'));
+    assert.ok(values.items.some(item => item.label === 'flex'));
+    const definitions = await vscode.commands.executeCommand('vscode.executeDefinitionProvider', theme,
+        new vscode.Position(1, valid.split('\n')[1].indexOf('--accent') + 3));
+    assert.equal(definitions[0].uri.fsPath, theme.fsPath);
+    assert.equal(definitions[0].range.start.line, 0);
+    const outline = await vscode.commands.executeCommand('vscode.executeDocumentSymbolProvider', theme);
+    assert.ok(outline.some(rule => rule.name === '.panel'));
+    await replace(api, 'fn main() -> int:\n  say "theme.tcss"\n  ret 0\n');
+    const links = await vscode.commands.executeCommand('vscode.executeDefinitionProvider', file, new vscode.Position(1, 11));
+    assert.ok(links.some(link => link.uri?.fsPath === theme.fsPath));
+    const badRule = '/* 😀 */ .panel { invalid-property: grid; }';
+    await replace(stylesheet, badRule);
+    const cssErrors = await waitFor(() => vscode.languages.getDiagnostics(theme),
+        values => values.some(item => item.source === 'tezz-tcss'));
+    assert.equal(cssErrors[0].range.start.character, badRule.indexOf('grid'));
+    await replace(stylesheet, valid);
+    await waitFor(() => vscode.languages.getDiagnostics(theme), values => !values.length);
+    await fs.writeFile(path.join(root, 'phase6-result.txt'), 'PASS installed VSIX semantic LSP and TCSS tooling\n');
 }
 
 module.exports = { run };

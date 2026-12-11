@@ -239,6 +239,14 @@ def stage_sources(target):
         verify_components(module)
     source_files(ROOT / "TEZZ/tools", target / "tools", {".tn", ".py", ".md"})
     source_files(ROOT / "TEZZ/examples", target / "examples", {".tn", ".tcss"})
+    shutil.copyfile(ROOT / "TEZZ/examples/dx/desktop_starter_assets/caption.txt",
+                    target / "examples/dx/desktop_starter_assets/caption.txt")
+    (target / "application").mkdir(exist_ok=True)
+    for name in ("README.md", "build_windows.ps1", "DesktopApp.wxs", "NetworkMeter.wxs", "build_linux.sh"):
+        shutil.copyfile(ROOT / "application" / name, target / "application" / name)
+    protocol = "wlr-layer-shell-unstable-v1.xml"
+    shutil.copyfile(ROOT / "TEZZC/src/wayland" / protocol, target / "application" / protocol)
+    (target / "application/build_linux.sh").chmod(0o755)
     for name in ("version.json", "LICENSE.txt", "README.md"):
         shutil.copyfile(ROOT / name, target / name)
     mod = (ROOT / "tezz.mod").read_text(encoding="utf-8")

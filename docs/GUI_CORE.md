@@ -1,5 +1,29 @@
 # TezzNative GUI Core
 
+## Desktop starter and tooling
+
+Run `tezz init my-desktop --template gui`, then change to the project directory.
+Run `tezz run src/main.tn` to launch the app and
+`tezz tcss check assets/theme.tcss` to validate the stylesheet. VS Code extension
+2.2 supports syntax highlighting, completion, rule outlines, and token
+navigation for TCSS. With a current SDK, it checks unsaved stylesheets.
+
+Edit `assets/theme.tcss` or `assets/caption.txt` and choose **Reload assets**.
+The app retains the current counter and widget identities. An invalid
+stylesheet or unreadable caption leaves the prior assets in use. Choose
+**Inspect** to capture the current layout, focus, widget styles, and the most
+recent frame's timing and repaint regions. The inspector uses the native
+read-only text control so the report can be selected and copied.
+
+Applications can call `tzgui.inspector.snapshot` on the UI thread with a
+caller-owned buffer. It returns the number of bytes written, or a negative
+status for an invalid window or insufficient capacity. Set `window.measure_frames`
+to collect stage timings. Leave that flag clear in production unless timing
+capture is needed.
+
+- [Component catalog](GUI_COMPONENT_CATALOG.md)
+- [MSI and DEB packaging](../application/README.md#package-a-desktop-project)
+
 ## Desktop application contract
 
 Import `tzgui` for retained widgets, layout, focus, and partial redraws.

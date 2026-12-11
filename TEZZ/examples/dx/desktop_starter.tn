@@ -1,0 +1,173 @@
+import "io"
+import "str"
+import "gui_win"
+import "tzgui"
+import "tzgui.app"
+import "tzgui.controls"
+import "tzgui.inspector"
+import "tzgui_native"
+import "tzcss"
+
+struct Desktop:
+    sheet:TzCssSheet
+    bindings:[TzCssBinding;8]
+    environment:TzCssEnvironment
+    stylesheet:str
+    caption_path:str
+    caption:str
+    clicks:int
+    caption_id:int
+    count_id:int
+    status_id:int
+    increment_id:int
+    reload_id:int
+    inspect_id:int
+    inspector:TzAppWindow
+    editor:TzTextInput
+
+fn prepare(window:*TzAppWindow, resized:bool) -> int:
+    unsafe:
+        desktop:*Desktop = window[0].context as *Desktop
+        tree:*TzWidgetTree = &window[0].tree
+        dpi:int = tzgui_native.window_dpi(&window[0].native)
+        if dpi < 1: dpi = 96
+        current:TzCssEnvironment = TzCssEnvironment{width:tree[0].width, height:tree[0].height, dpi:dpi}
+        before:TzCssEnvironment = desktop[0].environment
+        if before.width == current.width && before.height == current.height && before.dpi == current.dpi: ret 0
+        if tzcss.css_refresh(&desktop[0].sheet, tree, &desktop[0].bindings[0], 8, &current) < 0: ret -1
+        tzgui.tree_set_clear_color(tree, tzcss.css_color(&desktop[0].sheet, "canvas", &current, 0))
+        desktop[0].environment = current
+        ret 0
+
+fn reload_assets(desktop:*Desktop) -> int:
+    unsafe:
+        file:*File = io.open_rb(desktop[0].caption_path)
+        if file == 0: ret -1
+        defer io.file_close(file)
+        caption:*char = malloc(2049) as *char
+        if caption == 0: ret -1
+        bytes:int = io.file_read(file, caption, 2049)
+        if bytes < 1 || bytes > 2048:
+            free(caption)
+            ret -1
+        caption[bytes] = 0
+        if len(caption) != bytes:
+            free(caption)
+            ret -1
+        while bytes > 0 && (caption[bytes - 1] == 10 || caption[bytes - 1] == 13):
+            bytes = bytes - 1
+            caption[bytes] = 0
+        if bytes == 0:
+            free(caption)
+            ret -1
+        diagnostic:TzCssDiagnostic
+        if tzcss.tcss_reload(&desktop[0].sheet, desktop[0].stylesheet, &diagnostic) != 0:
+            say("TCSS reload failed at ", diagnostic.line, ":", diagnostic.column)
+            free(caption)
+            ret -2
+        free(desktop[0].caption)
+        desktop[0].caption = caption
+        desktop[0].environment.width = 0
+        ret 0
+
+fn cleanup_caption(desktop:*Desktop) -> int:
+    unsafe:
+        free(desktop[0].caption)
+    ret 0
+
+fn prepare_inspector(window:*TzAppWindow, resized:bool) -> int:
+    unsafe:
+        desktop:*Desktop = window[0].context as *Desktop
+        ret tzgui.controls.text_input_sync(&desktop[0].editor)
+
+fn inspect(window:*TzAppWindow, desktop:*Desktop) -> int:
+    unsafe:
+        details:[char;8192]
+        if tzgui.inspector.snapshot(window, &details[0], 8192) < 0: ret -1
+        inspector:*TzAppWindow = &desktop[0].inspector
+        editor:*TzTextInput = &desktop[0].editor
+        if inspector[0].app == 0:
+            inspector[0] = TzAppWindow{}
+            editor[0] = TzTextInput{}
+            if tzgui.app.app_open(window[0].app, inspector, "TezzNative GUI Inspector", 600, 470) != 0: ret -1
+            inspector[0].context = desktop as *char
+            spec:TzWidgetSpec = TzWidgetSpec{kind:1, visible:1, w:600, h:470}
+            anchor:int = tzgui.widget_add(&inspector[0].tree, &spec)
+            if anchor <= 0 || tzgui.controls.text_input_open(editor, inspector, anchor, TZ_EDIT_MULTILINE | TZ_EDIT_READONLY, 8192) != 0:
+                tzgui.app.app_close(inspector)
+                ret -1
+            inspector[0].handlers.prepare = prepare_inspector
+        ret tzgui.controls.text_input_set(editor, &details[0])
+
+fn activate(window:*TzAppWindow, id:int) -> int:
+    unsafe:
+        desktop:*Desktop = window[0].context as *Desktop
+        tree:*TzWidgetTree = &window[0].tree
+        if id == desktop[0].increment_id:
+            desktop[0].clicks = desktop[0].clicks + 1
+            number:str = str.int_to_str(desktop[0].clicks)
+            if number == 0: ret -1
+            defer free(number)
+            text:str = str.str_cat("Count: ", number)
+            if text == 0: ret -1
+            defer free(text)
+            ret tzgui.widget_set_text_copy(tree, desktop[0].count_id, text)
+        if id == desktop[0].reload_id:
+            if reload_assets(desktop) != 0:
+                ret tzgui.widget_set_text(tree, desktop[0].status_id, "Reload failed. Check the caption and stylesheet.")
+            if tzgui.widget_set_text_copy(tree, desktop[0].caption_id, desktop[0].caption) != 0: ret -1
+            tzgui.app.app_invalidate_layout(window)
+            ret tzgui.widget_set_text(tree, desktop[0].status_id, "Assets reloaded.")
+        if id == desktop[0].inspect_id:
+            if inspect(window, desktop) != 0:
+                ret tzgui.widget_set_text(tree, desktop[0].status_id, "Inspector unavailable.")
+    ret 0
+
+fn mount(tree:*TzWidgetTree, desktop:*Desktop, key:int, kind:int, parent:int, name:str, classes:str, scope:str) -> int:
+    unsafe:
+        spec:TzWidgetSpec = TzWidgetSpec{kind:kind, parent:parent, visible:1, w:100, h:38, text:name}
+        id:int = tzgui.component_mount(tree, key, &spec)
+        if id <= 0 || tzcss.css_bind(&desktop[0].bindings[key - 1], tree, id, classes, scope) != 0: ret -1
+        ret id
+
+fn main() -> int:
+    root:str = arg(0)
+    verify:bool = root != 0 && str.str_eq(root, "--verify-assets")
+    if verify: root = arg(1)
+    if root == 0 || len(root) == 0: root = "assets"
+    desktop:Desktop = Desktop{}
+    app:TzApp = TzApp{}
+    window:TzAppWindow = TzAppWindow{}
+    desktop.stylesheet = io.path_join_portable(root, "theme.tcss")
+    desktop.caption_path = io.path_join_portable(root, "caption.txt")
+    unsafe:
+        defer free(desktop.stylesheet)
+        defer free(desktop.caption_path)
+        defer cleanup_caption(&desktop)
+        defer tzcss.css_sheet_deinit(&desktop.sheet)
+        if reload_assets(&desktop) != 0:
+            say("Cannot load desktop assets from ", root)
+            ret 2
+        if verify:
+            say("Desktop assets verified")
+            ret 0
+        if tzgui.app.app_open(&app, &window, "TezzNative Desktop Starter", 560, 350) != 0: ret 3
+        defer tzgui.app.app_deinit(&app)
+        window.context = (&desktop) as *char
+        window.measure_frames = 1
+        window.handlers.activate = activate
+        window.handlers.prepare = prepare
+        tree:*TzWidgetTree = &window.tree
+        panel:int = mount(tree, &desktop, 1, 1, 0, "", "tz-surface desktop", "")
+        if panel <= 0: ret 4
+        desktop.caption_id = mount(tree, &desktop, 2, 2, panel, desktop.caption, "tz-title line", "desktop")
+        desktop.count_id = mount(tree, &desktop, 3, 2, panel, "Count: 0", "tz-body line", "desktop")
+        row:int = mount(tree, &desktop, 4, 1, panel, "", "tz-surface actions", "desktop")
+        if desktop.caption_id <= 0 || desktop.count_id <= 0 || row <= 0: ret 4
+        desktop.increment_id = mount(tree, &desktop, 5, 3, row, "Increment", "tz-button tz-primary", "actions desktop")
+        desktop.reload_id = mount(tree, &desktop, 6, 3, row, "Reload assets", "tz-button", "actions desktop")
+        desktop.inspect_id = mount(tree, &desktop, 7, 3, row, "Inspect", "tz-button", "actions desktop")
+        desktop.status_id = mount(tree, &desktop, 8, 2, panel, "", "tz-body line", "desktop")
+        if desktop.increment_id <= 0 || desktop.reload_id <= 0 || desktop.inspect_id <= 0 || desktop.status_id <= 0: ret 4
+        if tzgui.widget_set_text_copy(tree, desktop.caption_id, desktop.caption) != 0: ret 4
+        ret tzgui.app.app_run(&app)

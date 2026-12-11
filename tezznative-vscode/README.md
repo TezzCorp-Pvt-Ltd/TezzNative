@@ -3,7 +3,7 @@
 # <p align="center">🌌 TezzNative Language Support</p>
 
 <p align="center">
-  <b>Premium Syntax Highlighting, Smart Snippets, and LSP Integration for TezzNative 2.0</b>
+  <b>TezzNative and TCSS language support for Visual Studio Code</b>
 </p>
 
 ---
@@ -33,6 +33,14 @@ Get up to speed immediately with our high-productivity autocompletion templates:
 VS Code uses the SDK's compiler-backed language server for diagnostics,
 type and signature hover, Go to Definition, and contextual completion.
 
+### 4. TCSS for desktop projects
+
+Open a `.tcss` file for syntax highlighting, an outline of rules, and
+suggestions for properties, values, and design tokens. Go to Definition works
+on tokens declared in the same stylesheet and on `.tcss` paths inside TezzNative
+strings. The current SDK checks unsaved stylesheets using the same parser as
+`tezz tcss check assets/theme.tcss`.
+
 ---
 
 ## 🛠 Quickstart Guide
@@ -41,7 +49,7 @@ type and signature hover, Go to Definition, and contextual completion.
 2.  **Install TezzNative SDK**: Use the [PowerShell CLI installer](https://tezznative.org/install.ps1) or the [Windows x64 MSI package](https://tezznative.org/download/tezznative-x64.msi).
 3.  Open a `.tn` file. The extension looks for `tezzc` under the SDK's `bin` directory and then on `PATH`. For a source build or another installation, set `tezznative.compilerPath` to the compiler's full path in **User Settings**.
 
-Extension 2.1.1 starts `tezzc lsp --stdio` with a current SDK. Imported
+Extension 2.2.0 starts `tezzc lsp --stdio` with a current SDK. Imported
 modules use open editor buffers, including unsaved changes. Use
 **Trigger Suggest** after a module or class member's dot to see available
 symbols. Other LSP clients can use `tezz lsp --stdio` or `tezz_lsp`.

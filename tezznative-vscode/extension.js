@@ -3,8 +3,10 @@ const fs = require('fs');
 const path = require('path');
 const { execFile } = require('node:child_process');
 const { LanguageClient, TransportKind } = require('vscode-languageclient/node');
+const tcss = require('./tcss');
 
 let client;
+let startup;
 
 function resolveServerPath(configuredPath) {
     if (configuredPath && configuredPath !== 'tezz_lsp') {
@@ -41,7 +43,7 @@ function supportsCompilerServer(compiler) {
     });
 }
 
-async function activate(context) {
+async function startCompilerClient(context) {
     const config = vscode.workspace.getConfiguration('tezznative');
     const configuredServerPath = config.get('serverPath', 'tezz_lsp');
     const compiler = compilerPath(config);
@@ -71,6 +73,20 @@ async function activate(context) {
     );
 
     return client.start();
+}
+
+async function activate(context) {
+    tcss.register(context, compilerPath);
+    const start = () => {
+        if (!startup) startup = startCompilerClient(context);
+        return startup;
+    };
+    context.subscriptions.push(vscode.workspace.onDidOpenTextDocument(document => {
+        if (document.languageId === 'tezznative' && !startup) {
+            start().catch(error => console.error('TezzNative language server failed to start', error));
+        }
+    }));
+    if (vscode.workspace.textDocuments.some(document => document.languageId === 'tezznative')) await start();
 }
 
 async function deactivate() {

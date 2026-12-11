@@ -34,6 +34,43 @@ On Debian or Ubuntu, build TEZZC with `libssl-dev`. For Wayland, install `libway
 
 Cross-builds can use `TN_METER_HOSTED_C=1` with `TEZZC` set to the host compiler, `CC` set to the target C compiler, and `TN_NATIVE_DIR` set to the target runtime's `bin` directory. The i386 package always uses hosted C and requires a compiler that accepts `-m32`. Install the target linker dependencies and configure `pkg-config` to find their metadata.
 
+## Package a desktop project
+
+Use a stable lowercase app ID and increase the three-part application version
+for each release. The Windows builder adds a Start menu shortcut. The Linux
+builder installs a desktop entry and a command with the app ID. Both launch
+the program with its own installation directory as the working directory.
+Bundle read-only files under `assets/` and store user data in per-user storage.
+
+Windows on the target architecture, using WiX 3.14.1 and matching SDK binaries
+in `-NativeDir`:
+
+```powershell
+./application/build_windows.ps1 -Architecture x64 -NativeDir "$env:TEZZ_SDK_ROOT/bin" `
+  -Source C:/projects/notes/src/main.tn -Assets C:/projects/notes/assets `
+  -AppId acme-notes -DisplayName "Acme Notes" -AppVersion 1.2.0
+```
+
+Use `arm64`, `x64`, or `x86` with matching native binaries.
+The builder checks the executable subsystem, PE architecture, and DLL hashes.
+It writes the MSI and SHA-256 sidecar to `application/windows/`. Override
+that destination with `-OutputDir`. Use a distinct app ID when distributing
+independently installed variants. The MSI uses an app-ID-based upgrade code.
+
+Debian-based Linux:
+
+```sh
+TN_NATIVE_DIR="$TEZZ_SDK_ROOT/bin" ./application/build_linux.sh amd64 \
+  /path/to/notes/src/main.tn acme-notes "Acme Notes" 1.2.0 /path/to/notes/assets
+```
+
+Use `amd64`, `arm64`, or `i386` with a matching runtime. The DEB declares
+the glibc minimum inferred from the binaries and the desktop runtime
+dependencies. Build against the oldest Linux distribution you intend to
+support. Set `TN_APP_DEPENDS` for any additional Debian package dependencies
+your app needs. The DEB and SHA-256 sidecar go to `application/linux/`. Override
+that destination with `TN_APP_OUTPUT_DIR`.
+
 ```sh
 TN_NATIVE_DIR=/path/to/sdk/bin sh application/build_linux.sh
 ```
