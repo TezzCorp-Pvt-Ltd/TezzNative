@@ -34,6 +34,10 @@ On Debian or Ubuntu, build TEZZC with `libssl-dev`. For Wayland, install `libway
 
 Cross-builds can use `TN_METER_HOSTED_C=1` with `TEZZC` set to the host compiler, `CC` set to the target C compiler, and `TN_NATIVE_DIR` set to the target runtime's `bin` directory. The i386 package always uses hosted C and requires a compiler that accepts `-m32`. Install the target linker dependencies and configure `pkg-config` to find their metadata.
 
+```sh
+TN_NATIVE_DIR=/path/to/sdk/bin sh application/build_linux.sh
+```
+
 ## Package a desktop project
 
 Use a stable lowercase app ID and increase the three-part application version
@@ -71,6 +75,27 @@ support. Set `TN_APP_DEPENDS` for any additional Debian package dependencies
 your app needs. The DEB and SHA-256 sidecar go to `application/linux/`. Override
 that destination with `TN_APP_OUTPUT_DIR`.
 
-```sh
-TN_NATIVE_DIR=/path/to/sdk/bin sh application/build_linux.sh
+## Verify a desktop package release
+
+Build the desktop starter twice with the app ID `tezz-desktop-starter` and
+display name `TezzNative Desktop Starter`. Use the original assets for
+version `1.0.0` and set the caption to `Desktop Starter Upgrade` in the
+assets for version `1.0.1`. Keep both packages and their SHA-256 sidecars
+in the same directory.
+
+Run the appropriate gate from the source checkout on a test system where
+the desktop starter is absent. Windows requires an elevated session.
+Linux requires a disposable system or chroot with the package's
+dependencies available.
+
+```powershell
+./TEZZ/tests/gui/desktop_package_windows.ps1 -Architecture x64 -PackageDirectory application/windows
 ```
+
+```sh
+sh TEZZ/tests/gui/desktop_package_linux.sh amd64 application/linux
+```
+
+The gates check the installed launcher, private runtime and assets, asset
+replacement during an upgrade, and removal. The Windows gate also checks
+the Start menu working directory and downgrade rejection.

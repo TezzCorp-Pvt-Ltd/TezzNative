@@ -409,12 +409,13 @@ See the [desktop services and display checks](GUI_CORE.md#desktop-services-and-d
 ### Phase 13 · Tooling, packaging, and desktop release
 
 **Status** · Implemented in the SDK. The VSIX passed its installed editor
-checks. Windows ARM64, x64, and x86 MSIs passed extraction, launch, and
-in-app reload and inspector checks on Windows ARM64. The Debian 13 ARM64 DEB
-passed installation, X11 launch, upgrade, and removal. Linux amd64 and i386
-DEBs passed asset and runtime checks with QEMU. Windows MSI lifecycle
-verification and Linux x86-family package lifecycle checks on Intel remain
-open.
+checks. On Intel, Windows x64 and x86 passed MSI installation, asset upgrade,
+downgrade rejection, and removal. The Linux amd64 and i386 DEBs passed
+installation, runtime resolution, asset upgrade, and removal on Intel.
+ARM64 Linux passed the same DEB checks on Debian 13. Windows ARM64 passed
+MSI extraction, launch, asset reload, and inspector checks. Its
+per-machine install, upgrade, and removal gate still needs an elevated ARM64
+Windows session.
 
 - `tezz tcss check` and VS Code 2.2.0 share the runtime stylesheet parser.
   VS Code adds rule outlines, contextual suggestions, token definitions,
@@ -427,6 +428,10 @@ open.
 - SDK [package builders](../application/README.md#package-a-desktop-project)
   accept application metadata and assets for MSI and DEB output. Existing
   Network Meter build commands use the same entry points.
+- The [package lifecycle checks](../application/README.md#verify-a-desktop-package-release)
+  exercise two versions of the same starter. The native Linux x64 SDK was
+  built on Intel and checked on Debian 13. The i386 package was tested with
+  32-bit runtime libraries on Ubuntu 26.04.
 - Native code hot reload remains a separate milestone.
 
 - Add TCSS syntax support, validation, completion, and source navigation to
