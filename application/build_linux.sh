@@ -87,6 +87,9 @@ x11=
 if printf '%s\n' "$runtime_deps" | grep -q 'libX11.so.6'; then
     x11=', libx11-6, libxext6, libxrender1'
 fi
+if printf '%s\n' "$runtime_deps" | grep -q 'libXi.so.6'; then
+    x11="$x11, libxi6"
+fi
 if test -z "$x11" && ! printf '%s\n' "$runtime_deps" | grep -q 'libwayland-client.so.0'; then
     echo 'Build the target runtime with X11 or Wayland development libraries before packaging.' >&2
     exit 1

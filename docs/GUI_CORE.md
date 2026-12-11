@@ -42,6 +42,12 @@ compiler, standard library, and native runtime from the same SDK revision.
 Capability flags and backend IDs are additive. Existing bit values are
 reserved, and callers should test the flags they use.
 
+Test `TZ_GUI_CAP_TOUCH` on an open window to detect the native touch event
+path. This flag can be available without a physical touchscreen. X11 uses
+XInput 2.2 for retained widgets and overlay dragging when built with
+`libxi-dev`. X11 native child controls continue to receive the server's
+pointer emulation. [X.Org XInput 2 protocol](https://www.x.org/releases/current/doc/inputproto/XI2proto.txt)
+
 ### Window and widget ownership
 
 - Zero-initialize `TzWindow` before creating it. Treat the window as the
@@ -1170,6 +1176,12 @@ The [Windows touch check](../TEZZ/tests/gui/native_touch_windows.ps1)
 injects a contact through Windows on an interactive desktop. It verifies
 down, move, and up with a stable contact ID, one widget activation, and
 suppression of the corresponding mouse button events.
+
+The [Xwayland touch check](../TEZZ/tests/gui/xwayland_touch_session.sh)
+uses Weston 14 to send two contacts through XInput. It also checks native
+editor focus, cancellation on focus loss, and overlay dragging. Pass the
+directory containing `libtnrt-native.so` and run with permission to create
+mount and network namespaces. The fixture uses an isolated X server.
 
 ```tn
 import "gui"

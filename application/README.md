@@ -30,7 +30,7 @@ On Windows, supply a directory containing `tezzc.exe` and `tnrt.dll` built from 
 .\application\build_windows.ps1 -Architecture arm64 -NativeDir C:\path\to\sdk\bin
 ```
 
-On Debian or Ubuntu, build TEZZC with `libssl-dev`. For Wayland, install `libwayland-dev`, `libwayland-bin`, `wayland-protocols`, and `libxkbcommon-dev`. For X11, install `libx11-dev`, `libxext-dev`, and `libxrender-dev`, with `libxrandr-dev` for per-monitor DPI. Install `libfontconfig-dev` and `libfreetype-dev` for Network Meter's styled text. `libpango1.0-dev`, `libglib2.0-dev`, and `libatk-bridge2.0-dev` enable text shaping, portal integration, and accessibility. Use `binutils` and `dpkg-dev` for package creation. The build uses the runtime in `TN_NATIVE_DIR` and writes to `application/linux/`.
+On Debian or Ubuntu, build TEZZC with `libssl-dev`. For Wayland, install `libwayland-dev`, `libwayland-bin`, `wayland-protocols`, and `libxkbcommon-dev`. For X11, install `libx11-dev`, `libxext-dev`, and `libxrender-dev`, with `libxrandr-dev` for per-monitor DPI and `libxi-dev` for XInput 2.2 touch. Install `libfontconfig-dev` and `libfreetype-dev` for Network Meter's styled text. `libpango1.0-dev`, `libglib2.0-dev`, and `libatk-bridge2.0-dev` enable text shaping, portal integration, and accessibility. Use `binutils` and `dpkg-dev` for package creation. The build uses the runtime in `TN_NATIVE_DIR` and writes to `application/linux/`.
 
 Cross-builds can use `TN_METER_HOSTED_C=1` with `TEZZC` set to the host compiler, `CC` set to the target C compiler, and `TN_NATIVE_DIR` set to the target runtime's `bin` directory. The i386 package always uses hosted C and requires a compiler that accepts `-m32`. Install the target linker dependencies and configure `pkg-config` to find their metadata.
 

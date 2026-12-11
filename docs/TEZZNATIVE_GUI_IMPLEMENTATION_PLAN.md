@@ -402,8 +402,9 @@ display-change events, and existing GUI behavior.
 
 The compositor checks use virtual outputs and injected input. Physical
 mixed-scale output moves and touchscreen UX need a session with those
-devices. X11 touch-capable desktops can supply pointer emulation. The
-runtime's raw touch event path is available on Win32 and native Wayland.
+devices. XInput 2.2 now provides raw touch events to retained X11 windows and
+draggable overlays. The Xwayland checks cover two contacts, editor focus,
+focus cancellation, and overlay movement on ARM64 and Intel.
 See the [desktop services and display checks](GUI_CORE.md#desktop-services-and-display-changes).
 
 ### Phase 13 · Tooling, packaging, and desktop release
