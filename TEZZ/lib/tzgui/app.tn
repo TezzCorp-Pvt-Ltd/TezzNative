@@ -12,6 +12,7 @@ import "tzgui.interaction"
 import "tzgui.component"
 import "tzgui.layout"
 import "tzgui.render"
+import "tzgui.scene"
 import "tzgui.tree"
 import "tzgui.widgets"
 
@@ -51,6 +52,9 @@ struct TzAppWindow:
     frame_timing:TzFrameTiming
     animation_due_us:int
     animation_last_us:int
+    animation_period_us:int
+    animation_sample_us:int
+    priv scene:TzScene
     priv gestures:TzGestureTracker
     priv gesture_handler:fn(*TzAppWindow,*TzGestureSample,*char)->int
     priv gesture_data:*char
@@ -244,7 +248,7 @@ fn _wait_ms(app:*TzApp) -> int:
     while window != 0:
         if window[0].layout_dirty != 0 || window[0].canvas_dirty != 0: ret 0
         if window[0].handlers.paint == 0 && frame.tz_damage_count(window[0].tree.damage) > 0: ret 0
-        if window[0].tree.animation_count > 0:
+        if (window[0].tree.animation_count > 0 || window[0].scene.active > 0) && window[0].animation_due_us >= 0:
             due:int = window[0].animation_due_us
             if deadline < 0 || due < deadline: deadline = due
         window = window[0].next
@@ -395,6 +399,27 @@ fn app_send_event(window:*TzAppWindow, ev:*GuiEvent) -> int:
     if tzgui_native.window_select(&window[0].native) != 0: ret -1
     ret _dispatch(window, ev)
 
+fn app_layer_transition(window:*TzAppWindow, layer:int, first:TzLayerVisual, last:TzLayerVisual, duration_ms:int, easing:int) -> int:
+    if _window_closing(window): ret -1
+    unsafe:
+        if tzgui_native.window_select(&window[0].native) != 0: ret -1
+        ret tzgui.scene._transition(&window[0].scene, layer, first, last, duration_ms, easing, gui_win.fb_time_us(), (gui_win.fb_preferences() & 4) != 0)
+
+fn app_layer_cancel(window:*TzAppWindow, layer:int) -> int:
+    if _window_closing(window): ret -1
+    unsafe:
+        ret tzgui.scene.scene_cancel(&window[0].scene, layer)
+
+fn _present_layers(timing:*int) -> int:
+    damage:[int;4] = [0, 0, 0, 0]
+    unsafe:
+        if gui_win.fb_scene_damage(&damage[0], 4) != 1: ret 0
+        if timing != 0:
+            if gui_win.fb_present_timed(damage[0], damage[1], damage[2], damage[3], timing, 2) < 0: ret -1
+        else:
+            if gui_win.fb_present_rect(damage[0], damage[1], damage[2], damage[3]) < 0: ret -1
+    ret 1
+
 fn _render_frame(window:*TzAppWindow, measure:bool) -> int:
     unsafe:
         started:int = 0
@@ -433,8 +458,7 @@ fn _render_frame(window:*TzAppWindow, measure:bool) -> int:
             started = now
         window[0].last_dirty_regions = 0
         paint:fn(*TzAppWindow,*GuiSurface)->int = window[0].handlers.paint
-        if paint != 0:
-            if window[0].canvas_dirty == 0: ret 0
+        if paint != 0 && window[0].canvas_dirty != 0:
             window[0].canvas_dirty = 0
             gui.gui_clip_reset()
             painted:int = paint(window, surface)
@@ -450,7 +474,8 @@ fn _render_frame(window:*TzAppWindow, measure:bool) -> int:
             window[0].present_count = window[0].present_count + 1
             ret 0
         window[0].canvas_dirty = 0
-        regions:int = tzgui.render.tree_render_dirty(tree, surface)
+        regions:int = 0
+        if paint == 0: regions = tzgui.render.tree_render_dirty(tree, surface)
         if regions < 0: ret regions
         window[0].last_dirty_regions = regions
         present_timing:[int;2] = [0, 0]
@@ -461,8 +486,14 @@ fn _render_frame(window:*TzAppWindow, measure:bool) -> int:
             window[0].frame_timing.candidates = tree[0].render_candidates
             timing = &present_timing[0]
             started = now
+        presented:int = 0
         if regions > 0:
             if tzgui.render._present_damage(tree, surface, timing) < 0: ret -1
+            presented = 1
+        else:
+            presented = _present_layers(timing)
+            if presented < 0: ret -1
+        if presented != 0:
             if measure:
                 window[0].frame_timing.present_us = gui_win.fb_time_us() - started
                 window[0].frame_timing.upload_us = present_timing[0]
@@ -494,26 +525,51 @@ fn _close_windows(app:*TzApp) -> int:
                 link = &window[0].next
     ret _release_timers(app, false)
 
+fn _animation_deadline(now:int, anchor:int, period:int) -> int:
+    if anchor <= 0: ret now + period
+    if anchor > now: ret anchor
+    ret now + period - (now - anchor) % period
+
 fn _advance_animations(window:*TzAppWindow, now:int) -> int:
-    if window[0].tree.animation_count == 0:
+    if window[0].tree.animation_count == 0 && window[0].scene.active == 0:
         window[0].animation_due_us = 0
         window[0].animation_last_us = 0
         ret 0
-    period:int = 16667
-    due:int = window[0].animation_due_us
-    if due == 0:
-        window[0].animation_last_us = now
-        window[0].animation_due_us = now + period
-    else:
-        if now >= due:
+    unsafe:
+        if tzgui_native.window_select(&window[0].native) != 0: ret -1
+        if (gui_win.fb_preferences() & 4) != 0:
+            if window[0].scene.active > 0: tzgui.scene._tick(&window[0].scene, now, true)
+            if window[0].tree.animation_count > 0: tzgui.widgets.tree_animate_tick(&window[0].tree, 2147483647)
+        info:[int;4] = [16667, 0, 1, 0]
+        if gui_win.fb_frame_info(&info[0], 4) < 0: ret -1
+        if window[0].animation_last_us == 0: window[0].animation_last_us = now
+        if info[2] == 0:
+            window[0].animation_due_us = -1
+            ret 0
+        period:int = info[0]
+        due:int = window[0].animation_due_us
+        if due == 0:
+            due = _animation_deadline(now, info[1], period)
+        if window[0].animation_period_us != period && due > now + period:
+            due = _animation_deadline(now, info[1], period)
+        window[0].animation_period_us = period
+        compositor_frame:bool = info[3] == TZ_FRAME_WAYLAND_CALLBACK && info[1] > window[0].animation_sample_us
+        window[0].animation_sample_us = info[1]
+        if now >= due || compositor_frame:
             elapsed:int = (now - window[0].animation_last_us) / 1000
-            window[0].animation_last_us = window[0].animation_last_us + elapsed * 1000
-            window[0].animation_due_us = now + period - (now - due) % period
             if elapsed > 0:
-                tzgui.widgets.tree_animate_tick(&window[0].tree, elapsed)
-    if window[0].tree.animation_count == 0:
-        window[0].animation_due_us = 0
-        window[0].animation_last_us = 0
+                window[0].animation_last_us += elapsed * 1000
+                if window[0].tree.animation_count > 0: tzgui.widgets.tree_animate_tick(&window[0].tree, elapsed)
+                if window[0].scene.active > 0: tzgui.scene._tick(&window[0].scene, now, false)
+                anchor:int = info[1]
+                if anchor == 0 && due > 0: anchor = due
+                due = _animation_deadline(now, anchor, period)
+            else:
+                due = now + period
+        window[0].animation_due_us = due
+        if window[0].tree.animation_count == 0 && window[0].scene.active == 0:
+            window[0].animation_due_us = 0
+            window[0].animation_last_us = 0
     ret 0
 
 fn _step(app:*TzApp) -> int:
@@ -532,7 +588,7 @@ fn _step(app:*TzApp) -> int:
     window = app[0].windows
     while window != 0:
         if !_window_closing(window):
-            _advance_animations(window, now)
+            if _advance_animations(window, now) < 0: ret -1
             if _render(window) < 0: ret -1
         window = window[0].next
     if _close_windows(app) < 0: ret -1

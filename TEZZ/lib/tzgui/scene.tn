@@ -1,0 +1,152 @@
+// Retained layer placement and transitions in framebuffer pixels.
+import "gui_win"
+
+struct TzLayerPose:
+    x:int
+    y:int
+    width:int
+    height:int
+    z:int
+    opacity:int
+
+struct TzLayerPaint:
+    radius:int
+    first:int
+    last:int
+    axis:int
+    border_width:int
+    border:int
+
+struct TzLayerVisual:
+    pose:TzLayerPose
+    paint:TzLayerPaint
+    shape:bool
+
+enum TzLayerEasing:
+    TZ_LAYER_LINEAR = 0
+    TZ_LAYER_EASE_OUT = 1
+    TZ_LAYER_EASE_IN_OUT = 2
+
+struct TzLayerTransition:
+    layer:int
+    started_us:int
+    duration_us:int
+    easing:int
+    origin:TzLayerVisual
+    target:TzLayerVisual
+    current:TzLayerVisual
+
+struct TzScene:
+    priv transitions:[TzLayerTransition;32]
+    active:int
+
+fn _argb(value:int) -> bool:
+    ret value >= 0 && value <= 4294967295
+
+fn _valid(visual:TzLayerVisual) -> bool:
+    pose:TzLayerPose = visual.pose
+    if pose.width < 1 || pose.width > 8192 || pose.height < 1 || pose.height > 8192: ret false
+    if pose.x < -2147483648 || pose.x > 2147483647 - pose.width: ret false
+    if pose.y < -2147483648 || pose.y > 2147483647 - pose.height: ret false
+    if pose.opacity < 0 || pose.opacity > 255: ret false
+    if !visual.shape: ret true
+    style:TzLayerPaint = visual.paint
+    if style.radius < 0 || style.radius > 8192 || style.border_width < 0 || style.border_width > 8192: ret false
+    ret style.axis >= 0 && style.axis <= 1 && _argb(style.first) && _argb(style.last) && _argb(style.border)
+
+fn layer_set_visual(layer:int, visual:TzLayerVisual) -> int:
+    if !_valid(visual): ret -1
+    if visual.shape:
+        style:TzLayerPaint = visual.paint
+        status:int = gui_win.fb_layer_shape_style(layer, style.radius, style.first, style.last, style.axis, style.border_width, style.border)
+        if status < 0: ret status
+    pose:TzLayerPose = visual.pose
+    ret gui_win.fb_layer_transform(layer, pose.x, pose.y, pose.width, pose.height, pose.z, pose.opacity)
+
+fn _lerp(start:int, target:int, fraction:int) -> int:
+    ret (start * (1000000 - fraction) + target * fraction) / 1000000
+
+fn _color(start:int, target:int, fraction:int) -> int:
+    result:int = 0
+    shift:int = 0
+    while shift < 32:
+        result = result | (_lerp((start >> shift) & 255, (target >> shift) & 255, fraction) << shift)
+        shift += 8
+    ret result
+
+fn _visual_at(transition:TzLayerTransition, now:int) -> TzLayerVisual:
+    elapsed:int = now - transition.started_us
+    if elapsed >= transition.duration_us: ret transition.target
+    if elapsed <= 0: ret transition.origin
+    fraction:int = elapsed * 1000000 / transition.duration_us
+    if transition.easing == 1:
+        remaining:int = 1000000 - fraction
+        fraction = 1000000 - remaining * remaining / 1000000
+    if transition.easing == 2:
+        fraction = fraction * fraction * (3000000 - 2 * fraction) / 1000000000000
+    visual:TzLayerVisual = transition.origin
+    first:TzLayerPose = transition.origin.pose
+    last:TzLayerPose = transition.target.pose
+    visual.pose.x = _lerp(first.x, last.x, fraction)
+    visual.pose.y = _lerp(first.y, last.y, fraction)
+    visual.pose.width = _lerp(first.width, last.width, fraction)
+    visual.pose.height = _lerp(first.height, last.height, fraction)
+    visual.pose.opacity = _lerp(first.opacity, last.opacity, fraction)
+    if visual.shape:
+        first_paint:TzLayerPaint = transition.origin.paint
+        last_paint:TzLayerPaint = transition.target.paint
+        visual.paint.radius = _lerp(first_paint.radius, last_paint.radius, fraction)
+        visual.paint.first = _color(first_paint.first, last_paint.first, fraction)
+        visual.paint.last = _color(first_paint.last, last_paint.last, fraction)
+        visual.paint.border_width = _lerp(first_paint.border_width, last_paint.border_width, fraction)
+        visual.paint.border = _color(first_paint.border, last_paint.border, fraction)
+    ret visual
+
+fn scene_cancel(scene:*TzScene, layer:int) -> int:
+    if scene == 0 || layer < 1: ret -1
+    i:int = 0
+    while i < scene[0].active:
+        if scene[0].transitions[i].layer == layer:
+            scene[0].active -= 1
+            scene[0].transitions[i] = scene[0].transitions[scene[0].active]
+            ret 1
+        i += 1
+    ret 0
+
+fn _transition(scene:*TzScene, layer:int, first:TzLayerVisual, last:TzLayerVisual, duration:int, easing:int, now:int, reduced:bool) -> int:
+    if layer < 1 || duration < 0 || duration > 86400000 || easing < 0 || easing > 2 || now < 0: ret -1
+    if first.shape != last.shape || !_valid(first) || !_valid(last): ret -1
+    if reduced || duration == 0:
+        status:int = layer_set_visual(layer, last)
+        if status == 0: scene_cancel(scene, layer)
+        ret status
+    slot:int = 0
+    origin:TzLayerVisual = first
+    while slot < scene[0].active && scene[0].transitions[slot].layer != layer:
+        slot += 1
+    if slot >= 32: ret -2
+    if slot < scene[0].active:
+        origin = scene[0].transitions[slot].current
+        if origin.shape != last.shape: ret -1
+    status:int = layer_set_visual(layer, origin)
+    if status < 0: ret status
+    if slot == scene[0].active: scene[0].active += 1
+    scene[0].transitions[slot] = TzLayerTransition{layer:layer, started_us:now, duration_us:duration * 1000, easing:easing, origin:origin, target:last, current:origin}
+    ret 0
+
+fn _tick(scene:*TzScene, now:int, reduced:bool) -> int:
+    i:int = 0
+    while i < scene[0].active:
+        unsafe:
+            transition:*TzLayerTransition = &scene[0].transitions[i]
+            done:bool = reduced || now - transition[0].started_us >= transition[0].duration_us
+            visual:TzLayerVisual = transition[0].target
+            if !done: visual = _visual_at(transition[0], now)
+            applied:int = layer_set_visual(transition[0].layer, visual)
+            if done || applied < 0:
+                scene[0].active -= 1
+                transition[0] = scene[0].transitions[scene[0].active]
+            else:
+                transition[0].current = visual
+                i += 1
+    ret scene[0].active

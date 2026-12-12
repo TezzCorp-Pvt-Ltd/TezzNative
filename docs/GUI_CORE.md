@@ -639,25 +639,29 @@ A return of `0` means the allocation is unchanged, including while minimized.
 A return of `-1` indicates failure and leaves an existing allocation intact.
 The framebuffer pointer expires when a resize replaces it or the window closes.
 
-### Hardware presentation
+### Retained layers and frame pacing
 
-GDI is the default. After opening or selecting a window, call
-`gui_win.fb_present_set_mode(TZ_PRESENT_HARDWARE)` to request Direct3D 11.
-The request takes effect at the next paint. Call `gui_win.fb_present_mode()`
-after presenting to read the active backend. It returns
-`TZ_PRESENT_HARDWARE` for Direct3D 11 or `TZ_PRESENT_GDI` for GDI. Pass
-`TZ_PRESENT_GDI` to restore the default. Both calls return `-1` for a closed
-window and `-3` on unsupported platforms. The setter returns `0` when it
-accepts a request and `-1` for an invalid mode.
+Software is the default for each window. Use
+`gui_win.fb_present_set_mode(TZ_PRESENT_HARDWARE)` to request hardware
+and `fb_present_mode()` after presenting to check the active path. The
+active mode is 1 for hardware and 0 for software. Linux can report 2 for
+the software EGL test path when explicitly enabled with
+`TEZZ_GUI_EGL_SOFTWARE=1`. Pass 0 to restore the default. The setter
+returns 0 for an accepted request, `-1` for a closed window or invalid
+mode, and `-3` if the hardware path is unavailable.
 
-Direct3D uploads the dirty portion of the software framebuffer to a GPU
-surface and presents it through DXGI. Painting widgets, text, and shapes
-still runs on the CPU. Windows with native child controls, a client area
-awaiting resize synchronization, or an unavailable graphics device use GDI.
-The runtime retries a hardware failure on a later paint, at most once per
-second. Presentation settings are per window. In the two-window example,
-Project requests hardware presentation and Inspector uses GDI.
-[DXGI dirty rectangle presentation](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/dxgi-1-2-presentation-improvements)
+| Platform | Hardware path | Software and native controls |
+| --- | --- | --- |
+| Windows | Direct3D 11 uploads dirty framebuffer pixels and presents through DXGI. Layer textures persist across moves. | GDI handles invalid devices, interactive resize, and windows with native children. Hardware is retried after one second. |
+| X11 | Optional system EGL and OpenGL ES 3 blend damaged retained layers with cached textures. The composed region goes to the X11 drawable. | The software compositor blends the same premultiplied pixels. X11 child windows keep their native stacking and clipping. |
+| Wayland | The same EGL compositor supplies the damaged region for `wl_shm` submission. | Wayland composes native editors and collections over the framebuffer and retains undamaged buffer regions for ordinary windows. |
+
+The Linux EGL compositor reads back only the damaged region and retries
+context failures after two seconds. Systems without a usable driver keep
+software rendering. PNG pixels, font shaping, and ordinary framebuffer
+widget painting retain their CPU paths.
+[DXGI dirty rectangles](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/dxgi-1-2-presentation-improvements)
+[Wayland core protocol](https://wayland.freedesktop.org/docs/html/apa.html)
 
 #### Composite image layers
 
@@ -668,27 +672,30 @@ Use `fb_layer_place(id, x, y, z, opacity)` to move, reorder, fade, or hide it.
 Coordinates are framebuffer pixels and may be negative. Higher z values
 paint later. At equal z, newer layers paint later. Opacity ranges from
 0 (hidden) to 255 (full source opacity).
+`fb_layer_transform(id, x, y, width, height, z, opacity)` also changes the
+destination size. The layer's source coordinates and source dimensions
+continue to govern writes, clipping, and style.
 
 `fb_layer_write(id, x, y, width, height, pixels, stride, capacity)` copies a
 rectangle of straight-alpha `u32` pixels in `0xAARRGGBB` format. Its origin
 is inside the layer. The stride and capacity count pixels, and stride may
 include row padding. The runtime copies the pixels during the call so the
 source buffer may be reused immediately. `fb_layer_remove(id)` frees the
-layer; closing the window also frees its layers.
+layer. Closing the window frees all of its layers.
 
-Writes and placement changes invalidate the affected area for the next paint.
-Call `fb_present_rect` or `fb_present` for synchronous presentation.
-Direct3D keeps layer textures resident between paints and uploads changed
-pixels. Move, opacity, and z-order changes reuse the texture. GDI blends
-the same layers when the hardware presenter is inactive. Raw framebuffer
-reads return the underlying pixels. Native child windows appear above the
-composited client area. [Windows alpha blending](https://learn.microsoft.com/en-us/windows/win32/gdi/alpha-blending)
+Writes and placement changes track both old and new visible bounds.
+Managed windows submit this damage automatically. For direct presentation,
+call `fb_present_rect` or `fb_present`. `fb_scene_damage` reports pending
+damage as four integers in x, y, width, height order. Moves, opacity, and
+z-order changes reuse texture contents. Raw framebuffer reads return the
+base pixels. Native child controls appear above the retained layers.
 
 Each window supports 32 layers and 64 MiB of layer pixel storage, with up
 to 8,192 pixels per dimension. Layer operations return zero on success,
 apart from creation, which returns an ID. They return `-1` for invalid
 arguments, stale IDs, or the wrong window, `-2` when creation reaches a
 resource limit or fails to allocate, and `-3` on unsupported platforms.
+Use `TZ_GUI_CAP_RETAINED_LAYERS` to query support for a desktop window.
 #### Render rounded panels
 
 Use `fb_layer_shape(width, height)` for a procedural layer. Set its style
@@ -705,8 +712,8 @@ layers. Use `fb_layer_remove` with either kind. A new shape is transparent
 until styled. Style changes invalidate the affected area for the next paint.
 
 Direct3D draws the fill, rounded edges, and border from shader parameters.
-A shape uses no image texture. The GDI fallback rasterizes a cached bitmap
-when the shape first needs it or its style changes. The
+The Linux and GDI paths use a cached raster, regenerated when the shape's
+style changes. The
 [two-window example](../TEZZ/examples/dx/native_two_windows.tn) places a
 translucent gradient panel in Project. [HLSL interpolation](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/dx-graphics-hlsl-lerp)
 
@@ -716,13 +723,14 @@ Use `fb_layer_text(width, height)` to create a transparent label layer, then
 `fb_layer_text_set(id, text, color, size, weight, family)` to draw a label.
 Text is one UTF-8 line with up to 8,192 bytes. The raster starts at the
 layer's top-left and clips at its edges. Font size uses framebuffer pixels,
-weight ranges from 100 to 900, and an empty or null family selects Segoe UI.
+weight ranges from 100 to 900, and an empty or null family selects the
+platform default.
 Colors use straight-alpha `0xAARRGGBB`. Set an empty string to clear the
 label. A text layer can be up to 4,096 by 1,024 pixels and shares the
 window's layer storage limits.
 
-Windows rasterizes the glyphs when text or style changes. Direct3D uploads
-the changed pixels and composites them. GDI blends the same cached pixels.
+The runtime rasterizes glyphs when text or style changes. Windows uses
+DirectWrite or GDI. The Linux font-enabled build uses its host font stack.
 Repeating identical settings reuses the raster. Placement and opacity
 changes reuse it as well. The layer owns its text and font name, and the
 caller may reuse its strings after the call. Invalid UTF-8, invalid
@@ -738,6 +746,27 @@ of an image reveals the remaining half at its original position.
 The [two-window example](../TEZZ/examples/dx/native_two_windows.tn)
 composites a label over its gradient panel. Use native edit controls for
 editable text.
+
+#### Animate retained layers
+
+Import `tzgui.scene` for `TzLayerVisual`, `TzLayerPose`, and
+`TzLayerPaint`. Set a layer immediately with `scene.layer_set_visual`.
+Use `tzgui.app.app_layer_transition` with the managed window, layer ID,
+start and target visuals, duration in milliseconds, and a layer easing
+value. A pose contains position, destination size, z-order, and opacity.
+For shapes, set `shape` to true and give the colors, radius, border, and
+gradient direction in the paint field. Z-order and gradient direction
+take effect at the finish. Retargeting begins with the last rendered
+visual, and `app_layer_cancel` leaves the layer at its current visual.
+With reduced motion enabled, a transition applies its target immediately.
+
+Call `fb_frame_info` with four integers to read the display period in
+microseconds, the last timing sample on the monotonic clock, the ready
+flag, and the timing source. Wayland exposes frame callbacks and the
+output period. Win32 uses the monitor rate and a matching DWM timing
+sample when available. X11 uses the active RandR mode's rate and a timer.
+The managed loop uses these to schedule work and waits while the window
+has a frame pending or is minimized.
 
 Call `fb_window_limits(min_w, min_h, max_w, max_h)` to bound interactive
 client resizing in 96-DPI units on Windows, X11 and Wayland. Zero disables the

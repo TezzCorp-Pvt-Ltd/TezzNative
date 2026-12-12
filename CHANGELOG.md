@@ -8,6 +8,17 @@ support notes.
 
 **Current SDK release.** Release channel `release`, SDK API `v1`.
 
+### Retained layers and frame pacing
+
+- Added image, rounded shape, and UTF-8 text layers to X11 and Wayland, with
+  clipped scaling, retained textures, and software compositing.
+- Added optional EGL layer composition on Linux and retained Direct3D 11
+  rendering on Windows with fallbacks for device failure.
+- Added display-paced layer transitions for opacity, position, scale, and
+  color. Managed windows follow the system reduced-motion preference.
+- Reduced Wayland shared-memory updates by reusing untouched buffer
+  regions during ordinary retained repaints.
+
 ### Responsive controls, localization, and input
 
 - Added TCSS control presets, resolved layout and clipping inspection, and

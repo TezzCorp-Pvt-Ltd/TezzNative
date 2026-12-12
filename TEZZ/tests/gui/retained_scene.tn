@@ -1,0 +1,85 @@
+import "gui_win"
+import "tzgui.app"
+import "tzgui.scene"
+
+fn mixed_dpi() -> int:
+    app:TzApp = TzApp{}
+    window:TzAppWindow = TzAppWindow{}
+    unsafe:
+        if tzgui.app.app_open(&app, &window, "TezzNative fractional migration", 288, 210) != 0: ret 30
+        defer tzgui.app.app_deinit(&app)
+        layer:int = gui_win.fb_layer_shape(48, 24)
+        editor:int = gui_win.fb_edit_add(20, 24, 100, 24, 0, 40)
+        if layer < 1 || editor < 1: ret 31
+        if gui_win.fb_edit_set_text(editor, "Native editor") != 0: ret 32
+        first:TzLayerVisual = TzLayerVisual{pose:TzLayerPose{x:12, y:16, width:48, height:24, opacity:255}, paint:TzLayerPaint{first:0xff00aaff, last:0xff0044cc}, shape:true}
+        last:TzLayerVisual = first
+        last.pose = TzLayerPose{x:110, y:38, width:96, height:72, opacity:140}
+        if tzgui.app.app_layer_transition(&window, layer, first, last, 10000, 0) != 0: ret 33
+        deadline:int = gui_win.fb_time_us() + 8000000
+        state:int = 0
+        initial:int = 0
+        frames:int = 0
+        while gui_win.fb_time_us() < deadline:
+            if tzgui.app.app_step(&app) != 1: ret 34
+            if window.present_count > frames && (window.dpi == 120 || window.dpi == 144):
+                if state == 0 && window.present_count > 2:
+                    initial = window.dpi
+                    frames = window.present_count
+                    state = 1
+                    say "DISPLAY_READY ", initial
+                else:
+                    if state == 1 && window.dpi != initial:
+                        frames = window.present_count
+                        state = 2
+                        say "DISPLAY_MOVED ", window.dpi
+                    else:
+                        if state == 2 && window.dpi == initial:
+                            if window.animation_due_us == 0: ret 35
+                            say "DISPLAY_RETURNED ", initial
+                            ret 0
+            if gui_win.fb_wait_events_ms(12) < 0: ret 36
+    ret 37
+
+fn main() -> int:
+    if args_count() > 0: ret mixed_dpi()
+    app:TzApp = TzApp{}
+    window:TzAppWindow = TzAppWindow{}
+    first:TzLayerVisual = TzLayerVisual{pose:TzLayerPose{x:12, y:16, width:40, height:20, z:1, opacity:255}, paint:TzLayerPaint{first:0xffff0000, last:0xffff0000}, shape:true}
+    last:TzLayerVisual = TzLayerVisual{pose:TzLayerPose{x:60, y:38, width:64, height:40, z:3, opacity:127}, paint:TzLayerPaint{first:0xff0000ff, last:0xff0000ff}, shape:true}
+    motion:TzLayerTransition = TzLayerTransition{started_us:1000, duration_us:20000, origin:first, target:last}
+    middle:TzLayerVisual = tzgui.scene._visual_at(motion, 11000)
+    if middle.pose.x != 36 || middle.pose.width != 52 || middle.pose.opacity != 191 || middle.paint.first != 0xff7f007f: ret 1
+    if tzgui.scene._visual_at(motion, 21000).pose.z != 3: ret 2
+    unsafe:
+        if tzgui.app.app_open(&app, &window, "Retained scene contract", 280, 200) != 0: ret 3
+        if (gui_win.fb_desktop_caps() & 8388608) == 0: ret 4
+        info:[int;4] = [0, 0, 0, 0]
+        if gui_win.fb_frame_info(&info[0], 3) != -1 || gui_win.fb_frame_info(&info[0], 4) != 0: ret 5
+        if info[0] < 1000 || info[0] > 100000 || info[3] < 0 || info[3] > 3: ret 6
+        if tzgui.app.app_step(&app) != 1: ret 7
+        before:int = window.present_count
+        layer:int = gui_win.fb_layer_shape(40, 20)
+        if layer < 1 || tzgui.scene.layer_set_visual(layer, first) != 0: ret 8
+        if gui_win.fb_layer_clip(layer, 10, 2, 40, 20) != 0: ret 9
+        damage:[int;4] = [0, 0, 0, 0]
+        if gui_win.fb_scene_damage(&damage[0], 4) != 1 || damage[0] != 0 || damage[2] != 52: ret 10
+        if tzgui.app.app_step(&app) != 1 || window.present_count != before + 1: ret 11
+        if gui_win.fb_scene_damage(&damage[0], 4) != 0: ret 12
+        if tzgui.app.app_layer_transition(&window, layer, first, last, 160, 2) != 0: ret 13
+        limit:int = gui_win.fb_time_us() + 3000000
+        while gui_win.fb_time_us() < limit:
+            if tzgui.app.app_step(&app) != 1: ret 14
+            if window.animation_due_us == 0: break
+            if gui_win.fb_wait_events_ms(8) < 0: ret 15
+        if window.animation_due_us != 0 || window.present_count <= before + 1: ret 16
+        before = window.present_count
+        if tzgui.app.app_step(&app) != 1 || window.present_count != before: ret 17
+        if gui_win.fb_layer_remove(layer) != 0 || tzgui.app.app_step(&app) != 1: ret 18
+        if window.present_count != before + 1 || gui_win.fb_scene_damage(&damage[0], 4) != 0: ret 19
+        layer = gui_win.fb_layer_shape(40, 20)
+        scene:TzScene = TzScene{}
+        if tzgui.scene._transition(&scene, layer, first, last, 500, 1, 100, true) != 0 || scene.active != 0: ret 20
+        if gui_win.fb_layer_remove(layer) != 0 || tzgui.app.app_deinit(&app) != 0: ret 21
+    say "PASS retained transforms, transitions, damage, idle frames and reduced motion"
+    ret 0

@@ -676,20 +676,32 @@ verification remains deferred.
 
 ### Phase 19 · Retained rendering and frame pacing
 
-**Status** · Planned.
+**Status** · Implemented on Windows and Linux.
 
-- Add a retained GPU renderer shared across Windows and Linux with a
-  deterministic software fallback. Cover native child controls, clipping,
-  texture reuse, resource limits, device loss, and recovery.
-- Add opacity, transform, and color transitions. Match frame scheduling to
-  the display where the backend exposes timing, and honor reduced motion.
-- Benchmark startup, idle CPU and memory, p95 scroll and input latency, and
-  frame consistency. Compare matched Qt, Flutter, and Windows WPF workloads
-  using the same machine, display scale, content, and measurement points.
+- Share the retained image, shape, and UTF-8 text layer model across Win32,
+  X11, and Wayland. The compositor tracks old and new bounds, scales and
+  clips the source layer, and preserves native child controls. Texture and
+  pixel storage are bounded per window.
+- Add a replayable software composition path, Direct3D 11 presentation,
+  and optional EGL composition for Linux damage regions. The device and
+  context loss tests check fallback and recovery. Wayland retains
+  unchanged regions in each shared-memory buffer.
+- Animate placement, scale, opacity, and colors through the managed
+  event loop. Wayland uses compositor frame callbacks, Win32 uses the
+  monitor rate and a matching DWM clock, and X11 uses the RandR refresh
+  rate. The loop follows the system reduced-motion setting and settles
+  to idle after the transition.
 
-Verify idle repaint behavior, sustained animation, mixed-DPI moves, and
-software fallback on older machines.
-[Qt Quick scene graph](https://doc.qt.io/qt-6/qtquick-visualcanvas-scenegraph.html)
+Windows ARM64, x64, and x86 passed native and bytecode contracts. Linux
+ARM64, x64, and i386 were exercised with X11 and Wayland. A Sway fixture
+migrated an animated window with a native editor between 125% and 150%
+outputs. Direct3D 11 ran on the Snapdragon Windows GPU. The EGL test ran
+with Mesa software rendering and WSL's D3D12-backed renderer. Physical
+low-end Intel testing and measurements on a physical mixed-DPI Windows
+setup remain open. macOS verification remains deferred.
+
+[Retained layers and pacing guide](GUI_CORE.md#retained-layers-and-frame-pacing)
+[Matched Windows desktop fixture](../benchmarks/gui/desktop_compare/README.md#snapdragon-x-elite-results)
 
 ### Phase 20 · Live GUI tools and reusable tests
 
