@@ -1,12 +1,28 @@
 param(
     [Parameter(Mandatory)][ValidateSet('arm64', 'x64', 'x86')][string]$Architecture,
     [Parameter(Mandatory)][string]$PackageDirectory,
-    [ValidateSet('AllUsers', 'CurrentUser')][string]$InstallScope = 'AllUsers'
+    [ValidateSet('AllUsers', 'CurrentUser')][string]$InstallScope = 'AllUsers',
+    [ValidatePattern('^[a-z][a-z0-9-]{1,62}$')][string]$AppId = 'tezz-desktop-starter',
+    [string]$DisplayName
 )
 
 $ErrorActionPreference = 'Stop'
-$id = 'tezz-desktop-starter'
-$name = 'TezzNative Desktop Starter'
+$id = $AppId
+if ($id -match '^(con|prn|aux|nul|com[1-9]|lpt[1-9])$') { throw 'The app ID is a reserved Windows device name.' }
+$name = $DisplayName
+if (!$name) {
+    $name = 'TezzNative Desktop Starter'
+    if ($InstallScope -eq 'CurrentUser') { $name += ' (Current User)' }
+}
+if ($name.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or $name -in '.', '..') {
+    throw 'The display name must be valid as a Start menu shortcut name.'
+}
+if ($InstallScope -eq 'AllUsers') {
+    $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'The all-users MSI lifecycle requires an elevated PowerShell session.'
+    }
+}
 $packages = (Resolve-Path -LiteralPath $PackageDirectory).Path
 $suffix = ''
 $menuFolder = 'CommonPrograms'
@@ -19,7 +35,6 @@ if ($Architecture -ne 'x86' -and $env:ProgramW6432) {
     $programs = $env:ProgramW6432
 }
 if ($InstallScope -eq 'CurrentUser') {
-    $name += ' (Current User)'
     $suffix = '-user'
     $menuFolder = 'Programs'
     $context = 3
@@ -29,6 +44,33 @@ $install = Join-Path $programs $id
 $shortcut = Join-Path ([Environment]::GetFolderPath($menuFolder)) "$name.lnk"
 $installer = Join-Path $env:WINDIR 'System32/msiexec.exe'
 $engine = New-Object -ComObject WindowsInstaller.Installer
+
+function Package-Value($Database, [string]$Query) {
+    $view = $Database.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $Database, @($Query))
+    try {
+        $null = $view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, @())
+        $record = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, @())
+        if ($record) {
+            $record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, @(1))
+        }
+    } finally {
+        $null = $view.GetType().InvokeMember('Close', 'InvokeMethod', $null, $view, @())
+    }
+}
+
+function Confirm-Package([string]$Package, [string]$Version) {
+    $database = $engine.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $engine, @($Package, 0))
+    $title = Package-Value $database 'SELECT `Value` FROM `Property` WHERE `Property` = ''ProductName'''
+    $release = Package-Value $database 'SELECT `Value` FROM `Property` WHERE `Property` = ''ProductVersion'''
+    $scope = Package-Value $database 'SELECT `Value` FROM `Property` WHERE `Property` = ''ALLUSERS'''
+    $directory = Package-Value $database 'SELECT `DefaultDir` FROM `Directory` WHERE `Directory` = ''DesktopInstall'''
+    if ($title -ne $name -or $release -ne $Version -or !$directory -or $directory.Split('|')[-1] -ne $id) {
+        throw "Unexpected product identity in $Package"
+    }
+    if (($InstallScope -eq 'AllUsers' -and $scope -ne '1') -or ($InstallScope -eq 'CurrentUser' -and $scope)) {
+        throw "Unexpected installation scope in $Package"
+    }
+}
 
 function Product-Version {
     $products = $engine.GetType().InvokeMember('ProductsEx', 'GetProperty', $null, $engine, @('', '', $context))
@@ -89,6 +131,7 @@ foreach ($version in '1.0.0', '1.0.1') {
     if ($hash -ne (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash) {
         throw "Checksum mismatch for $file"
     }
+    Confirm-Package $file $version
 }
 
 try {

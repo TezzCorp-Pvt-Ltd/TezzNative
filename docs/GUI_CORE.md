@@ -85,6 +85,16 @@ the pages. **All pages** toggles between the entire document and the current
 page. **Save PDF** opens the system file picker. **Print** opens the desktop
 print dialog. Direct PDF export also works headlessly.
 
+The preview announces page changes and output status through the active
+desktop accessibility service. Verify the example by building it with
+`tezzc buildexe` and passing the executable and an artifact directory to
+the platform test. The Windows fixture drives the system print and
+destination dialogs in a session with Microsoft Print to PDF as its sole
+printer. The Linux fixture uses Xvfb, Openbox, the GTK Print portal,
+PyAT-SPI, Poppler, and Orca with Speech Dispatcher and eSpeak NG.
+[Windows print fixture](../TEZZ/tests/gui/printing_windows.ps1) ·
+[Linux print fixture](../TEZZ/tests/gui/printing_orca_linux.sh)
+
 Import `tzgui.print` to construct a `TzPrintDocument`. Choose A4, Letter, a
 landscape variation, or a custom size. Dimensions and margins are in points.
 `print_flow_place` reserves a block on one page, starts a new page when a block

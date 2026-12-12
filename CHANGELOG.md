@@ -10,6 +10,9 @@ support notes.
 
 ### Desktop printing and service discovery
 
+- Print preview announces page changes, cancellation, and successful submission
+  through UI Automation and AT-SPI. Windows checks returned page ranges before
+  opening a spool job and distinguishes the print driver's cancellation result.
 - Added physical page sizes, reusable pagination, native-font page rendering,
   a navigable preview, and PDF export that commits after the document is complete.
 - Added print submission through the Windows standard print dialog and the Linux

@@ -98,6 +98,11 @@ both versions with `-InstallScope CurrentUser` and the display name
 test. Linux requires a disposable system or chroot with the package's
 dependencies available.
 
+For an isolated Windows lifecycle test, build both packages with the same
+unique `-AppId` and `-DisplayName`, then pass those values to the test.
+The test checks each MSI's identity, version, and installation scope before
+running it. Use the full package display name for `-DisplayName`.
+
 ```powershell
 ./TEZZ/tests/gui/desktop_package_windows.ps1 -Architecture x64 -PackageDirectory application/windows
 ./TEZZ/tests/gui/desktop_package_windows.ps1 -Architecture arm64 -PackageDirectory application/windows -InstallScope CurrentUser

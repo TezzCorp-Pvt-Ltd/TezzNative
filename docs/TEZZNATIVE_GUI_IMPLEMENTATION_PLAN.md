@@ -730,29 +730,34 @@ backend. macOS verification remains deferred.
 
 ### Phase 21 · Desktop services and release verification
 
-**Status** · Implemented print and preview workflows and portable release gates.
-Physical-device and elevated Windows verification remain open.
+**Status** · Print, accessibility, and portable release gates are implemented.
+Physical-device checks and the elevated Windows ARM64 MSI gate remain open.
 
 - Shared TezzNative pagination uses physical page dimensions and margins.
-  A document callback draws the same page in the preview, PDF export, and
-  native print paths. PDF export commits after rendering the requested pages.
-  Windows uses the system print dialog and Linux uses the desktop Print portal.
-- PDF checks render portrait and landscape output with Poppler, verify page
-  selection and clipped previews, and check that cancellation and render
-  failures preserve an existing output file. Windows UI Automation and Linux
-  AT-SPI exercise the preview and native dialog cancellation.
-- X11, Weston, and Sway checks cover file and print portal discovery, early
-  replies, owner loss, notifications, and StatusNotifier activation. Separate
-  tests exercise X11 and Wayland file transfer and compositor-specific overlay
-  availability. Sway moves a window between 125% and 150% outputs.
-- Release checks validate matched runtime hashes and use the extracted SDKs
-  and application packages. The package gates cover Windows current-user MSI
-  installation, upgrade, repair and removal, and Linux DEB lifecycle. Linux
-  i386 uses an alternate install root and an i386 dependency sysroot.
+  The preview, PDF export, and native print paths call the same page renderer.
+  PDF export commits after rendering the requested pages.
+- Windows verifies the print driver's page range and reports cancellation
+  separately from spool errors. The preview announces page changes and print
+  outcomes through Windows UI Automation and Linux AT-SPI.
+- Windows ARM64 and the emulated Windows x64 and x86 builds exercised both
+  cancellation and submission in the system Print to PDF destination dialog.
+  Poppler checked that each saved file contains one page. On Linux, the GTK
+  Print portal saved the requested page and Orca spoke the page change,
+  cancellation, and submission in an isolated desktop session.
+- PDF checks render portrait and landscape output, verify page selection and
+  clipped previews, and check that cancellation and render errors preserve an
+  existing output file. X11, Weston, and Sway tests cover portal discovery,
+  early replies, owner loss, notifications, file transfer, and overlay
+  capability. Sway moves a window between 125% and 150% virtual outputs.
+- Release gates verify matched runtimes in the SDK and application packages.
+  The Windows current-user MSI gate exercises installation, upgrade, repair,
+  downgrade rejection, and removal. The all-users gate validates a unique app
+  identity and package scope before installation. Linux ARM64 and x64 check
+  the DEB lifecycle. Linux i386 runs through a separate dependency sysroot.
 
-Remaining verification requires physical mixed-DPI displays, touchscreen
-input, manual screen-reader sessions, and an elevated ARM64 Windows session.
-Phase 14 tracks the deferred macOS backend.
+Physical mixed-DPI Windows displays, touchscreen input, and a manual Windows
+Narrator session still need verification. The ARM64 all-users MSI check
+requires an elevated session. Phase 14 tracks the deferred macOS backend.
 
 [Printing and print preview](GUI_CORE.md#printing-and-print-preview)
 [Package lifecycle gates](../application/README.md#verify-a-desktop-package-release)

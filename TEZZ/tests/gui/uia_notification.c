@@ -4,8 +4,10 @@
 #include <uiautomationclient.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static volatile LONG mentions;
+static int print_preview;
 static HRESULT STDMETHODCALLTYPE query(IUIAutomationNotificationEventHandler *self, REFIID iid, void **result) {
     if (!result) return E_POINTER;
     *result = NULL;
@@ -19,8 +21,14 @@ static ULONG STDMETHODCALLTYPE release(IUIAutomationNotificationEventHandler *se
 static HRESULT STDMETHODCALLTYPE notify(IUIAutomationNotificationEventHandler *self, IUIAutomationElement *sender,
                                         enum NotificationKind kind, enum NotificationProcessing priority, BSTR text, BSTR activity) {
     (void)self; (void)sender; (void)kind; (void)priority; (void)activity;
-    if (text && !wcscmp(text,L"Required.")) InterlockedOr(&mentions,1);
-    if (text && !wcscmp(text,L"Name accepted.")) InterlockedOr(&mentions,2);
+    if (text && print_preview){
+        if (!wcscmp(text,L"Page 2 of 2")) InterlockedOr(&mentions,1);
+        if (!wcscmp(text,L"Cancelled")) InterlockedOr(&mentions,2);
+        if (!wcscmp(text,L"Sent to the print service")) InterlockedOr(&mentions,4);
+    } else if (text){
+        if (!wcscmp(text,L"Required.")) InterlockedOr(&mentions,1);
+        if (!wcscmp(text,L"Name accepted.")) InterlockedOr(&mentions,2);
+    }
     if (text) printf("UI Automation notification: %ls\n", text);
     fflush(stdout);
     return S_OK;
@@ -31,7 +39,7 @@ typedef struct {
     HWND window;
 } WindowSearch;
 
-static BOOL CALLBACK find_workspace(HWND window, LPARAM context) {
+static BOOL CALLBACK find_app_window(HWND window, LPARAM context) {
     WindowSearch *search = (WindowSearch *)context;
     DWORD pid;
     GetWindowThreadProcessId(window, &pid);
@@ -73,7 +81,11 @@ static int named_workspace_edit(IUIAutomation5 *uia, IUIAutomationElement *windo
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2) return 1;
+    if (argc != 2 && argc != 3) return 1;
+    if (argc == 3){
+        if (strcmp(argv[2],"--print-preview")) return 1;
+        print_preview = 1;
+    }
     WindowSearch search = { .pid = (DWORD)strtoul(argv[1], NULL, 10) };
     if (!search.pid) return 1;
     IUIAutomationNotificationEventHandlerVtbl methods = {query,retain,release,notify};
@@ -84,7 +96,7 @@ int main(int argc, char **argv) {
                                      &IID_IUIAutomation5,(void **)&uia);
     if (FAILED(status)) { printf("COM %08lx\n",(unsigned long)status); return 2; }
     for (int i = 0; i < 80 && !search.window; ++i) {
-        EnumWindows(find_workspace, (LPARAM)&search);
+        EnumWindows(find_app_window, (LPARAM)&search);
         if (!search.window) Sleep(50);
     }
     if (!search.window) return 3;
@@ -95,12 +107,16 @@ int main(int argc, char **argv) {
     if (FAILED(status)) { printf("subscribe %08lx\n",(unsigned long)status); return 5; }
     puts("UI Automation notification listener ready");
     fflush(stdout);
-    for (int i = 0; i < 100 && mentions != 3; ++i) Sleep(100);
+    LONG expected = print_preview ? 7 : 3;
+    int attempts = print_preview ? 500 : 100;
+    for (int i = 0; i < attempts && mentions != expected; ++i) Sleep(100);
     IUIAutomation5_RemoveNotificationEventHandler(uia,element,&handler);
-    int edit_ok = mentions == 3 && named_workspace_edit(uia,element);
-    if (edit_ok) puts("UI Automation found the named native edit and its value pattern");
+    int matched = mentions == expected;
+    int edit_ok = print_preview || (matched && named_workspace_edit(uia,element));
+    if (print_preview && matched) puts("UI Automation received print page, cancellation and submission announcements");
+    if (!print_preview && edit_ok) puts("UI Automation found the named native edit and its value pattern");
     IUIAutomationElement_Release(element);
     IUIAutomation5_Release(uia);
     CoUninitialize();
-    return mentions != 3 ? 6 : (edit_ok ? 0 : 7);
+    return !matched ? 6 : (edit_ok ? 0 : 7);
 }
