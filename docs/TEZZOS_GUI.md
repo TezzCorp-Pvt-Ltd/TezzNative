@@ -10,6 +10,10 @@ Use F2 or the taskbar to open System, Alt+Tab to switch windows, and drag a
 title bar to move a window. Esc closes System or returns from Notes to the
 shell. [Download the x64 Nova ISO](https://tezznative.org/download/tezzos/0.1.0/tezzos-nova-x64.iso).
 
+USB 2 boot keyboards and mice can be unplugged and reconnected during a Nova
+session. Disconnect clears held keys and pointer buttons, so text entry and
+window dragging resume when devices reconnect.
+
 The [reference desktop](../TEZZ/examples/tezzos/desktop.tn) uses the same
 TezzNative widgets, layout, focus, and editing API as hosted apps. It runs
 without a C runtime, desktop libraries, or an installed operating system.

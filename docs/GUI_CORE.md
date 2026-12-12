@@ -119,11 +119,17 @@ specimen interactive. A successful source reload starts with fresh state.
 
 In a project specimen, **Select widget** picks a visible component under
 the pointer. **Next widget** cycles through styled components with the
-keyboard. The outline follows the component key through layout changes.
+keyboard. **Parent**, **Child**, and **Next sibling** navigate visible
+components in the preview hierarchy. The outline follows the component key
+through layout changes.
 Drag the lower-right handle to size a selected widget with a TCSS class.
 The outline shows the proposed size while you drag. Release to apply both
 dimensions as one undoable edit, or press Esc to cancel. The edit writes
 the scoped class rule, so it also applies to widgets that match that rule.
+Choose **Edit matching media rule** to target the last matching media rule
+for the selected class at the current viewport, theme, and motion settings.
+The edit stays tied to that rule while you change the preview settings.
+Choose **Edit base rule** to return to the unconditional declaration.
 Use the Width and Height shortcuts for keyboard editing. Grid column and row
 shortcuts are enabled for children of a Grid. Apply creates a missing scoped
 class rule and its first declaration as one undo step. Invalid placement
@@ -411,7 +417,9 @@ fullscreen when `TZ_GUI_CAP_FULLSCREEN` is present. Use
 `TZ_WINDOW_NORMAL` to restore an ordinary window or `TZ_WINDOW_MAXIMIZED`
 to leave fullscreen maximized. Windows restores the normal placement,
 decorations, and native menu. X11 and Wayland negotiate transitions with the
-window manager or compositor. [X11 window states](https://specifications.freedesktop.org/wm/latest-single/) · [Wayland toplevel states](https://wayland.app/protocols/xdg-shell)
+window manager or compositor. Use the confirmed framebuffer size after
+restore. A Wayland compositor can offer a different normal window size.
+[X11 window states](https://specifications.freedesktop.org/wm/latest-single/) · [Wayland toplevel states](https://wayland.app/protocols/xdg-shell)
 
 Read confirmed state with `tzgui_native.window_state(&window)`.
 `TZ_WINDOW_STATE_CHANGED` is a `TZ_EVENT_WINDOW` event. Its `x` field
@@ -2272,10 +2280,12 @@ changes preserve items, focus, selection, and expansion. The native controls
 continue to provide keyboard input and accessibility while using the app's
 palette. [Windows list box drawing](https://learn.microsoft.com/en-us/windows/win32/controls/about-list-boxes) · [Windows tree custom draw](https://learn.microsoft.com/en-us/windows/win32/controls/nm-customdraw-tree-view)
 
-Headless Mutter 50.1 joins Weston and Sway in the Wayland regression
-matrix. The Mutter checks exercise retained bidirectional input and direct
-EGL presentation on a virtual output. Run the fixtures with
-`dbus-run-session sh TEZZ/tests/gui/desktop-session.sh mutter <command>`.
+Headless Mutter 50.1 and KWin 6.6.7 join Weston and Sway in the Wayland
+regression matrix. The virtual-output checks cover retained bidirectional
+input and direct EGL presentation. KWin also verifies layer-shell overlays,
+native text and collection controls, and fullscreen restore.
+Run the fixtures with `dbus-run-session sh TEZZ/tests/gui/desktop-session.sh`
+followed by `mutter` or `kwin` and the fixture command.
 Open work includes full desktop integration across compositor families and the deferred
 macOS backend.
 

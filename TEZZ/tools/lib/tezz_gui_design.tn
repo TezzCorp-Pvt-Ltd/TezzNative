@@ -40,9 +40,11 @@ struct Designer:
     reload_specimen:int
     pick_widget:int
     next_widget:int
+    hierarchy:[int;3]
     selected_widget:int
     layout_section:int
     layout_actions:[int;4]
+    media_action:int
     rule_title:int
     path_title:int
     status:int
@@ -154,6 +156,11 @@ fn _design_style_shell(tree:*TzWidgetTree, designer:*Designer, dpi:int) -> int:
     if designer[0].reload_specimen > 0:
         _design_style(tree, designer[0].reload_specimen, dpi, neutral, ink, 8, 13, 600, true)
         _design_style(tree, designer[0].next_widget, dpi, neutral, ink, 8, 13, 600, true)
+        _design_style(tree, designer[0].media_action, dpi, neutral, ink, 8, 13, 600, true)
+        relative:int = 0
+        while relative < len(designer[0].hierarchy):
+            _design_style(tree, designer[0].hierarchy[relative], dpi, neutral, ink, 8, 13, 600, true)
+            relative += 1
         _design_style(tree, designer[0].selected_widget, dpi, white, muted, 0, 13, 550, false)
         _design_style(tree, designer[0].layout_section, dpi, white, ink, 0, 17, 650, false)
         pick_bg:int = neutral
@@ -207,8 +214,8 @@ fn _design_editor_layout(tree:*TzWidgetTree, designer:*Designer, dpi:int, width:
         content:int = 524
         presets:int = 365
         if designer[0].reload_specimen > 0:
-            content += 120
-            presets += 120
+            content += 162
+            presets += 162
         tzgui.widget_set_viewport(tree, designer[0].editor, 0, _design_dp(content, dpi))
         tzgui.widget_set_scrollbars(tree, designer[0].editor, _design_dp(10, dpi))
         tzgui.widget_set_focusable(tree, designer[0].editor, content > height)
@@ -236,6 +243,7 @@ fn _design_editor_layout(tree:*TzWidgetTree, designer:*Designer, dpi:int, width:
             while i < len(designer[0].layout_actions):
                 _design_bounds(tree, designer[0].layout_actions[i], dpi, 16 + (i % 2) * (half + 8), 392 + (i / 2) * 42, half, 34)
                 i += 1
+            _design_bounds(tree, designer[0].media_action, dpi, 16, 476, width - 32, 34)
         anchors:[int;3] = [designer[0].selector.anchor, designer[0].property.anchor, designer[0].value.anchor]
         y:[int;3] = [104, 225, 268]
         i:int = 0
@@ -281,7 +289,7 @@ fn _design_layout(window:*TzAppWindow, designer:*Designer, dpi:int) -> int:
         _design_bounds(tree, designer[0].preview, dpi, preview_x, top, preview, body)
         _design_editor_layout(tree, designer, dpi, editor, body)
         stage_top:int = 91
-        if designer[0].reload_specimen > 0: stage_top = 154
+        if designer[0].reload_specimen > 0: stage_top = 196
         preview_content:int = frame._tz_max(275 + stage_top, body)
         if tzgui.widget_set_viewport(tree, designer[0].preview, 0, _design_dp(preview_content, dpi)) < 0: ret -1
         if tzgui.widget_set_scrollbars(tree, designer[0].preview, _design_dp(10, dpi)) < 0: ret -1
@@ -298,7 +306,14 @@ fn _design_layout(window:*TzAppWindow, designer:*Designer, dpi:int) -> int:
             half:int = (preview - 40) / 2
             _design_bounds(tree, designer[0].pick_widget, dpi, 16, 85, half, 34)
             _design_bounds(tree, designer[0].next_widget, dpi, 24 + half, 85, half, 34)
-            _design_bounds(tree, designer[0].selected_widget, dpi, 16, 124, preview - 32, 23)
+            usable:int = preview - 48
+            relative:int = 0
+            while relative < len(designer[0].hierarchy):
+                start:int = usable * relative / 3
+                end:int = usable * (relative + 1) / 3
+                _design_bounds(tree, designer[0].hierarchy[relative], dpi, 16 + start + 8 * relative, 125, end - start, 34)
+                relative += 1
+            _design_bounds(tree, designer[0].selected_widget, dpi, 16, 166, preview - 32, 23)
         stage:int = preview_content - stage_top - 42
         _design_bounds(tree, designer[0].viewport, dpi, 16, stage_top, preview - 32, stage)
         _design_bounds(tree, designer[0].condition_title, dpi, 16, preview_content - 36, preview - 32, 26)
@@ -323,6 +338,8 @@ fn _design_condition(tree:*TzWidgetTree, designer:*Designer, environment:*TzCssE
             rule:*TzCssRule = &designer[0].document.sheet.rules[designer[0].current_rule]
             if !tzcss.stylesheet._css_conditions_match(&rule[0].condition, environment):
                 condition = "Rule inactive at this viewport, theme, or motion setting"
+            else if tezz_gui_design_selection.design_has_media(rule[0].condition):
+                condition = "Editing a matching media rule"
         ret tzgui.widget_set_text_copy(tree, designer[0].condition_title, condition)
 
 fn _design_preview(window:*TzAppWindow, designer:*Designer) -> int:
@@ -461,6 +478,21 @@ fn _design_visual_selection(window:*TzAppWindow, designer:*Designer, dpi:int) ->
             if i >= 2: active = grid
             tzgui.widget_set_enabled(tree, designer[0].layout_actions[i], active)
             i += 1
+        i = 0
+        while i < len(designer[0].hierarchy):
+            relative:TzDesignWidget
+            available:int = tezz_gui_design_specimen.design_specimen_relative(tree, &designer[0].specimen, selection[0].key, i, &relative)
+            if available < 0: ret -1
+            if tzgui.widget_set_enabled(tree, designer[0].hierarchy[i], available == 1) < 0: ret -1
+            i += 1
+        using_media:bool = tezz_gui_design_selection.design_has_media(selection[0].condition)
+        media:int = -1
+        if enabled && !using_media:
+            media = tezz_gui_design_selection.design_selection_media_rule(&designer[0].document, selection, &designer[0].specimen.env)
+        if tzgui.widget_set_enabled(tree, designer[0].media_action, enabled && (using_media || media >= 0)) < 0: ret -1
+        mode:str = "Edit matching media rule"
+        if using_media: mode = "Edit base rule"
+        if tzgui.widget_set_text_copy(tree, designer[0].media_action, mode) < 0: ret -1
         target:*TzDesignWidget = 0 as *TzDesignWidget
         if found: target = &node
         handle:int = 0
@@ -640,6 +672,9 @@ fn _design_target(designer:*Designer, node:*TzDesignWidget) -> int:
         if target < 0: ret -1
         selection[0].linked_rule = true
         designer[0].current_rule = tezz_gui_design_selection.design_selection_rule(&designer[0].document, selection)
+        if designer[0].current_rule < 0 && tezz_gui_design_selection.design_has_media(selection[0].condition):
+            selection[0].condition = TzCssCondition{}
+            designer[0].current_rule = tezz_gui_design_selection.design_selection_rule(&designer[0].document, selection)
         selection[0].pending_rule = target > 0 && designer[0].current_rule < 0
         if target > 0 && tzgui.controls.text_input_set(&designer[0].selector, &selection[0].selector[0]) != 0: ret -1
         ret target
@@ -684,6 +719,19 @@ fn _design_layout_field(window:*TzAppWindow, designer:*Designer, action:int) -> 
         if tzgui.controls.text_input_sync(&designer[0].value) < 0 || tzgui.app.app_focus(window, designer[0].value.anchor) < 0: ret -1
         ret _design_status(window, designer, "Set the value and choose Apply")
 
+fn _design_media(window:*TzAppWindow, designer:*Designer) -> int:
+    unsafe:
+        selection:*TzDesignSelection = &designer[0].selection
+        node:TzDesignWidget
+        if tezz_gui_design_specimen.design_specimen_widget(&window[0].tree, &designer[0].specimen, selection[0].key, &node) != 0: ret 0
+        if tezz_gui_design_selection.design_has_media(selection[0].condition):
+            selection[0].condition = TzCssCondition{}
+        else:
+            index:int = tezz_gui_design_selection.design_selection_media_rule(&designer[0].document, selection, &designer[0].specimen.env)
+            if index < 0: ret 0
+            selection[0].condition = designer[0].document.sheet.rules[index].condition
+        ret _design_select_widget(window, designer, &node, false)
+
 fn _design_pick_mode(window:*TzAppWindow, designer:*Designer, enabled:bool) -> int:
     unsafe:
         designer[0].selection.picking = enabled
@@ -710,7 +758,16 @@ fn _design_activate(window:*TzAppWindow, widget:int) -> int:
             if found < 0: ret -1
             if found == 0: ret _design_status(window, designer, "No visible widget in this specimen")
             ret _design_select_widget(window, designer, &node, false)
+        if widget == designer[0].media_action: ret _design_media(window, designer)
         action:int = 0
+        while designer[0].reload_specimen > 0 && action < len(designer[0].hierarchy):
+            if widget == designer[0].hierarchy[action]:
+                node:TzDesignWidget
+                visible:int = tezz_gui_design_specimen.design_specimen_relative(&window[0].tree, &designer[0].specimen, designer[0].selection.key, action, &node)
+                if visible <= 0: ret visible
+                ret _design_select_widget(window, designer, &node, false)
+            action += 1
+        action = 0
         while designer[0].reload_specimen > 0 && action < len(designer[0].layout_actions):
             if widget == designer[0].layout_actions[action]: ret _design_layout_field(window, designer, action)
             action += 1
@@ -905,7 +962,14 @@ fn _design_mount(window:*TzAppWindow, designer:*Designer) -> int:
             designer[0].next_widget = _design_node(tree, 3, designer[0].preview, "Next widget")
             designer[0].selected_widget = _design_node(tree, 2, designer[0].preview, "No widget selected")
             designer[0].layout_section = _design_node(tree, 2, designer[0].editor, "Layout")
-            if designer[0].reload_specimen <= 0 || designer[0].pick_widget <= 0 || designer[0].next_widget <= 0 || designer[0].selected_widget <= 0 || designer[0].layout_section <= 0: ret -1
+            designer[0].media_action = _design_node(tree, 3, designer[0].editor, "Edit matching media rule")
+            if designer[0].reload_specimen <= 0 || designer[0].pick_widget <= 0 || designer[0].next_widget <= 0 || designer[0].selected_widget <= 0 || designer[0].layout_section <= 0 || designer[0].media_action <= 0: ret -1
+            relations:[str;3] = ["Parent", "Child", "Next sibling"]
+            relative:int = 0
+            while relative < len(relations):
+                designer[0].hierarchy[relative] = _design_node(tree, 3, designer[0].preview, relations[relative])
+                if designer[0].hierarchy[relative] <= 0: ret -1
+                relative += 1
             actions:[str;4] = ["Width", "Height", "Grid column", "Grid row"]
             a:int = 0
             while a < len(actions):

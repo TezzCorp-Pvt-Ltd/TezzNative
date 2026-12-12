@@ -11,6 +11,7 @@ struct TzDesignSelection:
     pressed:bool
     pending_rule:bool
     linked_rule:bool
+    condition:TzCssCondition
     caption_width:int
     caption_height:int
     outline:[int;4]
@@ -45,6 +46,7 @@ fn _class_name(classes:str, out:*char, last:bool) -> int:
 
 fn design_selection_target(selection:*TzDesignSelection, node:*TzDesignWidget, scope:str) -> int:
     unsafe:
+        if selection[0].key != node[0].key: selection[0].condition = TzCssCondition{}
         selection[0].key = node[0].key
         selection[0].resizing = false
         selection[0].pending_rule = false
@@ -66,7 +68,13 @@ fn design_selection_target(selection:*TzDesignSelection, node:*TzDesignWidget, s
         if target != selector: free(target)
         ret 1
 
-fn design_selection_rule(document:*TzDesignDocument, selection:*TzDesignSelection) -> int:
+fn design_has_media(condition:TzCssCondition) -> bool:
+    ret condition.minimum != 0 || condition.maximum != 0 || condition.theme != 0 || condition.motion != 0
+
+fn _same_condition(first:TzCssCondition, second:TzCssCondition) -> bool:
+    ret first.minimum == second.minimum && first.maximum == second.maximum && first.theme == second.theme && first.motion == second.motion
+
+fn _rule(document:*TzDesignDocument, selection:*TzDesignSelection, env:*TzCssEnvironment) -> int:
     unsafe:
         if selection[0].selector[0] == 0: ret -1
         source:str = tezz_gui_design_document.design_document_source(document)
@@ -74,7 +82,9 @@ fn design_selection_rule(document:*TzDesignDocument, selection:*TzDesignSelectio
         while i >= 0:
             rule:*TzCssRule = &document[0].sheet.rules[i]
             condition:TzCssCondition = rule[0].condition
-            if !rule[0].design && condition.minimum == 0 && condition.maximum == 0 && condition.theme == 0 && condition.motion == 0:
+            match:bool = _same_condition(condition, selection[0].condition)
+            if env != 0: match = design_has_media(condition) && tzcss.stylesheet._css_conditions_match(&condition, env)
+            if !rule[0].design && match:
                 if str.str_eq(&rule[0].name[0], &selection[0].name[0]) && str.str_eq(&rule[0].scope[0], &selection[0].scope[0]):
                     cursor:TzCssCursor = TzCssCursor{source:source,pos:rule[0].source_start + 1}
                     word:[char;32]
@@ -85,6 +95,12 @@ fn design_selection_rule(document:*TzDesignDocument, selection:*TzDesignSelectio
                         if source[cursor.pos] == '{': ret i
             i -= 1
         ret -1
+
+fn design_selection_rule(document:*TzDesignDocument, selection:*TzDesignSelection) -> int:
+    ret _rule(document, selection, 0 as *TzCssEnvironment)
+
+fn design_selection_media_rule(document:*TzDesignDocument, selection:*TzDesignSelection, env:*TzCssEnvironment) -> int:
+    ret _rule(document, selection, env)
 
 fn design_selection_init(tree:*TzWidgetTree, selection:*TzDesignSelection) -> int:
     unsafe:

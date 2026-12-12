@@ -10,6 +10,12 @@ support notes.
 
 ### TCSS Designer and Nova desktop
 
+- The TCSS Designer navigates the mounted widget hierarchy and can edit
+  the active media rule for a selected widget.
+- Added headless KWin checks for native controls, layer-shell overlays,
+  fullscreen restore, and direct EGL presentation.
+- Nova accepts USB boot keyboards and mice connected after boot and
+  releases held input when a device is unplugged.
 - Resize a selected project widget by dragging its corner in the TCSS
   Designer. Releases save both dimensions to the current edit history as
   one step. Escape cancels the preview, and Save writes the stylesheet.
