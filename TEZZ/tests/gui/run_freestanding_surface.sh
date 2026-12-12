@@ -5,7 +5,7 @@ compiler=${1:?usage: run_freestanding_surface.sh /path/to/tezzc}
 compiler=$(realpath "$compiler")
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 scratch=$(mktemp -d)
-trap 'rm -f -- "$scratch"/*.c "$scratch"/*.o "$scratch/surface" "$scratch/managed" && rmdir -- "$scratch"' EXIT
+trap 'rm -f -- "$scratch"/*.c "$scratch"/*.o "$scratch/surface" "$scratch/managed" "$scratch/editor" && rmdir -- "$scratch"' EXIT
 
 cat > "$scratch/start.c" <<'C'
 #include "gui_surface_heap.h"
@@ -42,16 +42,17 @@ void _start(void){ start_main(); }
 #endif
 C
 
-export TEZZ_LIB="$root/TEZZ/lib"
+export TEZZ_SDK_ROOT="${TEZZ_SDK_ROOT:-$root}"
 "$compiler" buildir "$root/TEZZ/tests/gui/host_surface.tn" "$scratch/managed.c" --target hosted-c --freestanding
 "$compiler" buildir "$root/TEZZ/tests/gui/freestanding_surface.tn" "$scratch/surface.c" --target hosted-c --freestanding
+"$compiler" buildir "$root/TEZZ/tests/gui/retained_input.tn" "$scratch/editor.c" --target hosted-c --freestanding
 runtime="$root/TEZZC/runtime"
 cc=${CC:-cc}
-for test in surface managed; do
+for test in surface managed editor; do
     # The C optimizer recognizes the generated memcpy and memset operations.
     "$cc" -O2 -ffreestanding -fbuiltin -fno-stack-protector -fno-pie \
         -ffunction-sections -fdata-sections -c "$scratch/$test.c" -o "$scratch/$test.o"
-    "$cc" -O2 -ffreestanding -fno-builtin -fno-stack-protector -fno-pie -no-pie \
+    "$cc" -DTN_MINIC_HOSTED_C_ABI=1 -O2 -ffreestanding -fno-builtin -fno-stack-protector -fno-pie -no-pie \
         -ffunction-sections -fdata-sections -nostdlib -static -Wl,--gc-sections \
         -I"$runtime" "$scratch/$test.o" "$scratch/start.c" \
         "$runtime/gui_surface_heap.c" "$runtime/gui_bitmap_abi.c" "$runtime/hardware/common/minic.c" \
@@ -62,4 +63,4 @@ for test in surface managed; do
     fi
     "$scratch/$test" || { status=$?; printf 'FAIL %s exit %s\n' "$test" "$status" >&2; exit "$status"; }
 done
-printf 'PASS %s freestanding primitives and managed layout, input, damage, fonts, timers and cleanup\n' "$(uname -m)"
+printf 'PASS %s freestanding primitives, managed GUI, and retained text editing\n' "$(uname -m)"

@@ -72,6 +72,8 @@ support notes.
 
 ### Retained layers and frame pacing
 
+- Windows retained GPU drawing has an opt-in Direct2D raster path for
+  opaque DirectWrite color text and emoji, with lazy software recovery.
 - Added opt-in direct EGL presentation for ordinary Wayland windows, with
   compositor frame callbacks and shared-memory fallback for native controls.
 - Added opt-in direct EGL presentation on compatible X11 windows, with

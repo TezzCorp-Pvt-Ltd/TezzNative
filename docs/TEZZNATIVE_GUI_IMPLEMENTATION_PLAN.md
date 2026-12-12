@@ -897,7 +897,9 @@ are implemented. Native checks cover the available ARM and Intel systems.
 - Retained single-line editing follows Unicode 17 extended grapheme
   boundaries. Preedit replaces the selected range visually, then commits as
   one undoable edit or cancels. Focus tokens reject delayed compositor
-  events. The Unicode conformance test covers all 766 official vectors.
+  events. The same editor regression runs in the static framebuffer profile
+  on AArch64 and x86-64. The Unicode conformance test covers all 766 official
+  vectors.
 - With `TEZZ_GUI_EGL_WAYLAND=1`, compatible ordinary windows submit retained
   frames through EGL, with compositor frame callbacks and on-demand CPU
   synchronization. The ARM session verified presentation and fallback with
@@ -905,8 +907,21 @@ are implemented. Native checks cover the available ARM and Intel systems.
 - The clipped Win32 editor regression checks the first GPU frame, an
   independent native edit repaint during GDI fallback, and recovery. Both
   Windows hosts passed the hardware suite at their current display scale.
+- With `TEZZ_GUI_DWRITE_GPU=1`, Win32 retained GPU drawing rasterizes
+  compatible opaque color text and emoji through one Direct2D context per
+  presenter. Cached textures are reused. Software capture and DXGI loss
+  recover from the same text layout.
 
-Direct GPU glyph rasterization and native Win32 preedit snapshots for
+The cold-frame test generates 16 new text runs in each of 96 frames. These
+are the median times across paired runs. Warm cache performance was similar
+in both modes.
+
+| Hardware | CPU raster and upload | Direct2D GPU raster |
+| --- | ---: | ---: |
+| Snapdragon X Elite ARM64 | 8.07–8.33 ms | 5.09–5.37 ms |
+| Intel x64 with RTX 3060 | 24.10–26.13 ms | 14.42–14.68 ms |
+
+GPU rasterization for other text and native Win32 preedit snapshots for
 renderer-owned fields remain open. Native Windows edit controls supply
 their own IME. TEZZOS still needs its platform display, input, and system
 services. The physical deferrals in Phase 21 apply.

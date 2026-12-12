@@ -248,7 +248,9 @@ hosted-c --freestanding`, compile the generated C with GCC using
 memory copies and remove desktop branches. Link the SDK's
 `runtime/gui_surface_heap.c`, `runtime/gui_bitmap_abi.c`, and
 `runtime/hardware/common/minic.c`. Compile those providers with
-`-ffreestanding -fno-builtin`. A C host supplies its entry point and
+`-ffreestanding -fno-builtin`. Define `TN_MINIC_HOSTED_C_ABI=1` for
+`minic.c` to use the generated program's string-call ABI on x86-64.
+A C host supplies its entry point and
 `tn_hw_finish` as declared in `runtime/hardware/common/hardware.h`.
 
 Call `tn_gui_surface_heap_install` with writable arena storage before
@@ -257,9 +259,9 @@ releases all allocations. Keep the arena alive and serialize access on the
 GUI thread. The host supplies the clock, framebuffer, input, and display
 commit. The embedded GUI supports retained layout and controls along with
 the drawing primitives. The static regression exercises display damage,
-pointer activation, timers, surface replacement, custom fonts, and cleanup
-on AArch64 and x86-64. TEZZOS display and seat drivers belong to the OS
-integration.
+pointer activation, timers, surface replacement, custom fonts, cleanup,
+and retained Unicode editing with IME on AArch64 and x86-64. TEZZOS
+display and seat drivers belong to the OS integration.
 
 ```sh
 sh TEZZ/tests/gui/run_freestanding_surface.sh /path/to/tezzc
@@ -2286,6 +2288,14 @@ as it becomes available. Linux acceleration uses the system EGL and GLES
 libraries. The Qualcomm driver under ARM WSL uses software rendering
 because its graphics driver can hang during shutdown.
 [DXGI device recovery](https://learn.microsoft.com/en-us/windows/uwp/gaming/handling-device-lost-scenarios)
+
+On Windows, set `TEZZ_GUI_DWRITE_GPU=1` before drawing to allow Direct2D
+to rasterize opaque DirectWrite color text and emoji into retained textures
+when GPU drawing is enabled. Shapes, glyph positioning, and text advance
+keep their existing layout. The renderer reuses one Direct2D context and
+brush per presenter. CPU captures and device-loss recovery can rasterize
+the same layout on demand. Other glyphs retain their existing texture path.
+[DirectWrite color fonts](https://learn.microsoft.com/en-us/windows/win32/DirectWrite/color-fonts)
 
 Custom components can register `component_on_gpu_paint` when they draw using
 `gui` primitives or call `gui_sync_pixels` before working directly with
