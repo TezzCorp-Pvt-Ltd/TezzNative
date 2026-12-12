@@ -731,17 +731,22 @@ backend. macOS verification remains deferred.
 ### Phase 21 · Desktop services and release verification
 
 **Status** · Print, accessibility, and portable release gates are implemented.
-Physical-device checks and the elevated Windows ARM64 MSI gate remain open.
+The elevated ARM64 all-users MSI lifecycle passed. Physical Windows display,
+touch, and manual Narrator checks remain open.
 
 - Shared TezzNative pagination uses physical page dimensions and margins.
   The preview, PDF export, and native print paths call the same page renderer.
   PDF export commits after rendering the requested pages.
-- Windows verifies the print driver's page range and reports cancellation
-  separately from spool errors. The preview announces page changes and print
-  outcomes through Windows UI Automation and Linux AT-SPI.
-- Windows ARM64 and the emulated Windows x64 and x86 builds exercised both
-  cancellation and submission in the system Print to PDF destination dialog.
-  Poppler checked that each saved file contains one page. On Linux, the GTK
+- The Windows dialog initializes its orientation and matching paper form
+  from the document. The driver supplies the initial paper for unsupported
+  forms. The app checks returned page ranges and reports cancellation
+  separately from spool errors. Preview status is announced through Windows
+  UI Automation and Linux AT-SPI.
+- Windows ARM64 and emulated x64 and x86 submitted and cancelled A4 jobs
+  through the Microsoft Print to PDF driver. Poppler checked one-page output
+  and measured the saved A4 dimensions. ARM64 also verified landscape A4,
+  Letter, Legal, and unmatched custom dimensions with a Letter fallback.
+  The printer's configured default remained Letter. On Linux, the GTK
   Print portal saved the requested page and Orca spoke the page change,
   cancellation, and submission in an isolated desktop session.
 - PDF checks render portrait and landscape output, verify page selection and
@@ -750,14 +755,15 @@ Physical-device checks and the elevated Windows ARM64 MSI gate remain open.
   early replies, owner loss, notifications, file transfer, and overlay
   capability. Sway moves a window between 125% and 150% virtual outputs.
 - Release gates verify matched runtimes in the SDK and application packages.
-  The Windows current-user MSI gate exercises installation, upgrade, repair,
-  downgrade rejection, and removal. The all-users gate validates a unique app
-  identity and package scope before installation. Linux ARM64 and x64 check
-  the DEB lifecycle. Linux i386 runs through a separate dependency sysroot.
+  The Windows current-user MSI gate passed installation, upgrade, repair,
+  downgrade rejection, and removal on ARM64, x64, and x86. The elevated
+  all-users ARM64 test passed the same lifecycle with an isolated app ID.
+  Linux ARM64 and x64 verify the DEB lifecycle. Linux i386 uses a separate
+  dependency sysroot and install root.
 
 Physical mixed-DPI Windows displays, touchscreen input, and a manual Windows
-Narrator session still need verification. The ARM64 all-users MSI check
-requires an elevated session. Phase 14 tracks the deferred macOS backend.
+Narrator session still need verification. Phase 14 tracks the deferred macOS
+backend.
 
 [Printing and print preview](GUI_CORE.md#printing-and-print-preview)
 [Package lifecycle gates](../application/README.md#verify-a-desktop-package-release)

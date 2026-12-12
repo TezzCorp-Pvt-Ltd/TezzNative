@@ -10,6 +10,9 @@ support notes.
 
 ### Desktop printing and service discovery
 
+- The Windows print dialog initializes its paper size from the TezzNative
+  document when the default printer supports a matching form. Printer defaults
+  stay intact between jobs.
 - Print preview announces page changes, cancellation, and successful submission
   through UI Automation and AT-SPI. Windows checks returned page ranges before
   opening a spool job and distinguishes the print driver's cancellation result.

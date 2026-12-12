@@ -90,7 +90,9 @@ desktop accessibility service. Verify the example by building it with
 `tezzc buildexe` and passing the executable and an artifact directory to
 the platform test. The Windows fixture drives the system print and
 destination dialogs in a session with Microsoft Print to PDF as its sole
-printer. The Linux fixture uses Xvfb, Openbox, the GTK Print portal,
+printer. Pass `-PdfInfo pdfinfo.exe` to also verify the page count and size.
+The fixture expects A4 by default. Use `-ExpectedPageSize` for other documents.
+The Linux fixture uses Xvfb, Openbox, the GTK Print portal,
 PyAT-SPI, Poppler, and Orca with Speech Dispatcher and eSpeak NG.
 [Windows print fixture](../TEZZ/tests/gui/printing_windows.ps1) ·
 [Linux print fixture](../TEZZ/tests/gui/printing_orca_linux.sh)
@@ -107,6 +109,12 @@ The document callback receives the page number, count, and content bounds.
 Text uses system fonts. The offscreen page is reused for preview, PDF, and
 printing. Exported PDFs contain raster pages at 72, 144, or 216 DPI and
 retain the configured physical page dimensions.
+
+On Windows, the print dialog starts with the document's orientation and
+matching paper form when the default printer supports them. The user can
+choose printer settings in the dialog. For dimensions without a matching
+form, the driver supplies the initial paper and the page fits its printable
+area. Paper selection applies to the current job.
 
 Import `tzgui.print_preview` to open a managed preview window inside an
 existing app. Keep the document and its callback context alive until the

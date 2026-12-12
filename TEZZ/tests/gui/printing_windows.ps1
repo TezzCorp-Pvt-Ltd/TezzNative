@@ -1,7 +1,9 @@
 param(
     [Parameter(Mandatory)][string]$Program,
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [string]$NotificationProbe
+    [string]$NotificationProbe,
+    [string]$PdfInfo,
+    [ValidateCount(2,2)][int[]]$ExpectedPageSize = @(595, 842)
 )
 
 $ErrorActionPreference = 'Stop'
@@ -163,6 +165,23 @@ try {
     $bytes = [IO.File]::ReadAllBytes($pdf)
     if ($bytes.Length -lt 1024 -or [Text.Encoding]::ASCII.GetString($bytes, 0, 5) -ne '%PDF-') {
         throw 'Microsoft Print to PDF did not produce a document.'
+    }
+    if ($PdfInfo) {
+        $details = (& $PdfInfo $pdf) -join "`n"
+        if ($LASTEXITCODE -ne 0) { throw "Could not inspect the printed PDF. See $pdf" }
+        $size = [regex]::Match($details, '(?m)^Page size:[ \t]+([\d.]+) x ([\d.]+) pts')
+        if ($details -notmatch '(?m)^Pages:[ \t]+1[ \t]*$' -or !$size.Success) {
+            throw "Expected a one-page PDF with a readable page size. See $pdf"
+        }
+        $w = [double]$size.Groups[1].Value
+        $h = [double]$size.Groups[2].Value
+        if ($details -match '(?m)^Page rot:[ \t]+(90|270)[ \t]*$') {
+            $w, $h = $h, $w
+        }
+        if ([Math]::Abs($w - $ExpectedPageSize[0]) -gt 1 -or [Math]::Abs($h - $ExpectedPageSize[1]) -gt 1) {
+            throw "Expected $($ExpectedPageSize -join ' x ') points. Printed $w x $h. See $pdf"
+        }
+        Write-Output "PASS one-page PDF at $w x $h points"
     }
     if ($listener) {
         if (!$listener.WaitForExit(5000) -or $listener.ExitCode -ne 0) { throw "Missing print announcements. See $log" }
