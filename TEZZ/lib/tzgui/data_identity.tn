@@ -1,0 +1,61 @@
+import "tzgui.accessibility"
+import "tzgui.state"
+
+struct TzDataIdentity:
+    key:int
+    base:int
+
+struct TzDataIdentities:
+    entries:*TzDataIdentity
+    capacity:int
+    count:int
+
+fn data_identity_deinit(ids:*TzDataIdentities) -> int:
+    if ids[0].entries != 0: free(ids[0].entries)
+    ids[0] = TzDataIdentities{}
+    ret 0
+
+fn _slot(entries:*TzDataIdentity, capacity:int, key:int) -> int:
+    hash:int = key ^ (key >> 19) ^ (key >> 37)
+    slot:int = hash & (capacity - 1)
+    while entries[slot].key != 0 && entries[slot].key != key:
+        slot = (slot + 1) & (capacity - 1)
+    ret slot
+
+fn _grow(ids:*TzDataIdentities) -> int:
+    capacity:int = ids[0].capacity * 2
+    if capacity < 32: capacity = 32
+    bytes:int = capacity * sizeof(TzDataIdentity)
+    entries:*TzDataIdentity = malloc(bytes) as *TzDataIdentity
+    if entries == 0: ret -2
+    i:int = 0
+    while i < capacity:
+        entries[i] = TzDataIdentity{}
+        i = i + 1
+    i = 0
+    while i < ids[0].capacity:
+        entry:TzDataIdentity = ids[0].entries[i]
+        if entry.key != 0: entries[_slot(entries, capacity, entry.key)] = entry
+        i = i + 1
+    if ids[0].entries != 0: free(ids[0].entries)
+    ids[0].entries = entries
+    ids[0].capacity = capacity
+    ret 0
+
+fn data_identity_find(ids:*TzDataIdentities, key:int) -> int:
+    if ids[0].capacity == 0 || key <= 0: ret 0
+    ret ids[0].entries[_slot(ids[0].entries, ids[0].capacity, key)].base
+
+// One disjoint block per exposed key. Cells use their logical column within
+// the block, keeping their IDs through sort, filter, scroll and reordering.
+fn data_identity_get(ids:*TzDataIdentities, tree:*TzWidgetTree, key:int) -> int:
+    if key <= 0: ret -1
+    base:int = data_identity_find(ids, key)
+    if base > 0: ret base
+    if ids[0].count * 2 >= ids[0].capacity && _grow(ids) < 0: ret -2
+    base = tzgui.accessibility._access_allocate(tree, 65)
+    if base < 0: ret -1
+    slot:int = _slot(ids[0].entries, ids[0].capacity, key)
+    ids[0].entries[slot] = TzDataIdentity{key:key, base:base}
+    ids[0].count = ids[0].count + 1
+    ret base

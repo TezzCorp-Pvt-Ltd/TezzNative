@@ -1,0 +1,370 @@
+// A bounded cache for server-sorted and filtered pages. The provider fills each
+// result on a worker. Only the completion callback publishes rows to the grid.
+import "str"
+import "task"
+import "tzgui.app"
+import "tzgui.data"
+import "tzgui.data_view"
+import "tzgui.state"
+import "tzgui.work"
+
+struct TzPageRequest:
+    start:int
+    limit:int
+    columns:int
+    sort_column:int
+    descending:bool
+    query:[char;257]
+
+struct TzPageResult:
+    priv start:int
+    priv limit:int
+    priv columns:int
+    priv total:int
+    priv rows:int
+    priv storage:*int
+    priv text:*char
+    priv used:int
+    priv capacity:int
+
+struct TzPageCacheEntry:
+    start:int
+    status:int
+    used:int
+    page:TzPageResult
+
+struct TzPageOptions:
+    rows:int
+    columns:int
+    page_size:int
+    pages:int
+    load:fn(*TzPageRequest,*TzPageResult,*char)->int
+    context:*char
+    release:fn(*char)->int
+
+struct TzPagedGrid:
+    priv state:*TzPager
+
+struct TzPager:
+    owner:*TzPagedGrid
+    view:*TzDataView
+    options:TzPageOptions
+    index:TzDataIndex
+    cache:*TzPageCacheEntry
+    job:*TzPageJob
+    generation:int
+    first:int
+    last:int
+    serial:int
+    known_total:bool
+
+struct TzPageJob:
+    pager:*TzPager
+    request:TzPageRequest
+    result:TzPageResult
+    load:fn(*TzPageRequest,*TzPageResult,*char)->int
+    context:*char
+    generation:int
+    ticket:int
+    cancelled:bool
+
+fn _page_free(result:*TzPageResult) -> int:
+    if result[0].storage != 0: free(result[0].storage)
+    if result[0].text != 0: free(result[0].text)
+    result[0] = TzPageResult{}
+    ret 0
+
+// A successful result contains all available rows for its requested slice.
+fn page_result_rows(result:*TzPageResult, total:int, rows:int) -> int:
+    if result == 0 || result[0].total >= 0 || total < 0 || total > 1000000 || rows < 0: ret -1
+    expected:int = total - result[0].start
+    if expected < 0: expected = 0
+    if expected > result[0].limit: expected = result[0].limit
+    if rows != expected: ret -1
+    length:int = rows * (result[0].columns + 1)
+    if length > 0:
+        storage:*int = malloc(length * sizeof(int)) as *int
+        if storage == 0: ret -2
+        i:int = 0
+        while i < length:
+            storage[i] = 0
+            i = i + 1
+        result[0].storage = storage
+    result[0].total = total
+    result[0].rows = rows
+    ret 0
+
+fn page_result_key(result:*TzPageResult, row:int, key:int) -> int:
+    if result == 0 || row < 0 || row >= result[0].rows || key <= 0: ret -1
+    result[0].storage[row] = key
+    ret 0
+
+fn page_result_cell(result:*TzPageResult, row:int, column:int, value:str) -> int:
+    if result == 0 || row < 0 || row >= result[0].rows || column < 0 || column >= result[0].columns || value == 0 || !str.str_utf8_valid(value): ret -1
+    index:int = result[0].rows + row * result[0].columns + column
+    bytes:int = len(value)
+    if bytes >= 512: ret -1
+    if bytes == 0:
+        result[0].storage[index] = 0
+        ret 0
+    required:int = result[0].used + bytes + 1
+    limit:int = result[0].rows * result[0].columns * 512
+    if required > limit: ret -1
+    if required > result[0].capacity:
+        capacity:int = result[0].capacity * 2
+        if capacity < 1024: capacity = 1024
+        if capacity < required: capacity = required
+        if capacity > limit: capacity = limit
+        next:*char = malloc(capacity)
+        if next == 0: ret -2
+        if result[0].text != 0:
+            memcpy(next, result[0].text, result[0].used)
+            free(result[0].text)
+        result[0].text = next
+        result[0].capacity = capacity
+    memcpy(result[0].text + result[0].used, value as *char, bytes + 1)
+    result[0].storage[index] = result[0].used + 1
+    result[0].used = required
+    ret 0
+
+fn _cache_find(pager:*TzPager, start:int) -> *TzPageCacheEntry:
+    i:int = 0
+    while i < pager[0].options.pages:
+        entry:*TzPageCacheEntry = &pager[0].cache[i]
+        if entry[0].used > 0 && entry[0].start == start: ret entry
+        i = i + 1
+    ret 0 as *TzPageCacheEntry
+
+fn _entry(pager:*TzPager, row:int) -> *TzPageCacheEntry:
+    let size = pager[0].options.page_size
+    ret _cache_find(pager, row / size * size)
+
+fn _read(context:*char, row:int, column:int, out:*char, capacity:int) -> int:
+    entry:*TzPageCacheEntry = _entry(context as *TzPager, row)
+    if entry == 0 || entry[0].status < 0: ret -1
+    local:int = row - entry[0].start
+    result:*TzPageResult = &entry[0].page
+    if local < 0 || local >= result[0].rows: ret -1
+    offset:int = result[0].storage[result[0].rows + local * result[0].columns + column]
+    if offset == 0: ret 0
+    value:str = (result[0].text + offset - 1) as str
+    bytes:int = len(value)
+    if bytes >= capacity: ret -1
+    memcpy(out, value as *char, bytes + 1)
+    ret bytes
+
+fn _key(context:*char, row:int) -> int:
+    entry:*TzPageCacheEntry = _entry(context as *TzPager, row)
+    if entry == 0 || entry[0].status < 0 || row - entry[0].start >= entry[0].page.rows: ret 0
+    ret entry[0].page.storage[row - entry[0].start]
+
+fn _row_status(context:*char, row:int) -> int:
+    entry:*TzPageCacheEntry = _entry(context as *TzPager, row)
+    if entry == 0: ret 1
+    ret entry[0].status
+
+fn _locate(context:*char, key:int) -> int:
+    pager:*TzPager = context as *TzPager
+    i:int = 0
+    while i < pager[0].options.pages:
+        entry:*TzPageCacheEntry = &pager[0].cache[i]
+        j:int = 0
+        while j < entry[0].page.rows:
+            if entry[0].page.storage[j] == key: ret entry[0].start + j
+            j = j + 1
+        i = i + 1
+    ret -1
+
+fn _clear_pages(pager:*TzPager) -> int:
+    i:int = 0
+    while i < pager[0].options.pages:
+        _page_free(&pager[0].cache[i].page)
+        pager[0].cache[i].used = 0
+        i = i + 1
+    ret 0
+
+fn _free(pager:*TzPager) -> int:
+    _clear_pages(pager)
+    free(pager[0].cache)
+    tzgui.data.data_deinit(&pager[0].index)
+    release:fn(*char)->int = pager[0].options.release
+    if release != 0: release(pager[0].options.context)
+    free(pager)
+    ret 0
+
+fn _cancel(pager:*TzPager) -> int:
+    job:*TzPageJob = pager[0].job
+    if job == 0 || job[0].cancelled: ret 0
+    job[0].cancelled = true
+    ret tzgui.app.app_cancel_timer(pager[0].view[0].window[0].app, job[0].ticket)
+
+fn _view_closed(context:*char) -> int:
+    pager:*TzPager = context as *TzPager
+    _cancel(pager)
+    pager[0].owner[0].state = 0 as *TzPager
+    pager[0].view = 0 as *TzDataView
+    if pager[0].job == 0: ret _free(pager)
+    ret 0
+
+fn _work(context:*char) -> int:
+    job:*TzPageJob = context as *TzPageJob
+    if task.cancelled() != 0: ret -1
+    load:fn(*TzPageRequest,*TzPageResult,*char)->int = job[0].load
+    ret load(&job[0].request, &job[0].result, job[0].context)
+
+fn _release(context:*char) -> int:
+    job:*TzPageJob = context as *TzPageJob
+    pager:*TzPager = job[0].pager
+    _page_free(&job[0].result)
+    free(job)
+    pager[0].job = 0 as *TzPageJob
+    if pager[0].view == 0: ret _free(pager)
+    ret _request_next(pager)
+
+fn _valid_result(pager:*TzPager, result:*TzPageResult) -> bool:
+    if result[0].total < 0: ret false
+    i:int = 0
+    while i < result[0].rows:
+        key:int = result[0].storage[i]
+        if key <= 0 || _locate(pager as *char, key) >= 0: ret false
+        j:int = 0
+        while j < i:
+            if result[0].storage[j] == key: ret false
+            j = j + 1
+        i = i + 1
+    ret true
+
+fn _cache_victim(pager:*TzPager) -> *TzPageCacheEntry:
+    victim:*TzPageCacheEntry = 0 as *TzPageCacheEntry
+    i:int = 0
+    while i < pager[0].options.pages:
+        entry:*TzPageCacheEntry = &pager[0].cache[i]
+        if entry[0].used == 0: ret entry
+        if entry[0].start < pager[0].first || entry[0].start > pager[0].last:
+            if victim == 0 || entry[0].used < victim[0].used: victim = entry
+        i = i + 1
+    ret victim
+
+fn _complete(window:*TzAppWindow, status:int, context:*char) -> int:
+    job:*TzPageJob = context as *TzPageJob
+    pager:*TzPager = job[0].pager
+    if pager[0].view == 0 || job[0].cancelled || job[0].generation != pager[0].generation: ret 0
+    entry:*TzPageCacheEntry = _cache_victim(pager)
+    if entry == 0: ret 0
+    if status == 0 && !_valid_result(pager, &job[0].result): status = -3
+    if status > 0: status = -status
+    _page_free(&entry[0].page)
+    pager[0].serial = pager[0].serial + 1
+    entry[0].used = pager[0].serial
+    entry[0].start = job[0].request.start
+    entry[0].status = status
+    if status == 0:
+        entry[0].page = job[0].result
+        job[0].result = TzPageResult{}
+        pager[0].known_total = true
+        tzgui.data.data_virtual_rows(&pager[0].index, entry[0].page.total)
+    ret tzgui.data_view.data_view_page_arrived(pager[0].view)
+
+fn _request_next(pager:*TzPager) -> int:
+    view:*TzDataView = pager[0].view
+    if view == 0 || pager[0].job != 0 || tzgui.app._window_closing(view[0].window): ret 0
+    start:int = pager[0].first
+    size:int = pager[0].options.page_size
+    while start <= pager[0].last && _cache_find(pager, start) != 0:
+        start = start + size
+    if start > pager[0].last || (pager[0].known_total && start >= pager[0].index.count): ret 0
+    job:*TzPageJob = malloc(sizeof(TzPageJob)) as *TzPageJob
+    if job == 0: ret -2
+    request:TzPageRequest = TzPageRequest{start:start,limit:size,columns:pager[0].options.columns,sort_column:pager[0].index.sort_column,descending:pager[0].index.descending}
+    memcpy(&request.query[0], &pager[0].index.query[0], len(&pager[0].index.query[0]) + 1)
+    result:TzPageResult = TzPageResult{start:start,limit:size,columns:request.columns,total:-1}
+    job[0] = TzPageJob{pager:pager,request:request,result:result,load:pager[0].options.load,context:pager[0].options.context,generation:pager[0].generation}
+    ticket:int = tzgui.work.app_work(view[0].window, view[0].widget, _work, _complete, job as *char, _release)
+    if ticket <= 0:
+        free(job)
+        ret ticket
+    job[0].ticket = ticket
+    pager[0].job = job
+    ret 0
+
+fn _visible(context:*char, first:int, rows:int) -> int:
+    pager:*TzPager = context as *TzPager
+    size:int = pager[0].options.page_size
+    pager[0].first = first / size * size
+    last:int = (first + rows - 1) / size * size
+    cache_end:int = pager[0].first + (pager[0].options.pages - 1) * size
+    model_end:int = (pager[0].index.count - 1) / size * size
+    if last > cache_end: last = cache_end
+    if last > model_end: last = model_end
+    pager[0].last = last
+    if pager[0].job != 0 && (pager[0].job[0].request.start < pager[0].first || pager[0].job[0].request.start > pager[0].last): _cancel(pager)
+    ret _request_next(pager)
+
+fn _query(context:*char, column:int, descending:bool, query:str) -> int:
+    pager:*TzPager = context as *TzPager
+    let index = &pager[0].index
+    if column == index[0].sort_column && descending == index[0].descending && str.str_eq(query, &index[0].query[0]) != 0: ret 0
+    _cancel(pager)
+    _clear_pages(pager)
+    pager[0].generation = pager[0].generation + 1
+    pager[0].known_total = false
+    index[0].sort_column = column
+    index[0].descending = descending
+    memmove(&index[0].query[0], query as *char, len(query) + 1)
+    pager[0].view[0].pending_position = 0
+    let estimate = pager[0].options.rows
+    if estimate == 0: estimate = pager[0].options.page_size
+    tzgui.data.data_virtual_rows(index, estimate)
+    ret tzgui.data_view.data_view_scroll(pager[0].view, 0)
+
+fn paged_grid_mount(grid:*TzPagedGrid, view:*TzDataView, window:*TzAppWindow, key:int, bounds:*TzWidgetSpec, style:*TzDataViewStyle, options:*TzPageOptions) -> int:
+    if grid == 0 || grid[0].state != 0 || options == 0 || options[0].load == 0: ret -1
+    if options[0].rows < 0 || options[0].rows > 1000000 || options[0].columns < 1 || options[0].columns > 64: ret -1
+    if options[0].page_size < 1 || options[0].page_size > 128 || options[0].pages < 2 || options[0].pages > 8: ret -1
+    pager:*TzPager = malloc(sizeof(TzPager)) as *TzPager
+    if pager == 0: ret -2
+    pager[0] = TzPager{owner:grid,view:view,options:options[0],generation:1}
+    pager[0].cache = malloc(options[0].pages * sizeof(TzPageCacheEntry)) as *TzPageCacheEntry
+    if pager[0].cache == 0:
+        free(pager)
+        ret -2
+    i:int = 0
+    while i < options[0].pages:
+        pager[0].cache[i] = TzPageCacheEntry{}
+        i = i + 1
+    estimate:int = options[0].rows
+    if estimate == 0: estimate = options[0].page_size
+    source:TzDataSource = TzDataSource{rows:estimate,columns:options[0].columns,context:pager as *char,read:_read,key:_key,locate:_locate}
+    tzgui.data.data_virtual_init(&pager[0].index, &source)
+    widget:int = tzgui.data_view.data_view_mount(view, window, key, bounds, &pager[0].index, style)
+    if widget <= 0:
+        pager[0].options.release = 0 as fn(*char)->int
+        _free(pager)
+        ret widget
+    grid[0].state = pager
+    view[0].paged_context = pager as *char
+    view[0].paged_visible = _visible
+    view[0].paged_query = _query
+    view[0].paged_release = _view_closed
+    view[0].paged_row_status = _row_status
+    ret widget
+
+fn paged_grid_status(grid:*TzPagedGrid) -> int:
+    if grid == 0 || grid[0].state == 0: ret -1
+    pager:*TzPager = grid[0].state
+    installed:int = pager[0].first
+    while installed <= pager[0].last:
+        entry:*TzPageCacheEntry = _cache_find(pager, installed)
+        if entry != 0 && entry[0].status < 0: ret entry[0].status
+        installed = installed + pager[0].options.page_size
+    ret (pager[0].job != 0) as int
+
+fn paged_grid_retry(grid:*TzPagedGrid) -> int:
+    if grid == 0 || grid[0].state == 0: ret -1
+    pager:*TzPager = grid[0].state
+    i:int = 0
+    while i < pager[0].options.pages:
+        entry:*TzPageCacheEntry = &pager[0].cache[i]
+        if entry[0].status < 0: entry[0].used = 0
+        i = i + 1
+    ret _request_next(pager)

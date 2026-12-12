@@ -20,7 +20,7 @@ fn widget_set_accessible_name(tree:*TzWidgetTree, id:int, name:str) -> int:
 fn widget_set_semantics(tree:*TzWidgetTree, id:int, semantic:*TzSemantics) -> int:
     slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
     if slot < 0 || semantic == 0: ret -1
-    if semantic[0].role < 0 || semantic[0].role > 17 || semantic[0].state < 0 || semantic[0].state > 127 || semantic[0].actions < 0 || semantic[0].actions > 255: ret -1
+    if semantic[0].role < 0 || semantic[0].role > 18 || semantic[0].state < 0 || semantic[0].state > 127 || semantic[0].actions < 0 || semantic[0].actions > 255: ret -1
     if semantic[0].minimum < -1000000000 || semantic[0].maximum > 1000000000 || semantic[0].value < semantic[0].minimum || semantic[0].value > semantic[0].maximum || semantic[0].step < 0 || semantic[0].step > 2000000000: ret -1
     tree[0].widgets[slot].semantics = semantic[0]
     tree[0].access_dirty = 1
@@ -41,7 +41,7 @@ fn _container(role:int) -> bool:
     ret role == TZ_ROLE_GROUP || role == TZ_ROLE_LIST || role == TZ_ROLE_TREE || role == TZ_ROLE_TABLE || role == TZ_ROLE_BRANCH || role == TZ_ROLE_ROW || role == TZ_ROLE_TAB
 
 fn _access_role(item:*TzWidget) -> int:
-    if item[0].native_editor != 0: ret 0
+    if item[0].native_editor != 0 && !item[0].inline_editor: ret 0
     if item[0].semantics.role > 0: ret item[0].semantics.role
     if item[0].kind == 1:
         name:str = _access_name(item)
@@ -56,12 +56,18 @@ fn _access_parent(tree:*TzWidgetTree, slot:int) -> int:
         parent = item[0].parent_slot
     ret 0
 
+fn _access_allocate(tree:*TzWidgetTree, count:int) -> int:
+    if tree == 0 || count < 0 || count > 2147483647 - tree[0].access_next: ret -1
+    base:int = tree[0].access_next
+    tree[0].access_next = base + count
+    ret base
+
 // Child providers reserve a disjoint range in the 32-bit platform ID space.
 fn access_reserve(tree:*TzWidgetTree, id:int, count:int) -> int:
     slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
-    if slot < 0 || count < 0 || count > 2147483647 - tree[0].access_next: ret -1
-    base:int = tree[0].access_next
-    tree[0].access_next = base + count
+    if slot < 0: ret -1
+    base:int = _access_allocate(tree, count)
+    if base < 0: ret -1
     tree[0].widgets[slot].access_base = base
     tree[0].widgets[slot].access_count = count
     tree[0].access_dirty = 1
@@ -73,6 +79,12 @@ fn access_child_provider(tree:*TzWidgetTree, id:int, children:fn(*TzWidgetTree,i
     tree[0].widgets[slot].access_children = children
     tree[0].widgets[slot].access_route = route
     tree[0].access_dirty = 1
+    ret 0
+
+fn access_sparse_provider(tree:*TzWidgetTree, id:int, children:fn(*TzWidgetTree,int,*TzRect,*char)->int, route:fn(*TzWidgetTree,int,*GuiEvent,*char)->int) -> int:
+    if access_child_provider(tree, id, children, route) < 0: ret -1
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+    tree[0].widgets[slot].access_count = -1
     ret 0
 
 fn access_publish_node(tree:*TzWidgetTree, id:int, parent:int, name:str, semantic:*TzSemantics, bounds:*TzRect) -> int:
@@ -91,11 +103,14 @@ fn access_virtual_event(tree:*TzWidgetTree, event:*GuiEvent) -> int:
     while slot < tree[0].capacity:
         item:*TzWidget = &tree[0].widgets[slot]
         route:fn(*TzWidgetTree,int,*GuiEvent,*char)->int = item[0].access_route
-        if item[0].alive != 0 && route != 0 && id >= item[0].access_base && id - item[0].access_base < item[0].access_count:
-            if tzgui.geometry._tree_effective_visible(tree, slot) == 0 || tzgui.geometry._tree_effective_enabled(tree, slot) == 0 || !tzgui.geometry._tree_is_within(tree, slot, tree[0].focus_scope): ret 1
-            status:int = route(tree, item[0].id, event, item[0].component_state)
-            if status < 0: ret status
-            ret 1
+        if item[0].alive != 0 && route != 0:
+            sparse:bool = item[0].access_count < 0
+            if sparse || (id >= item[0].access_base && id - item[0].access_base < item[0].access_count):
+                if tzgui.geometry._tree_effective_visible(tree, slot) != 0 && tzgui.geometry._tree_effective_enabled(tree, slot) != 0 && tzgui.geometry._tree_is_within(tree, slot, tree[0].focus_scope):
+                    status:int = route(tree, item[0].id, event, item[0].component_state)
+                    if status < 0: ret status
+                    if status > 0: ret 1
+                if !sparse: ret 1
         slot = slot + 1
     // A provider action queued before its row was unmounted is stale.
     ret 1

@@ -620,7 +620,7 @@ Phase 17 tracks incremental model changes, remote paging, and accessible grids.
 
 ### Phase 17 · Large data and accessible grids
 
-**Status** · Planned.
+**Status** · Implemented for the Windows and Linux desktop baseline.
 
 - Add incremental model changes and cancellable page requests for remote
   data. Keep painting and input responsive during sort and filter operations.
@@ -634,6 +634,21 @@ Verify a wide table, a paged model with delayed results, and keyboard and
 screen-reader navigation while filtering, sorting, editing, and scrolling.
 [JavaFX tables](https://openjfx.io/javadoc/26/javafx.controls/javafx/scene/control/TableView.html) ·
 [Qt accessible tables](https://doc.qt.io/qt-6/qaccessibletableinterface.html)
+
+Flat grids accept incremental cell updates and row splices. Interactive sort
+and filter work yields between slices and publishes a complete projection.
+Page-backed grids keep a bounded cache, cancel superseded work, and reject
+stale completions. A delayed loopback HTTP fixture covers retry, empty results,
+keyboard navigation into unloaded pages, and shutdown during a request.
+
+The 64-column contract covers horizontal clipping, pointer resizing and
+reordering, custom cell rendering and validation, responsive queries, and
+selection and draft preservation. Independent Windows UI Automation and Linux
+AT-SPI clients verified table counts, column headers, cell coordinates and
+actions, editing, filtering, and identity. The GUI guide records dense index
+memory, page cache limits, and the viewport accessibility budget.
+[Large data grids and remote paging](GUI_CORE.md#large-data-grids-and-remote-paging) ·
+[Inventory Grid source](../TEZZ/examples/dx/inventory_grid.tn)
 
 ### Phase 18 · Responsive styling, localization, and input
 

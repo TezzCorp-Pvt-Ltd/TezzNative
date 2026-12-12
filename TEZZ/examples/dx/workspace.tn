@@ -36,6 +36,7 @@ struct Workspace:
     search:TzTextInput
     name:TzTextInput
     status:int
+    status_revision:int
     label:int
     section_search:int
     records:int
@@ -205,7 +206,9 @@ fn update_status(work:*Workspace, tree:*TzWidgetTree) -> int:
         value:*char = str.str_cat(number, " records  |  Ctrl+F Search  |  F2 Edit") as *char
         if value == 0: ret -1
         defer free(value)
-        ret tzgui.widget_set_text_copy(tree, work[0].status, value)
+        status:int = tzgui.widget_set_text_copy(tree, work[0].status, value)
+        if status >= 0: work[0].status_revision = work[0].index.revision
+        ret status
 
 fn chart_paint(tree:*TzWidgetTree, id:int, surface:*GuiSurface, bounds:*TzRect, clip:*TzRect, context:*char) -> int:
     unsafe:
@@ -263,6 +266,8 @@ fn layout_workspace(window:*TzAppWindow, resized:bool) -> int:
             layout_form(work, tree, pane, pane_height)
             if tzgui.tree_layout(tree) < 0: ret -1
         if tzgui.controls.text_input_sync(&work[0].search) < 0 || tzgui.controls.text_input_sync(&work[0].name) < 0: ret -1
+        if work[0].status_revision != work[0].index.revision && !work[0].table.rejected && !tzgui.data_view.data_view_query_busy(&work[0].table):
+            if update_status(work, tree) < 0: ret -1
         ret tzgui.data_view.data_view_sync(&work[0].table)
 
 fn panel_content(tree:*TzWidgetTree, id:int, width:int, height:int, content_height:int) -> int:
@@ -388,8 +393,11 @@ fn workspace_event(window:*TzAppWindow, event:*GuiEvent) -> int:
             if event[0].key == TZ_EDIT_CHANGED:
                 query:[char;257]
                 if tzgui.controls.text_input_get(&work[0].search, &query[0], 257) < 0: ret -1
-                if tzgui.data.data_filter(&work[0].index, &query[0]) < 0 || tzgui.data_view.data_view_scroll(&work[0].table, 0) < 0: ret -1
-                if update_status(work, tree) < 0: ret -1
+                if tzgui.data_view.data_view_filter(&work[0].table, &query[0]) < 0: ret -1
+                if tzgui.data_view.data_view_query_busy(&work[0].table):
+                    work[0].status_revision = -1
+                    if tzgui.widget_set_text(tree, work[0].status, "Updating records…") < 0: ret -1
+                else if update_status(work, tree) < 0: ret -1
             if event[0].key == TZ_EDIT_SUBMIT:
                 if tzgui.app.app_focus(window, work[0].table.widget) < 0: ret -1
                 ret 1

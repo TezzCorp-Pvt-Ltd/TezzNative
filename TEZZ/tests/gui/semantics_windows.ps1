@@ -106,7 +106,7 @@ try {
         $search = Wait-Node { $root.FindRole('Search records',42) } 'native search text role'
         $search.Value = 'Task 100000'
         $null = Wait-Node { $table.Find('Task 100000') } 'filtered last row'
-        $null = Wait-Node { $table.Count -eq 1 } 'bounded filtered projection'
+        $null = Wait-Node { $table.Count -eq 5 } 'filtered row and four headers'
 
         (Wait-Node { $root.Find('Collections') } 'Collections tab').Invoke()
         $folders = Wait-Node { $root.Find('Folders') } 'Folders tree'

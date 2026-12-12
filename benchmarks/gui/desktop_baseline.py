@@ -130,14 +130,29 @@ def workspace(source):
         previous_offset:int = work.table.offset
         if tzgui.app.app_send_event(&window, &wheel) != 0 || work.table.offset != previous_offset - 3: ret 25
         header:GuiEvent = GuiEvent{kind:TZ_EVENT_BUTTON, x:area.x + 20, y:area.y + 5, buttons:1}
-        if tzgui.app.app_send_event(&window, &header) != 0 || tzgui.app.app_send_event(&window, &header) != 0: ret 26
+        click:int = 0
+        while click < 2:
+            header.buttons = 1
+            if tzgui.app.app_send_event(&window, &header) != 0: ret 26
+            header.buttons = 0
+            if tzgui.app.app_send_event(&window, &header) != 0: ret 26
+            click = click + 1
+        deadline:int = gui_win.fb_time_us() + 8000000
+        while tzgui.data_view.data_view_query_busy(&work.table) && gui_win.fb_time_us() < deadline:
+            if tzgui.app.app_step(&app) != 1: ret 26
+            sleep_ms(1)
         if work.index.sort_column != 0 || !work.index.descending || work.index.order[0] != 99999 || work.index.selected != key: ret 27
 
         shortcut:GuiEvent = GuiEvent{kind:TZ_EVENT_KEY, key:70, mods:2}
         if tzgui.app.app_send_event(&window, &shortcut) != 0 || gui_win.fb_edit_focused() != work.search.handle: ret 28
         if tzgui.controls.text_input_set(&work.search, "task 100000") != 0: ret 29
         search:GuiEvent = GuiEvent{kind:TZ_EVENT_EDIT, key:TZ_EDIT_CHANGED, data:work.search.handle}
-        if tzgui.app.app_send_event(&window, &search) != 0 || work.index.count != 1 || work.index.selected != key: ret 30
+        if tzgui.app.app_send_event(&window, &search) != 0: ret 30
+        deadline = gui_win.fb_time_us() + 8000000
+        while tzgui.data_view.data_view_query_busy(&work.table) && gui_win.fb_time_us() < deadline:
+            if tzgui.app.app_step(&app) != 1: ret 30
+            sleep_ms(1)
+        if work.index.count != 1 || work.index.selected != key: ret 30
         search.key = TZ_EDIT_SUBMIT
         if tzgui.app.app_send_event(&window, &search) != 0 || tzgui.tree_focus_get(&window.tree) != work.table.widget: ret 31
         if tzgui.data_view.data_view_select(&work.table, key, 1) < 0: ret 32
@@ -152,7 +167,12 @@ def workspace(source):
         if tzgui.data.data_read(&work.index, 99999, 1, &value[0], 96) < 0 || !str.str_eq(&value[0], "Edited from the workspace"): ret 38
         if tzgui.controls.text_input_set(&work.search, "") != 0: ret 39
         search.key = TZ_EDIT_CHANGED
-        if tzgui.app.app_send_event(&window, &search) != 0 || work.index.count != 100000 || work.index.selected != key: ret 40
+        if tzgui.app.app_send_event(&window, &search) != 0: ret 40
+        deadline = gui_win.fb_time_us() + 8000000
+        while tzgui.data_view.data_view_query_busy(&work.table) && gui_win.fb_time_us() < deadline:
+            if tzgui.app.app_step(&app) != 1: ret 40
+            sleep_ms(1)
+        if work.index.count != 100000 || work.index.selected != key: ret 40
 
         if tzgui.navigation.navigation_show(&window.tree, &work.tabs, 2, true) != 1 || tzgui.app.app_step(&app) != 1: ret 41
         if tzgui.data.data_expand(&work.tree_index, 1, false) != 2 || tzgui.data.data_filter(&work.tree_index, "roadmap") != 2: ret 42

@@ -1123,7 +1123,7 @@ inverse lookup and keep the positive keys unique and stable across snapshots.
 
 Initialize `TzDataIndex` with `data_init`, then mount `TzDataView` with
 `data_view_mount`. Set column headers and optional relative weights on the
-view. Allocate up to 16 columns and one million model rows. The index uses
+view. Allocate up to 64 columns and one million model rows. The index uses
 linear storage for row metadata. Painting and hit testing operate on
 visible rows through a single retained canvas, with at most one native
 editor open in the view. Remove the view with `data_view_remove` before
@@ -1149,6 +1149,63 @@ tezzc buildexe TEZZ/examples/dx/workspace.tn workspace.exe --windows-gui --verif
 
 On Linux, use `tezzc buildexe TEZZ/examples/dx/workspace.tn workspace --verify`
 and run `./workspace`.
+
+### Large data grids and remote paging
+
+Use `data_update` when existing flat rows change and `data_splice` after
+inserting or removing a contiguous range in the backing source. Both reuse
+the filter results for untouched rows and maintain the current sort. Implement
+`key` and `locate` together when row identity must survive changes in source
+position. `data_replace` also supports a new hierarchy or an entirely new
+source. A tree's parent row precedes its children.
+
+Call `data_view_filter`, `data_view_sort`, or `data_view_query` for an
+interactive flat grid. Sort and filter work runs in short slices on the UI
+thread, using the old projection for input and painting until the new one is
+ready. A newer query supersedes an unfinished one. Changes to the source
+invalidate the pending projection and restart it with current data.
+`data_view_query_busy` reports pending work. Provide a source `compare` or
+`matches` callback to sort and filter directly over application data.
+
+| Grid behavior | API |
+| --- | --- |
+| Resize and reorder | Drag a header divider to resize. Drag the header body to reorder. `data_view_column_resize` and `data_view_column_move` accept the logical column. Ctrl+Shift+Left or Right resizes and Alt+Left or Right moves the selected column. |
+| Navigate wide columns | Use the horizontal scrollbar, Shift+wheel, or arrow keys. Keyboard selection reveals the cell. Ctrl+Space sorts by the selected column. |
+| Render and edit | `TzDataColumn` sets widths, read-only state, a clipped cell renderer, a native editor configuration callback, and validation. Enter or F2 opens the editor. Positive validation results keep the draft. Sort and reorder retain the editor's row key and logical column. |
+| Accessible grid | Windows exposes cells and headers through MSAA and UI Automation. Linux exposes AT-SPI Table and TableCell interfaces. The providers report logical row counts and the current displayed coordinates of mounted cells. Headers and cells support actions for sort, selection, and editing. |
+
+Use `tzgui.data_paged.paged_grid_mount` for a remote provider. The worker
+receives the requested range, sort, direction, and filter in `TzPageRequest`.
+It supplies the remote total, stable row keys, and UTF-8 cells through
+`page_result_rows`, `page_result_key`, and `page_result_cell`. The cache keeps
+between two and eight pages of up to 128 rows each. The viewport requests its
+missing pages. `TzPageOptions.rows` is the estimate shown before the first
+page establishes the total. New queries or viewport changes cancel obsolete requests.
+The worker can check `task.cancelled` and bound its I/O with transport timeouts.
+Completions for superseded queries are discarded. A negative
+`paged_grid_status` reports a failed page and `paged_grid_retry` requests it
+again. Removing the view cancels its worker and releases the provider context
+after the worker exits.
+
+The dense flat index uses four `int` arrays and two byte arrays for each
+allocated row slot plus one sentinel. Tree indexes use eight `int` arrays
+and two byte arrays. `data_index_bytes` reports the allocated array size.
+A pending local projection temporarily needs another flat index. Page-backed
+indexes use sparse cached rows instead of dense row arrays. Each cached
+page owns its keys, cell offsets, and UTF-8 strings, with at most 511 bytes
+of text per cell. Accessible identities are allocated for visited rows.
+Accessibility publishes a viewport slice within the desktop bridge's
+1,024-node window budget. Grid coordinate queries can retrieve mounted cells.
+
+The [Inventory Grid example](../TEZZ/examples/dx/inventory_grid.tn) has 25,000
+rows and 24 columns. Filter by item name or edit a value in the **Units** column.
+
+```powershell
+tezzc buildexe TEZZ/examples/dx/inventory_grid.tn inventory-grid.exe --windows-gui --verify
+.\inventory-grid.exe
+```
+
+On Linux, use `tezzc buildexe TEZZ/examples/dx/inventory_grid.tn inventory-grid --verify` and run `./inventory-grid`.
 
 ## Text, input, and accessibility
 

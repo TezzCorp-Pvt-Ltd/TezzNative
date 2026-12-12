@@ -58,7 +58,7 @@ def test_workspace(strict=False):
     query = search.queryEditableText()
     assert query.setTextContents("Task 100000")
     named(table, "Task 100000")
-    until(lambda: table.childCount == 1, "filtered table projection")
+    until(lambda: table.queryTable().nRows == 1 and table.childCount == 5, "filtered row and four headers")
 
     act(named(root, "Collections"), "click")
     folders = named(root, "Folders")

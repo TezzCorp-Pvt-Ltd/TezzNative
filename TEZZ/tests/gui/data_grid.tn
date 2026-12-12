@@ -1,0 +1,147 @@
+import "event"
+import "frame"
+import "gui_win"
+import "str"
+import "tzgui"
+import "tzgui.app"
+import "tzgui.data"
+import "tzgui.data_identity"
+import "tzgui.data_view"
+import "tzgui.state"
+
+struct Model:
+    changed:int
+    value:int
+    heartbeat:int
+    reads:int
+
+fn value_at(context:*char, row:int) -> int:
+    unsafe:
+        let model = context as *Model
+        if model[0].changed == row + 1: ret model[0].value
+        ret row + 1
+
+fn read(context:*char, row:int, column:int, out:*char, capacity:int) -> int:
+    unsafe:
+        model:*Model = context as *Model
+        model[0].reads = model[0].reads + 1
+        if column != 1:
+            memcpy(out, "Item" as *char, 5)
+            ret 4
+        text:str = str.int_to_str(value_at(context,row))
+        if text == 0: ret -1
+        defer free(text as *char)
+        if len(text) >= capacity: ret -1
+        memcpy(out,text as *char,len(text) + 1)
+        ret len(text)
+
+fn compare(context:*char, left:int, right:int, column:int) -> int:
+    ret value_at(context,left) - value_at(context,right)
+
+fn write(context:*char, row:int, column:int, text:str) -> int:
+    if column != 1: ret 1
+    unsafe:
+        model:*Model = context as *Model
+        model[0].changed = row + 1
+        model[0].value = str.str_to_int(text)
+    ret 0
+
+fn validate(key:int, column:int, text:str, context:*char) -> int:
+    value:int = str.str_to_int(text)
+    if value < 1 || value > 100: ret 1
+    ret 0
+
+fn match(context:*char, row:int, query:str) -> bool:
+    ret str.str_eq(query,"fifth") != 0 && row == 4
+
+fn heartbeat(window:*TzAppWindow, data:*char) -> int:
+    unsafe:
+        model:*Model = data as *Model
+        model[0].heartbeat = model[0].heartbeat + 1
+    ret 0
+
+fn signal_event(window:*TzAppWindow, kind:int, x:int, y:int, buttons:int, key:int, mods:int, data:int) -> int:
+    ev:GuiEvent = GuiEvent{kind:kind, x:x, y:y, buttons:buttons, key:key, mods:mods, data:data}
+    unsafe:
+        ret tzgui.app.app_send_event(window, &ev)
+
+fn wait_projection(app:*TzApp, view:*TzDataView) -> int:
+    deadline:int = gui_win.fb_time_us() + 10000000
+    while tzgui.data_view.data_view_query_busy(view) && gui_win.fb_time_us() < deadline:
+        if tzgui.app.app_step(app) != 1: ret -1
+        sleep_ms(1)
+    if tzgui.data_view.data_view_query_busy(view): ret -1
+    ret 0
+
+fn paint_cell(surface:*GuiSurface, cell:*TzDataCell, context:*char) -> int:
+    // The renderer is clipped even when the configured column is wider than the view.
+    unsafe:
+        if cell[0].clip.w <= 0 || cell[0].column != 1 || cell[0].key <= 0: ret -1
+        gui.gui_rect(surface, cell[0].bounds.x + 3, cell[0].bounds.y + 4, 8, 8, cell[0].foreground)
+    ret 0
+
+fn main() -> int:
+    app:TzApp = TzApp{}
+    window:TzAppWindow = TzAppWindow{}
+    index:TzDataIndex = TzDataIndex{}
+    view:TzDataView = TzDataView{}
+    model:Model = Model{}
+    unsafe:
+        defer tzgui.data.data_deinit(&index)
+        defer tzgui.app.app_deinit(&app)
+        source:TzDataSource = TzDataSource{rows:40000,columns:64,context:(&model) as *char,read:read,compare:compare,write:write,matches:match}
+        if tzgui.data.data_init(&index, &source) != 0 || tzgui.app.app_open(&app, &window, "Wide data grid contract", 820, 440) != 0: ret 1
+        spec:TzWidgetSpec = TzWidgetSpec{visible:1,x:10,y:10,w:800,h:410}
+        style:TzDataViewStyle = tzgui.data_view.data_view_style()
+        if tzgui.data_view.data_view_mount(&view, &window, 1, &spec, &index, &style) <= 0: ret 2
+        view.headers[0] = "Item"
+        view.headers[1] = "Units"
+        config:TzDataColumn = TzDataColumn{width:90,minimum:60,maximum:200,paint:paint_cell,validate:validate}
+        if tzgui.data_view.data_view_column_configure(&view, 1, &config) < 0: ret 3
+        if tzgui.app.app_step(&app) != 1 || view.display_count != 64 || view.content_width <= 800: ret 4
+        bounds:TzRect
+        if tzgui.widget_get_bounds(&window.tree, view.widget, &bounds) != 0: ret 5
+        visible:int = bounds.h / view.style.row_height + 1
+        columns:int = bounds.w / 56 + 1
+        if view.last_painted < 1 || view.last_painted > visible || model.reads > columns * visible * 3:
+            say("Viewport counts ", view.last_painted, " ", model.reads, " of ", visible, " by ", columns)
+            ret 5
+        if tzgui.data_view.data_view_select(&view, 5, 63) < 0 || view.horizontal != view.content_width - tzgui.data_view._track_width(&bounds): ret 6
+        if tzgui.data_view.data_view_select(&view, 5, 1) < 0 || view.horizontal > 120: ret 7
+        if tzgui.app.app_focus(&window, view.widget) < 0 || tzgui.app.app_step(&app) != 1: ret 8
+        stable:int = tzgui.data_identity.data_identity_find(&view.identities, 5)
+        if (gui_win.fb_desktop_caps() & 512) != 0 && (stable <= 0 || window.accessibility_status != 0): ret 9
+        if tzgui.data_view.data_view_edit_start(&view) != 1: ret 10
+        editor:int = view.editor
+        if gui_win.fb_edit_set_text(editor, "0") != 0 || tzgui.data_view.data_view_edit_commit(&view) != 1 || !view.rejected: ret 11
+        if gui_win.fb_edit_set_text(editor, "42") != 0: ret 12
+        if tzgui.data_view.data_view_column_move(&view, 1, 0) < 0 || view.column != 1 || view.edit_column != 1: ret 13
+        edges:[int;65]
+        tzgui.data_view._column_edges(&view, &bounds, &edges[0])
+        divider:int = edges[1] - 1
+        header_y:int = bounds.y + 10
+        if signal_event(&window, TZ_EVENT_BUTTON, divider, header_y, 1, 0, 0, 0) != 0 || signal_event(&window, TZ_EVENT_POINTER, divider + 35, header_y, 1, 0, 0, 0) != 0: ret 14
+        if signal_event(&window, TZ_EVENT_BUTTON, divider + 35, header_y, 0, 0, 0, 0) != 0 || view.columns[1].width != 125: ret 15
+        tzgui.data_view._column_edges(&view, &bounds, &edges[0])
+        start:int = bounds.x + 14
+        if start < edges[0] + 14: start = edges[0] + 14
+        target:int = edges[1] + 28
+        if signal_event(&window, TZ_EVENT_BUTTON, start, header_y, 1, 0, 0, 0) != 0 || signal_event(&window, TZ_EVENT_POINTER, target, header_y, 1, 0, 0, 0) != 0: ret 16
+        if signal_event(&window, TZ_EVENT_BUTTON, target, header_y, 0, 0, 0, 0) != 0 || tzgui.data_view.data_view_column_position(&view, 1) != 1:
+            say("Header move ", start, " to ", target, " position ", tzgui.data_view.data_view_column_position(&view, 1), " mode ", view.header_mode, " column ", view.header_column)
+            ret 17
+        if tzgui.data_view.data_view_sort(&view, 1, false) != 1 || tzgui.data_view.data_view_sort(&view, 1, true) != 1: ret 18
+        if tzgui.app.app_post(&window, view.widget, heartbeat, (&model) as *char, 0 as fn(*char)->int) <= 0: ret 19
+        if tzgui.app.app_step(&app) != 1 || model.heartbeat != 1 || !tzgui.data_view.data_view_query_busy(&view): ret 20
+        if tzgui.data.data_update(&index, 39, 1) != 40000 || wait_projection(&app, &view) != 0: ret 21
+        if index.order[0] != 39999 || index.selected != 5 || view.editor != editor || view.edit_column != 1: ret 22
+        draft:[char;16]
+        if gui_win.fb_edit_get_text(editor, &draft[0], 16) != 2 || str.str_eq(&draft[0], "42") == 0: ret 23
+        if signal_event(&window, TZ_EVENT_EDIT, 0, 0, 0, TZ_EDIT_SUBMIT, 0, editor) != 0 || view.editor != 0 || model.changed != 5 || model.value != 42: ret 24
+        if tzgui.data_view.data_view_filter(&view, "fifth") != 1 || wait_projection(&app, &view) != 0 || index.count != 1 || index.selected != 5: ret 25
+        if tzgui.app.app_step(&app) != 1: ret 26
+        if stable > 0 && tzgui.data_identity.data_identity_find(&view.identities, 5) != stable: ret 27
+        if tzgui.data_view.data_view_filter(&view, "") != 1 || tzgui.data_view.data_view_remove(&view) != 0 || view.widget != 0: ret 28
+        if tzgui.app.app_step(&app) != 1: ret 29
+    say("PASS 64 columns, clipping, pointer resize and reorder, responsive queries, retained editor, and cell identity")
+    ret 0

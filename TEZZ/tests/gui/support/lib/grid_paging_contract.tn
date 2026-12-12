@@ -1,0 +1,108 @@
+import "event"
+import "frame"
+import "gui_win"
+import "str"
+import "task"
+import "tzgui.app"
+import "tzgui.data"
+import "tzgui.data_paged"
+import "tzgui.data_view"
+import "tzgui.state"
+
+struct Provider:
+    url:str
+    wire:fn(str,int)->str
+    failed:int
+    fetched:int
+    released:int
+
+fn fetch(request:*TzPageRequest, page:*TzPageResult, context:*char) -> int:
+    unsafe:
+        provider:*Provider = context as *Provider
+        wait:int = 0
+        while wait < 35 && task.cancelled() == 0:
+            sleep_ms(1)
+            wait = wait + 1
+        provider[0].fetched = provider[0].fetched + 1
+        query:str = &request[0].query[0]
+        if str.str_eq(query,"error") != 0 && provider[0].failed == 0:
+            provider[0].failed = 1
+            ret -81
+        total:int = 1000
+        base:int = 1000
+        if str.str_eq(query,"latest") != 0:
+            base = 9000
+            total = 80
+        if str.str_eq(query,"empty") != 0: total = 0
+        rows:int = total - request[0].start
+        if rows < 0: rows = 0
+        if rows > request[0].limit: rows = request[0].limit
+        if tzgui.data_paged.page_result_rows(page,total,rows) != 0: ret -2
+        if rows == 0: ret 0
+        wire:fn(str,int)->str = provider[0].wire
+        text:str
+        if wire == 0: text = str.str_dup("Page")
+        else: text = wire(provider[0].url,request[0].start)
+        if text == 0: ret -3
+        defer free(text as *char)
+        i:int = 0
+        while i < rows:
+            position:int = request[0].start + i
+            identity:int = base + position
+            if request[0].descending: identity = base + total - 1 - position
+            if tzgui.data_paged.page_result_key(page,i,identity) != 0: ret -4
+            if tzgui.data_paged.page_result_cell(page,i,0,text) != 0: ret -5
+            if tzgui.data_paged.page_result_cell(page,i,1,query) != 0: ret -6
+            i = i + 1
+    ret 0
+
+fn closed(context:*char) -> int:
+    unsafe:
+        let provider = context as *Provider
+        provider[0].released = provider[0].released + 1
+    ret 0
+
+fn settle(app:*TzApp, page:*TzPagedGrid) -> int:
+    until:int = gui_win.fb_time_us() + 8500000
+    while gui_win.fb_time_us() < until:
+        if tzgui.app.app_step(app) != 1: ret -98
+        let status = tzgui.data_paged.paged_grid_status(page)
+        if status <= 0: ret status
+        sleep_ms(2)
+    ret -99
+
+fn run(url:str, wire:fn(str,int)->str) -> int:
+    app:TzApp = TzApp{}
+    window:TzAppWindow = TzAppWindow{}
+    view:TzDataView = TzDataView{}
+    page:TzPagedGrid = TzPagedGrid{}
+    provider:Provider = Provider{url:url,wire:wire}
+    unsafe:
+        defer tzgui.app.app_deinit(&app)
+        if tzgui.app.app_open(&app,&window,"Remote grid contract",280,200) != 0: ret 1
+        spec:TzWidgetSpec = TzWidgetSpec{visible:1,x:8,y:8,w:264,h:182}
+        style:TzDataViewStyle = tzgui.data_view.data_view_style()
+        options:TzPageOptions = TzPageOptions{rows:1000000,columns:2,page_size:8,pages:2,load:fetch,context:(&provider) as *char,release:closed}
+        if tzgui.data_paged.paged_grid_mount(&page,&view,&window,1,&spec,&style,&options) <= 0: ret 2
+        view.headers[0] = "Source"
+        view.headers[1] = "Filter"
+        if view.index[0].count != 1000000 || tzgui.data.data_index_bytes(view.index) != 0: ret 3
+        if tzgui.app.app_step(&app) != 1 || tzgui.data_paged.paged_grid_status(&page) != 1: ret 4
+        if tzgui.data_view.data_view_scroll(&view,872) < 0 || tzgui.data_view.data_view_query(&view,0,true,"latest") < 0: ret 5
+        if settle(&app,&page) != 0 || view.index[0].count != 80 || tzgui.data.data_key(view.index,0) != 9079: ret 6
+        text:[char;80]
+        if tzgui.data.data_read(view.index,0,1,&text[0],80) <= 0 || str.str_eq(&text[0],"latest") == 0: ret 7
+        if tzgui.data.data_read(view.index,0,0,&text[0],80) <= 0: ret 8
+        if provider.url != 0 && len(provider.url) > 0 && str.str_eq(&text[0],"Remote page 0") == 0: ret 9
+        if tzgui.app.app_focus(&window,view.widget) != 0: ret 10
+        end:GuiEvent = GuiEvent{kind:TZ_EVENT_KEY,key:35}
+        if tzgui.app.app_send_event(&window,&end) != 0 || view.pending_position != 80: ret 11
+        if settle(&app,&page) != 0 || view.index[0].selected != 9000 || view.pending_position != 0: ret 12
+        if tzgui.data_view.data_view_filter(&view,"error") < 0 || settle(&app,&page) != -81: ret 13
+        if tzgui.data_paged.paged_grid_retry(&page) != 0 || settle(&app,&page) != 0 || view.index[0].count != 1000: ret 14
+        if tzgui.data_view.data_view_filter(&view,"empty") < 0 || settle(&app,&page) != 0 || view.index[0].count != 0: ret 15
+        if tzgui.data_view.data_view_filter(&view,"") < 0 || tzgui.data_paged.paged_grid_status(&page) != 1: ret 16
+        if tzgui.app.app_close(&window) != 0 || tzgui.app.app_step(&app) != 0 || tzgui.app.app_deinit(&app) != 0: ret 17
+        if provider.released != 1 || tzgui.data_paged.paged_grid_status(&page) != -1: ret 18
+    say("PASS bounded paging, discarded superseded results, unloaded keyboard target, failure and retry, empty query and close")
+    ret 0

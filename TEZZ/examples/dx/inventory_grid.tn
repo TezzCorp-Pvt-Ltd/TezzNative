@@ -1,0 +1,155 @@
+import "event"
+import "gui"
+import "str"
+import "tzgui"
+import "tzgui.app"
+import "tzgui.controls"
+import "tzgui.data"
+import "tzgui.data_view"
+
+struct Inventory:
+    units:*int
+    labels:[str;24]
+    search:TzTextInput
+    index:TzDataIndex
+    view:TzDataView
+
+fn item_name(row:int) -> str:
+    unsafe:
+        number:str = str.str_pad_int(row + 1, 5)
+        if number == 0: ret 0 as str
+        defer free(number as *char)
+        ret str.str_cat("Item ", number)
+
+fn units(inventory:*Inventory, row:int) -> int:
+    unsafe:
+        value:int = inventory[0].units[row]
+        if value > 0: ret value
+        ret row % 100 + 1
+
+fn copy_value(value:str, out:*char, capacity:int) -> int:
+    if value == 0 || len(value) >= capacity: ret -1
+    unsafe:
+        memcpy(out, value as *char, len(value) + 1)
+    ret len(value)
+
+fn read(context:*char, row:int, column:int, out:*char, capacity:int) -> int:
+    unsafe:
+        inventory:*Inventory = context as *Inventory
+        if column == 2:
+            if units(inventory,row) < 20: ret copy_value("Low stock",out,capacity)
+            ret copy_value("Available",out,capacity)
+        value:str
+        if column == 0: value = item_name(row)
+        else if column == 1: value = str.int_to_str(units(inventory,row))
+        else: value = str.str_pad_int((row * 7 + column * 3) % 1000, 3)
+        if value == 0: ret -1
+        defer free(value as *char)
+        ret copy_value(value,out,capacity)
+
+fn compare(context:*char, left:int, right:int, column:int) -> int:
+    if column == 0: ret left - right
+    unsafe:
+        inventory:*Inventory = context as *Inventory
+        if column == 1: ret units(inventory,left) - units(inventory,right)
+        if column == 2: ret ((units(inventory,left) < 20) as int) - ((units(inventory,right) < 20) as int)
+    ret (left * 7 + column * 3) % 1000 - (right * 7 + column * 3) % 1000
+
+fn match(context:*char, row:int, query:str) -> bool:
+    unsafe:
+        label:str = item_name(row)
+        if label == 0: ret false
+        defer free(label as *char)
+        ret tzgui.data._contains(label,query)
+
+fn write(context:*char, row:int, column:int, value:str) -> int:
+    if column != 1 || len(value) == 0 || len(value) > 3: ret 1
+    n:int = str.str_to_int(value)
+    if n < 1 || n > 999: ret 1
+    unsafe:
+        inventory:*Inventory = context as *Inventory
+        inventory[0].units[row] = n
+    ret 0
+
+fn prepare(window:*TzAppWindow, resized:bool) -> int:
+    unsafe:
+        let inventory = window[0].context as *Inventory
+        ret tzgui.controls.text_input_sync(&inventory[0].search)
+
+fn event(window:*TzAppWindow, ev:*GuiEvent) -> int:
+    unsafe:
+        let inventory = window[0].context as *Inventory
+        if ev[0].kind == TZ_EVENT_EDIT && ev[0].key == TZ_EDIT_CHANGED && ev[0].data == inventory[0].search.handle:
+            query:[char;257]
+            if tzgui.controls.text_input_get(&inventory[0].search,&query[0],257) < 0: ret 0
+            if tzgui.data_view.data_view_filter(&inventory[0].view,&query[0]) < 0: ret -1
+            ret 1
+    ret 0
+
+fn mount(window:*TzAppWindow, inventory:*Inventory, rows:int) -> int:
+    unsafe:
+        window[0].context = inventory as *char
+        window[0].handlers.event = event
+        window[0].handlers.prepare = prepare
+        source:TzDataSource = TzDataSource{rows:rows,columns:24,context:inventory as *char,read:read,compare:compare,matches:match,write:write}
+        if tzgui.data.data_init(&inventory[0].index,&source) != 0: ret -2
+        input:TzWidgetSpec = TzWidgetSpec{kind:1,visible:1,x:16,y:14,w:350,h:35}
+        editor:int = tzgui.widget_add(&window[0].tree,&input)
+        if editor <= 0 || tzgui.controls.text_input_open(&inventory[0].search,window,editor,0,128) != 0: ret -3
+        tzgui.controls.text_input_label(&inventory[0].search,"Filter inventory")
+        hint:TzWidgetSpec = TzWidgetSpec{kind:2,visible:1,x:382,y:14,w:415,h:35,fg:0xE5EEF9,text:"Filter by item name. Press F2 on Units to edit."}
+        if tzgui.widget_add(&window[0].tree,&hint) <= 0: ret -4
+        area:TzWidgetSpec = TzWidgetSpec{kind:1,visible:1,x:16,y:60,w:800,h:440}
+        style:TzDataViewStyle = tzgui.data_view.data_view_style()
+        let view = &inventory[0].view
+        if tzgui.data_view.data_view_mount(view,window,1,&area,&inventory[0].index,&style) <= 0: ret -5
+        tzgui.widget_set_accessible_name(&window[0].tree,view[0].widget,"Inventory grid")
+        view[0].headers[0] = "Item"
+        view[0].headers[1] = "Units"
+        view[0].headers[2] = "Status"
+        view[0].headers[3] = "Aisle"
+        c:int = 0
+        while c < 24:
+            if c >= 4:
+                n:str = str.int_to_str(c - 3)
+                if n == 0: ret -6
+                inventory[0].labels[c] = str.str_cat("Metric ",n)
+                free(n as *char)
+                if inventory[0].labels[c] == 0: ret -6
+                view[0].headers[c] = inventory[0].labels[c]
+            config:TzDataColumn = TzDataColumn{width:84,minimum:56,maximum:400,readonly:c != 1}
+            if c == 0 || c == 2: config.width = 144
+            if tzgui.data_view.data_view_column_configure(view,c,&config) < 0: ret -7
+            c = c + 1
+        ret tzgui.data_view.data_view_select(view,1,1)
+
+fn free_inventory(inventory:*Inventory) -> int:
+    unsafe:
+        i:int = 4
+        while i < 24:
+            if inventory[0].labels[i] != 0: free(inventory[0].labels[i] as *char)
+            i = i + 1
+        free(inventory[0].units)
+    ret 0
+
+fn main() -> int:
+    inventory:Inventory = Inventory{}
+    app:TzApp = TzApp{}
+    window:TzAppWindow = TzAppWindow{}
+    rows:int = 25000
+    unsafe:
+        inventory.units = malloc(rows * sizeof(int)) as *int
+        if inventory.units == 0: ret 1
+        defer free_inventory(&inventory)
+        i:int = 0
+        while i < rows:
+            inventory.units[i] = 0
+            i = i + 1
+        defer tzgui.data.data_deinit(&inventory.index)
+        defer tzgui.app.app_deinit(&app)
+        if tzgui.app.app_open(&app,&window,"TezzNative Inventory",832,520) != 0: ret 2
+        status:int = mount(&window,&inventory,rows)
+        if status < 0:
+            say("Inventory initialization failed with code ", status)
+            ret 3
+        ret tzgui.app.app_run(&app)
