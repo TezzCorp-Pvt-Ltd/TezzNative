@@ -730,9 +730,8 @@ backend. macOS verification remains deferred.
 
 ### Phase 21 · Desktop services and release verification
 
-**Status** · Print, accessibility, and portable release gates are implemented.
-The elevated ARM64 all-users MSI lifecycle passed. Physical Windows display,
-touch, and manual Narrator checks remain open.
+**Status** · Print, accessibility, and package verification passed on the
+available Windows and Linux targets.
 
 - Shared TezzNative pagination uses physical page dimensions and margins.
   The preview, PDF export, and native print paths call the same page renderer.
@@ -748,7 +747,8 @@ touch, and manual Narrator checks remain open.
   Letter, Legal, and unmatched custom dimensions with a Letter fallback.
   The printer's configured default remained Letter. On Linux, the GTK
   Print portal saved the requested page and Orca spoke the page change,
-  cancellation, and submission in an isolated desktop session.
+  cancellation, and submission in an isolated desktop session. The manual
+  Windows Narrator session spoke "Page 2 of 2" when the preview advanced.
 - PDF checks render portrait and landscape output, verify page selection and
   clipped previews, and check that cancellation and render errors preserve an
   existing output file. X11, Weston, and Sway tests cover portal discovery,
@@ -761,9 +761,8 @@ touch, and manual Narrator checks remain open.
   Linux ARM64 and x64 verify the DEB lifecycle. Linux i386 uses a separate
   dependency sysroot and install root.
 
-Physical mixed-DPI Windows displays, touchscreen input, and a manual Windows
-Narrator session still need verification. Phase 14 tracks the deferred macOS
-backend.
+Physical mixed-DPI Windows displays and touchscreen input still need
+verification. Phase 14 tracks the deferred macOS backend.
 
 [Printing and print preview](GUI_CORE.md#printing-and-print-preview)
 [Package lifecycle gates](../application/README.md#verify-a-desktop-package-release)
