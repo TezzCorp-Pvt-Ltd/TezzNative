@@ -26,6 +26,12 @@ support notes.
 
 ### Live GUI tools and tests
 
+- Reworked the TCSS Designer and audio controls preview with responsive
+  panels, clearer typography, and scrollable content. The preview discovers
+  companion TCSS automatically, and new GUI projects include that stylesheet.
+- Native text inputs now follow retained layout, clipping, and DPI changes.
+  Sliders and progress indicators reserve separate space for their captions,
+  and slider pointer handling uses the painted track in both writing directions.
 - Added opt-in GPU drawing of retained widget geometry and native text
   textures with software recovery on Windows and Linux.
 - Component previews now exercise the standard retained controls. Whole-app

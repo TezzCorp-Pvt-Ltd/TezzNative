@@ -1,10 +1,14 @@
+import "event"
 import "frame"
+import "gui_win"
+import "io"
 import "str"
 import "tzcss"
 import "tzgui"
+import "tzgui.accessibility"
 import "tzgui.app"
-import "tzgui.component"
 import "tzgui.controls"
+import "tzgui.geometry"
 import "tzgui.inspector"
 import "tzgui.layout"
 import "tzgui.preview"
@@ -16,6 +20,8 @@ import "./tezz_gui_design.tn"
 extern fn gui_preview_file_stamp(path:str, fields:*i64, capacity:int) -> int
 
 struct PreviewControls:
+    toolbar:int
+    divider:int
     reload:int
     restart:int
     inspector:int
@@ -63,6 +69,13 @@ struct PreviewWork:
     sheet:TzCssSheet
     env:TzCssEnvironment
 
+let PREVIEW_BACKDROP:int = 0x101823
+let PREVIEW_TOOLBAR:int = 0x161F2D
+let PREVIEW_DIVIDER:int = 0x2D3B4F
+let PREVIEW_TEXT:int = 0xECF3FB
+let PREVIEW_MUTED:int = 0xA7B6CA
+let PREVIEW_READY:int = 0x80DDB1
+
 fn usage() -> int:
     say("tezz gui preview <component.tn> [--width N] [--height N] [--stylesheet <file.tcss>]")
     say("    [--watch-file <path>] [--no-watch] [--check] [--snapshot <file.ppm>] [--gpu]")
@@ -93,20 +106,130 @@ fn _description(update:*TzPreviewUpdate, status:int) -> str:
             ret "Component compilation failed. See the terminal for details."
     ret "Could not load the component."
 
-fn _widget(tree:*TzWidgetTree, kind:int, x:int, y:int, w:int, h:int, text:str) -> int:
-    unsafe:
-        spec:TzWidgetSpec = TzWidgetSpec{kind:kind, visible:1, x:x, y:y, w:w, h:h, bg:0x263E50, fg:0xEAF2F8, text:text}
-        ret tzgui.widget_add(&tree[0], &spec)
+fn _px(dip:int, dpi:int) -> int:
+    if dpi < 1: dpi = 96
+    ret (dip * dpi + 48) / 96
 
-fn _shell(tree:*TzWidgetTree, width:int, height:int, controls:*PreviewControls) -> int:
-    if tzgui.tree.tree_set_clear_color(tree, 0x14202B) != 0: ret -1
-    span:int = frame._tz_min(width, 360)
-    controls[0].reload = _widget(tree, 3, 12 * span / 360, 10, 105 * span / 360, 34, "Reload code")
-    controls[0].restart = _widget(tree, 3, 125 * span / 360, 10, 120 * span / 360, 34, "Restart preview")
-    controls[0].inspector = _widget(tree, 3, 253 * span / 360, 10, 82 * span / 360, 34, "Inspect")
-    controls[0].status = _widget(tree, 2, 12, 48, width - 24, 25, "")
-    controls[0].content = _widget(tree, 1, 0, 80, width, height, "")
-    if controls[0].reload <= 0 || controls[0].restart <= 0 || controls[0].inspector <= 0 || controls[0].status <= 0 || controls[0].content <= 0: ret -2
+fn _compact(width:int, dpi:int) -> bool:
+    ret width < _px(580, dpi)
+
+fn _toolbar_height(width:int, dpi:int) -> int:
+    if _compact(width, dpi): ret _px(94, dpi)
+    ret _px(64, dpi)
+
+fn _shell_widget(tree:*TzWidgetTree, kind:int, background:int, foreground:int, text:str) -> int:
+    unsafe:
+        spec:TzWidgetSpec = TzWidgetSpec{kind:kind, visible:1, w:1, h:1, bg:background, fg:foreground, text:text}
+        id:int = tzgui.widget_add(tree, &spec)
+        if id <= 0 || kind != 1: ret id
+        style:TzWidgetStyle = TzWidgetStyle{bg:background,fg:foreground}
+        if tzgui.layout.widget_set_style(tree, id, &style) != 0: ret -1
+        ret id
+
+fn _toolbar_button(tree:*TzWidgetTree, id:int, dpi:int, primary:bool) -> int:
+    background:int = 0x202D3D
+    hover:int = 0x2A3A4E
+    pressed:int = 0x192433
+    border:int = 0x3A4A60
+    if primary:
+        background = 0x235550
+        hover = 0x2A6761
+        pressed = 0x19413D
+        border = 0x48867C
+    unsafe:
+        style:TzWidgetStyle = TzWidgetStyle{bg:background,fg:PREVIEW_TEXT,border_color:border,border_width:1,radius:_px(9,dpi),hover_bg:hover,pressed_bg:pressed,focus_color:0x93DED4,hover_border:0x729295,text_align:1,font_size:_px(14,dpi),font_weight:600}
+        ret tzgui.layout.widget_set_style(tree, id, &style)
+
+fn _place_shell(tree:*TzWidgetTree, controls:*PreviewControls, width:int, height:int, dpi:int) -> int:
+    compact:bool = _compact(width,dpi)
+    margin:int = _px(16,dpi)
+    gap:int = _px(8,dpi)
+    bar:int = _toolbar_height(width,dpi)
+    first:int = _px(106,dpi)
+    second:int = _px(126,dpi)
+    third:int = _px(84,dpi)
+    status_x:int = margin + first + second + third + 3 * gap
+    status_y:int = _px(22,dpi)
+    status_h:int = bar - status_y - _px(4,dpi)
+    x:int = margin
+    short:bool = width < _px(355,dpi)
+    if compact:
+        available:int = frame._tz_max(3, width - 2 * margin - 2 * gap)
+        first = available / 3
+        second = available / 3 + _px(10,dpi)
+        third = frame._tz_max(1, available - first - second)
+        status_x = margin
+        status_y = _px(59,dpi)
+        status_h = bar - status_y - _px(4,dpi)
+    reload_label:str = "Reload code"
+    restart_label:str = "Restart preview"
+    if short:
+        reload_label = "Reload"
+        restart_label = "Restart"
+    if tzgui.widget_set_text(tree, controls[0].reload, reload_label) < 0 || tzgui.widget_set_text(tree, controls[0].restart, restart_label) < 0: ret -1
+    top:int = _px(11,dpi)
+    button_h:int = _px(42,dpi)
+    tzgui.widget_update_bounds(tree, controls[0].toolbar, 0, 0, width, bar)
+    tzgui.widget_update_bounds(tree, controls[0].divider, 0, bar - 1, width, 1)
+    tzgui.widget_update_bounds(tree, controls[0].reload, x, top, first, button_h)
+    x += first + gap
+    tzgui.widget_update_bounds(tree, controls[0].restart, x, top, second, button_h)
+    x += second + gap
+    tzgui.widget_update_bounds(tree, controls[0].inspector, x, top, third, button_h)
+    tzgui.widget_update_bounds(tree, controls[0].status, status_x, status_y, width - status_x - margin, status_h)
+    tzgui.widget_update_bounds(tree, controls[0].content, 0, bar, width, frame._tz_max(1, height - bar))
+    if _toolbar_button(tree, controls[0].reload, dpi, true) != 0 || _toolbar_button(tree, controls[0].restart, dpi, false) != 0 || _toolbar_button(tree, controls[0].inspector, dpi, false) != 0: ret -1
+    unsafe:
+        align:int = 2
+        if compact: align = 0
+        slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, controls[0].status)
+        color:int = tree[0].widgets[slot].fg
+        style:TzWidgetStyle = TzWidgetStyle{bg:PREVIEW_TOOLBAR,fg:color,text_align:align,font_size:_px(13,dpi),font_weight:500}
+        if tzgui.layout.widget_set_style(tree, controls[0].status, &style) != 0: ret -1
+        tree[0].widgets[slot].responsive.text_wrap = 1
+    ret 0
+
+fn _shell(tree:*TzWidgetTree, width:int, height:int, dpi:int, controls:*PreviewControls) -> int:
+    if tzgui.tree.tree_set_clear_color(tree, PREVIEW_BACKDROP) != 0: ret -1
+    controls[0].toolbar = _shell_widget(tree, 1, PREVIEW_TOOLBAR, PREVIEW_MUTED, "")
+    controls[0].divider = _shell_widget(tree, 1, PREVIEW_DIVIDER, PREVIEW_MUTED, "")
+    controls[0].reload = _shell_widget(tree, 3, PREVIEW_TOOLBAR, PREVIEW_TEXT, "Reload code")
+    controls[0].restart = _shell_widget(tree, 3, PREVIEW_TOOLBAR, PREVIEW_TEXT, "Restart preview")
+    controls[0].inspector = _shell_widget(tree, 3, PREVIEW_TOOLBAR, PREVIEW_TEXT, "Inspect")
+    controls[0].status = _shell_widget(tree, 2, PREVIEW_TOOLBAR, PREVIEW_MUTED, "")
+    controls[0].content = _shell_widget(tree, 1, PREVIEW_BACKDROP, PREVIEW_MUTED, "")
+    if controls[0].toolbar <= 0 || controls[0].divider <= 0 || controls[0].reload <= 0 || controls[0].restart <= 0 || controls[0].inspector <= 0 || controls[0].status <= 0 || controls[0].content <= 0: ret -1
+    tzgui.accessibility.widget_set_accessible_name(tree, controls[0].reload, "Reload code")
+    tzgui.accessibility.widget_set_accessible_name(tree, controls[0].restart, "Restart preview")
+    ret _place_shell(tree, controls, width, height, dpi)
+
+fn _fit_content(tree:*TzWidgetTree, content:int, ids:*int, count:int, dpi:int) -> int:
+    unsafe:
+        viewport:TzRect
+        if tzgui.widget_get_bounds(tree, content, &viewport) != 0: ret -1
+        scrollbar:int = _px(12,dpi)
+        if tzgui.widget_set_scrollbars(tree, content, scrollbar) != 0: ret -1
+        // A vertical scrollbar reduces the width available to responsive children.
+        iteration:int = 0
+        while iteration < 2:
+            width:int = 0
+            height:int = 1
+            i:int = 0
+            while i < count:
+                slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, ids[i])
+                if tzgui.geometry._tree_effective_visible(tree, slot) != 0:
+                    box:TzRect
+                    tzgui.geometry._tree_screen_rect(tree, slot, &box)
+                    width = frame._tz_max(width, box.x + box.w - viewport.x)
+                    height = frame._tz_max(height, box.y + box.h - viewport.y)
+                i += 1
+            available:int = viewport.w
+            if height > viewport.h && scrollbar < viewport.w - 1 && scrollbar < viewport.h - 1:
+                available -= scrollbar
+            if iteration == 0 || width <= available: width = 0
+            if tzgui.widget_set_viewport(tree, content, width, height) < 0: ret -1
+            if tzgui.layout.tree_layout(tree) < 0: ret -1
+            iteration += 1
     ret 0
 
 fn _focused_key(view:*PreviewWindow, focus:int) -> int:
@@ -143,17 +266,21 @@ fn _apply_preview(window:*TzAppWindow, view:*PreviewWindow, job:*PreviewWork) ->
     controls:PreviewControls
     ids:[int;256]
     unsafe:
-        width:int = job[0].update.request.width
-        height:int = job[0].update.request.height
-        if tzgui.tree.tree_init(&replacement, width, height + 80) != 0: ret -1
+        width:int = window[0].tree.width
+        height:int = window[0].tree.height
+        if tzgui.tree.tree_init(&replacement, width, height) != 0: ret -1
         defer tzgui.tree.tree_deinit(&replacement)
-        if _shell(&replacement, width, height, &controls) != 0: ret -1
+        if _shell(&replacement, width, height, view[0].env.dpi, &controls) != 0: ret -1
         sheet:*TzCssSheet = &view[0].sheet
         if job[0].stylesheet != 0: sheet = &job[0].sheet
         preview:*TzPreviewFrame = &job[0].update.frame
         if tzgui.preview.preview_mount_interactive(&replacement, preview, controls.content, &ids[0], len(ids), sheet, &job[0].env, _changed, view as *char) < 0: ret -1
-        if tzgui.tree.tree_resize(&replacement, window[0].tree.width, window[0].tree.height) < 0: ret -1
         if tzgui.layout.tree_layout(&replacement) < 0: ret -1
+        if _fit_content(&replacement, controls.content, &ids[0], preview[0].count, view[0].env.dpi) != 0: ret -1
+        scroll_x:int = 0
+        scroll_y:int = 0
+        if tzgui.widget_scroll_get(&window[0].tree, view[0].controls.content, &scroll_x, &scroll_y) == 0:
+            tzgui.widget_scroll_to(&replacement, controls.content, scroll_x, scroll_y)
         focus:int = _focused_key(view, window[0].tree.focus_id)
         previous:TzWidgetTree = window[0].tree
         window[0].tree = replacement
@@ -171,6 +298,10 @@ fn _apply_preview(window:*TzAppWindow, view:*PreviewWindow, job:*PreviewWork) ->
 
 fn _status(window:*TzAppWindow, view:*PreviewWindow, text:str) -> int:
     unsafe:
+        color:int = 0xF5C78F
+        if str.str_eq(text, "Preview ready"): color = PREVIEW_READY
+        if str.str_eq(text, "Loading component code"): color = PREVIEW_MUTED
+        tzgui.widget_set_colors(&window[0].tree, view[0].controls.status, PREVIEW_TOOLBAR, color)
         ret tzgui.widget_set_text_copy(&window[0].tree, view[0].controls.status, text)
 
 fn _run_work(data:*char) -> int:
@@ -330,17 +461,29 @@ fn _watch_file(view:*PreviewWindow, path:str) -> int:
     view[0].file_count += 1
     ret 0
 
+fn _companion_stylesheet(source:str) -> str:
+    stem:str = io.path_strip_ext(source)
+    if stem == 0: ret 0 as str
+    defer free(stem)
+    path:str = str.str_cat(stem, ".tcss")
+    if path == 0 || io.file_exists(path) != 0: ret path
+    free(path)
+    ret 0 as str
+
 fn _prepare(window:*TzAppWindow, resized:bool) -> int:
     unsafe:
         view:*PreviewWindow = window[0].context as *PreviewWindow
         width:int = frame._tz_min(8192, window[0].tree.width)
-        height:int = frame._tz_max(1, frame._tz_min(8192, window[0].tree.height - 80))
-        current:TzCssEnvironment = tzcss.css_window_environment(&window[0].native, width, height)
-        if width != view[0].width || height != view[0].height || current.dpi != view[0].env.dpi || current.theme != view[0].env.theme || current.reduced_motion != view[0].env.reduced_motion:
+        current:TzCssEnvironment = tzcss.css_window_environment(&window[0].native, width, window[0].tree.height)
+        height:int = frame._tz_max(1, frame._tz_min(8192, current.height - _toolbar_height(width,current.dpi)))
+        current.height = height
+        if resized || width != view[0].width || height != view[0].height || current.dpi != view[0].env.dpi || current.theme != view[0].env.theme || current.reduced_motion != view[0].env.reduced_motion:
             view[0].width = width
             view[0].height = height
             view[0].env = current
             view[0].refresh = true
+            if _place_shell(&window[0].tree, &view[0].controls, window[0].tree.width, window[0].tree.height, current.dpi) != 0: ret -1
+            if tzgui.layout.tree_layout(&window[0].tree) < 0: ret -1
         ret _schedule(window, view as *char)
 
 fn _activate(window:*TzAppWindow, widget:int) -> int:
@@ -362,6 +505,31 @@ fn _activate(window:*TzAppWindow, widget:int) -> int:
                     ret _status(window, view, "Input is waiting for the component")
         ret _schedule(window, view as *char)
 
+fn _input(window:*TzAppWindow, event:*GuiEvent) -> int:
+    if event[0].kind != TZ_EVENT_KEY || event[0].mods != 0: ret 0
+    if event[0].key != 33 && event[0].key != 34: ret 0 // Page Up, Page Down
+    unsafe:
+        view:*PreviewWindow = window[0].context as *PreviewWindow
+        content:int = view[0].controls.content
+        tree:*TzWidgetTree = &window[0].tree
+        box:TzRect
+        x:int = 0
+        y:int = 0
+        if tzgui.widget_get_bounds(tree, content, &box) < 0 || tzgui.widget_scroll_get(tree, content, &x, &y) < 0: ret -1
+        distance:int = frame._tz_max(1, box.h - _px(24,view[0].env.dpi))
+        if event[0].key == 33: distance = -distance
+        ret tzgui.widget_scroll_to(tree, content, x, y + distance)
+
+fn _check_mount(tree:*TzWidgetTree, job:*PreviewWork) -> int:
+    ids:[int;256]
+    unsafe:
+        if tzgui.tree.tree_set_clear_color(tree, PREVIEW_BACKDROP) != 0: ret -1
+        content:int = _shell_widget(tree, 1, PREVIEW_BACKDROP, PREVIEW_MUTED, "")
+        if content <= 0 || tzgui.widget_update_bounds(tree, content, 0, 0, tree[0].width, tree[0].height) < 0: ret -1
+        count:int = tzgui.preview.preview_mount_styled(tree, &job[0].update.frame, content, &ids[0], len(ids), &job[0].sheet, &job[0].env)
+        if count < 0 || tzgui.layout.tree_layout(tree) < 0: ret -1
+        ret _fit_content(tree, content, &ids[0], count, job[0].env.dpi)
+
 fn _check(view:*PreviewWindow, snapshot:str) -> int:
     unsafe:
         job:*PreviewWork = malloc(sizeof(PreviewWork)) as *PreviewWork
@@ -378,19 +546,17 @@ fn _check(view:*PreviewWindow, snapshot:str) -> int:
         if status != 0:
             say(_description(&job[0].update, status))
             ret 1
-        ids:[int;256]
         if snapshot != 0:
             test:TzWidgetTest = TzWidgetTest{}
             if tzgui.testing.test_open(&test, view[0].width, view[0].height) != 0: ret 1
             defer tzgui.testing.test_close(&test)
-            if tzgui.preview.preview_mount_styled(&test.window.tree, &job[0].update.frame, 0, &ids[0], len(ids), &job[0].sheet, &job[0].env) < 0: ret 1
+            if _check_mount(&test.window.tree, job) != 0: ret 1
             if tzgui.testing.test_pump(&test, 0) != 1 || tzgui.testing.screenshot_write(&test.window.native.surf, snapshot) != 0: ret 1
         else:
             tree:TzWidgetTree = TzWidgetTree{}
             if tzgui.tree.tree_init(&tree, view[0].width, view[0].height) != 0: ret 1
             defer tzgui.tree.tree_deinit(&tree)
-            if tzgui.preview.preview_mount_styled(&tree, &job[0].update.frame, 0, &ids[0], len(ids), &job[0].sheet, &job[0].env) < 0: ret 1
-            if tzgui.layout.tree_layout(&tree) < 0: ret 1
+            if _check_mount(&tree, job) != 0: ret 1
         say("Preview checked with ", job[0].update.frame.count, " widgets and state schema ", job[0].update.frame.schema)
     ret 0
 
@@ -444,6 +610,11 @@ fn main() -> int:
                     ret 2
         i += 1
     if view.session.compiler == 0 || view.width < 1 || view.height < 1: ret 2
+    companion:str = 0 as str
+    if view.stylesheet == 0:
+        companion = _companion_stylesheet(view.session.source)
+        view.stylesheet = companion
+    defer free(companion)
     if gpu && check:
         say("GPU drawing requires a live preview window.")
         ret 2
@@ -452,22 +623,28 @@ fn main() -> int:
         view.scan = malloc(sizeof(PreviewFileStamp) * (args_count() + 2)) as *PreviewFileStamp
         if view.scan == 0: ret 1
     defer free(view.scan)
-    if view.width < 360: view.width = 360
+    if view.width < 320: view.width = 320
     app:TzApp = TzApp{}
     window:TzAppWindow = TzAppWindow{}
     unsafe:
         defer tzgui.preview.preview_close(&view.session)
         defer tzcss.css_sheet_deinit(&view.sheet)
         defer _release_pending(&view)
-        if tzgui.app.app_open(&app, &window, "TezzNative Component Preview", view.width, view.height + 80) != 0: ret 1
+        if tzgui.app.app_open(&app, &window, "TezzNative Component Preview", view.width, view.height + _toolbar_height(view.width,96)) != 0: ret 1
         defer tzgui.app.app_deinit(&app)
+        gui_win.fb_window_limits(320, 180, 0, 0)
         if gpu && tzgui.app.app_set_gpu_drawing(&window, true) != 0:
             say("GPU drawing is unavailable for this preview. Using software rendering.")
-        if _shell(&window.tree, view.width, view.height, &view.controls) != 0: ret 1
+        if tzgui.tree.tree_resize(&window.tree, window.native.surf.width, window.native.surf.height) < 0: ret 1
+        view.env = tzcss.css_window_environment(&window.native, window.tree.width, window.tree.height)
+        view.width = window.tree.width
+        view.height = frame._tz_max(1, window.tree.height - _toolbar_height(view.width,view.env.dpi))
+        view.env.height = view.height
+        if _shell(&window.tree, window.tree.width, window.tree.height, view.env.dpi, &view.controls) != 0: ret 1
         window.context = (&view) as *char
+        window.handlers.event = _input
         window.handlers.activate = _activate
         window.handlers.prepare = _prepare
-        view.env = tzcss.css_window_environment(&window.native, view.width, view.height)
         _watch_file(&view, view.session.source)
         _watch_file(&view, view.stylesheet)
         view.reload = true

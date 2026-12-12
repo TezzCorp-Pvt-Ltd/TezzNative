@@ -379,10 +379,10 @@ fn _tree_mark_interaction(tree:*TzWidgetTree, widget_id:int) -> int:
 fn _tree_sort_widgets(tree:*TzWidgetTree, idxs:*int, n:int) -> int:
   ret _tree_sort_slots(tree, idxs, n, TZ_SORT_STACK)
 
-fn _tree_font_size(tree:*TzWidgetTree, slot:int) -> int:
-  size:int = tree[0].widgets[slot].font_size
+fn _widget_font_size(widget:*TzWidget) -> int:
+  size:int = widget[0].font_size
   if size <= 0:
-    scale:int = tree[0].widgets[slot].text_scale
+    scale:int = widget[0].text_scale
     if scale < 1:
       scale = 1
     size = 15 * scale
@@ -391,6 +391,9 @@ fn _tree_font_size(tree:*TzWidgetTree, slot:int) -> int:
   if size > 192:
     size = 192
   ret size
+
+fn _tree_font_size(tree:*TzWidgetTree, slot:int) -> int:
+  ret _widget_font_size(&tree[0].widgets[slot])
 
 fn _tree_font_weight(tree:*TzWidgetTree, slot:int) -> int:
   weight:int = tree[0].widgets[slot].font_weight
@@ -521,7 +524,16 @@ fn _intrinsic_width(tree:*TzWidgetTree, slot:int, minimum:bool) -> int:
       if measured > width: width = measured
     if i == 0: i = _text_next(text, 0)
     text = (text as *char + i) as str
-  ret width + widget[0].pad_left + widget[0].pad_right
+  leading:int = widget[0].pad_left
+  trailing:int = widget[0].pad_right
+  if widget[0].control_role >= TZ_ROLE_TOGGLE && widget[0].control_role <= TZ_ROLE_RADIO:
+    marker:int = widget[0].control_size
+    if marker <= 0: marker = size + 1
+    if widget[0].control_role == TZ_ROLE_TOGGLE: marker *= 2
+    reserve:int = marker + frame._tz_max(3, size / 3) * 3
+    if widget[0].resolved_direction == 2: trailing = frame._tz_max(trailing, reserve)
+    else: leading = frame._tz_max(leading, reserve)
+  ret width + leading + trailing
 
 struct TzWidgetTextPlacement:
   x:int
@@ -563,8 +575,59 @@ fn _text_placement(text:str, rect:*TzRect, align:int, size:int, weight:int, fami
   out[0].ink.h = ink_height
   ret 1
 
-fn _tree_content_rect(widget:*TzWidget, rect:*TzRect) -> TzRect:
+fn _tree_padded_rect(widget:*TzWidget, rect:*TzRect) -> TzRect:
   ret TzRect{x:rect[0].x + widget[0].pad_left, y:rect[0].y + widget[0].pad_top, w:rect[0].w - widget[0].pad_left - widget[0].pad_right, h:rect[0].h - widget[0].pad_top - widget[0].pad_bottom}
+
+fn _tree_control_regions(widget:*TzWidget, rect:*TzRect, indicator:*TzRect) -> TzRect:
+  caption:TzRect = _tree_padded_rect(widget, rect)
+  indicator[0] = TzRect{}
+  role:int = widget[0].control_role
+  if role < TZ_ROLE_TOGGLE || role > TZ_ROLE_PROGRESS || rect[0].w < 1 || rect[0].h < 1: ret caption
+  font:int = _widget_font_size(widget)
+  gap:int = frame._tz_max(3, font / 3)
+  labeled:bool = widget[0].text != 0 && widget[0].text[0] != 0 as char
+  if role >= TZ_ROLE_SLIDER:
+    if caption.w < 1 || caption.h < 1: ret caption
+    indicator[0] = caption
+    if labeled:
+      if caption.h < 2:
+        indicator[0].h = 0
+        ret caption
+      line:int = frame._tz_min((font * 5 + 3) / 4, frame._tz_max(1, (caption.h * 2) / 3))
+      spacing:int = frame._tz_min(gap, caption.h - line - 1)
+      indicator[0].y += line + spacing
+      indicator[0].h -= line + spacing
+      caption.h = line
+    ret caption
+  inset:int = frame._tz_min(gap * 2, (rect[0].w - 1) / 4)
+  height:int = widget[0].control_size
+  if height <= 0: height = font + 1
+  height = frame._tz_min(height, caption.h)
+  height = frame._tz_min(height, rect[0].w - inset * 2)
+  if height < 1: ret caption
+  width:int = height
+  if role == TZ_ROLE_TOGGLE:
+    width = frame._tz_min(height * 2, rect[0].w - inset * 2)
+    height = frame._tz_min(height, width * 2 / 3)
+  if height < 1: ret caption
+  x:int = rect[0].x + inset
+  rtl:bool = widget[0].resolved_direction == 2
+  if rtl: x = rect[0].x + rect[0].w - inset - width
+  if !labeled: x = rect[0].x + (rect[0].w - width) / 2
+  indicator[0] = TzRect{x:x,y:caption.y + (caption.h - height) / 2,w:width,h:height}
+  if !labeled: ret caption
+  if rtl:
+    caption.w = frame._tz_min(caption.x + caption.w, x - gap) - caption.x
+  else:
+    end:int = caption.x + caption.w
+    caption.x = frame._tz_max(caption.x, x + width + gap)
+    caption.w = end - caption.x
+  ret caption
+
+fn _tree_content_rect(widget:*TzWidget, rect:*TzRect) -> TzRect:
+  if widget[0].control_role < TZ_ROLE_TOGGLE: ret _tree_padded_rect(widget, rect)
+  indicator:TzRect
+  ret _tree_control_regions(widget, rect, &indicator)
 
 fn _tree_draw_text(tree:*TzWidgetTree, surface:*GuiSurface, slot:int, rect:*TzRect, color:int, clip:*TzRect) -> int:
   widget:*TzWidget = &tree[0].widgets[slot]
@@ -721,6 +784,13 @@ fn _tree_draw_widget(tree:*TzWidgetTree, surface:*GuiSurface, slot:int, draw_tex
   _tree_screen_rect(tree, slot, &rect)
   ret _tree_draw_item(tree, surface, slot, rect, clip, draw_text)
 
+fn _tree_widget_background(tree:*TzWidgetTree, widget:*TzWidget, enabled:int) -> int:
+  if enabled == 0: ret widget[0].disabled_bg
+  if tree[0].hovered_id == widget[0].id:
+    if tree[0].pressed_id == widget[0].id: ret widget[0].pressed_bg
+    ret widget[0].hover_bg
+  ret widget[0].bg
+
 fn _tree_draw_item(tree:*TzWidgetTree, surface:*GuiSurface, slot:int, rect:TzRect, clip:*TzRect, draw_text:int) -> int:
   x:int = rect.x
   y:int = rect.y
@@ -728,18 +798,12 @@ fn _tree_draw_item(tree:*TzWidgetTree, surface:*GuiSurface, slot:int, rect:TzRec
   h:int = rect.h
   if w <= 0 || h <= 0:
     ret 0
-  bg:int = tree[0].widgets[slot].bg
+  enabled:int = _tree_effective_enabled(tree, slot)
+  bg:int = _tree_widget_background(tree, &tree[0].widgets[slot], enabled)
   fg:int = tree[0].widgets[slot].fg
-  if _tree_effective_enabled(tree, slot) == 0:
-    bg = tree[0].widgets[slot].disabled_bg
+  if enabled == 0:
     fg = tree[0].widgets[slot].disabled_fg
     if fg < 0: fg = _tree_color_scale(tree[0].widgets[slot].fg, 70)
-  else:
-    if tree[0].pressed_id == tree[0].widgets[slot].id && tree[0].hovered_id == tree[0].widgets[slot].id:
-      bg = tree[0].widgets[slot].pressed_bg
-    else:
-      if tree[0].hovered_id == tree[0].widgets[slot].id:
-        bg = tree[0].widgets[slot].hover_bg
   kind:int = tree[0].widgets[slot].kind
   if kind == tzgui.state._get_TZ_WIDGET_LABEL():
     if draw_text == 0: ret 0
@@ -786,7 +850,7 @@ fn _tree_draw_item(tree:*TzWidgetTree, surface:*GuiSurface, slot:int, rect:TzRec
       gui.gui_round_rect(surface, bx, by, bw, bh, bg, br)
   if tree[0].widgets[slot].icon_id > 0:
     icon_color:int = tree[0].widgets[slot].icon_color
-    if _tree_effective_enabled(tree, slot) == 0:
+    if enabled == 0:
       icon_color = _tree_color_scale(icon_color, 65)
     _tree_draw_icon(surface, x, y, w, h, tree[0].widgets[slot].icon_id, tree[0].widgets[slot].icon_size, icon_color)
   if draw_text != 0: ret _tree_draw_text(tree, surface, slot, &rect, fg, clip)

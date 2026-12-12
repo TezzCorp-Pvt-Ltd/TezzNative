@@ -50,16 +50,18 @@ edits, removal, and recreation, including for large assets.
 **Restart preview** loads a new state schema with fresh state.
 Resizing the window asks the worker for a frame at the new client size.
 
-Pass `--stylesheet` with a TCSS file and use `preview_classes` to assign
-space-separated classes to a node. The host applies TCSS using the current
-viewport, display DPI, and desktop appearance. The example switches from
-Flex to Grid as the window widens. Saving the stylesheet reloads it
+The preview loads a companion `.tcss` file beside the source when present.
+Pass `--stylesheet` to select another file and use `preview_classes` to
+assign space-separated classes to a node. The host applies TCSS using the
+current viewport, display DPI, and desktop appearance. The examples use
+Flex for compact windows and Grid for wider layouts. Saving the stylesheet reloads it
 automatically. An invalid sheet leaves the previous stylesheet and layout
 available. Use `--no-watch` for manual reload. The preview runs the source
 code from your project.
 
 ```text
-tezz gui preview TEZZ/examples/dx/component_preview.tn --stylesheet TEZZ/examples/dx/component_preview.tcss
+tezz gui preview TEZZ/examples/dx/component_preview.tn
+tezz gui preview TEZZ/examples/dx/preview_controls.tn
 ```
 
 To make a previewable component, call `tzgui.preview.preview_serve` in
@@ -72,8 +74,11 @@ or Grid layout. In addition to panels, labels, and buttons, use
 `preview_add_control` for toggles, checks, grouped radios, sliders, and
 progress bars. Controls use their normal drawing, input, and accessible
 semantics. State holds 16 integers and 511 UTF-8 bytes. Keep the same
-schema ID when existing state stays compatible.
-[Retained controls example](../TEZZ/examples/dx/preview_controls.tn)
+schema ID when existing state stays compatible. The audio settings example
+shows grouped controls, responsive panels, and an output level that follows
+input changes. Its stylesheet defines theme tokens and a compact layout.
+[Retained controls example](../TEZZ/examples/dx/preview_controls.tn) ·
+[Companion TCSS](../TEZZ/examples/dx/preview_controls.tcss)
 
 Use `--app` to preview the entire program with its real controls. The app
 opens in its own window with its native editors, menus, data models,
@@ -90,6 +95,9 @@ arguments.
 Run `tezz gui design assets/theme.tcss` and choose a class rule. The visual
 sample shows its typography, colors, spacing, and control styles. Adjust
 viewport width, theme, or reduced motion to check responsive conditions.
+Wide windows show the editor and preview side by side. In a narrow window,
+use **Edit stylesheet** or **Show preview**. Scroll either pane to reach its
+controls in a short window. Native fields follow their pane as it moves.
 Edit declarations, add or remove class rules, or apply a preset. Existing
 conditional rules retain their position and surrounding comments. The
 editor validates edits and offers undo and redo. **Save** updates the
@@ -1112,12 +1120,18 @@ control APIs on the same application loop used by Notification Settings.
   progress controls support retained painting and TCSS styling. Point all
   members of an exclusive radio group at the same `TzRadioGroup`. Sliders
   support pointer and touch dragging and keyboard steps, Home, and End.
+  Give a labeled range control enough height for a caption and a track.
+  Track paint and pointer input share the same bounds, including in RTL.
 - Read a value with `control_value` and assign it with `control_set`. User
   changes call the optional `changed` handler. Programmatic assignments update
   presentation without recursively invoking the handler.
 - `text_input_open` places a native editor over a retained anchor.
-  Call `text_input_sync` after layout or visibility changes and
-  `text_input_close` before removing the anchor. The app loop routes Tab and
+  Keep its `TzTextInput` at a stable address while mounted. The app loop
+  positions and clips the editor after layout, including after resize, DPI,
+  and visibility changes. Removing the anchor closes the editor. Use
+  `text_input_close` to close it earlier. Call `text_input_style_from_anchor`
+  to apply the anchor's background, text color, and font to a supported native
+  editor. The app loop routes Tab and
   Shift+Tab between retained widgets and native editors. Use
   `tzgui.app.app_focus` for explicit focus changes. Use native editing flags
   for multiline, read-only, password, and rich text where appropriate.

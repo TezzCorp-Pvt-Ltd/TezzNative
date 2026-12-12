@@ -10,6 +10,7 @@ import "tzgui"
 import "tzgui.accessibility"
 import "tzgui.app"
 import "tzgui.controls"
+import "tzgui.geometry"
 import "tzgui.layout"
 import "tzgui.tree"
 
@@ -19,12 +20,27 @@ struct Designer:
     theme:int
     narrow:bool
     motion:bool
+    show_preview:bool
+    reflow:bool
+    width:int
+    height:int
+    dpi:int
+    toolbar:int
+    editor:int
+    preview:int
+    footer:int
+    editor_tab:int
+    preview_tab:int
+    preview_title:int
     rule_title:int
     path_title:int
     status:int
     viewport:int
     card:int
     condition_title:int
+    sections:[int;3]
+    field_labels:[int;3]
+    samples:[int;3]
     preview_style:TzCssBinding
     property:TzTextInput
     value:TzTextInput
@@ -54,16 +70,41 @@ enum DesignerCommand:
     DESIGN_SPACING = 19
     DESIGN_FIND = 20
 
-fn _design_node(tree:*TzWidgetTree, kind:int, parent:int, bounds:TzRect, label:str, color:int) -> int:
+fn _design_node(tree:*TzWidgetTree, kind:int, parent:int, label:str) -> int:
     unsafe:
-        spec:TzWidgetSpec = TzWidgetSpec{kind:kind,parent:parent,visible:1,x:bounds.x,y:bounds.y,w:bounds.w,h:bounds.h,text:label,bg:color,fg:0xE6F5FC}
+        spec:TzWidgetSpec = TzWidgetSpec{kind:kind,parent:parent,visible:1,w:1,h:1,text:label,bg:0xFFFFFF,fg:0x17243B}
         ret tzgui.widget_add(tree, &spec)
 
-fn _design_button(tree:*TzWidgetTree, x:int, y:int, width:int, label:str, color:int) -> int:
-    ret _design_node(tree, 3, 0, TzRect{x:x,y:y,w:width,h:30}, label, color)
+fn _design_dp(value:int, dpi:int) -> int:
+    ret (value * dpi + 48) / 96
 
-fn _design_label(tree:*TzWidgetTree, x:int, y:int, width:int, label:str) -> int:
-    ret _design_node(tree, 2, 0, TzRect{x:x,y:y,w:width,h:25}, label, 0x15222D)
+fn _design_bounds(tree:*TzWidgetTree, id:int, dpi:int, x:int, y:int, w:int, h:int) -> int:
+    ret tzgui.widget_update_bounds(tree, id, _design_dp(x, dpi), _design_dp(y, dpi), _design_dp(w, dpi), _design_dp(h, dpi))
+
+fn _design_style(tree:*TzWidgetTree, id:int, dpi:int, background:int, foreground:int, radius:int, size:int, weight:int, button:bool) -> int:
+    style:TzWidgetStyle = TzWidgetStyle{bg:background, fg:foreground, hover_bg:background, pressed_bg:background}
+    style.border_color = 0xCBD4E4
+    style.border_width = _design_dp(1, dpi)
+    style.radius = _design_dp(radius, dpi)
+    style.disabled_bg = 0xEDF0F5
+    style.focus_color = 0x5B75ED
+    style.hover_border = 0x8297CC
+    style.font_size = _design_dp(size, dpi)
+    style.font_weight = weight
+    if button:
+        style.text_align = 1
+        if foreground == 0xFFFFFF:
+            style.hover_border = 0x9BB0FC
+        else:
+            style.hover_bg = 0xE3EBFE
+            style.pressed_bg = 0xD4E0FC
+    unsafe:
+        if tzgui.widget_set_style(tree, id, &style) < 0: ret -1
+        if button:
+            slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+            if slot < 0: ret -1
+            tree[0].widgets[slot].disabled_fg = 0x55647B
+    ret 0
 
 fn _design_status(window:*TzAppWindow, designer:*Designer, message:str) -> int:
     unsafe:
@@ -71,13 +112,151 @@ fn _design_status(window:*TzAppWindow, designer:*Designer, message:str) -> int:
         if tzgui.widget_set_text_copy(tree, designer[0].status, message) < 0: ret -1
         ret tzgui.accessibility.widget_announce(tree, designer[0].status)
 
-fn _design_field(window:*TzAppWindow, editor:*TzTextInput, y:int, name:str) -> int:
+fn _design_field(window:*TzAppWindow, designer:*Designer, editor:*TzTextInput, index:int, name:str) -> int:
     unsafe:
         tree:*TzWidgetTree = &window[0].tree
-        if _design_label(tree, 18, y, 100, name) <= 0: ret -1
-        anchor:int = _design_node(tree, 1, 0, TzRect{x:122,y:y,w:239,h:27}, "", 0x223744)
+        designer[0].field_labels[index] = _design_node(tree, 2, designer[0].editor, name)
+        if designer[0].field_labels[index] <= 0: ret -1
+        anchor:int = _design_node(tree, 1, designer[0].editor, "")
         if anchor <= 0 || tzgui.controls.text_input_open(editor, window, anchor, 0, 384) != 0: ret -1
         ret tzgui.controls.text_input_label(editor, name)
+
+fn _design_style_shell(tree:*TzWidgetTree, designer:*Designer, dpi:int) -> int:
+    white:int = 0xFFFFFF
+    ink:int = 0x17243B
+    muted:int = 0x4E617B
+    neutral:int = 0xF1F5FF
+    accent:int = 0x4158BE
+    _design_style(tree, designer[0].toolbar, dpi, white, ink, 0, 14, 600, false)
+    _design_style(tree, designer[0].footer, dpi, white, ink, 0, 14, 600, false)
+    _design_style(tree, designer[0].editor, dpi, white, ink, 12, 14, 600, false)
+    _design_style(tree, designer[0].preview, dpi, white, ink, 12, 14, 600, false)
+    _design_style(tree, designer[0].path_title, dpi, white, ink, 0, 18, 650, false)
+    _design_style(tree, designer[0].preview_title, dpi, white, ink, 0, 17, 650, false)
+    _design_style(tree, designer[0].rule_title, dpi, white, muted, 0, 14, 450, false)
+    _design_style(tree, designer[0].status, dpi, white, ink, 0, 13, 500, false)
+    _design_style(tree, designer[0].condition_title, dpi, white, muted, 0, 12, 500, false)
+    _design_style(tree, designer[0].selector.anchor, dpi, white, ink, 7, 14, 450, false)
+    _design_style(tree, designer[0].property.anchor, dpi, white, ink, 7, 14, 450, false)
+    _design_style(tree, designer[0].value.anchor, dpi, white, ink, 7, 14, 450, false)
+    _design_style(tree, designer[0].viewport, dpi, 0x273446, ink, 9, 14, 450, false)
+    i:int = 0
+    while i < len(designer[0].sections):
+        _design_style(tree, designer[0].sections[i], dpi, white, ink, 0, 17, 650, false)
+        _design_style(tree, designer[0].field_labels[i], dpi, white, muted, 0, 14, 550, false)
+        i += 1
+    colors:[int;3] = [0x245772, 0x245A47, 0x863F37]
+    i = 0
+    while i < len(designer[0].commands):
+        background:int = neutral
+        foreground:int = ink
+        if i == DESIGN_APPLY || i == DESIGN_SAVE:
+            background = accent
+            foreground = white
+        if i >= DESIGN_OCEAN && i <= DESIGN_EMBER:
+            background = colors[i - DESIGN_OCEAN]
+            foreground = white
+        _design_style(tree, designer[0].commands[i], dpi, background, foreground, 8, 13, 600, true)
+        i += 1
+    if designer[0].show_preview:
+        _design_style(tree, designer[0].editor_tab, dpi, neutral, ink, 8, 14, 600, true)
+        _design_style(tree, designer[0].preview_tab, dpi, accent, white, 8, 14, 600, true)
+    else:
+        _design_style(tree, designer[0].editor_tab, dpi, accent, white, 8, 14, 600, true)
+        _design_style(tree, designer[0].preview_tab, dpi, neutral, ink, 8, 14, 600, true)
+    ret 0
+
+fn _design_row(tree:*TzWidgetTree, designer:*Designer, dpi:int, commands:*int, count:int, width:int, y:int) -> int:
+    available:int = width - 32 - 8 * (count - 1)
+    i:int = 0
+    while i < count:
+        start:int = available * i / count
+        end:int = available * (i + 1) / count
+        _design_bounds(tree, designer[0].commands[commands[i]], dpi, 16 + start + 8 * i, y, end - start, 34)
+        i += 1
+    ret 0
+
+fn _design_editor_layout(tree:*TzWidgetTree, designer:*Designer, dpi:int, width:int, height:int) -> int:
+    unsafe:
+        content:int = 524
+        tzgui.widget_set_viewport(tree, designer[0].editor, 0, _design_dp(content, dpi))
+        tzgui.widget_set_scrollbars(tree, designer[0].editor, _design_dp(10, dpi))
+        tzgui.widget_set_focusable(tree, designer[0].editor, content > height)
+        if content > height: width -= 10
+        _design_bounds(tree, designer[0].sections[0], dpi, 16, 10, width - 32, 24)
+        _design_bounds(tree, designer[0].rule_title, dpi, 16, 37, width - 32, 22)
+        rule:[int;3] = [DESIGN_PREVIOUS, DESIGN_NEXT, DESIGN_DELETE]
+        search:[int;2] = [DESIGN_FIND, DESIGN_ADD]
+        declarations:[int;3] = [DESIGN_READ, DESIGN_APPLY, DESIGN_REMOVE]
+        layout:[int;2] = [DESIGN_FLEX, DESIGN_GRID]
+        palette:[int;3] = [DESIGN_OCEAN, DESIGN_FOREST, DESIGN_EMBER]
+        detail:[int;2] = [DESIGN_TEXT, DESIGN_SPACING]
+        _design_row(tree, designer, dpi, &rule[0], len(rule), width, 64)
+        _design_row(tree, designer, dpi, &search[0], len(search), width, 145)
+        _design_row(tree, designer, dpi, &declarations[0], len(declarations), width, 311)
+        _design_row(tree, designer, dpi, &layout[0], len(layout), width, 392)
+        _design_row(tree, designer, dpi, &palette[0], len(palette), width, 434)
+        _design_row(tree, designer, dpi, &detail[0], len(detail), width, 476)
+        _design_bounds(tree, designer[0].sections[1], dpi, 16, 197, width - 32, 22)
+        _design_bounds(tree, designer[0].sections[2], dpi, 16, 365, width - 32, 22)
+        anchors:[int;3] = [designer[0].selector.anchor, designer[0].property.anchor, designer[0].value.anchor]
+        y:[int;3] = [104, 225, 268]
+        i:int = 0
+        while i < len(anchors):
+            _design_bounds(tree, designer[0].field_labels[i], dpi, 16, y[i], 73, 34)
+            _design_bounds(tree, anchors[i], dpi, 92, y[i], width - 108, 34)
+            i += 1
+    ret 0
+
+fn _design_layout(window:*TzAppWindow, designer:*Designer, dpi:int) -> int:
+    unsafe:
+        tree:*TzWidgetTree = &window[0].tree
+        width:int = tree[0].width * 96 / dpi
+        height:int = tree[0].height * 96 / dpi
+        margin:int = 16
+        top:int = 70
+        compact:bool = width < 820
+        if compact: top = 116
+        pane:int = width - 2 * margin
+        editor:int = pane
+        if !compact: editor = frame._tz_max(352, frame._tz_min(412, pane * 43 / 100))
+        preview:int = pane
+        preview_x:int = margin
+        if !compact:
+            preview = pane - editor - margin
+            preview_x += editor + margin
+        body:int = frame._tz_max(1, height - top - 54)
+        path_width:int = frame._tz_max(1, pane - 228)
+        _design_bounds(tree, designer[0].toolbar, dpi, 0, 0, width, 56)
+        _design_bounds(tree, designer[0].path_title, dpi, margin, 0, path_width - 8, 56)
+        _design_bounds(tree, designer[0].commands[DESIGN_UNDO], dpi, width - margin - 226, 10, 64, 36)
+        _design_bounds(tree, designer[0].commands[DESIGN_REDO], dpi, width - margin - 154, 10, 64, 36)
+        _design_bounds(tree, designer[0].commands[DESIGN_SAVE], dpi, width - margin - 82, 10, 82, 36)
+        _design_bounds(tree, designer[0].footer, dpi, 0, height - 38, width, 38)
+        _design_bounds(tree, designer[0].status, dpi, margin, 0, pane, 38)
+        _design_bounds(tree, designer[0].editor_tab, dpi, margin, 66, (pane - 8) / 2, 36)
+        _design_bounds(tree, designer[0].preview_tab, dpi, margin + (pane + 8) / 2, 66, pane / 2 - 4, 36)
+        tzgui.widget_set_visible(tree, designer[0].editor_tab, compact)
+        tzgui.widget_set_visible(tree, designer[0].preview_tab, compact)
+        tzgui.widget_set_visible(tree, designer[0].editor, !compact || !designer[0].show_preview)
+        tzgui.widget_set_visible(tree, designer[0].preview, !compact || designer[0].show_preview)
+        _design_bounds(tree, designer[0].editor, dpi, margin, top, editor, body)
+        _design_bounds(tree, designer[0].preview, dpi, preview_x, top, preview, body)
+        _design_editor_layout(tree, designer, dpi, editor, body)
+        preview_content:int = frame._tz_max(366, body)
+        if tzgui.widget_set_viewport(tree, designer[0].preview, 0, _design_dp(preview_content, dpi)) < 0: ret -1
+        if tzgui.widget_set_scrollbars(tree, designer[0].preview, _design_dp(10, dpi)) < 0: ret -1
+        if tzgui.widget_set_focusable(tree, designer[0].preview, preview_content > body) < 0: ret -1
+        if preview_content > body: preview -= 10
+        _design_bounds(tree, designer[0].preview_title, dpi, 16, 10, preview - 32, 24)
+        options:[int;3] = [DESIGN_WIDTH, DESIGN_THEME, DESIGN_MOTION]
+        _design_row(tree, designer, dpi, &options[0], len(options), preview, 43)
+        stage:int = preview_content - 133
+        _design_bounds(tree, designer[0].viewport, dpi, 16, 91, preview - 32, stage)
+        _design_bounds(tree, designer[0].condition_title, dpi, 16, preview_content - 36, preview - 32, 26)
+        if tzgui.widget_set_viewport(tree, designer[0].viewport, 0, _design_dp(stage, dpi)) < 0: ret -1
+        if _design_style_shell(tree, designer, dpi) < 0: ret -1
+        ret tzgui.tree_layout(tree)
 
 fn _design_selectable(designer:*Designer, index:int) -> bool:
     ret index >= 0 && index < designer[0].document.sheet.count && !designer[0].document.sheet.rules[index].design
@@ -94,42 +273,88 @@ fn _design_preview(window:*TzAppWindow, designer:*Designer) -> int:
         tree:*TzWidgetTree = &window[0].tree
         available:TzRect
         if tzgui.widget_get_bounds(tree, designer[0].viewport, &available) != 0: ret -1
-        margins:int = 24 * tree[0].width / tree[0].design_width
+        dpi:int = window[0].dpi
+        if dpi < 1: dpi = 96
+        margins:int = frame._tz_min(_design_dp(22, dpi), frame._tz_min(available.w, available.h) / 9)
         width:int = frame._tz_max(1, available.w - margins * 2)
         if designer[0].narrow:
-            width = frame._tz_min(width, 280 * tree[0].width / tree[0].design_width)
+            width = frame._tz_min(width, _design_dp(320, dpi))
         height:int = frame._tz_max(1, available.h - margins * 2)
-        if tzgui.widget_update_bounds(tree, designer[0].card, (available.w - width) / 2, margins, width, height) < 0: ret -1
-        color:int = 0x111C27
-        if designer[0].theme == 1: color = 0xD7E3EA
-        if designer[0].theme == 3: color = 0
-        tzgui.widget_set_colors(tree, designer[0].viewport, color, 0xE6F5FC)
+        card_width:int = frame._tz_min(width, _design_dp(500, dpi))
+        card_height:int = frame._tz_min(height, _design_dp(220, dpi))
+        if tzgui.widget_update_bounds(tree, designer[0].card, (available.w - card_width) / 2, (available.h - card_height) / 2, card_width, card_height) < 0: ret -1
+        backdrop:int = 0x273446
+        if designer[0].theme == 1: backdrop = 0xE1E8F4
+        if designer[0].theme == 3: backdrop = 0x111827
+        tzgui.widget_set_colors(tree, designer[0].viewport, backdrop, 0x17243B)
         binding:*TzCssBinding = &designer[0].preview_style
         binding[0].classes = ""
         binding[0].scope = ""
+        inset:int = _design_dp(18, dpi)
+        binding[0].baseline.pad_top = inset
+        binding[0].baseline.pad_right = inset
+        binding[0].baseline.pad_bottom = inset
+        binding[0].baseline.pad_left = inset
+        binding[0].baseline.layout_gap = _design_dp(12, dpi)
+        binding[0].baseline.radius = _design_dp(12, dpi)
+        binding[0].baseline.border_width = _design_dp(1, dpi)
+        binding[0].baseline.bg = 0xF7F9FF
+        binding[0].baseline.fg = 0x17243B
+        if designer[0].theme >= 2:
+            binding[0].baseline.bg = 0x3A4E68
+            binding[0].baseline.fg = 0xF3F7FF
+        if designer[0].theme == 3: binding[0].baseline.bg = 0x0B1220
         selection:int = designer[0].current_rule
         if _design_selectable(designer, selection):
             rule:*TzCssRule = &designer[0].document.sheet.rules[selection]
             binding[0].classes = (&rule[0].name[0]) as str
             binding[0].scope = (&rule[0].scope[0]) as str
-        dpi:int = window[0].dpi
-        if dpi < 1: dpi = 96
         environment:TzCssEnvironment = TzCssEnvironment{width:width,height:height,dpi:dpi,theme:designer[0].theme,reduced_motion:designer[0].motion}
+        specimen_width:int = frame._tz_max(1, card_width * 96 / dpi - 36)
+        _design_bounds(tree, designer[0].samples[0], dpi, 0, 0, specimen_width, 40)
+        _design_bounds(tree, designer[0].samples[1], dpi, 0, 49, specimen_width, 36)
+        _design_bounds(tree, designer[0].samples[2], dpi, 0, 95, frame._tz_min(specimen_width, 140), 40)
+        _design_style(tree, designer[0].samples[2], dpi, 0x4158BE, 0xFFFFFF, 8, 14, 600, true)
         condition:str = ""
         if _design_selectable(designer, selection):
             rule:*TzCssRule = &designer[0].document.sheet.rules[selection]
             if !tzcss.stylesheet._css_conditions_match(&rule[0].condition, &environment):
-                condition = "Selected rule is inactive at this viewport, theme, or motion setting"
+                condition = "Rule inactive at this viewport, theme, or motion setting"
         tzgui.widget_set_text_copy(tree, designer[0].condition_title, condition)
-        ret tzcss.css_refresh(&designer[0].document.sheet, tree, binding, 1, &environment)
+        if tzcss.css_refresh(&designer[0].document.sheet, tree, binding, 1, &environment) < 0: ret -1
+        index:int = tzgui.geometry._tree_widget_slot_by_id(tree, designer[0].card)
+        if index < 0: ret -1
+        card:*TzWidget = &tree[0].widgets[index]
+        heading:int = 23
+        body:int = 15
+        if card[0].font_size > 0:
+            body = frame._tz_max(1, card[0].font_size * 96 / dpi)
+            heading = body
+        _design_style(tree, designer[0].samples[0], dpi, card[0].bg, card[0].fg, 0, heading, 650, false)
+        _design_style(tree, designer[0].samples[1], dpi, card[0].bg, card[0].fg, 0, body, 400, false)
+        i:int = 0
+        while i < 2:
+            sample:int = tzgui.geometry._tree_widget_slot_by_id(tree, designer[0].samples[i])
+            if sample < 0: ret -1
+            tree[0].widgets[sample].text_align = card[0].text_align
+            if card[0].font_family != 0: tree[0].widgets[sample].font_family = card[0].font_family
+            if card[0].font_weight > 0: tree[0].widgets[sample].font_weight = card[0].font_weight
+            i += 1
+        ret 0
 
 fn _design_prepare(window:*TzAppWindow, resized:bool) -> int:
-    if !resized: ret 0
     unsafe:
         designer:*Designer = window[0].context as *Designer
-        if tzgui.controls.text_input_sync(&designer[0].selector) < 0: ret -1
-        if tzgui.controls.text_input_sync(&designer[0].property) < 0: ret -1
-        if tzgui.controls.text_input_sync(&designer[0].value) < 0: ret -1
+        tree:*TzWidgetTree = &window[0].tree
+        dpi:int = window[0].dpi
+        if dpi < 1: dpi = 96
+        changed:bool = resized || designer[0].reflow || designer[0].width != tree[0].width || designer[0].height != tree[0].height || designer[0].dpi != dpi
+        if !changed: ret 0
+        designer[0].width = tree[0].width
+        designer[0].height = tree[0].height
+        designer[0].dpi = dpi
+        designer[0].reflow = false
+        if _design_layout(window, designer, dpi) < 0: ret -1
         ret _design_preview(window, designer)
 
 fn _design_refresh(window:*TzAppWindow, designer:*Designer) -> int:
@@ -264,6 +489,10 @@ fn _design_preset(window:*TzAppWindow, designer:*Designer, command:int) -> int:
 fn _design_activate(window:*TzAppWindow, widget:int) -> int:
     unsafe:
         designer:*Designer = window[0].context as *Designer
+        if widget == designer[0].editor_tab || widget == designer[0].preview_tab:
+            designer[0].show_preview = widget == designer[0].preview_tab
+            designer[0].reflow = true
+            ret tzgui.app.app_invalidate_layout(window)
         command:int = 0
         while command < len(designer[0].commands) && designer[0].commands[command] != widget:
             command += 1
@@ -326,43 +555,56 @@ fn _design_event(window:*TzAppWindow, input:*GuiEvent) -> int:
 fn _design_mount(window:*TzAppWindow, designer:*Designer) -> int:
     unsafe:
         tree:*TzWidgetTree = &window[0].tree
-        if tzgui.tree.tree_set_clear_color(tree, 0x15222D) != 0: ret -1
-        designer[0].path_title = _design_label(tree, 18, 12, 325, "")
-        designer[0].rule_title = _design_label(tree, 18, 62, 344, "")
-        designer[0].status = _design_label(tree, 18, 546, 890, "")
-        designer[0].condition_title = _design_label(tree, 388, 501, 515, "")
-        if designer[0].path_title <= 0 || designer[0].rule_title <= 0 || designer[0].status <= 0 || designer[0].condition_title <= 0: ret -1
-        labels:[str;21] = ["Previous rule","Next rule","Add rule","Delete rule","Read value","Apply","Remove property","Undo","Redo","Save",
-            "Viewport: Fit","Theme: Dark","Motion: Normal","Flex","Grid","Ocean","Forest","Ember","Light text","Gap 12 dp","Find rule"]
-        xs:[int;21] = [18,134,250,250,18,114,229,512,602,692,388,555,721,18,105,18,134,250,18,190,18]
-        ys:[int;21] = [99,99,178,99,306,306,306,10,10,10,61,61,61,372,372,416,416,416,460,460,178]
-        widths:[int;21] = [111,111,111,111,90,109,132,83,83,92,158,158,158,82,82,111,111,111,164,171,111]
-        colors:[int;3] = [0x245772, 0x245A47, 0x863F37]
+        if tzgui.tree.tree_set_clear_color(tree, 0xEDF1F8) != 0: ret -1
+        designer[0].toolbar = _design_node(tree, 1, 0, "")
+        designer[0].editor = _design_node(tree, 1, 0, "")
+        designer[0].preview = _design_node(tree, 1, 0, "")
+        designer[0].footer = _design_node(tree, 1, 0, "")
+        if designer[0].toolbar <= 0 || designer[0].editor <= 0 || designer[0].preview <= 0 || designer[0].footer <= 0: ret -1
+        designer[0].path_title = _design_node(tree, 2, designer[0].toolbar, "")
+        designer[0].rule_title = _design_node(tree, 2, designer[0].editor, "")
+        designer[0].status = _design_node(tree, 2, designer[0].footer, "")
+        designer[0].preview_title = _design_node(tree, 2, designer[0].preview, "Preview")
+        designer[0].condition_title = _design_node(tree, 2, designer[0].preview, "")
+        designer[0].editor_tab = _design_node(tree, 3, 0, "Edit stylesheet")
+        designer[0].preview_tab = _design_node(tree, 3, 0, "Show preview")
+        if designer[0].path_title <= 0 || designer[0].rule_title <= 0 || designer[0].status <= 0 || designer[0].condition_title <= 0 || designer[0].preview_title <= 0 || designer[0].editor_tab <= 0 || designer[0].preview_tab <= 0: ret -1
+        sections:[str;3] = ["Rules", "Declarations", "Presets"]
         i:int = 0
+        while i < len(sections):
+            designer[0].sections[i] = _design_node(tree, 2, designer[0].editor, sections[i])
+            if designer[0].sections[i] <= 0: ret -1
+            i += 1
+        labels:[str;21] = ["Previous rule","Next rule","Add rule","Delete rule","Read value","Apply","Remove","Undo","Redo","Save",
+            "Viewport: Fit","Theme: Dark","Motion: Normal","Flex","Grid","Ocean","Forest","Ember","Light text","Gap 12 dp","Find rule"]
+        i = 0
         while i < len(labels):
-            color:int = 0x264556
-            if i == DESIGN_SAVE || i == DESIGN_APPLY: color = 0x215E65
-            if i >= DESIGN_OCEAN && i <= DESIGN_EMBER: color = colors[i - DESIGN_OCEAN]
-            designer[0].commands[i] = _design_button(tree, xs[i], ys[i], widths[i], labels[i], color)
+            parent:int = designer[0].editor
+            if i >= DESIGN_UNDO && i <= DESIGN_SAVE: parent = designer[0].toolbar
+            if i >= DESIGN_WIDTH && i <= DESIGN_MOTION: parent = designer[0].preview
+            designer[0].commands[i] = _design_node(tree, 3, parent, labels[i])
             if designer[0].commands[i] <= 0: ret -1
             i += 1
-        if _design_field(window, &designer[0].selector, 144, "Selector") != 0: ret -1
-        if _design_field(window, &designer[0].property, 226, "Property") != 0: ret -1
-        if _design_field(window, &designer[0].value, 265, "Value") != 0: ret -1
+        if _design_field(window, designer, &designer[0].selector, 0, "Selector") != 0: ret -1
+        if _design_field(window, designer, &designer[0].property, 1, "Property") != 0: ret -1
+        if _design_field(window, designer, &designer[0].value, 2, "Value") != 0: ret -1
         tzgui.controls.text_input_set(&designer[0].selector, ".new-rule")
         tzgui.controls.text_input_set(&designer[0].property, "background")
-        designer[0].viewport = _design_node(tree, 1, 0, TzRect{x:388,y:106,w:516,h:385}, "", 0x111C27)
+        designer[0].viewport = _design_node(tree, 1, designer[0].preview, "")
         if designer[0].viewport <= 0: ret -1
-        if tzgui.widget_set_viewport(tree, designer[0].viewport, 516, 385) < 0: ret -1
-        designer[0].card = _design_node(tree, 1, designer[0].viewport, TzRect{x:24,y:24,w:465,h:336}, "Type sample Aa", 0x264556)
+        designer[0].card = _design_node(tree, 1, designer[0].viewport, "")
         if designer[0].card <= 0: ret -1
-        layout:TzWidgetLayout = TzWidgetLayout{mode:2,gap:10}
+        layout:TzWidgetLayout = TzWidgetLayout{mode:2, gap:12}
         if tzgui.widget_set_layout(tree, designer[0].card, &layout) < 0: ret -1
-        if tzgui.widget_set_padding(tree, designer[0].card, 12, 12, 12, 12) < 0: ret -1
-        if _design_node(tree, 2, designer[0].card, TzRect{x:12,y:12,w:190,h:40}, "Preview heading", 0x000000) <= 0: ret -1
-        if _design_node(tree, 2, designer[0].card, TzRect{x:12,y:57,w:208,h:42}, "Sample content", 0x000000) <= 0: ret -1
-        if _design_node(tree, 3, designer[0].card, TzRect{x:12,y:104,w:145,h:36}, "Sample action", 0x315C6D) <= 0: ret -1
+        designer[0].samples[0] = _design_node(tree, 2, designer[0].card, "Type sample Aa")
+        designer[0].samples[1] = _design_node(tree, 2, designer[0].card, "Sample paragraph")
+        designer[0].samples[2] = _design_node(tree, 3, designer[0].card, "Sample action")
+        if designer[0].samples[0] <= 0 || designer[0].samples[1] <= 0 || designer[0].samples[2] <= 0: ret -1
         if tzcss.css_bind(&designer[0].preview_style, tree, designer[0].card, "", "") != 0: ret -1
+        if _design_prepare(window, true) < 0: ret -1
+        if tzgui.controls.text_input_style_from_anchor(&designer[0].selector) != 0: ret -1
+        if tzgui.controls.text_input_style_from_anchor(&designer[0].property) != 0: ret -1
+        if tzgui.controls.text_input_style_from_anchor(&designer[0].value) != 0: ret -1
         _design_read(designer)
         ret _design_refresh(window, designer)
 
@@ -385,13 +627,13 @@ fn design_command() -> int:
         designer.current_rule = _design_seek(&designer, 0, 1)
         app:TzApp = TzApp{}
         window:TzAppWindow = TzAppWindow{}
-        if tzgui.app.app_open(&app, &window, "TezzNative TCSS Designer", 930, 590) != 0:
+        if tzgui.app.app_open(&app, &window, "TezzNative TCSS Designer", 1040, 680) != 0:
             say("Could not open the designer window")
             ret 1
         defer tzgui.app.app_deinit(&app)
         window.context = (&designer) as *char
         window.handlers = TzAppHandlers{event:_design_event,activate:_design_activate,prepare:_design_prepare}
-        gui_win.fb_window_limits(760, 505, 0, 0)
+        gui_win.fb_window_limits(440, 390, 0, 0)
         gui_win.fb_close_guard(1)
         if _design_mount(&window, &designer) < 0:
             say("Could not initialize the visual editor")
