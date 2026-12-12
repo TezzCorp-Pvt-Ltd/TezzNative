@@ -1,0 +1,74 @@
+# TEZZOS GUI boot and driver integration
+
+The [reference desktop](../TEZZ/examples/tezzos/desktop.tn) uses the same
+TezzNative widgets, layout, focus, and editing API as hosted apps. It runs
+without a C runtime, desktop libraries, or an installed operating system.
+The compiler lowers the TezzNative program to C IR, and the builder links
+the target hardware adapter into a relocatable PE EFI application.
+
+| Target | Firmware mode | Post-firmware QEMU target |
+| --- | --- | --- |
+| x64 | GOP, UEFI keyboard, pointer protocols or USB boot mouse | Q35 mapped framebuffer and i8042 PS/2 keyboard and mouse |
+| ARM64 | GOP, UEFI keyboard, pointer protocols or USB boot mouse | QEMU virt RAM framebuffer and VirtIO MMIO keyboard and mouse |
+
+Firmware mode publishes dirty rectangles and restores the cursor's previous
+background after movement. It accepts UTF-16 console text, assembles surrogate
+pairs, and normalizes keyboard and pointer state into `GuiEvent` records.
+Firmware waits wake for timers or input. The USB boot-mouse path uses a
+bounded interrupt read with timed polling and restores the previous USB
+protocol on exit.
+
+Handoff validates the QEMU platform, obtains the current memory map, calls
+`ExitBootServices`, and starts the native input driver. It writes a mapped
+framebuffer directly through `runtime/gui_scanout.c`. That provider validates
+the mapping, stride, source allocation, color masks, and write bounds.
+The raw seat driver handles button transitions, wheel input where available,
+modifier state, and a US keyboard layout. The reference holds its inherited
+memory mappings and polls input with interrupts masked.
+
+## Build and verify
+
+Run these commands from a TezzNative source checkout with `tezzc`, Python 3,
+Clang, LLD, QEMU, and EDK II firmware. Use the matching firmware code and
+variable-store images supplied by your QEMU distribution.
+
+```sh
+python tools/tezz_hw.py uefi-gui --arch x64 --compiler /path/to/tezzc --out build/tezzos/firmware-x64
+python tools/tezz_hw.py uefi-gui --arch arm64 --compiler /path/to/tezzc --out build/tezzos/firmware-arm64
+python tools/tezz_hw.py uefi-gui --arch x64 --compiler /path/to/tezzc --out build/tezzos/kernel-x64 --handoff
+python tools/tezz_hw.py uefi-gui --arch arm64 --compiler /path/to/tezzc --out build/tezzos/kernel-arm64 --handoff
+```
+
+Windows Python accepts a Windows compiler path such as
+`TEZZC/bin/tezzc.exe`. Each output has an `EFI/BOOT/BOOTX64.EFI` or
+`EFI/BOOT/BOOTAA64.EFI` application, plus the build report and image SHA-256.
+Pass `--source path/to/main.tn` to build a different freestanding GUI using
+the same adapter and application entry point.
+
+```sh
+python tools/tezz_hw.py verify-uefi-gui --arch x64 --out build/tezzos/kernel-x64 --firmware /path/to/OVMF_CODE.fd --vars /path/to/OVMF_VARS.fd
+```
+
+Run the verifier for the reference source with either architecture and either
+build mode. It launches an isolated QEMU guest, captures the framebuffer, and
+injects keyboard and mouse events through QMP. The checks cover first paint,
+a timer wakeup, typing, Backspace, Tab and Enter, cursor movement, click
+activation, and exit. Firmware mode returns to the boot manager. Handoff mode
+stops the guest application and leaves a completion pixel in the framebuffer.
+
+## Kernel integration boundary
+
+The SDK includes the scanout code, event records, driver sources, and the
+reference application. Call `app_open_surface` with a mapped XRGB drawing
+buffer, deliver normalized seat events on the GUI thread, and publish the
+damage rectangles to the scanout provider.
+
+An independent TEZZOS kernel still needs physical device discovery, its own
+page tables and allocator, interrupt-driven input and wakeup, and device
+drivers for its physical display and input controllers. The Intel and
+Snapdragon hosts run QEMU for the boot gate. Their native GPU and host input
+drivers are exercised by the Windows and Linux desktop suites.
+
+[UEFI console protocols](https://uefi.org/specs/UEFI/2.11/12_Protocols_Console_Support.html) ·
+[UEFI boot services](https://uefi.org/specs/UEFI/2.11/07_Services_Boot_Services.html) ·
+[VirtIO transport and input](https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html)

@@ -98,6 +98,10 @@ guide](../TEZZC/docs/NATIVE_BACKEND.md#hosted-macos-builds).
 
 ## Freestanding Hardware Profiles
 
+The [TEZZOS reference desktop](TEZZOS_GUI.md) also builds as an x64 or ARM64
+EFI application. It covers firmware graphics and input and a QEMU handoff
+to native framebuffer and keyboard/mouse drivers.
+
 These are experimental, emulator-verified source workflows on Linux/WSL.
 The compiler emits C IR for an explicitly selected hardware profile; the
 profile's cross compiler produces native AVR, AArch64, x86-64, or RISC-V machine

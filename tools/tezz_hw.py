@@ -4,9 +4,9 @@ import json
 from pathlib import Path
 import sys
 
-from hardware.build import build
-from hardware.profiles import PROFILES
-from hardware.run import run_qemu
+from hardware.build import UEFI_ARCHES, build, build_uefi
+from hardware.profiles import PROFILES, ROOT
+from hardware.run import run_qemu, verify_uefi_gui
 
 
 def main():
@@ -18,6 +18,18 @@ def main():
     builder.add_argument("--target", choices=PROFILES, required=True)
     builder.add_argument("--compiler", type=Path, required=True)
     builder.add_argument("--out", type=Path, required=True)
+    uefi = commands.add_parser("uefi-gui", help="build a freestanding graphical EFI application")
+    uefi.add_argument("--arch", choices=UEFI_ARCHES, required=True)
+    uefi.add_argument("--source", type=Path, default=ROOT / "TEZZ/examples/tezzos/desktop.tn")
+    uefi.add_argument("--compiler", type=Path, required=True)
+    uefi.add_argument("--out", type=Path, required=True)
+    uefi.add_argument("--handoff", action="store_true", help="take ownership of the QEMU display and input devices")
+    verify = commands.add_parser("verify-uefi-gui", help="verify the TEZZOS reference on a QEMU firmware display")
+    verify.add_argument("--arch", choices=UEFI_ARCHES, required=True)
+    verify.add_argument("--out", type=Path, required=True)
+    verify.add_argument("--firmware", type=Path, required=True)
+    verify.add_argument("--vars", type=Path, required=True)
+    verify.add_argument("--timeout", type=float, default=75)
     runner = commands.add_parser("run")
     runner.add_argument("--target", choices=[name for name, profile in PROFILES.items() if "emulator" in profile], required=True)
     runner.add_argument("--out", type=Path, required=True)
@@ -29,6 +41,14 @@ def main():
             print(name + ": " + profile["description"])
         return 0
     try:
+        if args.command == "verify-uefi-gui":
+            result = verify_uefi_gui(args.arch, args.out, args.firmware, args.vars, args.timeout)
+            print(json.dumps(result, indent=2))
+            return 0
+        if args.command == "uefi-gui":
+            result = build_uefi(args.arch, args.source, args.compiler, args.out, args.handoff)
+            print(json.dumps({key: result[key] for key in ("target", "status", "image", "image_sha256")}, indent=2))
+            return 0
         if args.command == "run":
             result = run_qemu(args.target, args.out, args.expect, args.timeout)
             print(json.dumps(result, indent=2))

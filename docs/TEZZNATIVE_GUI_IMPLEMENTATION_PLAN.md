@@ -954,10 +954,38 @@ the median frame times were as follows. Warm medians stayed within 0.21 ms.
 | Intel x64 with RTX 3060 | 12.68–13.76 ms | 8.02–8.09 ms |
 
 Live Windows language-engine validation needs an active IME profile on
-the test system. Linux glyph rasterization, bidirectional visual caret
-behavior in retained fields, and the TEZZOS platform drivers remain open.
-The hardware deferrals in Phase 21 still apply.
+the test system. Phase 26 covers shaped visual editing and the TEZZOS
+reference. The hardware deferrals in Phase 21 still apply.
 
+[Retained editing and IME](GUI_CORE.md#retained-text-fields) ·
+[Rendering and animation](GUI_CORE.md#rendering-and-animation)
+
+### Phase 26 · TEZZOS boot desktop and cross-platform text
+
+**Status** · The reference desktop boots in firmware mode and after
+`ExitBootServices` on QEMU ARM64 and x64. Mixed-direction retained editing
+and Linux EGL outline rendering are implemented on their hosted paths.
+
+- The reference uses ordinary TezzNative widgets and a
+  freestanding surface. The firmware adapter handles buffered GOP scanout,
+  keyboard input, pointer input, and timers. The raw driver validates
+  pitches, color channels, allocation sizes, and write bounds.
+- The QEMU x64 profile uses the native i8042 keyboard and mouse controller.
+  ARM64 uses VirtIO MMIO input queues with the RAM framebuffer. The tests
+  drive the same visible editor and controls before and after handoff.
+- DirectWrite and Pango expose distinct visual edges at a directional
+  boundary. Retained controls use those edges for navigation, pointer
+  selection, highlighting, and IME preedit geometry.
+- The opt-in EGL outline path generates four-sample GPU coverage for
+  compatible Pango text. Raster tests cover hollow glyphs, translucency,
+  clipping, cache reuse, software replay, and context recovery.
+
+Physical TEZZOS board support still needs kernel device enumeration,
+memory ownership and interrupt-driven drivers. Live Windows language-engine
+validation still needs an active IME profile. macOS, touchscreen verification,
+and physical mixed-DPI monitor moves remain deferred.
+
+[TEZZOS build and driver verification](TEZZOS_GUI.md) ·
 [Retained editing and IME](GUI_CORE.md#retained-text-fields) ·
 [Rendering and animation](GUI_CORE.md#rendering-and-animation)
 

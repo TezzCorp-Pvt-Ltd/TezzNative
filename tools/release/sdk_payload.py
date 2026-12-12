@@ -248,6 +248,9 @@ def stage_sources(target):
     shutil.copyfile(ROOT / "TEZZC/src/wayland" / protocol, target / "application" / protocol)
     (target / "application/build_linux.sh").chmod(0o755)
     for name in ("gui_surface_heap.c", "gui_surface_heap.h", "gui_bitmap_abi.c", "gui_bitmap.h",
+                 "gui_scanout.c", "gui_scanout.h", "boot/gui_seat.c", "boot/gui_seat.h",
+                 "boot/x86_64/gui_i8042.c", "boot/arm64/gui_virtio_input.c",
+                 "uefi/gui.c", "uefi/gui_firmware.h", "uefi/gui_usb.c", "uefi/gui_usb.h",
                  "hardware/common/minic.c", "hardware/common/hardware.h"):
         path = target / "runtime" / name
         path.parent.mkdir(parents=True, exist_ok=True)

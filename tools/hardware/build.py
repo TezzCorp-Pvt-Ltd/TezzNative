@@ -5,8 +5,14 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 
 from .profiles import PROFILES, ROOT, SDK
+
+UEFI_ARCHES = {
+    "x64": ("x86_64-pc-windows-msvc", "X64", "BOOTX64.EFI"),
+    "arm64": ("aarch64-pc-windows-msvc", "ARM64", "BOOTAA64.EFI"),
+}
 
 
 def execute(command, cwd, env=None, timeout=120):
@@ -24,6 +30,54 @@ def require_tool(name):
     if not path:
         raise RuntimeError(f"Required target tool is unavailable: {name}")
     return path
+
+
+def build_uefi(arch, source, compiler, output, handoff=False):
+    triple, machine, filename = UEFI_ARCHES[arch]
+    source, compiler, output = (Path(path).resolve() for path in (source, compiler, output))
+    if not source.is_file() or not compiler.is_file():
+        raise RuntimeError("Source file and tezzc compiler must both exist")
+    runtime = SDK / "runtime"
+    cc, linker = require_tool("clang"), require_tool("lld-link")
+    output.mkdir(parents=True, exist_ok=True)
+    image = output / "EFI" / "BOOT" / filename
+    if image.resolve() in (source, compiler):
+        raise RuntimeError("Build input conflicts with the EFI output")
+    env = dict(os.environ, TEZZ_SDK_ROOT=str(ROOT))
+    env.pop("TEZZ_LIB", None)
+    with tempfile.TemporaryDirectory(prefix=".tezz-uefi-", dir=output) as scratch:
+        stage = Path(scratch)
+        generated = stage / "desktop.c"
+        steps = [execute([compiler, "buildir", source, generated, "--target", "hosted-c",
+                          "--freestanding"], stage, env)]
+        objects = []
+        flags = ["--target=" + triple, "-std=c11", "-O2", "-flto", "-ffreestanding",
+                 "-fno-stack-protector", "-mno-stack-arg-probe", "-fno-unwind-tables",
+                 "-fno-asynchronous-unwind-tables", "-ffunction-sections", "-fdata-sections"]
+        sources = [generated, runtime / "uefi/gui.c", runtime / "uefi/gui_usb.c",
+                   runtime / "gui_scanout.c", runtime / "gui_surface_heap.c",
+                   runtime / "gui_bitmap_abi.c", runtime / "hardware/common/minic.c"]
+        if handoff:
+            target_driver = "arm64/gui_virtio_input.c" if arch == "arm64" else "x86_64/gui_i8042.c"
+            sources.extend([runtime / "boot/gui_seat.c", runtime / "boot" / target_driver])
+            flags.append("-DTN_UEFI_HANDOFF=1")
+        for path in sources:
+            obj = stage / (path.stem + ".obj")
+            builtin = "-fbuiltin" if path == generated else "-fno-builtin"
+            steps.append(execute([cc, *flags, builtin, "-DTN_MINIC_HOSTED_C_ABI=1",
+                                  "-c", path, "-o", obj], stage, env))
+            objects.append(obj)
+        staged_image = stage / filename
+        steps.append(execute([linker, "/nodefaultlib", "/subsystem:efi_application",
+                              "/entry:tn_uefi_gui_entry", "/machine:" + machine, "/opt:ref",
+                              "/out:" + str(staged_image), *objects], stage, env))
+        image.parent.mkdir(parents=True, exist_ok=True)
+        staged_image.replace(image)
+    report = {"target": "uefi-" + arch, "status": "pass", "image": str(image), "handoff": handoff,
+              "image_sha256": hashlib.sha256(image.read_bytes()).hexdigest(), "steps": steps}
+    (output / ("uefi-" + arch + "-build.json")).write_text(
+        json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return report
 
 
 def build(target, source, compiler, output):

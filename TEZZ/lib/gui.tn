@@ -42,6 +42,7 @@ struct GuiSurfaceFont:
   paint:fn(*GuiSurface,str,str,*GuiSurfaceTextStyle,*char)->int
   bounds:fn(str,int,int,str,*int,*char)->int
   context:*char
+  edges:fn(str,int,int,str,*u16,int,*i32,*char)->int
 
 static let g_event_q:TzEventQueue
 static let g_event_ready:int = 0
@@ -61,6 +62,7 @@ static let g_clip_w:int = 0
 static let g_clip_h:int = 0
 static let g_memory_font:bool = false
 static let g_surface_font:*GuiSurfaceFont
+static let g_surface_font_revision:int
 
 struct GuiDrawBackend:
   surface:*char
@@ -135,6 +137,16 @@ fn _use_surface_font(font:*GuiSurfaceFont) -> *GuiSurfaceFont:
   old:*GuiSurfaceFont = g_surface_font
   g_surface_font = font
   ret old
+
+fn _surface_font_changed() -> int:
+  g_surface_font_revision += 1
+  ret g_surface_font_revision
+
+fn _text_edge_source() -> int:
+  if __tezz_freestanding_c() || g_memory_font:
+    if g_surface_font == 0 || g_surface_font[0].edges == 0: ret -1
+    ret g_surface_font_revision
+  ret 0
 
 fn _gui_event_ensure_ready() -> int:
   if g_event_ready == 0:
@@ -761,6 +773,16 @@ fn gui_text_measure(text:str, pixel_size:int, weight:int, family:str) -> int:
     ret 0
   if __tezz_freestanding_c() || g_memory_font: ret gui_text_bounds(text, pixel_size, weight, family, 0 as *int)
   ret os.fb_text_measure(text, pixel_size, weight, family)
+
+// Each UTF-8 offset has the leading edge of the following character and the
+// trailing edge of the preceding one. They can differ at a direction change.
+// The caller supplies two i32 slots per offset. Return the full line advance.
+fn gui_text_edges(text:str, pixel_size:int, weight:int, family:str, offsets:*u16, count:int, edges:*i32) -> int:
+  if __tezz_freestanding_c() || g_memory_font:
+    if g_surface_font == 0 || g_surface_font[0].edges == 0: ret -1
+    geometry:fn(str,int,int,str,*u16,int,*i32,*char)->int = g_surface_font[0].edges
+    ret geometry(text,pixel_size,weight,family,offsets,count,edges,g_surface_font[0].context)
+  ret os.fb_text_edges(text,pixel_size,weight,family,offsets,count,edges)
 
 // Bounds are left, top, right and bottom relative to the text draw position.
 fn gui_text_bounds(text:str, pixel_size:int, weight:int, family:str, bounds:*int) -> int:

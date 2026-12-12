@@ -261,7 +261,9 @@ commit. The embedded GUI supports retained layout and controls along with
 the drawing primitives. The static regression exercises display damage,
 pointer activation, timers, surface replacement, custom fonts, cleanup,
 and retained Unicode editing with IME on AArch64 and x86-64. TEZZOS
-display and seat drivers belong to the OS integration.
+uses this contract in [its bootable reference desktop](TEZZOS_GUI.md).
+The source includes an EFI display and input adapter and post-firmware
+scanout and keyboard/mouse drivers for the supported QEMU boards.
 
 ```sh
 sh TEZZ/tests/gui/run_freestanding_surface.sh /path/to/tezzc
@@ -2069,6 +2071,15 @@ must land on Unicode 17 extended grapheme boundaries. Keyboard movement,
 selection and deletion keep combining sequences and joined emoji together.
 The committed value and undo history stay intact while preedit is active.
 
+With a shaped font provider, Left, Right, Home, and End follow visual
+positions. Selection uses the full layout for each grapheme and can draw
+separate highlights on a mixed-direction line. The editor preserves which
+edge of a directional boundary was clicked or reached from the keyboard.
+Pass an optional `edges` callback in `GuiSurfaceFont` to supply the same
+geometry on a compositor-owned surface. The callback fills two `i32` pixel
+positions for each caller-provided UTF-8 offset and returns the line advance.
+Bitmap surfaces use grapheme editing with prefix measurement by default.
+
 A compositor obtains a focus token from `retained_input_host_target`, then
 passes it to `retained_input_host_preedit`, `retained_input_host_commit`, or
 `retained_input_host_cancel`. The token expires when the field loses
@@ -2317,6 +2328,13 @@ GPU drawing, and software captures use the same layout. The renderer
 caches text formats and reuses one Direct2D context and brush per
 presenter. Device-loss recovery rasterizes the layout on the CPU.
 [DirectWrite color fonts](https://learn.microsoft.com/en-us/windows/win32/DirectWrite/color-fonts)
+
+On Linux, set `TEZZ_GUI_EGL_TEXT=1` before opening the window to rasterize
+eligible outline text through EGL. Pango supplies the same shaped glyphs for
+measurement and the outline path. EGL uses a four-sample mask, resolves it
+into a premultiplied texture, and retains the texture for reuse. Bitmap and
+color glyph runs, large outlines, and missing GPU capabilities use the normal
+upload path. Software replay uses the platform font renderer.
 
 Custom components can register `component_on_gpu_paint` when they draw using
 `gui` primitives or call `gui_sync_pixels` before working directly with

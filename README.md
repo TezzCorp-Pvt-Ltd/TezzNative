@@ -89,6 +89,7 @@ Keep indentation consistent within each block. The formatter accepts
 | Tensors and neural networks | Experimental | Typed tensors, runtime shapes, views, autograd, optimizers, dense and convolutional layers, recurrent layers, and attention. CPU, CUDA, and selected Direct3D 12 and DirectML fixtures have device coverage. |
 | Local model inference | Experimental | Selected GGUF model families, packed quantization, bounded caches, and CPU or CUDA generation. Model compatibility and token agreement vary by backend. |
 | Desktop GUI | Beta | Build retained interfaces on Win32, X11, and Wayland with responsive Flex and Grid, scoped TCSS themes, localized controls, and virtual grids. The SDK includes live inspection, component previews, headless tests, and paginated print preview with PDF export and native print dialogs. Retained layers support Direct3D 11, EGL, and software composition. [GUI guide](docs/GUI_CORE.md#desktop-starter-and-tooling) |
+| TEZZOS GUI reference | QEMU verified | A freestanding TezzNative desktop runs on x64 and ARM64 in UEFI and after hardware handoff on the tested boards. [Build and driver guide](docs/TEZZOS_GUI.md) |
 | NPU and speech | Experimental, device-dependent | Snapdragon HTP passed an ONNX inference fixture. TTS and STT are prototype workflows. |
 | Self-hosting | In development | The TezzNative bootstrap lexer runs from `TEZZ/compiler/`. Full self-hosted compilation remains open. |
 

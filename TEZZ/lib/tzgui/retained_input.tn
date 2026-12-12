@@ -53,6 +53,8 @@ struct TzRetainedInputSnapshot:
     bytes:int
     anchor:int
     caret:int
+    anchor_trailing:bool
+    caret_trailing:bool
 
 struct TzRetainedInputHistory:
     entries:[TzRetainedInputSnapshot;32]
@@ -80,6 +82,9 @@ struct TzRetainedInput:
     priv boundary_count:int
     priv anchor:int
     priv caret:int
+    priv anchor_trailing:bool
+    priv caret_trailing:bool
+    priv visual:TzRetainedEdges
     priv scroll:int
     priv preedit:TzRetainedPreedit
     priv caret_rect:TzRect
@@ -92,6 +97,24 @@ struct TzRetainedInputFont:
     size:int
     weight:int
     family:str
+
+struct TzRetainedEdges:
+    offsets:*u16
+    points:*i32
+    count:int
+    capacity:int
+    advance:int
+    source:int
+    size:int
+    weight:int
+    family:int
+    valid:bool
+    ordered:bool
+
+struct TzRetainedStop:
+    index:int
+    x:int
+    trailing:bool
 
 fn _single_line_scalar(value:int) -> bool:
     ret value >= 32 && (value < 127 || value > 159) && value != 8232 && value != 8233
@@ -106,6 +129,7 @@ fn _valid_line(text:str, bytes:int) -> bool:
     ret true
 
 fn _index_boundaries(input:*TzRetainedInput, start:int) -> int:
+    input[0].visual.valid = false
     input[0].boundaries[0] = 0 as u16
     offset:int = input[0].boundaries[start] as int
     count:int = start + 1
@@ -161,7 +185,7 @@ fn _snapshot(input:*TzRetainedInput, out:*TzRetainedInputSnapshot) -> int:
         copy:*char = malloc(input[0].bytes + 1)
         if copy == 0: ret -1
         memcpy(copy, input[0].text, input[0].bytes + 1)
-        out[0] = TzRetainedInputSnapshot{text:copy,bytes:input[0].bytes,anchor:input[0].anchor,caret:input[0].caret}
+        out[0] = TzRetainedInputSnapshot{text:copy,bytes:input[0].bytes,anchor:input[0].anchor,caret:input[0].caret,anchor_trailing:input[0].anchor_trailing,caret_trailing:input[0].caret_trailing}
     ret 0
 
 fn _discard_preedit(input:*TzRetainedInput) -> bool:
@@ -178,6 +202,7 @@ fn _dispose(data:*char) -> int:
         _discard_preedit(input)
         free(input[0].text)
         free(input[0].boundaries)
+        free(input[0].visual.points)
         free(input[0].placeholder)
         free(input[0].name)
         input[0] = TzRetainedInput{}
@@ -214,14 +239,19 @@ fn _discard_for_edit(input:*TzRetainedInput) -> bool:
     if tree[0].focus_id == input[0].widget: tree[0].focus_epoch += 1
     ret true
 
-fn retained_input_select(input:*TzRetainedInput, anchor:int, caret:int) -> int:
+fn _select(input:*TzRetainedInput, anchor:int, caret:int, anchor_trailing:bool, caret_trailing:bool) -> int:
     if input == 0 || input[0].widget <= 0 || !_boundary(input, anchor) || !_boundary(input, caret): ret -1
     discarded:bool = _discard_for_edit(input)
-    if !discarded && input[0].anchor == anchor && input[0].caret == caret: ret 0
+    if !discarded && input[0].anchor == anchor && input[0].caret == caret && input[0].anchor_trailing == anchor_trailing && input[0].caret_trailing == caret_trailing: ret 0
     input[0].anchor = anchor
     input[0].caret = caret
+    input[0].anchor_trailing = anchor_trailing
+    input[0].caret_trailing = caret_trailing
     if _invalidate(input) < 0: ret -1
     ret 0
+
+fn retained_input_select(input:*TzRetainedInput, anchor:int, caret:int) -> int:
+    ret _select(input,anchor,caret,false,false)
 
 fn retained_input_cancel_preedit(input:*TzRetainedInput) -> int:
     if input == 0 || input[0].widget <= 0: ret -1
@@ -306,6 +336,8 @@ fn _replace(input:*TzRetainedInput, first:int, last:int, insert:str, bytes:int) 
         _index_boundaries(input,restart)
         input[0].caret = input[0].boundaries[_lower_boundary(input,first + bytes)] as int
         input[0].anchor = input[0].caret
+        input[0].anchor_trailing = true
+        input[0].caret_trailing = true
         _history_push(&input[0].undo, before)
         _history_clear(&input[0].redo)
         _discard_preedit(input)
@@ -337,6 +369,8 @@ fn retained_input_set(input:*TzRetainedInput, text:str) -> int:
     _index_boundaries(input,0)
     input[0].caret = bytes
     input[0].anchor = bytes
+    input[0].anchor_trailing = true
+    input[0].caret_trailing = true
     ret _changed(input)
 
 fn _restore(input:*TzRetainedInput, from:*TzRetainedInputHistory, to:*TzRetainedInputHistory) -> int:
@@ -355,6 +389,8 @@ fn _restore(input:*TzRetainedInput, from:*TzRetainedInputHistory, to:*TzRetained
         _index_boundaries(input,0)
         input[0].anchor = previous.anchor
         input[0].caret = previous.caret
+        input[0].anchor_trailing = previous.anchor_trailing
+        input[0].caret_trailing = previous.caret_trailing
         free(previous.text)
         _discard_for_edit(input)
     ret _changed(input)
@@ -395,6 +431,194 @@ fn _clipboard_paste(input:*TzRetainedInput) -> int:
 fn _font(tree:*TzWidgetTree, slot:int, height:int) -> TzRetainedInputFont:
     size:int = frame._tz_min(tzgui.geometry._tree_font_size(tree, slot), frame._tz_max(1, height))
     ret TzRetainedInputFont{size:size,weight:tzgui.geometry._tree_font_weight(tree,slot),family:tzgui.geometry._tree_font_family(tree,slot)}
+
+fn _editor_area(input:*TzRetainedInput, area:*TzRect) -> TzRetainedInputFont:
+    unsafe:
+        tree:*TzWidgetTree = input[0].tree
+        slot:int = tzgui.geometry._tree_widget_slot_by_id(tree,input[0].widget)
+        bounds:TzRect
+        tzgui.geometry._tree_screen_rect(tree,slot,&bounds)
+        area[0] = tzgui.geometry._tree_padded_rect(&tree[0].widgets[slot],&bounds)
+        ret _font(tree,slot,area[0].h)
+
+fn _measure_visual(visual:*TzRetainedEdges, text:str, font:TzRetainedInputFont, source:int) -> bool:
+    fingerprint:int = 0
+    if font.family != 0 && source >= 0:
+        i:int = 0
+        while i < 128 && font.family[i] != 0 as char:
+            fingerprint = fingerprint * 33 + ((font.family[i] as u8) as int)
+            i += 1
+    if visual[0].valid && visual[0].source == source && visual[0].size == font.size && visual[0].weight == font.weight && visual[0].family == fingerprint:
+        ret visual[0].advance >= 0
+    visual[0].valid = true
+    visual[0].source = source
+    visual[0].size = font.size
+    visual[0].weight = font.weight
+    visual[0].family = fingerprint
+    visual[0].advance = -1
+    if source < 0 || visual[0].count < 2: ret false
+    unsafe:
+        if visual[0].count > visual[0].capacity:
+            points:*i32 = malloc(visual[0].count * 2 * sizeof(i32))
+            if points == 0: ret false
+            free(visual[0].points)
+            visual[0].points = points
+            visual[0].capacity = visual[0].count
+        visual[0].advance = gui.gui_text_edges(text,font.size,font.weight,font.family,visual[0].offsets,visual[0].count,visual[0].points)
+        if visual[0].advance >= 0:
+            visual[0].ordered = true
+            i:int = 0
+            while i < visual[0].count:
+                edge:i32 = visual[0].points[i * 2]
+                if edge != visual[0].points[i * 2 + 1] || (i > 0 && edge < visual[0].points[i * 2 - 2]):
+                    visual[0].ordered = false
+                    break
+                i += 1
+    ret visual[0].advance >= 0
+
+fn _input_visual(input:*TzRetainedInput, font:TzRetainedInputFont) -> *TzRetainedEdges:
+    unsafe:
+        visual:*TzRetainedEdges = &input[0].visual
+        visual[0].offsets = input[0].boundaries
+        visual[0].count = input[0].boundary_count
+        if _measure_visual(visual,input[0].text as str,font,gui._text_edge_source()): ret visual
+    ret 0 as *TzRetainedEdges
+
+fn _compose_visual(visual:*TzRetainedEdges, text:str, bytes:int, font:TzRetainedInputFont) -> bool:
+    source:int = gui._text_edge_source()
+    if source < 0 || bytes == 0: ret false
+    unsafe:
+        visual[0].offsets = malloc((bytes + 1) * sizeof(u16))
+        if visual[0].offsets == 0: ret false
+        visual[0].offsets[0] = 0 as u16
+        visual[0].count = 1
+        offset:int = 0
+        while offset < bytes:
+            next:int = str.grapheme.next(text,bytes,offset)
+            if next <= offset: ret false
+            visual[0].offsets[visual[0].count] = next as u16
+            visual[0].count += 1
+            offset = next
+        ret _measure_visual(visual,text,font,source)
+
+fn _edge_index(visual:*TzRetainedEdges, offset:int) -> int:
+    lo:int = 0
+    hi:int = visual[0].count - 1
+    while lo < hi:
+        mid:int = lo + (hi - lo) / 2
+        if (visual[0].offsets[mid] as int) < offset: lo = mid + 1
+        else: hi = mid
+    ret lo
+
+fn _edge_x(visual:*TzRetainedEdges, index:int, trailing:bool) -> int:
+    ret visual[0].points[index * 2 + (trailing as int)] as int
+
+fn _distance(value:int) -> int:
+    if value < 0: ret -value
+    ret value
+
+fn _ordered_stop(visual:*TzRetainedEdges, x:int, direction:int, extreme:bool) -> TzRetainedStop:
+    last:int = visual[0].count - 1
+    index:int = 0
+    if extreme:
+        if direction < 0: index = last
+    else:
+        high:int = visual[0].count
+        while index < high:
+            middle:int = index + (high - index) / 2
+            position:int = _edge_x(visual,middle,false)
+            if position < x || (position == x && direction > 0): index = middle + 1
+            else: high = middle
+        if direction < 0: index -= 1
+        if direction == 0:
+            index = frame._tz_min(index,last)
+            if index > 0 && _distance(_edge_x(visual,index-1,false)-x) < _distance(_edge_x(visual,index,false)-x):
+                index -= 1
+        if index < 0 || index > last: ret TzRetainedStop{index:-1}
+    ret TzRetainedStop{index:index,x:_edge_x(visual,index,false)}
+
+fn _visual_stop(visual:*TzRetainedEdges, x:int, direction:int, extreme:bool) -> TzRetainedStop:
+    if visual[0].ordered: ret _ordered_stop(visual,x,direction,extreme)
+    best:TzRetainedStop = TzRetainedStop{index:-1}
+    distance:int = 2147483647
+    favored:bool = false
+    i:int = 0
+    while i + 1 < visual[0].count:
+        leading:int = _edge_x(visual,i,false)
+        trailing:int = _edge_x(visual,i+1,true)
+        if direction == 0 && x >= frame._tz_min(leading,trailing) && x <= frame._tz_max(leading,trailing) && leading != trailing:
+            if _distance(x-leading) <= _distance(x-trailing): ret TzRetainedStop{index:i,x:leading}
+            ret TzRetainedStop{index:i+1,x:trailing,trailing:true}
+        j:int = 0
+        while j < 2:
+            after:bool = j != 0
+            point:int = leading
+            other:int = trailing
+            if after:
+                point = trailing
+                other = leading
+            delta:int = point - x
+            pick:bool = true
+            if !extreme && direction != 0: pick = delta * direction > 0
+            current:int = _distance(delta)
+            if extreme: current = point * direction
+            extends:bool = (other - point) * direction > 0
+            if pick && (current < distance || (current == distance && extends && !favored)):
+                best = TzRetainedStop{index:i+j,x:point,trailing:after}
+                distance = current
+                favored = extends
+            j += 1
+        i += 1
+    ret best
+
+struct TzRetainedMark:
+    surface:*GuiSurface
+    visible:TzRect
+    origin:int
+    y:int
+    height:int
+    baseline:int
+    background:int
+    foreground:int
+    text:str
+    font:TzRetainedInputFont
+
+fn _mark_span(mark:*TzRetainedMark, left:int, right:int) -> int:
+    unsafe:
+        area:TzRect = TzRect{x:mark[0].origin+left,y:mark[0].y,w:right-left,h:mark[0].height}
+        if frame.tz_rect_intersect(&area,&area,&mark[0].visible) == 0: ret 0
+        gui.gui_rect(mark[0].surface,area.x,area.y,area.w,area.h,mark[0].background)
+        if mark[0].text == 0: ret 0
+        gui.gui_clip_set(mark[0].surface,area.x,area.y,area.w,area.h)
+        font:TzRetainedInputFont = mark[0].font
+        gui.gui_text_style(mark[0].surface,mark[0].origin,mark[0].baseline,mark[0].text,mark[0].foreground,font.size,font.weight,font.family)
+        gui.gui_clip_set(mark[0].surface,mark[0].visible.x,mark[0].visible.y,mark[0].visible.w,mark[0].visible.h)
+    ret 0
+
+fn _mark_range(mark:*TzRetainedMark, visual:*TzRetainedEdges, first:int, last:int) -> int:
+    i:int = _edge_index(visual,first)
+    if i > 0 && (visual[0].offsets[i] as int) > first: i -= 1
+    end:int = _edge_index(visual,last)
+    left:int = 0
+    right:int = 0
+    while i < end:
+        a:int = _edge_x(visual,i,false)
+        b:int = _edge_x(visual,i+1,true)
+        lo:int = frame._tz_min(a,b)
+        hi:int = frame._tz_max(a,b)
+        if lo < hi:
+            if left != right && (hi < left || lo > right):
+                _mark_span(mark,left,right)
+                left = right
+            if left == right:
+                left = lo
+                right = hi
+            else:
+                left = frame._tz_min(left,lo)
+                right = frame._tz_max(right,hi)
+        i += 1
+    if left < right: _mark_span(mark,left,right)
+    ret 0
 
 fn _prefix(text:*char, font:TzRetainedInputFont, offset:int) -> int:
     if offset == 0: ret 0
@@ -446,6 +670,7 @@ fn _paint(tree:*TzWidgetTree, id:int, surface:*GuiSurface, bounds:*TzRect, clip:
         tail:int = input[0].caret
         cursor_offset:int = tail
         scroll:int = input[0].scroll
+        caret_trailing:bool = input[0].caret_trailing
         if composing:
             line = input[0].preedit.text
             length = input[0].preedit.bytes
@@ -453,8 +678,22 @@ fn _paint(tree:*TzWidgetTree, id:int, surface:*GuiSurface, bounds:*TzRect, clip:
             tail = input[0].preedit.selection_end
             cursor_offset = input[0].preedit.caret
             scroll = input[0].preedit.scroll
-        caret:int = _prefix(line,font,cursor_offset)
-        total:int = _prefix(line,font,length)
+            caret_trailing = false
+        transient:TzRetainedEdges = TzRetainedEdges{}
+        defer free(transient.offsets)
+        defer free(transient.points)
+        visual:*TzRetainedEdges = 0 as *TzRetainedEdges
+        if composing:
+            if _compose_visual(&transient,line as str,length,font): visual = &transient
+        else: visual = _input_visual(input,font)
+        caret:int = 0
+        total:int = 0
+        if visual != 0:
+            caret = _edge_x(visual,_edge_index(visual,cursor_offset),caret_trailing)
+            total = visual[0].advance
+        else:
+            caret = _prefix(line,font,cursor_offset)
+            total = _prefix(line,font,length)
         scroll = _follow_caret(scroll,area.w,caret,total)
         if composing: input[0].preedit.scroll = scroll
         else: input[0].scroll = scroll
@@ -474,22 +713,21 @@ fn _paint(tree:*TzWidgetTree, id:int, surface:*GuiSurface, bounds:*TzRect, clip:
             gui.gui_text_style(surface,origin,y,text,color,font.size,font.weight,font.family)
         line_height:int = frame._tz_min(area.h,font.size + 4)
         line_y:int = area.y + (area.h - line_height) / 2
+        mark:TzRetainedMark = TzRetainedMark{surface:surface,visible:visible,origin:origin,y:line_y,height:line_height,baseline:y,background:input[0].options.selection_background,foreground:input[0].options.selection_foreground,text:text,font:font}
         if focus && head != tail:
-            anchor:int = _prefix(line,font,head)
-            endpoint:int = caret
-            if tail != cursor_offset: endpoint = _prefix(line,font,tail)
-            left:int = frame._tz_min(anchor,endpoint)
-            right:int = frame._tz_max(anchor,endpoint)
-            marked:TzRect = TzRect{x:origin + left,y:line_y,w:right-left,h:line_height}
-            if frame.tz_rect_intersect(&marked,&marked,&visible) != 0:
-                gui.gui_clip_set(surface,marked.x,marked.y,marked.w,marked.h)
-                gui.gui_rect(surface,marked.x,marked.y,marked.w,marked.h,input[0].options.selection_background)
-                gui.gui_text_style(surface,origin,y,text,input[0].options.selection_foreground,font.size,font.weight,font.family)
-                gui.gui_clip_set(surface,visible.x,visible.y,visible.w,visible.h)
+            if visual != 0: _mark_range(&mark,visual,frame._tz_min(head,tail),frame._tz_max(head,tail))
+            else:
+                anchor:int = _prefix(line,font,head)
+                endpoint:int = caret
+                if tail != cursor_offset: endpoint = _prefix(line,font,tail)
+                _mark_span(&mark,frame._tz_min(anchor,endpoint),frame._tz_max(anchor,endpoint))
         if composing:
-            start:int = _prefix(line,font,input[0].preedit.first)
-            end:int = _prefix(line,font,input[0].preedit.last)
-            gui.gui_rect(surface,origin+start,line_y+line_height-1,end-start,1,input[0].options.preedit_color)
+            mark.y = line_y + line_height - 1
+            mark.height = 1
+            mark.background = input[0].options.preedit_color
+            mark.text = 0 as str
+            if visual != 0: _mark_range(&mark,visual,input[0].preedit.first,input[0].preedit.last)
+            else: _mark_span(&mark,_prefix(line,font,input[0].preedit.first),_prefix(line,font,input[0].preedit.last))
         if focus:
             cursor:int = frame._tz_min(area.x + area.w - 1, frame._tz_max(area.x,origin + caret))
             gui.gui_rect(surface,cursor,line_y,1,line_height,widget[0].fg)
@@ -509,24 +747,68 @@ fn _pointer(tree:*TzWidgetTree, input:*TzRetainedInput, event:*GuiEvent) -> int:
             if tzgui.interaction.tree_focus_set(tree,input[0].widget) != 0: ret 0
             tree[0].pointer_buttons = event[0].buttons
             if tzgui.interaction.tree_capture_pointer(tree,input[0].widget) != 0: ret 0
-        slot:int = tzgui.geometry._tree_widget_slot_by_id(tree,input[0].widget)
-        bounds:TzRect
-        tzgui.geometry._tree_screen_rect(tree,slot,&bounds)
-        area:TzRect = tzgui.geometry._tree_padded_rect(&tree[0].widgets[slot],&bounds)
-        font:TzRetainedInputFont = _font(tree,slot,area.h)
-        line:*char = input[0].text
-        caret_pixels:int = _prefix(line,font,input[0].caret)
-        total_pixels:int = _prefix(line,font,input[0].bytes)
+        area:TzRect
+        font:TzRetainedInputFont = _editor_area(input,&area)
+        visual:*TzRetainedEdges = _input_visual(input,font)
+        caret_pixels:int = 0
+        total_pixels:int = 0
+        if visual != 0:
+            caret_pixels = _edge_x(visual,_lower_boundary(input,input[0].caret),input[0].caret_trailing)
+            total_pixels = visual[0].advance
+        else:
+            caret_pixels = _prefix(input[0].text,font,input[0].caret)
+            total_pixels = _prefix(input[0].text,font,input[0].bytes)
         input[0].scroll = _follow_caret(input[0].scroll,area.w,caret_pixels,total_pixels)
-        caret:int = _at_pixel(input,font,event[0].x - area.x + input[0].scroll)
+        position:int = event[0].x - area.x + input[0].scroll
+        caret:int = 0
+        trailing:bool = false
+        if visual != 0:
+            stop:TzRetainedStop = _visual_stop(visual,position,0,false)
+            if stop.index >= 0:
+                caret = visual[0].offsets[stop.index] as int
+                trailing = stop.trailing
+        else: caret = _at_pixel(input,font,position)
         anchor:int = input[0].anchor
-        if !input[0].dragging && (event[0].mods & 1) == 0: anchor = caret
-        retained_input_select(input,anchor,caret)
+        anchor_trailing:bool = input[0].anchor_trailing
+        if !input[0].dragging && (event[0].mods & 1) == 0:
+            anchor = caret
+            anchor_trailing = trailing
+        _select(input,anchor,caret,anchor_trailing,trailing)
         input[0].dragging = primary
         tree[0].pointer_x = event[0].x
         tree[0].pointer_y = event[0].y
         tree[0].pointer_buttons = event[0].buttons
         if !primary: tzgui.interaction.tree_capture_pointer(tree,0)
+    ret 1
+
+fn _visual_key(input:*TzRetainedInput, key:int, shift:bool) -> int:
+    unsafe:
+        area:TzRect
+        visual:*TzRetainedEdges = _input_visual(input,_editor_area(input,&area))
+        if visual == 0: ret 0
+        caret:int = input[0].caret
+        index:int = _lower_boundary(input,caret)
+        trailing:bool = input[0].caret_trailing
+        x:int = _edge_x(visual,index,trailing)
+        direction:int = 1
+        if key == 37 || key == 35: direction = -1
+        extreme:bool = key == 35 || key == 36
+        anchor:int = input[0].anchor
+        anchor_trailing:bool = input[0].anchor_trailing
+        if !extreme && !shift && anchor != caret:
+            other:int = _edge_x(visual,_lower_boundary(input,anchor),anchor_trailing)
+            if (other-x)*direction > 0:
+                caret = anchor
+                trailing = anchor_trailing
+        else:
+            stop:TzRetainedStop = _visual_stop(visual,x,direction,extreme)
+            if stop.index >= 0:
+                caret = visual[0].offsets[stop.index] as int
+                trailing = stop.trailing
+        if !shift:
+            anchor = caret
+            anchor_trailing = trailing
+        if _select(input,anchor,caret,anchor_trailing,trailing) < 0: ret -1
     ret 1
 
 fn _keyboard(input:*TzRetainedInput, key:int, mods:int) -> int:
@@ -560,6 +842,9 @@ fn _keyboard(input:*TzRetainedInput, key:int, mods:int) -> int:
         submit:fn(int,str,*char)->int = input[0].options.submit
         if submit != 0 && submit(input[0].widget,input[0].text as str,input[0].options.context) < 0: ret -1
         ret 1
+    if key == 35 || key == 36 || key == 37 || key == 39:
+        visual:int = _visual_key(input,key,shift)
+        if visual != 0: ret visual
     following:int = input[0].caret
     if key == 35: following = input[0].bytes
     else if key == 36: following = 0

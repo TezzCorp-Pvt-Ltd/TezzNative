@@ -8,6 +8,18 @@ support notes.
 
 **Current SDK release.** Release channel `release`, SDK API `v1`.
 
+### TEZZOS reference desktop and text rendering
+
+- Added a freestanding TEZZOS reference desktop for x64 and ARM64. It
+  accepts firmware keyboard and pointer input and can take over the
+  framebuffer and native seat on the tested QEMU boards after boot services end.
+- Retained single-line text fields follow visual caret positions in mixed
+  writing directions. Windows uses DirectWrite and Linux uses Pango for
+  hit testing, keyboard movement, and selection ranges.
+- Linux EGL can rasterize supported outline text with multisampling on the
+  GPU. Textures retain translucent coverage, and routine context recovery
+  can replay from the CPU font renderer.
+
 ### Desktop printing and service discovery
 
 - The Windows print dialog initializes its paper size from the TezzNative

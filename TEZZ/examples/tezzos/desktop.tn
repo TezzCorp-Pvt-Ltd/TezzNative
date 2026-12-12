@@ -1,0 +1,150 @@
+import "event"
+import "frame"
+import "gui"
+import "tzgui.app"
+import "tzgui.controls"
+import "tzgui.layout"
+import "tzgui.retained_input"
+import "tzgui.state"
+import "tzgui.tree"
+import "tzgui.widgets"
+
+extern fn tn_uefi_surface(fields:int) -> int
+extern fn tn_uefi_poll(event:int) -> int
+extern fn tn_uefi_micros() -> int
+extern fn tn_uefi_owns_hardware() -> int
+extern fn tn_uefi_wait(timeout_ms:int) -> int
+extern fn tn_uefi_present(x:int, y:int, width:int, height:int) -> int
+extern fn tn_uefi_present_cursor() -> int
+
+struct Desktop:
+    editor:TzRetainedInput
+    status:int
+    test:int
+    exit:int
+    alternate:bool
+
+static let app:TzApp
+static let window:TzAppWindow
+static let desktop:Desktop
+
+fn activate(view:*TzAppWindow, id:int) -> int:
+    if id == desktop.exit:
+        ret tzgui.app.app_close(view)
+    if id != desktop.test: ret 0
+    desktop.alternate = !desktop.alternate
+    unsafe:
+        tree:*TzWidgetTree = &view[0].tree
+        if desktop.alternate:
+            if tzgui.tree.tree_set_clear_color(tree,0x172C28) < 0: ret -1
+            ret tzgui.widgets.widget_set_text(tree,desktop.status,"Display test active")
+        if tzgui.tree.tree_set_clear_color(tree,0x111B26) < 0: ret -1
+        ret tzgui.widgets.widget_set_text(tree,desktop.status,"Display and input ready")
+
+fn on_event(view:*TzAppWindow, input:*GuiEvent) -> int:
+    unsafe:
+        if input[0].kind == TZ_EVENT_KEY && input[0].key == 27:
+            if tzgui.app.app_close(view) < 0: ret -1
+            ret 1
+    ret 0
+
+fn on_ready(view:*TzAppWindow, data:*char) -> int:
+    if desktop.alternate: ret 0
+    unsafe:
+        tree:*TzWidgetTree = &view[0].tree
+        if tzgui.widgets.widget_set_colors(tree,desktop.status,0x182535,0x79DECC) < 0: ret -1
+        ret tzgui.widgets.widget_set_text(tree,desktop.status,"Display and input ready")
+
+fn add_label(tree:*TzWidgetTree, text:str, x:int, y:int, width:int, height:int, size:int, color:int) -> int:
+    unsafe:
+        label:TzWidgetSpec = TzWidgetSpec{kind:tzgui.state._get_TZ_WIDGET_LABEL(),x:x,y:y,w:width,h:height,visible:1,text:text,fg:color}
+        id:int = tzgui.tree.widget_add(tree,&label)
+        if id <= 0: ret -1
+        style:TzWidgetStyle = TzWidgetStyle{fg:color,font_size:size,font_weight:600}
+        if tzgui.layout.widget_set_style(tree,id,&style) < 0: ret -1
+        ret id
+
+fn add_button(tree:*TzWidgetTree, id:int, text:str, x:int, y:int, width:int, primary:bool) -> int:
+    unsafe:
+        button:TzControl = TzControl{kind:TZ_CONTROL_BUTTON}
+        spec:TzWidgetSpec = TzWidgetSpec{x:x,y:y,w:width,h:34,visible:1,text:text}
+        widget:int = tzgui.controls.control_mount(tree,id,&spec,&button)
+        if widget <= 0: ret -1
+        style:TzWidgetStyle = TzWidgetStyle{bg:0x223549,fg:0xEDF4FD,border_color:0x3F596F,border_width:1,radius:6,font_size:12,focus_color:0x75DECD}
+        if primary:
+            style.bg = 0x286760
+            style.border_color = 0x3E9083
+        if tzgui.layout.widget_set_style(tree,widget,&style) < 0: ret -1
+        ret widget
+
+fn mount(tree:*TzWidgetTree) -> int:
+    unsafe:
+        width:int = frame._tz_min(tree[0].width - 24,552)
+        height:int = 184
+        x:int = (tree[0].width - width) / 2
+        y:int = (tree[0].height - height) / 2
+        if tzgui.tree.tree_set_clear_color(tree,0x111B26) < 0: ret -1
+        panel:TzWidgetSpec = TzWidgetSpec{kind:tzgui.state._get_TZ_WIDGET_PANEL(),x:x,y:y,w:width,h:height,visible:1,bg:0x182535}
+        container:int = tzgui.tree.widget_add(tree,&panel)
+        if container <= 0: ret -1
+        border:TzWidgetStyle = TzWidgetStyle{bg:0x182535,border_color:0x36536C,border_width:1,radius:10}
+        if tzgui.layout.widget_set_style(tree,container,&border) < 0: ret -1
+        x += 14
+        width -= 28
+        if add_label(tree,"TEZZOS",x,y+12,width,24,22,0xF4F8FD) <= 0: ret -1
+        desktop.status = add_label(tree,"Starting display",x,y+42,width,18,12,0xA9BACB)
+        if desktop.status <= 0: ret -1
+        input:TzWidgetSpec = TzWidgetSpec{x:x,y:y+68,w:width,h:39,visible:1}
+        options:TzRetainedInputOptions = TzRetainedInputOptions{placeholder:"Type to test the keyboard",name:"Keyboard test"}
+        if tzgui.retained_input.retained_input_mount(tree,101,&input,&desktop.editor,&options) <= 0: ret -1
+        field:TzWidgetStyle = TzWidgetStyle{bg:0x101B27,fg:0xFFFFFF,border_color:0x486276,border_width:1,radius:6,font_size:16,focus_color:0x75DECD}
+        if tzgui.layout.widget_set_style(tree,desktop.editor.widget,&field) < 0: ret -1
+        half:int = (width - 10) / 2
+        desktop.test = add_button(tree,102,"Test display",x,y+132,half,true)
+        exit_text:str = "Exit to firmware"
+        if tn_uefi_owns_hardware() != 0: exit_text = "Stop desktop"
+        desktop.exit = add_button(tree,103,exit_text,x+half+10,y+132,width-half-10,false)
+        if desktop.test <= 0 || desktop.exit <= 0: ret -1
+    ret 0
+
+fn flush() -> int:
+    unsafe:
+        region:TzRect
+        index:int = 0
+        while true:
+            found:int = tzgui.app.app_surface_damage(&window,index,&region)
+            if found < 0: ret -1
+            if found == 0: break
+            if tn_uefi_present(region.x,region.y,region.w,region.h) != 0: ret -1
+            index += 1
+    ret tn_uefi_present_cursor()
+
+fn main() -> int:
+    unsafe:
+        fields:[int;5]
+        if tn_uefi_surface((&fields[0]) as int) != 0: ret 1
+        surface:GuiSurface = GuiSurface{addr:fields[0] as *char,width:fields[1],height:fields[2],pitch:fields[3],bpp:32}
+        if tzgui.app.app_set_clock(&app,tn_uefi_micros()) != 0: ret 2
+        defer tzgui.app.app_deinit(&app)
+        if tzgui.app.app_open_surface(&app,&window,&surface,fields[4],96) != 0: ret 3
+        if mount(&window.tree) < 0: ret 4
+        window.handlers.activate = activate
+        window.handlers.event = on_event
+        if tzgui.app.app_focus(&window,desktop.editor.widget) < 0: ret 5
+        if tzgui.app.app_timer(&window,0,120,0,on_ready,0 as *char,0 as fn(*char)->int) <= 0: ret 6
+        while true:
+            handled:int = 0
+            input:GuiEvent
+            while handled < 64 && window.closing == 0:
+                pending:int = tn_uefi_poll((&input) as int)
+                if pending < 0: ret 7
+                if pending == 0: break
+                if tzgui.app.app_send_event(&window,&input) != 0: ret 8
+                handled += 1
+            if tzgui.app.app_set_clock(&app,tn_uefi_micros()) != 0: ret 9
+            active:int = tzgui.app.app_step(&app)
+            if active < 0: ret 10
+            if active == 0: ret 0
+            if flush() != 0: ret 11
+            if handled < 64 && tn_uefi_wait(tzgui.app.app_wait_timeout_ms(&app)) != 0: ret 12
+    ret 0
