@@ -10,6 +10,11 @@ support notes.
 
 ### TCSS Designer and Nova desktop
 
+- Added structural editing and TezzNative source export for preview
+  components. Add, move, or remove widgets and edit captions with their
+  own undo history.
+- Added Nova window resizing with a live outline, Escape cancellation,
+  and retained text when the framebuffer surface changes size.
 - The TCSS Designer navigates the mounted widget hierarchy and can edit
   the active media rule for a selected widget.
 - Added headless KWin checks for native controls, layer-shell overlays,

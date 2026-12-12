@@ -342,42 +342,40 @@ fn design_document_remove_rule(document:*TzDesignDocument, index:int, diagnostic
     rule:*TzCssRule = &document[0].sheet.rules[index]
     ret _accept(document, _splice(design_document_source(document), rule[0].source_start, rule[0].body_end + 1, ""), diagnostic)
 
-fn _disk_matches(document:*TzDesignDocument) -> bool:
+fn _disk_matches(path:str, expected:str) -> bool:
     unsafe:
-        disk:str = _read(document[0].path)
+        disk:str = _read(path)
         if disk == 0:
-            ret !document[0].had_file && io.file_exists(document[0].path) == 0 && io.dir_exists(document[0].path) == 0
+            ret expected == 0 && io.file_exists(path) == 0 && io.dir_exists(path) == 0
         defer free(disk)
-        ret document[0].had_file && str.str_eq(disk, document[0].saved)
+        ret expected != 0 && str.str_eq(disk, expected)
 
-fn design_document_save(document:*TzDesignDocument) -> int:
-    if !design_document_dirty(document): ret 0
-    if !_disk_matches(document): ret -2
+fn design_file_save(path:str, source:str, expected:str) -> int:
+    if !_disk_matches(path, expected): ret -2
     unsafe:
-        source:str = design_document_source(document)
-        saved:str = str.str_dup(source)
-        if saved == 0: ret -1
         suffix:str = str.int_to_str(gui_win.fb_time_us())
-        if suffix == 0:
-            free(saved)
-            ret -1
+        if suffix == 0: ret -1
         defer free(suffix)
-        temporary:str = str.str_cat3(document[0].path, ".part.", suffix)
-        if temporary == 0:
-            free(saved)
-            ret -1
+        temporary:str = str.str_cat3(path, ".part.", suffix)
+        if temporary == 0: ret -1
         defer free(temporary)
         file:*char = speech_file_open(temporary, 1)
-        if file == 0:
-            free(saved)
-            ret -1
+        if file == 0: ret -1
         defer speech_file_remove(temporary)
         written:int = fwrite(source as *char, 1, len(source), file)
         closed:int = fclose(file)
-        status:int = -1
-        if written == len(source) && closed == 0:
-            if !_disk_matches(document): status = -2
-            else if speech_file_replace(temporary, document[0].path) == 0: status = 0
+        if written != len(source) || closed != 0: ret -1
+        if !_disk_matches(path, expected): ret -2
+        ret speech_file_replace(temporary, path)
+
+fn design_document_save(document:*TzDesignDocument) -> int:
+    if !design_document_dirty(document): ret 0
+    unsafe:
+        saved:str = str.str_dup(design_document_source(document))
+        if saved == 0: ret -1
+        expected:str = 0 as str
+        if document[0].had_file: expected = document[0].saved
+        status:int = design_file_save(document[0].path, saved, expected)
         if status != 0:
             free(saved)
             ret status

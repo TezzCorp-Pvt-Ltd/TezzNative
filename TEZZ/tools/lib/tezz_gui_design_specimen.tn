@@ -1,3 +1,4 @@
+import "./tezz_gui_design_layout.tn"
 import "frame"
 import "str"
 import "tzcss"
@@ -27,6 +28,7 @@ struct MountedSpecimen:
 
 struct TzDesignSpecimen:
     session:TzPreviewSession
+    layout:TzDesignLayout
     scope:str
     viewport:int
     status:int
@@ -155,6 +157,7 @@ fn _report(window:*TzAppWindow, specimen:*TzDesignSpecimen, message:str) -> int:
         ret tzgui.accessibility.widget_announce(tree, specimen[0].status)
 
 fn _enqueue(specimen:*TzDesignSpecimen, action:TzPreviewAction) -> int:
+    if specimen[0].layout.path != 0: ret 0
     if specimen[0].session.worker == 0 || specimen[0].reload: ret 0
     if specimen[0].queued >= len(specimen[0].actions): ret 1
     specimen[0].actions[specimen[0].queued] = action
@@ -247,10 +250,9 @@ fn _mount(tree:*TzWidgetTree, specimen:*TzDesignSpecimen, candidate:*MountedSpec
             i += 1
         ret _style(tree, specimen, candidate, specimen[0].env)
 
-fn _commit(window:*TzAppWindow, job:*SpecimenWork) -> int:
+fn _commit_frame(window:*TzAppWindow, specimen:*TzDesignSpecimen, view:*TzPreviewFrame, update:*TzPreviewUpdate) -> int:
     unsafe:
         tree:*TzWidgetTree = &window[0].tree
-        specimen:*TzDesignSpecimen = job[0].specimen
         replacement:*MountedSpecimen = malloc(sizeof(MountedSpecimen)) as *MountedSpecimen
         if replacement == 0: ret -1
         replacement[0].root = 0
@@ -258,7 +260,7 @@ fn _commit(window:*TzAppWindow, job:*SpecimenWork) -> int:
         x:int = 0
         y:int = 0
         tzgui.widget_scroll_get(tree, specimen[0].viewport, &x, &y)
-        if _mount(tree, specimen, replacement, &job[0].update.frame) != 0 || tzgui.preview.preview_accept(&specimen[0].session, &job[0].update) != 0:
+        if _mount(tree, specimen, replacement, view) != 0 || (update != 0 && tzgui.preview.preview_accept(&specimen[0].session, update) != 0):
             if replacement[0].root > 0: tzgui.widget_remove(tree, replacement[0].root)
             free(replacement)
             if specimen[0].mounted != 0: _style(tree, specimen, specimen[0].mounted, specimen[0].mounted[0].env)
@@ -280,6 +282,30 @@ fn _commit(window:*TzAppWindow, job:*SpecimenWork) -> int:
                 i += 1
         tzgui.widget_scroll_to(tree, specimen[0].viewport, x, y)
         ret 0
+
+fn _commit(window:*TzAppWindow, job:*SpecimenWork) -> int:
+    unsafe:
+        specimen:*TzDesignSpecimen = job[0].specimen
+        snapshot:*TzPreviewFrame = 0 as *TzPreviewFrame
+        if specimen[0].layout.path != 0:
+            snapshot = tezz_gui_design_layout.layout_copy(&job[0].update.frame)
+            if snapshot == 0: ret -1
+        if _commit_frame(window, specimen, &job[0].update.frame, &job[0].update) != 0:
+            free(snapshot as *char)
+            ret -1
+        if snapshot != 0: tezz_gui_design_layout.layout_record(&specimen[0].layout, snapshot)
+        ret 0
+
+fn design_specimen_layout_replace(window:*TzAppWindow, specimen:*TzDesignSpecimen, candidate:*TzPreviewFrame) -> int:
+    if candidate == 0 || tzgui.preview.preview_validate(candidate) != 0: ret -1
+    ret _commit_frame(window, specimen, candidate, 0 as *TzPreviewUpdate)
+
+fn design_specimen_layout_step(window:*TzAppWindow, specimen:*TzDesignSpecimen, direction:int) -> int:
+    next:int = specimen[0].layout.current + direction
+    if next < 0 || next >= specimen[0].layout.count: ret 0
+    if design_specimen_layout_replace(window, specimen, specimen[0].layout.frames[next]) != 0: ret -1
+    unsafe: specimen[0].layout.current = next
+    ret 1
 
 fn _evaluate(data:*char) -> int:
     unsafe:
@@ -307,7 +333,9 @@ fn _complete(window:*TzAppWindow, status:int, data:*char) -> int:
             if _commit(window, job) == 0:
                 if job[0].update.candidate:
                     specimen[0].queued = 0
-                    _report(window, specimen, "Project specimen ready")
+                    message:str = "Project specimen ready"
+                    if specimen[0].layout.path != 0: message = "Layout ready"
+                    _report(window, specimen, message)
                 ret 0
             ret _report(window, specimen, "Could not apply this specimen layout")
         diagnostic:str = (&job[0].update.diagnostic[0]) as str
@@ -322,6 +350,7 @@ fn _complete(window:*TzAppWindow, status:int, data:*char) -> int:
 
 fn design_specimen_schedule(window:*TzAppWindow, specimen:*TzDesignSpecimen) -> int:
     unsafe:
+        if specimen[0].layout.count > 0: ret 0
         if specimen[0].session.source == 0 || (window[0].tree.pointer_buttons & 1) != 0: ret 0
         if specimen[0].pending != 0:
             ready:*SpecimenWork = specimen[0].pending
@@ -401,4 +430,5 @@ fn design_specimen_close(specimen:*TzDesignSpecimen) -> int:
         specimen[0].pending = 0 as *SpecimenWork
         if pending != 0: _release(pending as *char)
         free(specimen[0].mounted)
+        tezz_gui_design_layout.layout_close(&specimen[0].layout)
         ret tzgui.preview.preview_close(&specimen[0].session)

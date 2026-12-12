@@ -14,6 +14,10 @@ USB 2 boot keyboards and mice can be unplugged and reconnected during a Nova
 session. Disconnect clears held keys and pointer buttons, so text entry and
 window dragging resume when devices reconnect.
 
+Drag the lower-right handle to resize a Nova window. The compositor shows
+the proposed bounds during the drag and reflows the controls on release.
+Escape cancels the resize.
+
 The [reference desktop](../TEZZ/examples/tezzos/desktop.tn) uses the same
 TezzNative widgets, layout, focus, and editing API as hosted apps. It runs
 without a C runtime, desktop libraries, or an installed operating system.

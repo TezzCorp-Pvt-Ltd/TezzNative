@@ -135,8 +135,25 @@ shortcuts are enabled for children of a Grid. Apply creates a missing scoped
 class rule and its first declaration as one undo step. Invalid placement
 leaves the last working grid visible.
 
+`--layout-output` opens a copy of a project specimen for structural
+editing. The designer captures its first layout at the initial viewport.
+Select a parent panel to add a panel, label, or button. **Move widget**
+lets you click a destination, or navigate to it and choose **Place widget**.
+Click the canvas background to move a widget to the root. Press Esc to
+cancel. **Remove widget** removes the selected subtree. Enter a caption
+in **Value** and choose **Set widget text** to change the visible text.
+**Undo layout** and **Redo layout** apply to structure and captions.
+
+**Save layout** exports a new `.tn` component with a `describe_layout`
+function and a runnable preview. The file contains the captured structure,
+widget properties, and class names. Application callbacks remain in the
+original project. Keep the stylesheet alongside the generated source.
+Use the exported component as a new specimen to continue editing.
+
 ```text
 tezz gui design examples/dx/component_preview.tcss --specimen examples/dx/component_preview.tn
+tezz gui design examples/dx/component_preview.tcss --specimen examples/dx/component_preview.tn --layout-output layout.tn
+tezz gui preview layout.tn --stylesheet examples/dx/component_preview.tcss
 tezz gui preview examples/dx/workspace.tn --app --inspect
 ```
 

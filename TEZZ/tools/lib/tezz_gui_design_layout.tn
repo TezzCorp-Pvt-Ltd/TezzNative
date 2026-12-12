@@ -1,0 +1,316 @@
+import "./tezz_gui_design_document.tn"
+import "frame"
+import "str"
+import "tzgui.preview"
+import "tzgui.state"
+
+struct TzDesignLayout:
+    path:str
+    saved:str
+    saved_revision:int
+    serial:int
+    revisions:[int;16]
+    frames:[*TzPreviewFrame;16]
+    current:int
+    count:int
+
+fn layout_frame(layout:*TzDesignLayout) -> *TzPreviewFrame:
+    if layout[0].count == 0: ret 0 as *TzPreviewFrame
+    ret layout[0].frames[layout[0].current]
+
+fn layout_dirty(layout:*TzDesignLayout) -> bool:
+    ret layout[0].count > 0 && layout[0].revisions[layout[0].current] != layout[0].saved_revision
+
+fn layout_copy(source:*TzPreviewFrame) -> *TzPreviewFrame:
+    unsafe:
+        if source == 0: ret 0 as *TzPreviewFrame
+        copy:*TzPreviewFrame = malloc(sizeof(TzPreviewFrame)) as *TzPreviewFrame
+        if copy != 0: memcpy(copy as *char, source as *char, sizeof(TzPreviewFrame))
+        ret copy
+
+// Takes ownership after the candidate has mounted successfully.
+fn layout_record(layout:*TzDesignLayout, candidate:*TzPreviewFrame) -> int:
+    unsafe:
+        i:int = layout[0].current + 1
+        while i < layout[0].count:
+            free(layout[0].frames[i] as *char)
+            i += 1
+        if layout[0].count > 0: layout[0].count = layout[0].current + 1
+        if layout[0].count == len(layout[0].frames):
+            free(layout[0].frames[0] as *char)
+            i = 1
+            while i < layout[0].count:
+                layout[0].frames[i - 1] = layout[0].frames[i]
+                layout[0].revisions[i - 1] = layout[0].revisions[i]
+                i += 1
+            layout[0].count -= 1
+        layout[0].serial += 1
+        layout[0].current = layout[0].count
+        layout[0].frames[layout[0].current] = candidate
+        layout[0].revisions[layout[0].current] = layout[0].serial
+        layout[0].count += 1
+    ret 0
+
+fn layout_close(layout:*TzDesignLayout) -> int:
+    unsafe:
+        i:int = 0
+        while i < layout[0].count:
+            free(layout[0].frames[i] as *char)
+            i += 1
+        free(layout[0].saved)
+        layout[0] = TzDesignLayout{}
+    ret 0
+
+fn layout_index(view:*TzPreviewFrame, key:int) -> int:
+    if view == 0 || key < 1: ret -1
+    ret tzgui.preview._node_index(view, key, view[0].count)
+
+fn layout_panel(view:*TzPreviewFrame, key:int) -> bool:
+    if key == 0: ret true
+    index:int = layout_index(view, key)
+    ret index >= 0 && view[0].nodes[index].kind == 1 && view[0].nodes[index].control.kind == 0
+
+fn layout_container(view:*TzPreviewFrame, key:int) -> int:
+    while key > 0 && !layout_panel(view, key):
+        index:int = layout_index(view, key)
+        if index < 0: ret 0
+        key = view[0].nodes[index].parent
+    ret key
+
+fn _append_y(view:*TzPreviewFrame, parent:int) -> int:
+    index:int = layout_index(view, parent)
+    if index >= 0 && view[0].nodes[index].layout != 0: ret 8
+    y:int = 8
+    i:int = 0
+    while i < view[0].count:
+        if view[0].nodes[i].parent == parent:
+            y = frame._tz_max(y, view[0].nodes[i].bounds.y + view[0].nodes[i].bounds.h + 8)
+        i += 1
+    ret y
+
+fn layout_add(view:*TzPreviewFrame, selected:int, kind:int, width:int, height:int) -> int:
+    if view == 0 || kind < 1 || kind > 3: ret -1
+    unsafe:
+        parent:int = layout_container(view, selected)
+        key:int = 1
+        while layout_index(view, key) >= 0: key += 1
+        container:int = layout_index(view, parent)
+        managed:bool = false
+        if container >= 0:
+            width = view[0].nodes[container].bounds.w
+            height = view[0].nodes[container].bounds.h
+            managed = view[0].nodes[container].layout != 0
+        name:str = "panel"
+        caption:str = ""
+        node_width:int = 200
+        node_height:int = 104
+        if kind == 2:
+            name = "label"
+            caption = "Label"
+            node_width = 132
+            node_height = 28
+        if kind == 3:
+            name = "button"
+            caption = "Button"
+            node_width = 132
+            node_height = 36
+        y:int = _append_y(view, parent)
+        node_width = frame._tz_min(node_width, width - 16)
+        if node_width < 32 || y > 8192 || (!managed && parent != 0 && y + node_height > height - 8): ret -2
+        bounds:TzRect = TzRect{x:8,y:y,w:node_width,h:node_height}
+        index:int = tzgui.preview.preview_add(view, key, parent, kind, bounds, caption)
+        if index < 0: ret -1
+        if kind == 1:
+            view[0].nodes[index].layout = tzgui.state._get_TZ_LAYOUT_COLUMN()
+            view[0].nodes[index].gap = 8
+            view[0].nodes[index].padding = 8
+        if kind == 3: view[0].nodes[index].control.kind = TZ_CONTROL_BUTTON
+        suffix:str = str.int_to_str(key)
+        if suffix == 0: ret -1
+        defer free(suffix)
+        classes:str = str.str_cat3(name, "-", suffix)
+        if classes == 0: ret -1
+        defer free(classes)
+        if tzgui.preview.preview_classes(view, index, classes) != 0: ret -1
+        ret key
+
+fn _mark_subtree(source:*TzPreviewFrame, index:int, subtree:*bool) -> int:
+    unsafe:
+        i:int = 0
+        while i < source[0].count:
+            owner:int = tzgui.preview._node_index(source, source[0].nodes[i].parent, i)
+            subtree[i] = i == index || (owner >= 0 && subtree[owner])
+            i += 1
+    ret 0
+
+fn layout_remove(candidate:*TzPreviewFrame, source:*TzPreviewFrame, key:int) -> int:
+    index:int = layout_index(source, key)
+    if candidate == 0 || candidate == source || index < 0: ret -1
+    removed:[bool;256]
+    unsafe:
+        _mark_subtree(source, index, &removed[0])
+        candidate[0].count = 0
+        i:int = 0
+        while i < source[0].count:
+            if !removed[i]:
+                candidate[0].nodes[candidate[0].count] = source[0].nodes[i]
+                candidate[0].count += 1
+            i += 1
+    ret 1
+
+fn layout_move(candidate:*TzPreviewFrame, source:*TzPreviewFrame, key:int, parent:int) -> int:
+    index:int = layout_index(source, key)
+    if candidate == 0 || candidate == source || index < 0 || !layout_panel(source, parent): ret -1
+    if source[0].nodes[index].parent == parent: ret 0
+    target:int = layout_index(source, parent)
+    moving:[bool;256]
+    unsafe:
+        _mark_subtree(source, index, &moving[0])
+    if target >= 0 && moving[target]: ret -2
+    y:int = _append_y(source, parent)
+    if y > 8192: ret -3
+    if target >= 0 && source[0].nodes[target].layout == 0:
+        box:TzRect = source[0].nodes[target].bounds
+        moved:TzRect = source[0].nodes[index].bounds
+        if y + moved.h > box.h || moved.w + 8 > box.w: ret -3
+    unsafe:
+        candidate[0].count = 0
+        pass:int = 0
+        while pass <= 1:
+            i:int = 0
+            while i < source[0].count:
+                if moving[i] == (pass == 1):
+                    node:TzPreviewNode = source[0].nodes[i]
+                    if i == index:
+                        node.parent = parent
+                        node.bounds.x = 8
+                        node.bounds.y = y
+                    candidate[0].nodes[candidate[0].count] = node
+                    candidate[0].count += 1
+                i += 1
+            pass += 1
+    ret 1
+
+fn layout_caption(view:*TzPreviewFrame, key:int, caption:str) -> int:
+    index:int = layout_index(view, key)
+    if index < 0 || caption == 0 || len(caption) >= 192 || !str.str_utf8_valid(caption): ret -1
+    unsafe:
+        text:*char = &view[0].nodes[index].text[0]
+        if str.str_eq(text as str, caption): ret 0
+        memcpy(text, caption as *char, len(caption) + 1)
+    ret 1
+
+struct LayoutSource:
+    bytes:*char
+    length:int
+    capacity:int
+    failed:bool
+
+fn _write(output:*LayoutSource, value:str) -> int:
+    unsafe:
+        if output[0].failed: ret -1
+        n:int = len(value)
+        if value == 0 || n >= output[0].capacity - output[0].length:
+            output[0].failed = true
+            ret -1
+        memcpy(output[0].bytes + output[0].length, value as *char, n + 1)
+        output[0].length += n
+    ret 0
+
+fn _integer(output:*LayoutSource, value:int) -> int:
+    unsafe:
+        digits:str = str.int_to_str(value)
+        defer free(digits)
+        ret _write(output, digits)
+
+fn _quoted(output:*LayoutSource, value:str) -> int:
+    _write(output, "\"")
+    i:int = 0
+    while value[i] != 0:
+        byte:int = value[i] as int & 255
+        if byte == 34: _write(output, "\\\"")
+        else if byte == 92: _write(output, "\\\\")
+        else if byte == 10: _write(output, "\\n")
+        else if byte == 13: _write(output, "\\r")
+        else if byte == 9: _write(output, "\\t")
+        else:
+            unsafe:
+                character:[char;2] = [byte as char, 0 as char]
+                _write(output, (&character[0]) as str)
+        i += 1
+    ret _write(output, "\"")
+
+fn _node(output:*LayoutSource, node:*TzPreviewNode) -> int:
+    unsafe:
+        _write(output, "        node = tzgui.preview.preview_add(view, ")
+        numbers:[int;7] = [node[0].key,node[0].parent,node[0].kind,node[0].bounds.x,node[0].bounds.y,node[0].bounds.w,node[0].bounds.h]
+        separators:[str;7] = [", ",", ",", TzRect{x:",",y:",",w:",",h:","}, "]
+        i:int = 0
+        while i < len(numbers):
+            _integer(output,numbers[i])
+            _write(output,separators[i])
+            i += 1
+        _quoted(output, &node[0].text[0])
+        _write(output, ")\n        if node < 0: ret -1\n")
+        if node[0].classes[0] != 0:
+            _write(output,"        if tzgui.preview.preview_classes(view, node, ")
+            _quoted(output,&node[0].classes[0])
+            _write(output,") != 0: ret -1\n")
+        fields:[str;7] = ["foreground","background","layout","gap","padding","grow","font_size"]
+        styles:[int;7] = [node[0].foreground,node[0].background,node[0].layout,node[0].gap,node[0].padding,node[0].grow,node[0].font_size]
+        i = 0
+        while i < len(fields):
+            _write(output,"        view[0].nodes[node].")
+            _write(output,fields[i])
+            _write(output," = ")
+            _integer(output,styles[i])
+            _write(output,"\n")
+            i += 1
+        control:TzPreviewControlSpec = node[0].control
+        if control.kind != 0:
+            _write(output,"        view[0].nodes[node].control = TzPreviewControlSpec{")
+            names:[str;6] = ["kind:","value:","minimum:","maximum:","step:","group:"]
+            values:[int;6] = [control.kind,control.value,control.minimum,control.maximum,control.step,control.group]
+            i = 0
+            while i < len(names):
+                if i > 0: _write(output,",")
+                _write(output,names[i])
+                _integer(output,values[i])
+                i += 1
+            _write(output,"}\n")
+        ret 0
+
+fn layout_source(view:*TzPreviewFrame) -> str:
+    if tzgui.preview.preview_validate(view) != 0: ret 0 as str
+    unsafe:
+        capacity:int = 2048 + view[0].count * 1600
+        bytes:*char = malloc(capacity)
+        if bytes == 0: ret 0 as str
+        output:LayoutSource = LayoutSource{bytes:bytes,capacity:capacity}
+        _write(&output, "// TezzNative visual layout\nimport \"tzgui.preview\"\n\n")
+        _write(&output, "fn describe_layout(view:*TzPreviewFrame) -> int:\n")
+        if view[0].count > 0:
+            _write(&output,"    unsafe:\n        node:int\n")
+            i:int = 0
+            while i < view[0].count && !output.failed:
+                _node(&output,&view[0].nodes[i])
+                i += 1
+        _write(&output, "    ret 0\n\nfn _preview(request:*TzPreviewRequest, view:*TzPreviewFrame) -> int:\n    ret describe_layout(view)\n\nfn main() -> int:\n    ret tzgui.preview.preview_serve(1, _preview)\n")
+        if output.failed:
+            free(bytes)
+            ret 0 as str
+        ret bytes as str
+
+fn layout_save(layout:*TzDesignLayout) -> int:
+    if !layout_dirty(layout): ret 0
+    unsafe:
+        source:str = layout_source(layout_frame(layout))
+        if source == 0: ret -1
+        result:int = tezz_gui_design_document.design_file_save(layout[0].path, source, layout[0].saved)
+        if result != 0:
+            free(source)
+            ret result
+        free(layout[0].saved)
+        layout[0].saved = source
+        layout[0].saved_revision = layout[0].revisions[layout[0].current]
+        ret 1
