@@ -7,6 +7,7 @@ import "gui_win"
 import "tzgui_native"
 import "tzgui.state"
 import "tzgui.geometry"
+import "tzgui.gesture"
 import "tzgui.interaction"
 import "tzgui.component"
 import "tzgui.layout"
@@ -50,6 +51,9 @@ struct TzAppWindow:
     frame_timing:TzFrameTiming
     animation_due_us:int
     animation_last_us:int
+    priv gestures:TzGestureTracker
+    priv gesture_handler:fn(*TzAppWindow,*TzGestureSample,*char)->int
+    priv gesture_data:*char
 
 struct TzAppTimer:
     next:*TzAppTimer
@@ -267,11 +271,57 @@ fn app_focus(window:*TzAppWindow, widget:int) -> int:
         if tzgui.interaction.tree_focus_set(&window[0].tree, widget) != 0: ret -1
         ret _apply_editor_focus(&window[0].tree)
 
+fn _stop_gesture(window:*TzAppWindow) -> int:
+    callback:fn(*TzAppWindow,*TzGestureSample,*char)->int = window[0].gesture_handler
+    if callback == 0: ret 0
+    sample:TzGestureSample
+    if tzgui.gesture.gesture_cancel(&window[0].gestures, &sample) != 1: ret 0
+    ret callback(window, &sample, window[0].gesture_data)
+
+// Return the enabled subset for this window. Passing a null handler stops
+// delivery and cancels any gesture in flight.
+fn app_set_gestures(window:*TzAppWindow, features:int, handler:fn(*TzAppWindow,*TzGestureSample,*char)->int, context:*char) -> int:
+    if window == 0 || _window_closing(window) || features < 0 || features > 31: ret -1
+    if _stop_gesture(window) < 0: ret -1
+    enabled:int = 0
+    if handler != 0:
+        unsafe:
+            enabled = features & tzgui.gesture.gesture_capabilities(tzgui_native.window_capabilities(&window[0].native))
+    window[0].gesture_handler = handler
+    window[0].gesture_data = context
+    window[0].gestures = TzGestureTracker{enabled:enabled}
+    ret enabled
+
+fn _dispatch_gesture(window:*TzAppWindow, ev:*GuiEvent) -> int:
+    callback:fn(*TzAppWindow,*TzGestureSample,*char)->int = window[0].gesture_handler
+    if callback == 0: ret 0
+    claimed:bool = tzgui.gesture.gesture_touch_claimed(&window[0].gestures)
+    sample:TzGestureSample
+    result:int = tzgui.gesture.gesture_feed(&window[0].gestures, ev, &sample)
+    if result < 0: ret result
+    if result == 1 && sample.kind == TZ_GESTURE_TOUCH_PINCH && sample.phase == TZ_GESTURE_BEGIN:
+        // A press or slider drag from the first finger must not become a tap.
+        tree:*TzWidgetTree = &window[0].tree
+        captured:int = tzgui.interaction.tree_pointer_captured(tree)
+        cancel:GuiEvent = GuiEvent{kind:TZ_EVENT_WINDOW,key:TZ_WINDOW_INPUT_CANCEL}
+        if captured > 0 && tzgui.component.component_input(tree, captured, &cancel) < 0: ret -1
+        tzgui.interaction.tree_process_event(tree, &cancel)
+    if result == 1:
+        result = callback(window, &sample, window[0].gesture_data)
+        if result < 0: ret result
+    // The regular input path still receives loss notifications.
+    if ev[0].kind == TZ_EVENT_WINDOW: ret 0
+    if ev[0].kind == TZ_EVENT_TOUCH && (claimed || tzgui.gesture.gesture_touch_claimed(&window[0].gestures)): ret 1
+    ret result
+
 fn _dispatch(window:*TzAppWindow, ev:*GuiEvent) -> int:
     unsafe:
         if ev[0].kind == TZ_EVENT_WINDOW && ev[0].key == TZ_WINDOW_CLOSED:
             window[0].closing = 1
             ret 0
+        result:int = _dispatch_gesture(window, ev)
+        if result < 0: ret result
+        if result > 0 || window[0].closing != 0: ret 0
         if ev[0].kind == TZ_EVENT_WINDOW && ev[0].key == TZ_WINDOW_DPI_CHANGED:
             if ev[0].x > 0: window[0].dpi = ev[0].x
             window[0].layout_dirty = 1
@@ -434,6 +484,7 @@ fn _close_windows(app:*TzApp) -> int:
             window:*TzAppWindow = link[0]
             if _window_closing(window):
                 window[0].closing = 1
+                _stop_gesture(window)
                 _cancel_window(app, window)
                 if tzgui_native.window_close(&window[0].native) != 0: ret -1
                 link[0] = window[0].next

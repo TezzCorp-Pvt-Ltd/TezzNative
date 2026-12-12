@@ -1,0 +1,172 @@
+// The recognizer runs on the window's UI thread. Scale is in thousandths and
+// rotation is in thousandths of a degree, relative to the previous update.
+import "event"
+import "gui"
+import "math"
+
+enum TzGestureKind:
+    TZ_GESTURE_TOUCH_PINCH = 1
+    TZ_GESTURE_TRACKPAD_PINCH = 2
+    TZ_GESTURE_PEN_STROKE = 4
+    TZ_GESTURE_SCROLL = 8
+    TZ_GESTURE_WHEEL_ZOOM = 16
+
+struct TzGestureSample:
+    kind:int
+    phase:int
+    x:int
+    y:int
+    dx:int
+    dy:int
+    scale:int
+    rotation:int
+    contact:int
+    pressure:int
+    flags:int
+
+struct TzGestureContact:
+    live:bool
+    id:int
+    x:int
+    y:int
+
+struct TzGestureTracker:
+    enabled:int
+    priv fingers:[TzGestureContact;32]
+    priv count:int
+    priv pair_a:int
+    priv pair_b:int
+    priv suppress_touch:bool
+    priv active:int
+    priv active_id:int
+    priv initial:float
+    priv x:int
+    priv y:int
+
+fn gesture_capabilities(desktop:int) -> int:
+    if (desktop & 3) == 0: ret 0
+    result:int = TZ_GESTURE_SCROLL | TZ_GESTURE_WHEEL_ZOOM
+    if (desktop & 65536) != 0: result = result | TZ_GESTURE_TOUCH_PINCH
+    if (desktop & 2097152) != 0: result = result | TZ_GESTURE_PEN_STROKE
+    if (desktop & 4194304) != 0: result = result | TZ_GESTURE_TRACKPAD_PINCH
+    ret result
+
+fn _point(out:*TzGestureSample, kind:int, phase:int, x:int, y:int) -> int:
+    out[0] = TzGestureSample{kind:kind,phase:phase,x:x,y:y,scale:1000}
+    ret 1
+
+fn gesture_cancel(tracker:*TzGestureTracker, out:*TzGestureSample) -> int:
+    if tracker == 0 || out == 0: ret -1
+    kind:int = tracker[0].active
+    _point(out, kind, TZ_GESTURE_CANCEL, tracker[0].x, tracker[0].y)
+    out[0].contact = tracker[0].active_id
+    let enabled = tracker[0].enabled
+    tracker[0] = TzGestureTracker{enabled:enabled}
+    ret (kind != 0) as int
+
+fn _touch(tracker:*TzGestureTracker, ev:*GuiEvent, out:*TzGestureSample) -> int:
+    found:int = -1
+    vacant:int = -1
+    i:int = 0
+    while i < len(tracker[0].fingers):
+        if tracker[0].fingers[i].live:
+            if tracker[0].fingers[i].id == ev[0].key:
+                found = i
+                break
+        else if vacant < 0:
+            vacant = i
+        i = i + 1
+    if ev[0].buttons == TZ_GESTURE_BEGIN:
+        if found >= 0 || vacant < 0: ret 0
+        found = vacant
+        tracker[0].fingers[found] = TzGestureContact{live:true,id:ev[0].key}
+        tracker[0].count = tracker[0].count + 1
+        if tracker[0].count == 1: tracker[0].pair_a = found
+        if tracker[0].count == 2 && !tracker[0].suppress_touch: tracker[0].pair_b = found
+    if found < 0: ret 0
+    tracker[0].fingers[found].x = ev[0].x
+    tracker[0].fingers[found].y = ev[0].y
+    if ev[0].buttons == TZ_GESTURE_END || ev[0].buttons == TZ_GESTURE_CANCEL:
+        tracker[0].fingers[found].live = false
+        tracker[0].count = tracker[0].count - 1
+        if tracker[0].count == 0: tracker[0].suppress_touch = false
+        if tracker[0].active != TZ_GESTURE_TOUCH_PINCH || (found != tracker[0].pair_a && found != tracker[0].pair_b): ret 0
+        tracker[0].active = 0
+        ret _point(out, TZ_GESTURE_TOUCH_PINCH, ev[0].buttons, tracker[0].x, tracker[0].y)
+    if tracker[0].count < 2: ret 0
+    if tracker[0].active == TZ_GESTURE_TOUCH_PINCH && found != tracker[0].pair_a && found != tracker[0].pair_b: ret 0
+    let a = &tracker[0].fingers[tracker[0].pair_a]
+    let b = &tracker[0].fingers[tracker[0].pair_b]
+    x:int = (a[0].x + b[0].x) / 2
+    y:int = (a[0].y + b[0].y) / 2
+    dx:float = (a[0].x as float) - (b[0].x as float)
+    dy:float = (a[0].y as float) - (b[0].y as float)
+    distance:float = math.sqrt(dx * dx + dy * dy)
+    if tracker[0].active == 0 && !tracker[0].suppress_touch && tracker[0].count == 2:
+        tracker[0].active = TZ_GESTURE_TOUCH_PINCH
+        tracker[0].suppress_touch = true
+        tracker[0].initial = distance
+        tracker[0].x = x
+        tracker[0].y = y
+        ret _point(out, TZ_GESTURE_TOUCH_PINCH, TZ_GESTURE_BEGIN, x, y)
+    if tracker[0].active != TZ_GESTURE_TOUCH_PINCH || ev[0].buttons != TZ_GESTURE_UPDATE: ret 0
+    _point(out, TZ_GESTURE_TOUCH_PINCH, TZ_GESTURE_UPDATE, x, y)
+    if tracker[0].initial <= 0.0: tracker[0].initial = distance
+    if tracker[0].initial > 0.0: out[0].scale = (1000.0 * distance / tracker[0].initial) as int
+    out[0].dx = x - tracker[0].x
+    out[0].dy = y - tracker[0].y
+    tracker[0].x = x
+    tracker[0].y = y
+    ret 1
+
+fn gesture_touch_claimed(tracker:*TzGestureTracker) -> bool:
+    ret tracker != 0 && tracker[0].suppress_touch
+
+fn _stream(tracker:*TzGestureTracker, ev:*GuiEvent, out:*TzGestureSample) -> int:
+    kind:int = TZ_GESTURE_TRACKPAD_PINCH
+    phase:int = ev[0].key
+    contact:int = 0
+    if ev[0].kind == TZ_EVENT_PEN:
+        kind = TZ_GESTURE_PEN_STROKE
+        phase = ev[0].buttons
+        contact = ev[0].key
+    if (tracker[0].enabled & kind) == 0 || phase < TZ_GESTURE_BEGIN || phase > TZ_GESTURE_CANCEL: ret 0
+    if phase == TZ_GESTURE_BEGIN:
+        if tracker[0].active != 0: ret 0
+        tracker[0].active = kind
+        tracker[0].active_id = contact
+        tracker[0].x = ev[0].x
+        tracker[0].y = ev[0].y
+    if tracker[0].active != kind || tracker[0].active_id != contact: ret 0
+    _point(out, kind, phase, ev[0].x, ev[0].y)
+    out[0].dx = ev[0].x - tracker[0].x
+    out[0].dy = ev[0].y - tracker[0].y
+    if kind == TZ_GESTURE_TRACKPAD_PINCH:
+        if ev[0].data > 0: out[0].scale = ev[0].data
+        out[0].rotation = ev[0].mods
+        out[0].contact = ev[0].buttons
+    else:
+        out[0].contact = contact
+        out[0].pressure = ev[0].data
+        out[0].flags = ev[0].mods
+    tracker[0].x = ev[0].x
+    tracker[0].y = ev[0].y
+    if phase == TZ_GESTURE_END || phase == TZ_GESTURE_CANCEL: tracker[0].active = 0
+    ret 1
+
+fn gesture_feed(tracker:*TzGestureTracker, ev:*GuiEvent, out:*TzGestureSample) -> int:
+    if tracker == 0 || ev == 0 || out == 0: ret -1
+    if ev[0].kind == TZ_EVENT_WINDOW && (ev[0].key == TZ_WINDOW_INPUT_CANCEL || ev[0].key == TZ_WINDOW_CLOSED):
+        ret gesture_cancel(tracker, out)
+    if ev[0].kind == TZ_EVENT_TOUCH && (tracker[0].enabled & TZ_GESTURE_TOUCH_PINCH) != 0:
+        ret _touch(tracker, ev, out)
+    if ev[0].kind == TZ_EVENT_GESTURE || ev[0].kind == TZ_EVENT_PEN:
+        ret _stream(tracker, ev, out)
+    if ev[0].kind != TZ_EVENT_SCROLL || tracker[0].active != 0: ret 0
+    kind:int = TZ_GESTURE_SCROLL
+    if ev[0].key == TZ_SCROLL_ZOOM && (tracker[0].enabled & TZ_GESTURE_WHEEL_ZOOM) != 0: kind = TZ_GESTURE_WHEEL_ZOOM
+    if (tracker[0].enabled & kind) == 0: ret 0
+    _point(out, kind, TZ_GESTURE_UPDATE, ev[0].x, ev[0].y)
+    out[0].dx = ev[0].mods
+    out[0].dy = ev[0].data
+    ret 1

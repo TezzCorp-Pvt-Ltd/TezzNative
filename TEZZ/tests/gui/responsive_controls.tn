@@ -1,0 +1,118 @@
+import "event"
+import "gui"
+import "str"
+import "tzcss"
+import "tzcss.stylesheet"
+import "tzgui"
+import "tzgui.app"
+import "tzgui.controls"
+import "tzgui.geometry"
+import "tzgui.gesture"
+import "tzgui.inspector"
+import "tzgui.layout"
+import "tzgui_native"
+
+struct Probe:
+    pinch:int
+    cancel:int
+    activate:int
+
+fn record(window:*TzAppWindow, sample:*TzGestureSample, data:*char) -> int:
+    unsafe:
+        probe:*Probe = data as *Probe
+        if sample[0].kind == TZ_GESTURE_TOUCH_PINCH && sample[0].phase == TZ_GESTURE_BEGIN: probe[0].pinch = probe[0].pinch + 1
+        if sample[0].phase == TZ_GESTURE_CANCEL: probe[0].cancel = probe[0].cancel + 1
+    ret 0
+
+fn clicked(window:*TzAppWindow, widget:int) -> int:
+    unsafe:
+        probe:*Probe = window[0].context as *Probe
+        probe[0].activate = probe[0].activate + 1
+    ret 0
+
+fn synthetic(window:*TzAppWindow, kind:int, key:int, x:int, y:int, buttons:int) -> int:
+    ev:GuiEvent = GuiEvent{kind:kind,key:key,x:x,y:y,buttons:buttons}
+    unsafe:
+        ret tzgui.app.app_send_event(window, &ev)
+
+fn source() -> str:
+    ret "
+@tokens { --ink: #254060; }
+@theme dark { @tokens { --ink: #eeeeff; } }
+.panel { direction: rtl; overflow: hidden; }
+.panel .range {
+    inline-size: 144dp;
+    width: 100dp;
+    min-inline-size: 72dp;
+    max-inline-size: 112dp;
+    accent-color: var(--ink);
+    track-color: #000000;
+    track-thickness: 4dp;
+    control-size: 10dp;
+}
+@media (max-width: 400dp) {
+    .panel .range { width: 84dp; accent-color: #147cb6; }
+}
+"
+
+fn main() -> int:
+    app:TzApp = TzApp{}
+    window:TzAppWindow = TzAppWindow{}
+    sheet:TzCssSheet = TzCssSheet{}
+    defaults:TzCssSheet = TzCssSheet{}
+    slider:TzControl = TzControl{kind:TZ_CONTROL_SLIDER,minimum:0,maximum:100,value:50}
+    check:TzControl = TzControl{kind:TZ_CONTROL_CHECK}
+    probe:Probe = Probe{}
+    unsafe:
+        if tzgui.app.app_open(&app, &window, "Localized style contract", 360, 250) != 0: ret 1
+        defer tzgui.app.app_deinit(&app)
+        defer tzcss.stylesheet.sheet_deinit(&sheet)
+        defer tzcss.stylesheet.sheet_deinit(&defaults)
+        window.context = (&probe) as *char
+        window.handlers.activate = clicked
+        position:int
+        if tzcss.stylesheet.sheet_parse(&sheet, source(), &position) != 0:
+            say "Unexpected TCSS parse offset ", position
+            ret 2
+        if tzcss.stylesheet.sheet_parse(&defaults, "@design; .tz-choice { color: #112233; }", &position) != 0: ret 3
+        panel:TzWidgetSpec = TzWidgetSpec{kind:1,visible:1,x:8,y:6,w:230,h:144,bg:0x232638}
+        parent:int = tzgui.widget_add(&window.tree, &panel)
+        if parent <= 0: ret 4
+        spec:TzWidgetSpec = TzWidgetSpec{parent:parent,visible:1,x:200,y:24,w:80,h:42,bg:0xeeeeff,fg:0x232638}
+        id:int = tzgui.controls.control_mount(&window.tree, 401, &spec, &slider)
+        if id <= 0: ret 5
+        spec = TzWidgetSpec{parent:parent,visible:1,x:5,y:76,w:201,h:56,bg:0xeeeeff,fg:0x232638,text:"أظهر إعدادات الاتصال مع الفريق 👩‍💻"}
+        label:int = tzgui.controls.control_mount(&window.tree, 402, &spec, &check)
+        if label <= 0: ret 6
+        desktop:TzCssEnvironment = TzCssEnvironment{width:500,height:250,dpi:96,theme:2}
+        narrow:TzCssEnvironment = TzCssEnvironment{width:360,height:250,dpi:120,theme:2}
+        bindings:[TzCssBinding;2]
+        if tzcss.stylesheet.sheet_bind(&bindings[0], &window.tree, parent, "panel", "") != 0: ret 7
+        if tzcss.stylesheet.sheet_bind(&bindings[1], &window.tree, id, "range", "panel") != 0: ret 8
+        resolved:TzCssResolved
+        if tzcss.stylesheet.sheet_resolve(&defaults,"tz-choice","",&narrow,&resolved) <= 0 || resolved.values[CSS_COLOR] != 0x112233 || !resolved.token_design[CSS_ACCENT_COLOR]: ret 9
+        if tzcss.stylesheet.sheet_apply_in(&defaults,&window.tree,label,"tz-choice","",&narrow) <= 0: ret 9
+        if tzgui.inspector.inspect_declarations(&sheet,&bindings[1],&desktop,&resolved) != 1: ret 10
+        index:int = tzcss.stylesheet.sheet_property_index(CSS_INLINE_SIZE)
+        if resolved.values[index] != 8589934592 + 100000 || resolved.tokens[CSS_ACCENT_COLOR] <= resolved.tokens[index] || resolved.values[CSS_ACCENT_COLOR] != 0xeeeeff: ret 11
+        if tzgui.inspector.inspect_declarations(&sheet,&bindings[1],&narrow,&resolved) != 2 || resolved.values[index] != 8589934592 + 84000: ret 12
+        at:int = resolved.declarations[CSS_ACCENT_COLOR] as int
+        declaration:str = (source() as *char + at) as str
+        if !str.str_starts_with(declaration, "accent-color: #147cb6") || resolved.tokens[CSS_ACCENT_COLOR] != -1: ret 13
+        if tzcss.stylesheet.sheet_refresh(&sheet,&window.tree,&bindings[0],2,&narrow) < 0 || tzgui.app.app_step(&app) != 1: ret 14
+        inspection:TzWidgetInspection
+        if tzgui.inspector.inspect_widget(&window.tree,id,&inspection) != 0 || inspection.min_width != 90 || inspection.max_width != 140 || inspection.direction != 2 || inspection.dpi != 120: ret 15
+        if inspection.bounds.w != 105 || !inspection.visible || inspection.clip.w >= inspection.bounds.w || inspection.clip.w < 1:
+            say "Range bounds and clip ", inspection.bounds.x, " ", inspection.bounds.w, " ", inspection.clip.x, " ", inspection.clip.w
+            ret 16
+        if tzgui.app.app_focus(&window,id) < 0 || synthetic(&window,TZ_EVENT_KEY,37,0,0,0) < 0 || slider.value != 51: ret 17
+        if tzgui.app.app_focus(&window,label) < 0 || tzgui.app.app_step(&app) != 1: ret 18
+        if tzgui.inspector.inspect_widget(&window.tree,label,&inspection) != 0 || !inspection.visible || inspection.clip.h > inspection.bounds.h || inspection.clip.w > inspection.bounds.w: ret 19
+        if tzgui.app.app_set_gestures(&window, TZ_GESTURE_TOUCH_PINCH, record, (&probe) as *char) == TZ_GESTURE_TOUCH_PINCH:
+            x:int = inspection.clip.x + inspection.clip.w / 2
+            y:int = inspection.clip.y + inspection.clip.h / 2
+            if synthetic(&window,TZ_EVENT_TOUCH,1,x,y,TZ_GESTURE_BEGIN) < 0 || synthetic(&window,TZ_EVENT_TOUCH,2,x+20,y,TZ_GESTURE_BEGIN) < 0: ret 20
+            if probe.pinch != 1 || synthetic(&window,TZ_EVENT_WINDOW,TZ_WINDOW_INPUT_CANCEL,0,0,0) < 0 || probe.cancel != 1: ret 21
+            if synthetic(&window,TZ_EVENT_TOUCH,1,x,y,TZ_GESTURE_END) < 0 || probe.activate != 0 || tzgui.controls.control_value(&check) != 0: ret 22
+    say "PASS TCSS winners, theme tokens, clipped RTL layout, range keys, and gesture delivery"
+    ret 0

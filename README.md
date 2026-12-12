@@ -88,7 +88,7 @@ Keep indentation consistent within each block. The formatter accepts
 | Packages and tooling | Gated first-party workflows | Project initialization, lockfiles, package checksums, formatter, lint, doctor, build tooling, and VS Code LSP support. |
 | Tensors and neural networks | Experimental | Typed tensors, runtime shapes, views, autograd, optimizers, dense and convolutional layers, recurrent layers, and attention. CPU, CUDA, and selected Direct3D 12 and DirectML fixtures have device coverage. |
 | Local model inference | Experimental | Selected GGUF model families, packed quantization, bounded caches, and CPU or CUDA generation. Model compatibility and token agreement vary by backend. |
-| Desktop GUI | Beta | Build retained interfaces on Win32, Linux X11, and native Wayland with keyed components, responsive Flex and Grid, and scoped TCSS themes. Share observable models across windows with validated two-way bindings. Virtual grids support up to 64 columns, incremental updates, cancellable paging, and cell-level accessibility. Workspace searches, sorts, and edits 100,000 records. [GUI guide](docs/GUI_CORE.md#large-data-grids-and-remote-paging) |
+| Desktop GUI | Beta | Build retained interfaces on Win32, X11, and Wayland with responsive Flex and Grid, scoped TCSS themes, and a layout inspector. Localize labels, numbers, dates, and grid search with message catalogs and locale APIs. Virtual grids support up to 64 columns, incremental updates, cancellable paging, and cell-level accessibility. Gesture callbacks cover touch, trackpad, and supported pen input. [GUI guide](docs/GUI_CORE.md#localized-interfaces-and-gestures) |
 | NPU and speech | Experimental, device-dependent | Snapdragon HTP passed an ONNX inference fixture. TTS and STT are prototype workflows. |
 | Self-hosting | In development | The TezzNative bootstrap lexer runs from `TEZZ/compiler/`. Full self-hosted compilation remains open. |
 
@@ -154,6 +154,10 @@ bash TEZZ/tests/conformance/run.sh ./TEZZC/tezzc
 See [conformance](docs/CONFORMANCE.md) for test expectations and
 [release engineering](docs/RELEASE_ENGINEERING.md) for SDK packaging and
 integrity checks.
+
+## Contributors
+
+- [Rohit Pathak (@RohitPathakDev)](https://github.com/RohitPathakDev)
 
 ## License and security
 

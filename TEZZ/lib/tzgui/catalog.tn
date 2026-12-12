@@ -1,0 +1,175 @@
+// Flat UTF-8 JSON catalogs. Each message is a template string or an object
+// with CLDR plural keys and a required "other" string.
+import "io"
+import "json"
+import "json.value"
+import "str"
+import "tzgui.locale"
+
+struct TzCatalog:
+    priv locale:*TzLocale
+    priv root:*JsonVal
+
+struct TzMessageArg:
+    name:str
+    value:str
+
+let CATALOG_MAX_BYTES:int = 1048576
+
+fn _argument_end(text:str, start:int) -> int:
+    end:int = start
+    while _name_byte(text[end] as int):
+        end = end + 1
+    if end == start || text[end] != '}': ret -1
+    ret end
+
+fn _valid_template(value:*JsonVal) -> bool:
+    if json.json_kind(value) != JSON_STRING: ret false
+    let text = json.json_str(value)
+    if text == 0 || json.json_string_bytes(value) != len(text) || !str.str_utf8_valid(text): ret false
+    i:int = 0
+    while text[i] != 0:
+        if text[i] == '{' && text[i + 1] != '{':
+            i = _argument_end(text, i + 1)
+            if i < 0: ret false
+        else if text[i] == '{' || text[i] == '}':
+            if text[i + 1] != text[i]: ret false
+            i = i + 1
+        i = i + 1
+    ret true
+
+fn _category_name(category:int) -> str:
+    if category == TZ_PLURAL_ZERO: ret "zero"
+    if category == TZ_PLURAL_ONE: ret "one"
+    if category == TZ_PLURAL_TWO: ret "two"
+    if category == TZ_PLURAL_FEW: ret "few"
+    if category == TZ_PLURAL_MANY: ret "many"
+    ret "other"
+
+fn _valid_plural(value:*JsonVal) -> bool:
+    let count = json.json_len(value)
+    if count < 1 || count > 6 || !_valid_template(json.json_get(value, "other")): ret false
+    i:int = 0
+    while i < count:
+        key:str = json.json_key_at(value, i)
+        if key == 0 || json.json_key_bytes(value, i) != len(key): ret false
+        category:int = 0
+        while category < 6 && str.str_eq(key, _category_name(category)) == 0:
+            category = category + 1
+        if category == 6 || !_valid_template(json.json_get(value, key)): ret false
+        i = i + 1
+    ret true
+
+fn _valid_catalog(root:*JsonVal) -> bool:
+    if json.json_kind(root) != JSON_OBJECT || json.json_len(root) > 8192: ret false
+    i:int = 0
+    while i < json.json_len(root):
+        key:str = json.json_key_at(root, i)
+        if key == 0 || len(key) < 1 || len(key) > 128 || json.json_key_bytes(root, i) != len(key) || !str.str_utf8_valid(key): ret false
+        value:*JsonVal = json.json_get(root, key)
+        if json.json_kind(value) == JSON_OBJECT:
+            if !_valid_plural(value): ret false
+        else if !_valid_template(value):
+            ret false
+        i = i + 1
+    ret true
+
+fn catalog_close(catalog:*TzCatalog) -> int:
+    if catalog == 0: ret -1
+    if catalog[0].root != 0: json.json_free(catalog[0].root)
+    catalog[0] = TzCatalog{}
+    ret 0
+
+fn catalog_parse(catalog:*TzCatalog, locale:*TzLocale, source:str) -> int:
+    if catalog == 0 || source == 0 || len(source) > CATALOG_MAX_BYTES || !str.str_utf8_valid(source): ret -1
+    if locale != 0 && tzgui.locale.locale_direction(locale) < 0: ret -1
+    error:JsonError
+    root:*JsonVal = json.json_parse_bytes(source, len(source), 4, true, &error)
+    if root == 0: ret -1
+    if !_valid_catalog(root):
+        json.json_free(root)
+        ret -1
+    catalog_close(catalog)
+    catalog[0] = TzCatalog{root:root,locale:locale}
+    ret 0
+
+fn catalog_load(catalog:*TzCatalog, locale:*TzLocale, path:str) -> int:
+    if catalog == 0 || path == 0: ret -1
+    file:*File = io.open_rb(path)
+    if file == 0: ret -4
+    defer io.file_close(file)
+    unsafe:
+        source:*char = malloc(CATALOG_MAX_BYTES + 1) as *char
+        if source == 0: ret -4
+        defer free(source)
+        bytes:int = io.file_read(file, source, CATALOG_MAX_BYTES + 1)
+        if bytes < 0 || bytes > CATALOG_MAX_BYTES || io.file_eof(file) == 0: ret -4
+        source[bytes] = 0
+        if len(source as str) != bytes: ret -1
+        ret catalog_parse(catalog, locale, source as str)
+
+fn _template(catalog:*TzCatalog, key:str, decimal:str, ordinal:bool) -> *JsonVal:
+    if catalog == 0 || catalog[0].root == 0: ret 0 as *JsonVal
+    value:*JsonVal = json.json_get(catalog[0].root, key)
+    if json.json_kind(value) == JSON_STRING && decimal == 0: ret value
+    if json.json_kind(value) != JSON_OBJECT || decimal == 0: ret 0 as *JsonVal
+    category:int = tzgui.locale.locale_plural(catalog[0].locale, decimal, ordinal)
+    if category < 0: ret 0 as *JsonVal
+    entry:*JsonVal = json.json_get(value, _category_name(category))
+    if entry != 0: ret entry
+    ret json.json_get(value, "other")
+
+fn _name_byte(byte:int) -> bool:
+    ret (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '_'
+
+fn _message_arg(args:*TzMessageArg, count:int, text:str, length:int) -> str:
+    i:int = 0
+    while i < count:
+        name:str = args[i].name
+        if name != 0 && len(name) == length:
+            j:int = 0
+            while j < length && name[j] == text[j]:
+                j = j + 1
+            if j == length: ret args[i].value
+        i = i + 1
+    ret 0 as str
+
+fn _format(text:str, args:*TzMessageArg, count:int, out:*char, capacity:int) -> int:
+    used:int = 0
+    i:int = 0
+    while text[i] != 0:
+        byte:int = text[i] as int
+        if byte == '{' && text[i + 1] != '{':
+            start:int = i + 1
+            i = _argument_end(text, start)
+            if i < 0: ret -1
+            value:str = _message_arg(args, count, (text as *char + start) as str, i - start)
+            if value == 0 || !str.str_utf8_valid(value): ret -1
+            bytes:int = len(value)
+            if bytes >= capacity - used: ret -2
+            unsafe:
+                memcpy(out + used, value as *char, bytes)
+            used = used + bytes
+        else:
+            if byte == '{' || byte == '}':
+                if text[i + 1] != text[i]: ret -1
+                i = i + 1
+            if used + 1 >= capacity: ret -2
+            out[used] = byte as char
+            used = used + 1
+        i = i + 1
+    out[used] = 0
+    ret used
+
+// Pass decimal for a plural message and null for an ordinary message. Use a
+// fallback catalog with its own locale when the primary catalog lacks a key.
+fn catalog_message(catalog:*TzCatalog, fallback:*TzCatalog, key:str, decimal:str, ordinal:bool, args:*TzMessageArg, count:int, out:*char, capacity:int) -> int:
+    if out == 0 || capacity < 1: ret -1
+    out[0] = 0
+    if key == 0 || count < 0 || count > 64 || (count > 0 && args == 0): ret -1
+    let value = _template(catalog, key, decimal, ordinal)
+    if value == 0 && fallback != catalog: value = _template(fallback, key, decimal, ordinal)
+    if value == 0: ret -3
+    let status = _format(json.json_str(value), args, count, out, capacity)
+    if status < 0: out[0] = 0
+    ret status

@@ -652,21 +652,27 @@ memory, page cache limits, and the viewport accessibility budget.
 
 ### Phase 18 · Responsive styling, localization, and input
 
-**Status** · Planned.
+**Status** · Implemented for the Windows and Linux desktop baseline.
 
-- Expand styling for retained controls and document which theme properties
-  transfer to native child controls. Add reusable style presets and expose
-  resolved constraints, clipping, and winning declarations to the inspector.
-- Add application message catalogs, plural selection, date and number
-  formatting, and locale-aware sorting and filtering. Exercise narrow
-  layouts, longer translations, RTL text, emoji, and grapheme-safe editing.
-- Expand live IME coverage across desktops. Add reusable gesture handling
-  for pinch, trackpad, and pen input, with capability checks and cancellation.
+- TCSS styles retained choices, sliders, and progress indicators. The
+  inspector reports resolved constraints, clipping, and winning
+  declarations and theme tokens.
+- UTF-8 message catalogs support named values, fallback languages, and
+  cardinal and ordinal plurals. Applications can format decimals and
+  zoned dates, and dense grids can sort and filter with a chosen locale.
+- The shared gesture router supports cancellable touch pinch, trackpad
+  pinch and scroll, Ctrl-wheel zoom, and Windows pen events. Native
+  trackpad phases are available through Wayland pointer gestures and
+  XInput 2.4. Retired MSAA controls stay detached after ID reuse, and
+  virtual table cells keep their identities.
 
-Verify with live input methods, screen readers, and available physical touch
-and mixed-DPI devices. Record fixture and device results separately.
-[Flutter localization](https://docs.flutter.dev/ui/internationalization) ·
-[GTK gestures](https://docs.gtk.org/gtk4/class.GestureZoom.html)
+Native and bytecode contracts cover long RTL labels, emoji, clipping,
+DPI-scaled styles, edited text, input cancellation, and localized grid
+behavior. OS-injected Windows touch, Windows UI Automation, Fcitx5/Mozc
+on X11, and the live Weston IME and pointer-gesture fixtures exercise
+platform delivery. Physical pen and trackpad checks remain open. macOS
+verification remains deferred.
+[Localized interfaces and gestures](GUI_CORE.md#localized-interfaces-and-gestures)
 
 ### Phase 19 · Retained rendering and frame pacing
 

@@ -1,0 +1,45 @@
+import "event"
+import "tzgui.app"
+import "tzgui.gesture"
+
+struct LiveGestures:
+    scroll:bool
+    begins:int
+    update:bool
+    cancelled:bool
+    ended:bool
+
+fn receive(window:*TzAppWindow, sample:*TzGestureSample, context:*char) -> int:
+    unsafe:
+        state:*LiveGestures = context as *LiveGestures
+        if sample[0].kind == TZ_GESTURE_SCROLL:
+            state[0].scroll = sample[0].dx == 20 && sample[0].dy == -30
+        else if sample[0].kind == TZ_GESTURE_TRACKPAD_PINCH:
+            if sample[0].phase == TZ_GESTURE_BEGIN: state[0].begins = state[0].begins + 1
+            if sample[0].phase == TZ_GESTURE_UPDATE:
+                state[0].update = sample[0].scale == 1500 && sample[0].rotation == 9500 && sample[0].dx == 16 && sample[0].dy == -8 && sample[0].contact == 2
+            if sample[0].phase == TZ_GESTURE_CANCEL: state[0].cancelled = true
+            if sample[0].phase == TZ_GESTURE_END:
+                state[0].ended = sample[0].contact == 3
+                tzgui.app.app_close(window)
+    ret 1
+
+fn close_after_timeout(window:*TzAppWindow, data:*char) -> int:
+    ret tzgui.app.app_close(window)
+
+fn main() -> int:
+    app:TzApp = TzApp{}
+    window:TzAppWindow = TzAppWindow{}
+    state:LiveGestures = LiveGestures{}
+    unsafe:
+        if tzgui.app.app_open(&app,&window,"Wayland gesture transport",320,220) != 0: ret 1
+        defer tzgui.app.app_deinit(&app)
+        requested:int = TZ_GESTURE_SCROLL | TZ_GESTURE_TRACKPAD_PINCH
+        if tzgui.app.app_set_gestures(&window,requested,receive,(&state) as *char) != requested: ret 2
+        if tzgui.app.app_timer(&window,0,5000,0,close_after_timeout,0 as *char,0 as fn(*char)->int) <= 0: ret 3
+        if tzgui.app.app_run(&app) != 0: ret 4
+        if !state.scroll || state.begins != 2 || !state.update || !state.cancelled || !state.ended:
+            say "Wayland scroll, begin, update, cancel, end ", state.scroll, " ", state.begins, " ", state.update, " ", state.cancelled, " ", state.ended
+            ret 5
+    say "PASS live Wayland two-axis scroll, pinch update, end, and cancellation"
+    ret 0

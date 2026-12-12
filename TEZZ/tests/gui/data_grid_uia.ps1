@@ -76,6 +76,11 @@ try {
     if (![GridWindowInput]::SetText($searchHandle, 'Item 25000')) { throw 'Could not filter grid' }
     $null = Wait-Element { $pattern.Current.RowCount -eq 1 } 'filtered grid count'
     if ($pattern.GetItem(0, 0).Current.Name -ne 'Item 25000') { throw 'Incorrect filtered cell' }
+    if (![GridWindowInput]::SetText($searchHandle, '')) { throw 'Could not clear inventory filter' }
+    $null = Wait-Element { $pattern.Current.RowCount -eq 25000 } 'restored grid count'
+    if ($cell.Current.Name -ne '42' -or ($pattern.GetItem(0, 1).GetRuntimeId() -join ',') -ne $runtimeId) {
+        throw 'The virtual cell lost its identity while outside the projection'
+    }
     'PASS external Windows UI Automation grid, cell coordinates, headers, edit, filter and stable identity'
 } finally {
     if (!$app.HasExited) { $app.Kill() }

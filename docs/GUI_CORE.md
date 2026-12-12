@@ -1207,6 +1207,100 @@ tezzc buildexe TEZZ/examples/dx/inventory_grid.tn inventory-grid.exe --windows-g
 
 On Linux, use `tezzc buildexe TEZZ/examples/dx/inventory_grid.tn inventory-grid --verify` and run `./inventory-grid`.
 
+## Localized interfaces and gestures
+
+Open an application locale with `tzgui.locale.locale_open`, a BCP 47 tag,
+and a collation strength. `TZ_COLLATE_BASE` ignores accent and case
+differences. `TZ_COLLATE_ACCENTS` preserves accents and ignores case.
+`TZ_COLLATE_EXACT` preserves both. `locale_direction` returns 1 for LTR and
+2 for RTL. Pass the direction into the root style and use logical padding,
+logical alignment, and wrapping for translated labels.
+
+`locale_number` accepts decimal text so a 64-bit integer or a decimal
+fraction retains its precision across the native boundary. Pass a decimal
+scale, or `-1` to keep the supplied number of fraction digits. `locale_date`
+accepts Unix milliseconds, a time zone such as `UTC` or
+`Asia/Kolkata`, and independent date and time styles. Both return the UTF-8
+byte count, with `-2` for an undersized output buffer. `locale_plural` uses
+cardinal or ordinal rules and keeps visible decimal digits such as the
+trailing zero in `1.0`.
+
+`tzgui.catalog.catalog_parse` reads a UTF-8 JSON object. `catalog_load`
+reads the same format from disk. Give each message a string or a plural
+object with `other` and any applicable `zero`, `one`, `two`, `few`, and
+`many` forms. For example, English can use the following catalog.
+
+```json
+{
+  "results": { "one": "{count} result", "other": "{count} results" },
+  "search": "Search inventory"
+}
+```
+
+Pass named values as `TzMessageArg` records to `catalog_message`. Pass
+decimal text for plural selection, and format the displayed count separately
+with `locale_number`. Double braces produce literal braces. A fallback
+catalog uses its own plural rules. Failed loads keep the previous catalog.
+Release catalogs with `catalog_close`, then close their borrowed locales.
+
+Assign the locale to `TzDataSource.locale` for language-sensitive default
+sorting and substring filtering in dense grids. Custom `compare` and
+`matches` callbacks take precedence. A paged provider applies the requesting
+application's locale on the server. Keep the locale alive while a grid or
+projection borrows it.
+
+The runtime opens the Windows system ICU or a compatible system ICU on Linux
+when an application requests a locale. `locale_open` returns `-1` if the
+locale service is unavailable. Applications can still load plain catalog
+messages and use the default grid behavior. [Windows ICU documentation](https://learn.microsoft.com/en-us/windows/win32/intl/international-components-for-unicode--icu-) ·
+[Unicode collation](https://www.unicode.org/reports/tr35/tr35-collation.html)
+
+### Styling controls and inspecting layout
+
+With `@design;`, use `.tz-choice` for retained checks, toggles, and radio
+buttons, and use `.tz-range` for sliders and progress indicators. Override
+`accent-color`, `track-color`, `control-size`, and `track-thickness`.
+The range indicator and left/right keys follow RTL direction. For choice
+controls, use logical padding to leave room for the indicator. Both presets
+use the active light, dark, or high-contrast palette.
+
+`inspect_widget` reports screen-space bounds, the visible clip, resolved
+minimum and maximum dimensions, direction, DPI, and the native editor
+handle. `inspect_declarations` takes a stylesheet binding and environment
+and reports the winning rule index and byte offset for each property.
+Token offsets record whether they point into the SDK design or the
+application's stylesheet. `sheet_property_index` resolves logical aliases.
+
+The retained anchor keeps its TCSS painting. Native plain editors receive
+the anchor's geometry, clip, visibility, and enabled state, and use the
+platform's text control styling. `css_rich_selection_style` explicitly
+applies the theme text color and body size to a rich-edit selection.
+`css_collection_style` explicitly transfers theme colors, font size,
+row height, and caption height to a native list or tree.
+
+### Pinch, scrolling, and pen
+
+`app_set_gestures` accepts a mask of gesture kinds and returns the supported
+subset for the window. Its callback receives the client-space position,
+movement, phase, and device-specific values. A touch pinch claims the two
+contacts and cancels the first contact's retained press. Scale uses
+thousandths of the start distance. Native trackpad updates report the
+compositor's scale and rotation in thousandths. Pen samples report contact
+IDs, pressure from 0 to 1024, and eraser and barrel flags. An input loss or
+window close cancels the current gesture.
+
+Use `TZ_GESTURE_SCROLL` for horizontal and vertical wheel deltas and
+`TZ_GESTURE_WHEEL_ZOOM` for the Ctrl-wheel delivery used by some desktop
+trackpads. Native trackpad pinch is available when Wayland advertises
+the pointer gestures protocol or XInput 2.4 exposes pinch. Windows pen
+events use the system's Pointer Input Messages. Applications can also pass
+`GuiEvent` values to `gesture_feed` in their own event router.
+
+The verification suite includes OS-injected Windows touch, X11 and Wayland
+IME tests, and a live Weston protocol fixture that checks two-axis scrolling,
+pinch updates, normal finish, and cancellation. [Gesture fixture](../TEZZ/tests/gui/wayland-gestures/run.sh) ·
+[Locale contract](../TEZZ/tests/gui/localized_data.tn)
+
 ## Text, input, and accessibility
 
 `tzgui.app` publishes the accessibility snapshot automatically on the

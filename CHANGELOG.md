@@ -8,6 +8,17 @@ support notes.
 
 **Current SDK release.** Release channel `release`, SDK API `v1`.
 
+### Responsive controls, localization, and input
+
+- Added TCSS control presets, resolved layout and clipping inspection, and
+  winning declaration and theme token locations.
+- Added UTF-8 message catalogs, plural and ordinal rules, precise decimal
+  formatting, time-zone-aware dates, and locale-aware grid sorting and search.
+- Added gesture callbacks for touch pinch, trackpad pinch and scroll, and
+  Windows pen strokes with pressure, eraser, and cancellation events.
+- Preserved virtual grid cell identity and retired stale MSAA providers
+  when ordinary retained controls are removed.
+
 ### Windows GUI SDK refresh
 
 - Added native Win32 windows and console-free GUI executables, retained
