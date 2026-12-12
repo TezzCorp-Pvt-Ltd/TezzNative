@@ -19,7 +19,7 @@ TezzNative APIs and can build with the TezzNative SDK.
 | Controls and data | The retained core exposes panels, labels, and buttons. Other APIs provide more basic controls. Windows, X11, and Wayland share public APIs for text editing and lists and trees with selection and checkboxes. | Integrate controls into the same app, style, focus, and accessibility workflow. Add scalable data models, virtualized lists, trees and tables, forms, tabs, and menus. Existing controls should be reused wherever their behavior fits. |
 | Text and accessibility | Styled Unicode and color emoji have Windows and enabled Linux paths. Native edits cover Unicode selection and clipboard, rich text and RTF, and password fields. Linux has XIM or compositor-dependent IME support and AT-SPI. Windows has UI Automation and MSAA. | Join native and retained focus and semantics. Cover all first-party controls, value and selection changes, high contrast and reduced motion, grapheme-safe editing, bidi and RTL, and multiple real IMEs and screen readers. |
 | Rendering | CPU framebuffer rendering and dirty rectangles are in use. Windows has opt-in Direct3D 11 presentation and GPU layer primitives. Wayland uses shared-memory buffers. | The retained render loop scans widget slots and sorts intersecting widgets per dirty rectangle. Direct3D presentation uploads CPU-painted pixels. Profile this pipeline before adding accelerated retained rendering. Add frame pacing, cache budgets, and a deterministic software test renderer. |
-| Desktop integration | Native file and folder pickers are available through Windows or a Linux portal. Editors and lists can handle desktop input directly. Network Meter has a Wayland overlay when the compositor supports layer shell and viewporter. | Provide capability-backed APIs for menus, popups, drag and drop, notifications, tray, and clipboard formats. Exercise fractional DPI and mixed-scale monitors. Native Wayland overlay dragging currently stays within one output. |
+| Desktop integration | Native file and folder pickers are available through Windows or a Linux portal. Editors and lists can handle desktop input directly. Network Meter has a Wayland overlay when the compositor supports layer shell and viewporter. | Verify service behavior across installed desktop sessions. Exercise fractional DPI and mixed-scale moves with virtual outputs. |
 | Tools and distribution | The TezzNative VS Code extension handles `.tn` and `.tnx`. Build and package paths exist for GUI programs. Network Meter has Windows MSI and Linux DEB build scripts for ARM64, x64, and x86. | Add TCSS language support, a component catalog, an inspector, stylesheet reload, a project scaffold, and general-purpose app packaging. Document supported Linux dependency baselines and verify published artifacts. |
 
 Source entry points are the [public retained API](../TEZZ/lib/tzgui.tn),
@@ -366,13 +366,13 @@ The repeatable commands are in the [rendering guide](GUI_CORE.md#rendering-and-a
 ### Phase 12 · Native desktop services and display parity
 
 **Status** · Desktop services and compositor checks implemented. Physical
-mixed-monitor verification remains open. Physical touchscreen verification is deferred.
+mixed-DPI monitor moves and physical touchscreen verification are deferred.
 
 - Finish capability-backed menus, transient windows, drag and drop,
   notifications, tray, and clipboard integration. Test both usable fallbacks
   and unsupported results. Honor native window decorations and OS accessibility
   preferences.
-- Cover fractional scaling, output hot-plug, mixed-scale monitor moves,
+- Cover fractional scaling, output hot-plug, virtual mixed-scale output moves,
   and pointer and touch. For Wayland overlays, implement cross-output movement
   where the compositor exposes the required capabilities. Keep normal windows
   usable on compositors that offer no overlay protocol.
@@ -401,8 +401,7 @@ and tray activation. Windows checked transient ownership, tray activation,
 display-change events, and existing GUI behavior.
 
 The compositor checks use virtual outputs and injected input. Physical
-mixed-scale output moves need a session with those displays. Physical
-touchscreen verification is deferred. XInput 2.2 now provides raw touch events to retained X11 windows and
+mixed-DPI monitor moves and physical touchscreen verification are deferred. XInput 2.2 now provides raw touch events to retained X11 windows and
 draggable overlays. The Xwayland checks cover two contacts, editor focus,
 focus cancellation, and overlay movement on ARM64 and Intel.
 See the [desktop services and display checks](GUI_CORE.md#desktop-services-and-display-changes).
@@ -475,8 +474,8 @@ publishes Unicode file lists, respects target rejection and cancellation,
 and receives OLE drops through the shared file-drop queue. The Windows
 fixture covers an independent drop target and a TezzNative receiver.
 Synthetic touch runs cover copying, cancellation, and touch-to-mouse
-handoff. Physical mixed-DPI monitor testing remains open. Physical touchscreen
-verification is deferred.
+handoff. Physical mixed-DPI monitor moves and physical touchscreen verification
+are deferred.
 [Desktop file-drag contract](GUI_CORE.md#desktop-services-and-display-changes)
 
 Desktop windows support fullscreen requests and confirmed state events on
@@ -556,7 +555,7 @@ the verification scope under the phase that ships it.
 ### Phase 15 · Workspace controls and layout persistence
 
 **Status** · Implemented for the Windows and Linux desktop baseline.
-Phase 21 tracks physical mixed-DPI and deferred touchscreen verification.
+Phase 21 records deferred physical mixed-DPI and touchscreen verification.
 
 - Add horizontal and vertical split panes with minimum sizes, responsive
   orientation, pointer and touch capture, keyboard resizing, and accessible
@@ -698,8 +697,8 @@ ARM64, x64, and i386 were exercised with X11 and Wayland. A Sway fixture
 migrated an animated window with a native editor between 125% and 150%
 outputs. Direct3D 11 ran on the Snapdragon Windows GPU. The EGL test ran
 with Mesa software rendering and WSL's D3D12-backed renderer. Physical
-low-end Intel testing and measurements on a physical mixed-DPI Windows
-setup remain open. macOS verification remains deferred.
+low-end Intel frame pacing still needs wider coverage. Physical mixed-DPI
+monitor moves and macOS verification are deferred.
 
 [Retained layers and pacing guide](GUI_CORE.md#retained-layers-and-frame-pacing)
 [Matched Windows desktop fixture](../benchmarks/gui/desktop_compare/README.md#snapdragon-x-elite-results)
@@ -762,10 +761,9 @@ available Windows and Linux targets.
   Linux ARM64 and x64 verify the DEB lifecycle. Linux i386 uses a separate
   dependency sysroot and install root.
 
-Physical mixed-DPI Windows display verification remains open. Physical
-touchscreen verification is deferred until a touchscreen is available.
-Synthetic touch remains part of the desktop checks. Phase 14 tracks the
-deferred macOS backend.
+Physical mixed-DPI monitor moves, physical touchscreen verification, and
+macOS verification are deferred. Desktop checks continue to use virtual
+mixed-scale outputs and synthetic touch. Phase 14 tracks the macOS backend.
 
 [Printing and print preview](GUI_CORE.md#printing-and-print-preview)
 [Package lifecycle gates](../application/README.md#verify-a-desktop-package-release)
@@ -773,7 +771,8 @@ deferred macOS backend.
 ### Phase 22 · Desktop production hardening
 
 **Status** · Retained widget scaling and responsive preview authoring are
-implemented. Physical Windows display verification continues under Phase 21.
+implemented. The active verification targets are available ARM and Intel
+hardware. Phase 21 records the deferred physical checks.
 
 - Retained widgets use an indexed ID lookup across tree growth and slot
   reuse. Stacking and large layout orders use merge sorting. Nested viewport
@@ -808,19 +807,47 @@ the software presentation path.
 - Retained drawing submits ordered, clipped shape and text commands to
   Direct3D 11 on Windows and EGL on Linux. Host fonts supply cached Unicode
   textures. Device loss and native child windows retain a software path.
-  Direct GPU outline rasterization and matched heavy-scene performance
-  characterization remain separate work.
+  Direct GPU outline rasterization remains open.
 - Isolated preview mounts the standard retained controls with stable keys
   and typed input. Full-app preview exercises the application's own native
   controls, data models, and custom handlers, and keeps the previous process
   available if a replacement fails during startup.
 - The visual TCSS editor previews responsive layout and theme conditions,
   validates edits, supports undo and redo, and checks for external changes
-  before saving. Its canvas uses built-in specimens and edits stylesheets
-  that can be shared with application previews.
+  before saving. A project component can replace the built-in specimen and
+  react to unsaved style changes. Failed specimen reloads preserve the last
+  working session.
+- Full-app preview can wait for an application's first rendered frame and
+  open its live inspector. Workspace and Desktop Starter use the bridge.
+- Linux EGL draws and reads back only the bounding rectangle of changed
+  regions. Pixel checks cover layer ordering and callback fallback. In a
+  1200 × 800 test with 160 × 96 damage, median draw and readback took 1,449 µs for a
+  full frame and 378 µs for partial damage on Intel's WSL hardware path.
+  ARM64 WSL software EGL measured 2,194 µs and 562 µs respectively.
+- A managed GUI can borrow a compositor-owned XRGB framebuffer and return
+  its dirty rectangles. The host supplies input and time, can swap or resize
+  the backing buffer, and can wait for the next scheduled update. This is
+  the integration point for TEZZOS. A freestanding kernel build and system
+  providers remain part of that OS integration.
+
+The paired Workspace benchmark uses a 100,000-row model with the same
+retained scene in both modes. Each mode runs four times. The GPU path was
+active on all 1,012 measured frames on each PC. Times below end at
+application presentation and memory is the host working set.
+
+| Workload | Snapdragon X Elite ARM64 software → GPU | Intel i5-12400F / RTX 3060 software → GPU |
+| --- | ---: | ---: |
+| Scroll, p95 | 10.980 → 6.546 ms | 1.859 → 0.793 ms |
+| Visible cell update, p95 | 8.404 → 2.612 ms | 1.666 → 0.503 ms |
+| Split resize, p95 | 7.128 → 2.399 ms | 1.719 → 0.364 ms |
+| Median startup | 76.024 → 110.792 ms | 200.361 → 377.770 ms |
+| Peak working set | 37.820 → 146.543 MiB | 27.855 → 54.656 MiB |
+
+[Workspace benchmark command](../benchmarks/gui/README.md)
 
 [Retained GPU drawing](GUI_CORE.md#rendering-and-animation) ·
-[Visual TCSS authoring](GUI_CORE.md#visual-tcss-authoring)
+[Visual TCSS authoring](GUI_CORE.md#visual-tcss-authoring) ·
+[Host-provided framebuffers](GUI_CORE.md#host-provided-framebuffers)
 
 [Widget benchmark](../benchmarks/gui/widget_index.tn) ·
 [Responsive component preview](GUI_CORE.md#live-inspector-preview-and-tests)
@@ -943,8 +970,8 @@ viewporter. It uses a translucent body with a reflective rim and accepts
 mouse and touch drags within its selected output. X11 and XWayland provide
 the fallback on desktops without the required Wayland protocols.
 
-Broader Wayland compositor coverage, cross-output overlay movement, and
-the macOS backend remain open. macOS verification is deferred.
+Broader Wayland compositor coverage remains open. Physical mixed-DPI
+monitor moves, touchscreen verification, and the macOS backend are deferred.
 
 #### Phase 5 standalone distribution verified locally
 

@@ -26,6 +26,11 @@ support notes.
 
 ### Live GUI tools and tests
 
+- The visual TCSS Designer can render a project's preview component with
+  unsaved stylesheet edits. The full-app preview can wait for the first
+  rendered frame and open the app's live inspector.
+- Added a managed framebuffer interface for compositor-owned surfaces, with
+  caller-supplied memory, input, clock, and damage reporting.
 - Reworked the TCSS Designer and audio controls preview with responsive
   panels, clearer typography, and scrollable content. The preview discovers
   companion TCSS automatically, and new GUI projects include that stylesheet.
@@ -54,6 +59,9 @@ support notes.
 
 ### Retained layers and frame pacing
 
+- Linux retained GPU drawing and readback are limited to the changed region.
+  A matched Workspace benchmark measures software and GPU paths with a
+  100,000-row data model.
 - Retained widget lookup uses an ID index with stable handles across storage
   growth and slot reuse. Large stacking and layout orders use merge sorting,
   and nested clipping reuses the ancestor scroll translation.

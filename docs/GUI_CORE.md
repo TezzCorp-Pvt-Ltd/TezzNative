@@ -90,6 +90,13 @@ may refuse the overlapping candidate launch. Add `--check` for
 preflight only, `--no-watch` for a single launch, and `--` before app
 arguments.
 
+The Desktop Starter and Workspace examples attach a managed preview bridge
+with `tzgui.app_preview.app_preview_attach`. Add `--wait-ready` to keep the
+previous app visible until the new instance presents its first frame. Add
+`--inspect` to request first-frame readiness and open the app's own live
+inspector. The inspector shows accessible names and roles for the actual
+controls, including the Workspace grid and native input anchors.
+
 ### Visual TCSS authoring
 
 Run `tezz gui design assets/theme.tcss` and choose a class rule. The visual
@@ -102,6 +109,18 @@ Edit declarations, add or remove class rules, or apply a preset. Existing
 conditional rules retain their position and surrounding comments. The
 editor validates edits and offers undo and redo. **Save** updates the
 stylesheet atomically and detects changes made by another editor.
+
+Pass `--specimen` with a previewable project component to see unsaved style
+edits on its real widgets. Use `--scope` with classes separated by spaces to
+scope the specimen's stylesheet. The designer preserves compatible component
+state through style edits, viewport changes, and undo. **Reload specimen**
+compiles the component again. A failed compile leaves the last working
+specimen interactive. A successful source reload starts with fresh state.
+
+```text
+tezz gui design examples/dx/component_preview.tcss --specimen examples/dx/component_preview.tn
+tezz gui preview examples/dx/workspace.tn --app --inspect
+```
 
 Import `tzgui.testing` to mount an app component in memory, send pointer
 and keyboard events, inspect component keys and bounds, and advance time
@@ -183,6 +202,33 @@ service. Printer completion is managed by the operating system.
 [XDG Print portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Print.html)
 
 ## Desktop application contract
+
+### Host-provided framebuffers
+
+A compositor or embedded host can drive the managed tree through
+`tzgui.app.app_open_surface`. Supply a `GuiSurface` with a 32-bit XRGB8888
+buffer, a row pitch in bytes, its allocation size, and the display DPI.
+The buffer and each row must be aligned to four bytes. The app borrows the
+pixels for the window's lifetime and preserves row padding. Each surface
+dimension supports up to 8192 pixels.
+
+Initialize the manual clock with `app_set_clock` before opening the first
+window. Map the host's input to `GuiEvent`, dispatch it with `app_send_event`,
+and call `app_step` on the same UI thread. After a successful step, enumerate
+`app_surface_damage` from index zero until it returns zero and publish those
+rectangles. An idle step produces no damage. A custom canvas paint reports
+the complete surface. `app_wait_timeout_ms` returns zero when work is due,
+a timeout in milliseconds, or `-1` when the host can wait for input.
+
+Use `app_update_surface` between steps to replace the buffer, change its
+pitch or dimensions, or select a new DPI. The next step repaints the whole
+surface. The host can reclaim the old buffer after a successful replacement,
+or the current buffer after window disposal. The host supplies window
+management and system services for this software-rendered surface.
+The Windows and Linux SDKs can exercise this boundary against an in-memory
+buffer. A freestanding TEZZOS build still needs its platform runtime,
+font services, and input and display drivers.
+[Host surface regression](../TEZZ/tests/gui/host_surface.tn)
 
 Import `tzgui` for retained widgets, layout, focus, and partial redraws.
 Import `tzgui.app` for window lifecycle, input dispatch, and repainting.
@@ -2164,8 +2210,9 @@ with the retained surface. Call `tzgui.app.app_set_gpu_drawing(&window, true)`
 to opt in to retained GPU drawing, or pass `--gpu` to an interactive
 component preview. Direct3D 11 on Windows and EGL on Linux execute the
 ordered and clipped shape and text commands. The host font stack shapes
-and rasterizes Unicode into cached textures for GPU composition. Linux
-reads the resulting frame back for X11 or Wayland shared-memory presentation.
+and rasterizes Unicode into cached textures for GPU composition. Linux draws
+and reads back the bounding rectangle of the changed regions for X11 or
+Wayland shared-memory presentation. The rest of the framebuffer stays intact.
 Use `app_gpu_drawing` to check whether the last frame used hardware. The
 renderer falls back to a software frame on device loss and retries hardware
 as it becomes available. Linux acceleration uses the system EGL and GLES

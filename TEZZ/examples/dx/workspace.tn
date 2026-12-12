@@ -7,10 +7,12 @@ import "tzcss"
 import "tzgui"
 import "tzgui.accessibility"
 import "tzgui.app"
+import "tzgui.app_preview"
 import "tzgui.component"
 import "tzgui.controls"
 import "tzgui.data"
 import "tzgui.data_view"
+import "tzgui.inspector"
 import "tzgui.navigation"
 import "tzgui.split"
 import "tzgui.state"
@@ -235,6 +237,10 @@ fn name_error(value:str, context:*char) -> str:
     if len(value) < 3: ret "Enter at least three characters."
     ret ""
 
+fn workspace_px(size:int, dpi:int) -> int:
+    if dpi < 1: dpi = 96
+    ret (size * dpi + 48) / 96
+
 fn layout_workspace(window:*TzAppWindow, resized:bool) -> int:
     unsafe:
         work:*Workspace = window[0].context as *Workspace
@@ -253,7 +259,9 @@ fn layout_workspace(window:*TzAppWindow, resized:bool) -> int:
             tzgui.widget_update_bounds(tree, work[0].label, inset, 0, pane - help - gap, tab_y)
             tzgui.widget_update_bounds(tree, work[0].help_button, inset + pane - help, tab_y / 8, help, tab_y * 3 / 4)
             p:int = 0
-            tab_space:int = frame._tz_min(pane, work[0].tabs.count * 116 + gap * (work[0].tabs.count - 1)) - gap * (work[0].tabs.count - 1)
+            gap_space:int = gap * (work[0].tabs.count - 1)
+            tab_width:int = workspace_px(116, window[0].dpi)
+            tab_space:int = frame._tz_min(pane, work[0].tabs.count * tab_width + gap_space) - gap_space
             while p < work[0].tabs.count:
                 tab:*TzNavPage = &work[0].tabs.pages[p]
                 start:int = tab_space * p / work[0].tabs.count
@@ -261,9 +269,9 @@ fn layout_workspace(window:*TzAppWindow, resized:bool) -> int:
                 tzgui.widget_update_bounds(tree, tab[0].tab, inset + start + p * gap, tab_y, end - start, tab_height)
                 tzgui.widget_update_bounds(tree, tab[0].panel, inset, pane_y, pane, pane_height)
                 p = p + 1
-            layout_records(work, tree, pane, pane_height)
+            layout_records(work, tree, pane, pane_height, window[0].dpi)
             layout_collections(work, tree, pane, pane_height)
-            layout_form(work, tree, pane, pane_height)
+            layout_form(work, tree, pane, pane_height, window[0].dpi)
             if tzgui.tree_layout(tree) < 0: ret -1
         if tzgui.controls.text_input_sync(&work[0].search) < 0 || tzgui.controls.text_input_sync(&work[0].name) < 0: ret -1
         if work[0].status_revision != work[0].index.revision && !work[0].table.rejected && !tzgui.data_view.data_view_query_busy(&work[0].table):
@@ -277,7 +285,7 @@ fn panel_content(tree:*TzWidgetTree, id:int, width:int, height:int, content_heig
     if content_height > height && width > 11 && height > 11: ret width - 10
     ret width
 
-fn layout_records(work:*Workspace, tree:*TzWidgetTree, width:int, height:int) -> int:
+fn layout_records(work:*Workspace, tree:*TzWidgetTree, width:int, height:int, dpi:int) -> int:
     unsafe:
         compact:bool = width < 310
         table_y:int = 49
@@ -285,7 +293,7 @@ fn layout_records(work:*Workspace, tree:*TzWidgetTree, width:int, height:int) ->
         content:int = frame._tz_max(height, table_y + 94)
         width = panel_content(tree, work[0].records, width, height, content)
         caption:int = frame._tz_min(68, width / 4)
-        edit_width:int = frame._tz_min(106, width / 2)
+        edit_width:int = frame._tz_min(workspace_px(106,dpi), width / 2)
         search_width:int = width - caption - 4
         edit_y:int = 3
         if compact: edit_y = 45
@@ -302,7 +310,7 @@ fn layout_collections(work:*Workspace, tree:*TzWidgetTree, width:int, height:int
         width = panel_content(tree, work[0].collections, width, height, content)
         ret tzgui.widget_update_bounds(tree, work[0].collections_split.widget, 0, 0, width, content)
 
-fn layout_form(work:*Workspace, tree:*TzWidgetTree, width:int, height:int) -> int:
+fn layout_form(work:*Workspace, tree:*TzWidgetTree, width:int, height:int, dpi:int) -> int:
     unsafe:
         compact:bool = width < 320
         chart_y:int = 272
@@ -317,7 +325,7 @@ fn layout_form(work:*Workspace, tree:*TzWidgetTree, width:int, height:int) -> in
             column = width
             next_x = 0
             right = width
-        validate_width:int = frame._tz_min(102, width)
+        validate_width:int = frame._tz_min(workspace_px(102,dpi), width)
         field:int = width - validate_width - gap
         validate_y:int = 24
         error_y:int = 64
@@ -491,6 +499,8 @@ fn mount_workspace(window:*TzAppWindow, work:*Workspace) -> int:
         if tzgui.controls.text_input_open(&work[0].search, window, anchor, 0, 64) != 0 || tzgui.controls.text_input_open(&work[0].name, window, form_anchor, 0, 96) != 0: ret -1
         tzgui.controls.text_input_label(&work[0].search,"Search records")
         tzgui.controls.text_input_label(&work[0].name,"Workspace name")
+        tzgui.widget_set_accessible_name(tree, anchor, "Search records")
+        tzgui.widget_set_accessible_name(tree, form_anchor, "Workspace name")
         if update_status(work, tree) < 0: ret -1
         menu:int = tzgui.controls.menu_group(window, 0, "Workspace")
         if menu > 0:
@@ -505,6 +515,8 @@ fn main() -> int:
         if open_fixture(&work) != 0: ret 1
         app:TzApp = TzApp{}
         window:TzAppWindow = TzAppWindow{}
+        preview:TzAppPreview = TzAppPreview{}
+        inspector:TzLiveInspector = TzLiveInspector{}
         if tzgui.app.app_open(&app, &window, "TezzNative Workspace", 920, 650) != 0: ret 2
         defer tzgui.app.app_deinit(&app)
         window.context = (&work) as *char
@@ -512,4 +524,5 @@ fn main() -> int:
         window.handlers.event = workspace_event
         window.handlers.activate = workspace_action
         if mount_workspace(&window, &work) != 0: ret 3
+        if tzgui.app_preview.app_preview_attach(&preview, &window, &inspector) != 0: ret 4
         ret tzgui.app.app_run(&app)

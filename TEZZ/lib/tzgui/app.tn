@@ -70,6 +70,8 @@ struct TzAppWindow:
     animation_period_us:int
     animation_sample_us:int
     memory:bool
+    priv borrowed_surface:bool
+    priv surface_full_frame:bool
     priv gpu_drawing:bool
     priv trace:*TzFrameTrace
     priv event_observer:fn(*TzAppWindow,*GuiEvent,*char)->int
@@ -127,7 +129,7 @@ fn _app_link_window(app:*TzApp, window:*TzAppWindow, native:TzWindow, dpi:int) -
 
 fn app_resize_memory(window:*TzAppWindow, width:int, height:int) -> int:
     if window == 0 || !window[0].memory || width < 1 || height < 1 || width > 4096 || height > 4096: ret -1
-    if window[0].tree.rendering != 0: ret -1
+    if window[0].borrowed_surface || window[0].tree.rendering != 0: ret -1
     if width == window[0].native.surf.width && height == window[0].native.surf.height: ret 0
     pixels:*char = malloc(width * height * 4) as *char
     if pixels == 0: ret -2
@@ -148,6 +150,44 @@ fn app_open_memory(app:*TzApp, window:*TzAppWindow, width:int, height:int) -> in
             window[0].memory = false
             ret -2
         ret _app_link_window(app, window, window[0].native, 96)
+
+fn _valid_surface(surface:*GuiSurface, capacity:int, dpi:int) -> bool:
+    if surface == 0 || dpi <= 0 || capacity < 4: ret false
+    if surface[0].addr == 0 || (surface[0].addr as int) % 4 != 0 || surface[0].bpp != 32: ret false
+    if surface[0].width < 1 || surface[0].width > 8192 || surface[0].height < 1 || surface[0].height > 8192: ret false
+    if surface[0].pitch < surface[0].width * 4 || surface[0].pitch % 4 != 0: ret false
+    ret surface[0].pitch <= capacity / surface[0].height
+
+// Mount the managed tree in a host-owned XRGB8888 framebuffer.
+fn app_open_surface(app:*TzApp, window:*TzAppWindow, surface:*GuiSurface, capacity:int, dpi:int) -> int:
+    if app == 0 || window == 0 || window[0].app != 0 || !_valid_surface(surface, capacity, dpi): ret -1
+    unsafe:
+        if tzgui.tree.tree_init(&window[0].tree, surface[0].width, surface[0].height) != 0: ret -2
+    window[0].memory = true
+    window[0].borrowed_surface = true
+    native:TzWindow = TzWindow{width:surface[0].width,height:surface[0].height,ready:1,surf:surface[0]}
+    ret _app_link_window(app, window, native, dpi)
+
+fn app_update_surface(window:*TzAppWindow, surface:*GuiSurface, capacity:int, dpi:int) -> int:
+    if _window_closing(window) || !window[0].borrowed_surface || window[0].app[0].stepping != 0: ret -1
+    if !_valid_surface(surface, capacity, dpi): ret -1
+    window[0].native = TzWindow{width:surface[0].width,height:surface[0].height,ready:1,surf:surface[0]}
+    window[0].dpi = dpi
+    window[0].layout_dirty = 1
+    window[0].canvas_dirty = 1
+    window[0].last_dirty_regions = 0
+    unsafe:
+        tzgui.geometry.tree_request_full_redraw(&window[0].tree, tzgui.state._get_TZ_FULL_REDRAW_TREE_RESET())
+    ret 0
+
+fn app_surface_damage(window:*TzAppWindow, index:int, out:*TzRect) -> int:
+    if _window_closing(window) || !window[0].borrowed_surface || index < 0 || out == 0: ret -1
+    if index >= window[0].last_dirty_regions: ret 0
+    if window[0].surface_full_frame:
+        out[0] = TzRect{w:window[0].native.surf.width,h:window[0].native.surf.height}
+        ret 1
+    unsafe:
+        ret frame.tz_damage_take(&window[0].tree.paint_damage, index, out)
 
 fn _select_window(window:*TzAppWindow) -> int:
     if window[0].memory: ret 0
@@ -322,20 +362,28 @@ fn _wait_ms(app:*TzApp) -> int:
         timer = timer[0].next
     window:*TzAppWindow = app[0].windows
     while window != 0:
-        if window[0].layout_dirty != 0 || window[0].canvas_dirty != 0: ret 0
+        if _window_closing(window) || window[0].layout_dirty != 0 || window[0].canvas_dirty != 0: ret 0
         if window[0].handlers.paint == 0 && frame.tz_damage_count(window[0].tree.damage) > 0: ret 0
         if (window[0].tree.animation_count > 0 || window[0].scene.active > 0) && window[0].animation_due_us >= 0:
             due:int = window[0].animation_due_us
+            if window[0].memory:
+                last:int = window[0].animation_last_us
+                due = last + frame._tz_min(16667, 9223372036854775807 - last)
             if deadline < 0 || due < deadline: deadline = due
         window = window[0].next
     if deadline < 0:
         if cleaning: ret 16
         ret -1
-    remaining:int = deadline - gui_win.fb_time_us()
+    remaining:int = deadline - app_time_us(app)
     if remaining <= 0: ret 0
     delay:int = (remaining - 1) / 1000 + 1
     if cleaning && delay > 16: ret 16
     ret delay
+
+// A host event loop can sleep until input or this scheduling timeout.
+fn app_wait_timeout_ms(app:*TzApp) -> int:
+    if app == 0 || app[0].stepping != 0: ret -2
+    ret _wait_ms(app)
 
 fn _apply_editor_focus(tree:*TzWidgetTree) -> int:
     slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, tree[0].focus_id)
@@ -587,6 +635,8 @@ fn _record_tree_regions(window:*TzAppWindow, tree:*TzWidgetTree, count:int) -> i
 
 fn _render_frame(window:*TzAppWindow, measure:bool) -> int:
     unsafe:
+        window[0].last_dirty_regions = 0
+        window[0].surface_full_frame = false
         started:int = 0
         if measure:
             window[0].frame_timing = TzFrameTiming{}
@@ -622,7 +672,6 @@ fn _render_frame(window:*TzAppWindow, measure:bool) -> int:
             now:int = gui_win.fb_time_us()
             window[0].frame_timing.accessibility_us = now - started
             started = now
-        window[0].last_dirty_regions = 0
         paint:fn(*TzAppWindow,*GuiSurface)->int = window[0].handlers.paint
         if paint != 0 && window[0].canvas_dirty != 0:
             window[0].canvas_dirty = 0
@@ -637,6 +686,9 @@ fn _render_frame(window:*TzAppWindow, measure:bool) -> int:
                 window[0].frame_timing.paint_us = now - started
                 started = now
             if !window[0].memory && tzgui_native.window_present(&window[0].native) < 0: ret -1
+            if window[0].borrowed_surface:
+                window[0].surface_full_frame = true
+                window[0].last_dirty_regions = 1
             if window[0].trace != 0:
                 window[0].trace[0].damage[0] = TzRect{w:surface[0].width, h:surface[0].height}
                 window[0].trace[0].regions = 1
@@ -709,7 +761,7 @@ fn _close_windows(app:*TzApp) -> int:
                     window[0].handlers.close = 0 as fn(*TzAppWindow)->int
                     close(window)
                 if window[0].memory:
-                    free(window[0].native.surf.addr)
+                    if !window[0].borrowed_surface: free(window[0].native.surf.addr)
                 else:
                     if tzgui_native.window_close(&window[0].native) != 0: ret -1
                     app[0].native_windows -= 1

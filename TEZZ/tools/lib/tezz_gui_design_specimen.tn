@@ -1,0 +1,279 @@
+import "frame"
+import "str"
+import "tzcss"
+import "tzgui"
+import "tzgui.accessibility"
+import "tzgui.app"
+import "tzgui.controls"
+import "tzgui.geometry"
+import "tzgui.preview"
+import "tzgui.work"
+
+struct SpecimenClasses:
+    text:[char;96]
+
+struct MountedSpecimen:
+    root:int
+    count:int
+    binding_count:int
+    ids:[int;256]
+    keys:[int;256]
+    kinds:[int;256]
+    bindings:[TzCssBinding;256]
+    classes:[SpecimenClasses;256]
+
+struct TzDesignSpecimen:
+    session:TzPreviewSession
+    scope:str
+    viewport:int
+    status:int
+    x:int
+    y:int
+    gutter:int
+    env:TzCssEnvironment
+    sheet:*TzCssSheet
+    mounted:*MountedSpecimen
+    active:*SpecimenWork
+    pending:*SpecimenWork
+    actions:[TzPreviewAction;32]
+    queued:int
+    reload:bool
+    refresh:bool
+
+struct SpecimenWork:
+    specimen:*TzDesignSpecimen
+    update:TzPreviewUpdate
+
+fn _report(window:*TzAppWindow, specimen:*TzDesignSpecimen, message:str) -> int:
+    unsafe:
+        tree:*TzWidgetTree = &window[0].tree
+        if tzgui.widget_set_text_copy(tree, specimen[0].status, message) < 0: ret -1
+        ret tzgui.accessibility.widget_announce(tree, specimen[0].status)
+
+fn _enqueue(specimen:*TzDesignSpecimen, action:TzPreviewAction) -> int:
+    if specimen[0].session.worker == 0 || specimen[0].reload: ret 0
+    if specimen[0].queued >= len(specimen[0].actions): ret 1
+    specimen[0].actions[specimen[0].queued] = action
+    specimen[0].queued += 1
+    ret 0
+
+fn _changed(key:int, value:int, context:*char) -> int:
+    unsafe:
+        specimen:*TzDesignSpecimen = context as *TzDesignSpecimen
+        action:TzPreviewAction = TzPreviewAction{key:key, kind:TZ_PREVIEW_CHANGE, value:value}
+        last:int = specimen[0].queued - 1
+        if last >= 0 && specimen[0].actions[last].kind == TZ_PREVIEW_CHANGE && specimen[0].actions[last].key == key:
+            mounted:*MountedSpecimen = specimen[0].mounted
+            i:int = 0
+            while i < mounted[0].count:
+                if mounted[0].keys[i] == key && mounted[0].kinds[i] == TZ_CONTROL_SLIDER:
+                    specimen[0].actions[last] = action
+                    ret 0
+                i += 1
+        ret _enqueue(specimen, action)
+
+fn _fit(tree:*TzWidgetTree, specimen:*TzDesignSpecimen, mounted:*MountedSpecimen) -> int:
+    unsafe:
+        viewport:TzRect
+        if tzgui.widget_get_bounds(tree, specimen[0].viewport, &viewport) < 0: ret -1
+        x:int
+        y:int
+        if tzgui.widget_scroll_get(tree, specimen[0].viewport, &x, &y) < 0: ret -1
+        width:int = 0
+        height:int = 0
+        i:int = 0
+        while i < mounted[0].count:
+            rect:TzRect
+            if tzgui.widget_get_bounds(tree, mounted[0].ids[i], &rect) < 0: ret -1
+            width = frame._tz_max(width, rect.x + rect.w - viewport.x + x)
+            height = frame._tz_max(height, rect.y + rect.h - viewport.y + y)
+            i += 1
+        if width <= viewport.w - specimen[0].gutter: width = 0
+        else: width += specimen[0].x
+        height += specimen[0].y
+        if tzgui.widget_set_viewport(tree, specimen[0].viewport, width, frame._tz_max(viewport.h, height)) < 0: ret -1
+        ret tzgui.tree_layout(tree)
+
+fn _style(tree:*TzWidgetTree, specimen:*TzDesignSpecimen, mounted:*MountedSpecimen) -> int:
+    unsafe:
+        if tzgui.widget_update_bounds(tree, mounted[0].root, specimen[0].x, specimen[0].y, specimen[0].env.width, specimen[0].env.height) < 0: ret -1
+        if tzcss.css_refresh(specimen[0].sheet, tree, &mounted[0].bindings[0], mounted[0].binding_count, &specimen[0].env) < 0: ret -1
+        ret _fit(tree, specimen, mounted)
+
+fn _mount(tree:*TzWidgetTree, specimen:*TzDesignSpecimen, candidate:*MountedSpecimen, view:*TzPreviewFrame) -> int:
+    unsafe:
+        viewport:int = tzgui.geometry._tree_widget_slot_by_id(tree, specimen[0].viewport)
+        if viewport < 0: ret -1
+        spec:TzWidgetSpec = TzWidgetSpec{kind:1, parent:specimen[0].viewport, visible:1, w:1, h:1, bg:tree[0].widgets[viewport].bg}
+        candidate[0].root = tzgui.widget_add(tree, &spec)
+        if candidate[0].root <= 0: ret -1
+        count:int = tzgui.preview.preview_mount_interactive(tree, view, candidate[0].root, &candidate[0].ids[0], len(candidate[0].ids), 0 as *TzCssSheet, 0 as *TzCssEnvironment, _changed, specimen as *char)
+        if count < 0: ret -1
+        candidate[0].count = count
+        i:int = 0
+        while i < count:
+            node:*TzPreviewNode = &view[0].nodes[i]
+            candidate[0].keys[i] = node[0].key
+            candidate[0].kinds[i] = node[0].control.kind
+            if node[0].classes[0] != 0:
+                n:int = candidate[0].binding_count
+                classes:*char = &candidate[0].classes[n].text[0]
+                memcpy(classes, &node[0].classes[0], len(node[0].classes))
+                if tzcss.css_bind(&candidate[0].bindings[n], tree, candidate[0].ids[i], classes as str, specimen[0].scope) < 0: ret -1
+                candidate[0].binding_count += 1
+            i += 1
+        ret _style(tree, specimen, candidate)
+
+fn _commit(window:*TzAppWindow, job:*SpecimenWork) -> int:
+    unsafe:
+        tree:*TzWidgetTree = &window[0].tree
+        specimen:*TzDesignSpecimen = job[0].specimen
+        replacement:*MountedSpecimen = malloc(sizeof(MountedSpecimen)) as *MountedSpecimen
+        if replacement == 0: ret -1
+        replacement[0].root = 0
+        replacement[0].binding_count = 0
+        x:int = 0
+        y:int = 0
+        tzgui.widget_scroll_get(tree, specimen[0].viewport, &x, &y)
+        if _mount(tree, specimen, replacement, &job[0].update.frame) != 0 || tzgui.preview.preview_accept(&specimen[0].session, &job[0].update) != 0:
+            if replacement[0].root > 0: tzgui.widget_remove(tree, replacement[0].root)
+            free(replacement)
+            if specimen[0].mounted != 0: _style(tree, specimen, specimen[0].mounted)
+            tzgui.widget_scroll_to(tree, specimen[0].viewport, x, y)
+            ret -1
+        previous:*MountedSpecimen = specimen[0].mounted
+        specimen[0].mounted = replacement
+        if previous != 0:
+            focus_key:int = 0
+            i:int = 0
+            while i < previous[0].count:
+                if previous[0].ids[i] == tree[0].focus_id: focus_key = previous[0].keys[i]
+                i += 1
+            tzgui.widget_remove(tree, previous[0].root)
+            free(previous)
+            i = 0
+            while focus_key > 0 && i < replacement[0].count:
+                if replacement[0].keys[i] == focus_key: tzgui.app.app_focus(window, replacement[0].ids[i])
+                i += 1
+        tzgui.widget_scroll_to(tree, specimen[0].viewport, x, y)
+        ret 0
+
+fn _evaluate(data:*char) -> int:
+    unsafe:
+        job:*SpecimenWork = data as *SpecimenWork
+        ret tzgui.preview.preview_evaluate(&job[0].update, 8000)
+
+fn _release(data:*char) -> int:
+    unsafe:
+        job:*SpecimenWork = data as *SpecimenWork
+        specimen:*TzDesignSpecimen = job[0].specimen
+        if specimen[0].pending == job: ret 0
+        if specimen[0].active == job: specimen[0].active = 0 as *SpecimenWork
+        tzgui.preview.preview_discard(&specimen[0].session, &job[0].update)
+        free(job)
+        ret 0
+
+fn _complete(window:*TzAppWindow, status:int, data:*char) -> int:
+    unsafe:
+        job:*SpecimenWork = data as *SpecimenWork
+        specimen:*TzDesignSpecimen = job[0].specimen
+        if status == 0:
+            if (window[0].tree.pointer_buttons & 1) != 0:
+                specimen[0].pending = job
+                ret 0
+            if _commit(window, job) == 0:
+                if job[0].update.candidate:
+                    specimen[0].queued = 0
+                    _report(window, specimen, "Project specimen ready")
+                ret 0
+            ret _report(window, specimen, "Could not apply this specimen layout")
+        diagnostic:str = (&job[0].update.diagnostic[0]) as str
+        message:str = "Specimen could not load. Try Reload specimen."
+        if len(diagnostic) > 0 && str.str_utf8_valid(diagnostic):
+            say(diagnostic)
+            fflush(stdout())
+            message = "Specimen could not load. See the terminal for details."
+        if status == -3: message = "Specimen timed out. Try Reload specimen."
+        if status == -5: message = "Component returned an invalid specimen."
+        ret _report(window, specimen, message)
+
+fn design_specimen_schedule(window:*TzAppWindow, specimen:*TzDesignSpecimen) -> int:
+    unsafe:
+        if specimen[0].session.source == 0 || (window[0].tree.pointer_buttons & 1) != 0: ret 0
+        if specimen[0].pending != 0:
+            ready:*SpecimenWork = specimen[0].pending
+            specimen[0].pending = 0 as *SpecimenWork
+            result:int = _complete(window, 0, ready as *char)
+            _release(ready as *char)
+            if result < 0: ret result
+        if specimen[0].active != 0 || (!specimen[0].reload && !specimen[0].refresh && specimen[0].queued == 0): ret 0
+        reload:bool = specimen[0].reload
+        action:TzPreviewAction = TzPreviewAction{}
+        if !reload && specimen[0].queued > 0 && specimen[0].session.worker != 0:
+            action = specimen[0].actions[0]
+            specimen[0].queued -= 1
+            i:int = 0
+            while i < specimen[0].queued:
+                specimen[0].actions[i] = specimen[0].actions[i + 1]
+                i += 1
+        else:
+            specimen[0].queued = 0
+        job:*SpecimenWork = malloc(sizeof(SpecimenWork)) as *SpecimenWork
+        if job == 0: ret -1
+        job[0].specimen = specimen
+        job[0].update.worker = 0 as *char
+        if tzgui.preview.preview_begin_action(&specimen[0].session, &job[0].update, specimen[0].env.width, specimen[0].env.height, action, reload, reload) != 0:
+            free(job)
+            ret -1
+        if tzgui.work.app_work(window, 0, _evaluate, _complete, job as *char, _release) < 0:
+            free(job)
+            specimen[0].reload = false
+            specimen[0].refresh = false
+            specimen[0].queued = 0
+            ret _report(window, specimen, "Could not start the specimen worker")
+        specimen[0].active = job
+        specimen[0].reload = false
+        specimen[0].refresh = false
+        ret 0
+
+fn design_specimen_refresh(window:*TzAppWindow, specimen:*TzDesignSpecimen, sheet:*TzCssSheet, env:TzCssEnvironment, x:int, y:int, gutter:int) -> int:
+    unsafe:
+        if specimen[0].env.width != env.width || specimen[0].env.height != env.height: specimen[0].refresh = true
+        specimen[0].env = env
+        specimen[0].x = x
+        specimen[0].y = y
+        specimen[0].gutter = gutter
+        specimen[0].sheet = sheet
+        tree:*TzWidgetTree = &window[0].tree
+        if tzgui.widget_set_scrollbars(tree, specimen[0].viewport, gutter) < 0: ret -1
+        if specimen[0].mounted != 0:
+            slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, specimen[0].viewport)
+            if slot < 0: ret -1
+            if tzgui.widget_set_colors(tree, specimen[0].mounted[0].root, tree[0].widgets[slot].bg, tree[0].widgets[slot].fg) < 0: ret -1
+            if _style(tree, specimen, specimen[0].mounted) < 0: ret -1
+        ret design_specimen_schedule(window, specimen)
+
+fn design_specimen_press(window:*TzAppWindow, specimen:*TzDesignSpecimen, widget:int) -> int:
+    unsafe:
+        mounted:*MountedSpecimen = specimen[0].mounted
+        if mounted == 0: ret 0
+        i:int = 0
+        while i < mounted[0].count:
+            if mounted[0].ids[i] == widget && mounted[0].kinds[i] <= TZ_CONTROL_BUTTON:
+                if _enqueue(specimen, TzPreviewAction{key:mounted[0].keys[i], kind:TZ_PREVIEW_PRESS}) != 0: ret _report(window, specimen, "Input is waiting for the specimen")
+                ret design_specimen_schedule(window, specimen)
+            i += 1
+    ret 0
+
+fn design_specimen_reload(window:*TzAppWindow, specimen:*TzDesignSpecimen) -> int:
+    specimen[0].reload = true
+    if _report(window, specimen, "Loading project specimen") < 0: ret -1
+    ret design_specimen_schedule(window, specimen)
+
+fn design_specimen_close(specimen:*TzDesignSpecimen) -> int:
+    unsafe:
+        pending:*SpecimenWork = specimen[0].pending
+        specimen[0].pending = 0 as *SpecimenWork
+        if pending != 0: _release(pending as *char)
+        free(specimen[0].mounted)
+        ret tzgui.preview.preview_close(&specimen[0].session)

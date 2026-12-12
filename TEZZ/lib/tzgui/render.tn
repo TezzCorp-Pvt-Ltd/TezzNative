@@ -84,11 +84,14 @@ fn _paint_region(tree:*TzWidgetTree, surface:*GuiSurface, count:int, revision:in
     i = i + 1
   ret 0
 
-fn _gpu_eligible(tree:*TzWidgetTree, count:int) -> bool:
+fn _gpu_eligible(tree:*TzWidgetTree, count:int, damage:*TzRect) -> bool:
   i:int = 0
   while i < count:
-    widget:*TzWidget = &tree[0].widgets[tree[0].render_items[i].slot]
-    if widget[0].component_paint != 0 && !widget[0].component_gpu_paint: ret false
+    item:*TzRenderItem = &tree[0].render_items[i]
+    widget:*TzWidget = &tree[0].widgets[item[0].slot]
+    if widget[0].component_paint != 0 && !widget[0].component_gpu_paint:
+      clip:TzRect
+      if frame.tz_rect_intersect(&clip, &item[0].ink, damage) != 0: ret false
     i += 1
   ret true
 
@@ -121,10 +124,15 @@ fn _render_dirty(tree:*TzWidgetTree, surface:*GuiSurface, gpu:bool) -> int:
   tree[0].rendering = 1
   revision:int = tree[0].render_revision
   count:int = _build_display_list(tree)
+  captured:bool = false
   if gpu:
-    if _gpu_eligible(tree, count) && gui._draw_begin(surface, _gpu_begin, _gpu_shape, _gpu_text, _gpu_complete):
+    region:TzRect = TzRect{w:tree[0].width, h:tree[0].height}
+    // X11 and Wayland read back only the dirty rectangle. Win32 keeps a full list for expose.
+    if (gui_win.fb_desktop_caps() & 3) >= 2: frame.tz_damage_bbox(&tree[0].paint_damage, &region)
+    if _gpu_eligible(tree, count, &region) && gui._draw_begin(surface, _gpu_begin, _gpu_shape, _gpu_text, _gpu_complete):
+      captured = true
       frame.tz_damage_reset(&tree[0].paint_damage)
-      frame.tz_damage_add_clipped(&tree[0].paint_damage, 0, 0, tree[0].width, tree[0].height, tree[0].width, tree[0].height)
+      frame.tz_damage_add_clipped(&tree[0].paint_damage, region.x, region.y, region.w, region.h, tree[0].width, tree[0].height)
       n = 1
     else:
       gui_win.fb_draw_end(0)
@@ -138,7 +146,10 @@ fn _render_dirty(tree:*TzWidgetTree, surface:*GuiSurface, gpu:bool) -> int:
       status = _paint_region(tree, surface, count, revision, &damaged)
     i = i + 1
   gui.gui_clip_reset()
-  if gpu: gui._draw_end(status == 0)
+  if gpu:
+    committed:int = gui._draw_end(status == 0)
+    // A synchronized custom painter can access the entire framebuffer after ending capture.
+    if captured && committed != 1: bounds = TzRect{w:tree[0].width, h:tree[0].height}
   tree[0].rendering = 0
   if status != 0:
     if tree[0].damage != 0:

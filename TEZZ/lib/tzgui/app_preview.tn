@@ -1,0 +1,42 @@
+// Bind one managed window to the optional full-application preview session.
+import "tzgui.app"
+import "tzgui.inspector"
+
+extern fn gui_app_preview_signal(ready:int) -> int
+
+struct TzAppPreview:
+    inspector:*TzLiveInspector
+    mode:int
+    timer:int
+
+let _app_preview_claimed:bool = false
+let _app_preview_inspect:int = 2
+
+fn _publish_frame(window:*TzAppWindow, data:*char) -> int:
+    if window[0].present_count == 0: ret 0
+    unsafe:
+        preview:*TzAppPreview = data as *TzAppPreview
+        if preview[0].mode == _app_preview_inspect:
+            if tzgui.inspector.inspector_open(preview[0].inspector, window) != 0:
+                say("Could not open the full-app preview inspector.")
+                ret -1
+        if gui_app_preview_signal(1) != 1:
+            say("Could not confirm the first full-app preview frame.")
+            ret -1
+        if tzgui.app.app_cancel_timer(window[0].app, preview[0].timer) < 0: ret -1
+        preview[0].timer = 0
+    ret 0
+
+// Attach after configuring the main window and its inspector bindings.
+// Keep both structures alive until app_deinit. Normal runs do no preview work.
+fn app_preview_attach(preview:*TzAppPreview, window:*TzAppWindow, inspector:*TzLiveInspector) -> int:
+    mode:int = gui_app_preview_signal(0)
+    if mode <= 0: ret mode
+    if preview == 0 || window == 0 || _app_preview_claimed || window[0].app == 0 || window[0].memory: ret -1
+    if mode == _app_preview_inspect && inspector == 0: ret -1
+    unsafe:
+        timer:int = tzgui.app.app_timer(window, 0, 0, 30, _publish_frame, preview as *char, 0 as fn(*char)->int)
+        if timer < 0: ret -1
+        preview[0] = TzAppPreview{inspector:inspector,mode:mode,timer:timer}
+        _app_preview_claimed = true
+    ret 0
