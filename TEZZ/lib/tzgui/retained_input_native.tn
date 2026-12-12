@@ -1,6 +1,7 @@
-// Optional native X11/Wayland IME adapter for retained editors. A compositor
+// Optional native IME adapter for retained editors. A compositor
 // can use retained_input_host_preedit directly without importing this module.
 import "gui_win"
+import "frame"
 import "tzgui.app"
 import "tzgui.retained_input"
 import "tzgui_native"
@@ -11,10 +12,31 @@ fn _read(context:*char, buffer:*char, capacity:int) -> int:
 fn retained_input_native_ime_source() -> TzRetainedImeSource:
     ret TzRetainedImeSource{read:_read}
 
-// Enable the native source once for a managed desktop window. Backends
-// without an application-drawn preedit provider return their unsupported status.
+fn _sync(window:*TzAppWindow) -> int:
+    unsafe:
+        if tzgui_native.window_select(&window[0].native) != 0: ret -1
+        caret:TzRect = TzRect{}
+        token:int = tzgui.retained_input._native_ime_target(&window[0].tree,_read,&caret)
+        bounds:TzRect = TzRect{w:window[0].native.surf.width,h:window[0].native.surf.height}
+        if token == 0 || frame.tz_rect_intersect(&caret,&caret,&bounds) == 0:
+            ret gui_win.fb_ime_target(token,0 as *int,0)
+        edges:[int;4] = [caret.x,caret.y,caret.x+caret.w,caret.y+caret.h]
+        ret gui_win.fb_ime_target(token,&edges[0],4)
+
+// Set the window mode. Install retained_input_native_ime_source on each
+// editable field that should receive application-drawn composition.
 fn retained_input_native_ime_enable(window:*TzAppWindow, enabled:bool) -> int:
     if window == 0 || window[0].app == 0 || window[0].closing != 0 || window[0].memory: ret -1
     unsafe:
         if tzgui_native.window_select(&window[0].native) != 0: ret -1
-        ret gui_win.fb_ime_preedit_mode(enabled as int)
+        status:int = gui_win.fb_ime_preedit_mode(enabled as int)
+        if status != 0: ret status
+        if !enabled:
+            token:int = tzgui.retained_input.retained_input_host_target(&window[0].tree)
+            tzgui.retained_input.retained_input_host_cancel(&window[0].tree,token)
+        if (gui_win.fb_desktop_caps() & 3) != 1: ret 0
+        if !enabled: ret tzgui.app.app_set_native_ime_sync(window,0 as fn(*TzAppWindow)->int)
+        if _sync(window) < 0:
+            gui_win.fb_ime_preedit_mode(0)
+            ret -1
+        ret tzgui.app.app_set_native_ime_sync(window,_sync)

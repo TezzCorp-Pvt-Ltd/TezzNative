@@ -26,6 +26,9 @@ support notes.
 
 ### Live GUI tools and tests
 
+- Renderer-owned text fields can opt into Windows IMM composition. Each
+  queued preedit or result carries its own text and focus token. Commits
+  apply as one undoable edit. The SDK includes a retained Unicode input example.
 - Managed framebuffer apps now link and run without a C runtime or desktop
   libraries. The SDK includes the caller-owned heap and bitmap font providers.
 - Retained text fields edit by Unicode 17 grapheme clusters and accept
@@ -72,8 +75,8 @@ support notes.
 
 ### Retained layers and frame pacing
 
-- Windows retained GPU drawing has an opt-in Direct2D raster path for
-  opaque DirectWrite color text and emoji, with lazy software recovery.
+- Windows retained GPU drawing can use Direct2D for ordinary and color
+  text at any opacity, with shared measurement and software recovery.
 - Added opt-in direct EGL presentation for ordinary Wayland windows, with
   compositor frame callbacks and shared-memory fallback for native controls.
 - Added opt-in direct EGL presentation on compatible X11 windows, with

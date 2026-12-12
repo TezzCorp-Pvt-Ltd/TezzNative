@@ -921,13 +921,45 @@ in both modes.
 | Snapdragon X Elite ARM64 | 8.07–8.33 ms | 5.09–5.37 ms |
 | Intel x64 with RTX 3060 | 24.10–26.13 ms | 14.42–14.68 ms |
 
-GPU rasterization for other text and native Win32 preedit snapshots for
-renderer-owned fields remain open. Native Windows edit controls supply
-their own IME. TEZZOS still needs its platform display, input, and system
-services. The physical deferrals in Phase 21 apply.
-
 [Managed framebuffer contract](GUI_CORE.md#host-provided-framebuffers) ·
 [Retained editing and IME](GUI_CORE.md#retained-text-fields)
+
+### Phase 25 · Windows shaped text and retained IME
+
+**Status** · Ordinary and translucent retained text uses the opt-in
+Direct2D path on Windows. The IMM transport is available for renderer-owned
+fields and has controlled message coverage on the available Windows systems.
+
+- DirectWrite supplies shared measurement and layout for single-line
+  text. Direct2D rasterizes opaque and translucent text, emoji, and
+  shaped runs. Tests compare framebuffer opacity, clipping, cache reuse,
+  software replay, and recovery after injected device loss.
+- Each Win32 IME preedit or result owns its UTF-8 payload. The runtime
+  preserves packet order, binds input to the current focus token, and
+  positions native candidate UI from the retained caret. A committed
+  result becomes one undoable edit. Native EDIT children keep their own IME.
+- Controlled Win32 messages and the retained editor suite cover independent
+  caret and selection offsets, late results after focus changes, duplicate
+  suppression, bounded queue loss, and ordinary keyboard delivery.
+- The SDK includes a resizable retained Unicode input app with native
+  clipboard and the optional composition provider.
+
+The matched benchmark draws 16 new mixed ordinary and emoji text runs per
+frame, including half-opacity runs. In two cold runs per renderer setting,
+the median frame times were as follows. Warm medians stayed within 0.21 ms.
+
+| Hardware | CPU raster and GPU upload | Direct2D raster |
+| --- | ---: | ---: |
+| Snapdragon X Elite ARM64 | 5.17–5.98 ms | 3.57–3.61 ms |
+| Intel x64 with RTX 3060 | 12.68–13.76 ms | 8.02–8.09 ms |
+
+Live Windows language-engine validation needs an active IME profile on
+the test system. Linux glyph rasterization, bidirectional visual caret
+behavior in retained fields, and the TEZZOS platform drivers remain open.
+The hardware deferrals in Phase 21 still apply.
+
+[Retained editing and IME](GUI_CORE.md#retained-text-fields) ·
+[Rendering and animation](GUI_CORE.md#rendering-and-animation)
 
 ## Desktop foundation · Phases 1–5
 

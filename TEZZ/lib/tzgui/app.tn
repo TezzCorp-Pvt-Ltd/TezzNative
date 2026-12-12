@@ -77,6 +77,7 @@ struct TzAppWindow:
     priv trace:*TzFrameTrace
     priv event_observer:fn(*TzAppWindow,*GuiEvent,*char)->int
     priv observer_context:*char
+    priv native_ime_sync:fn(*TzAppWindow)->int
     priv scene:TzScene
     priv gestures:TzGestureTracker
     priv gesture_handler:fn(*TzAppWindow,*TzGestureSample,*char)->int
@@ -102,6 +103,7 @@ struct TzApp:
     next_timer:int
     stepping:int
     native_windows:int
+    priv native_ime_windows:int
     priv manual_clock:bool
     priv now_us:int
 
@@ -418,13 +420,28 @@ fn _apply_editor_focus(tree:*TzWidgetTree) -> int:
     if gui_win.fb_edit_focused() != editor: gui_win.fb_edit_focus(editor)
     ret 0
 
+fn _sync_native_ime(window:*TzAppWindow) -> int:
+    sync:fn(*TzAppWindow)->int = window[0].native_ime_sync
+    if sync == 0 || _window_closing(window): ret 0
+    ret sync(window)
+
+// Native IME adapters synchronize the focus token between platform messages.
+fn app_set_native_ime_sync(window:*TzAppWindow, sync:fn(*TzAppWindow)->int) -> int:
+    if _window_closing(window) || window[0].memory: ret -1
+    app:*TzApp = window[0].app
+    if window[0].native_ime_sync != 0: app[0].native_ime_windows -= 1
+    window[0].native_ime_sync = sync
+    if sync != 0: app[0].native_ime_windows += 1
+    ret 0
+
 fn app_focus(window:*TzAppWindow, widget:int) -> int:
     if window == 0: ret -1
     unsafe:
         if _select_window(window) != 0: ret -1
         if tzgui.interaction.tree_focus_set(&window[0].tree, widget) != 0: ret -1
         if window[0].memory: ret 0
-        ret _apply_editor_focus(&window[0].tree)
+        if _apply_editor_focus(&window[0].tree) < 0: ret -1
+        ret _sync_native_ime(window)
 
 fn _stop_gesture(window:*TzAppWindow) -> int:
     callback:fn(*TzAppWindow,*TzGestureSample,*char)->int = window[0].gesture_handler
@@ -529,8 +546,11 @@ fn _dispatch(window:*TzAppWindow, ev:*GuiEvent) -> int:
         if ev[0].kind == TZ_EVENT_KEY || ev[0].kind == TZ_EVENT_TEXT || ev[0].kind == TZ_EVENT_IME:
             target = tzgui.interaction.tree_focus_get(tree)
         if ev[0].kind == TZ_EVENT_WINDOW && ev[0].key == TZ_WINDOW_INPUT_CANCEL:
+            focused:int = tzgui.interaction.tree_focus_get(tree)
             target = tzgui.interaction.tree_pointer_captured(tree)
-            if target == 0: target = tzgui.interaction.tree_focus_get(tree)
+            if target == 0: target = focused
+            else if focused > 0 && focused != target:
+                if tzgui.component.component_input(tree,focused,ev) < 0: ret -1
         if target > 0:
             handled:int = tzgui.component.component_input(tree, target, ev)
             if handled < 0: ret handled
@@ -558,7 +578,10 @@ fn _dispatch(window:*TzAppWindow, ev:*GuiEvent) -> int:
 fn app_send_event(window:*TzAppWindow, ev:*GuiEvent) -> int:
     if window == 0 || ev == 0 || window[0].app == 0 || window[0].closing != 0: ret -1
     if _select_window(window) != 0: ret -1
-    ret _dispatch(window, ev)
+    status:int = _dispatch(window, ev)
+    if status < 0: ret status
+    if _sync_native_ime(window) < 0: ret -1
+    ret status
 
 fn app_observe_events(window:*TzAppWindow, observer:fn(*TzAppWindow,*GuiEvent,*char)->int, context:*char) -> int:
     if _window_closing(window) || context == 0: ret -1
@@ -797,6 +820,7 @@ fn _close_windows(app:*TzApp) -> int:
                 else if !__tezz_freestanding_c():
                     if tzgui_native.window_close(&window[0].native) != 0: ret -1
                     app[0].native_windows -= 1
+                    if window[0].native_ime_sync != 0: app[0].native_ime_windows -= 1
                 link[0] = window[0].next
                 tzgui.tree.tree_deinit(&window[0].tree)
                 if window[0].trace != 0: free(window[0].trace)
@@ -862,20 +886,36 @@ fn _advance_animations(window:*TzAppWindow, now:int) -> int:
             window[0].animation_last_us = 0
     ret 0
 
-fn _poll_native(app:*TzApp) -> int:
-    if app[0].native_windows > 0 && gui_win.fb_pump_events() < 0: ret -1
+fn _poll_native_windows(app:*TzApp) -> int:
     window:*TzAppWindow = app[0].windows
     unsafe:
         while window != 0:
             if window[0].memory:
                 window = window[0].next
                 continue
+            if window[0].native_ime_sync != 0 && tzgui_native.window_is_open(&window[0].native) == 1:
+                if _sync_native_ime(window) < 0: ret -1
             ev:GuiEvent
             while !_window_closing(window) && tzgui_native.window_event_next(&window[0].native, &ev) == 1:
                 if _dispatch(window, &ev) < 0: ret -1
+                if _sync_native_ime(window) < 0: ret -1
             if tzgui_native.window_is_open(&window[0].native) == 0:
                 window[0].closing = 1
             window = window[0].next
+    ret 0
+
+fn _poll_native(app:*TzApp) -> int:
+    if app[0].native_windows <= 0: ret 0
+    if app[0].native_ime_windows == 0:
+        if gui_win.fb_pump_events() < 0: ret -1
+        ret _poll_native_windows(app)
+    if _poll_native_windows(app) < 0: ret -1
+    rounds:int = 0
+    while rounds < 64:
+        dispatched:int = gui_win.fb_pump_events()
+        if dispatched < 0 || _poll_native_windows(app) < 0: ret -1
+        if dispatched == 0: break
+        rounds += 1
     ret 0
 
 fn _step(app:*TzApp) -> int:
@@ -887,6 +927,7 @@ fn _step(app:*TzApp) -> int:
         if !_window_closing(window):
             if _advance_animations(window, now) < 0: ret -1
             if _render(window) < 0: ret -1
+            if _sync_native_ime(window) < 0: ret -1
         window = window[0].next
     if _close_windows(app) < 0: ret -1
     ret (app[0].windows != 0) as int

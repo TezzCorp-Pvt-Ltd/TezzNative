@@ -390,7 +390,7 @@ portal and accessibility flags indicate compiled integration.
 | Accessibility bridge | UIA and MSAA | AT-SPI build | AT-SPI build |
 | Overlay | Win32 | X11. Alpha appearance requires compositor support. | Layer shell, subcompositor, and viewporter. |
 | GPU presentation | Opt-in Direct3D 11 with GDI fallback | Unsupported through this API | Unsupported through this API |
-| App-owned preedit snapshots | Native controls use Windows IME | XIM with preedit callbacks | `text-input-v3` |
+| App-owned preedit snapshots | Opt-in IMM transport for retained fields | XIM with preedit callbacks | `text-input-v3` |
 
 Service-specific APIs document their results. Typically `-1` reports invalid
 input, a closed window or an operation failure, `-2` a capacity or size
@@ -2076,9 +2076,28 @@ focus. Preedit anchor and caret offsets are relative to its UTF-8 text.
 Commit replaces the original selection in a single undo step.
 `retained_input_caret_rect` returns the caret in framebuffer pixels for
 positioning the platform's candidate window. The optional
-`tzgui.retained_input_native` module uses preedit snapshots on compatible
-X11 and Wayland input methods. Win32 applications can use its platform text
-controls for native IME. [Unicode grapheme boundary rules](https://www.unicode.org/reports/tr29/tr29-47.html)
+`tzgui.retained_input_native` module connects the editor to Win32 IMM,
+X11 preedit callbacks, and Wayland text input where the provider is
+available. Set `TzRetainedInputOptions.ime` to
+`retained_input_native_ime_source()` for each editable field and call
+`retained_input_native_ime_enable(&window, true)` on the managed window.
+Bound Win32 fields accept whole commits as one edit. Native EDIT children
+continue to use their platform input method.
+[Unicode grapheme boundary rules](https://www.unicode.org/reports/tr29/tr29-47.html)
+
+Win32 binds the active field's focus token and caret to the native window.
+The candidate UI follows the caret. Preedit, commit, and cancel arrive
+in queue order. When polling Win32 directly, keys
+`TZ_IME_OWNED_PREEDIT`, `TZ_IME_OWNED_COMMIT`, and `TZ_IME_OWNED_CANCEL`
+carry the focus token in `data`. For a preedit, `x` and `y` give the
+highlighted range and `mods` gives the caret. These are UTF-8 byte offsets.
+`buttons` gives the payload byte count. Read `fb_ime_preedit_text` before
+the next native poll. The managed adapter handles the binding and read
+lifetime. [Win32 IME composition messages](https://learn.microsoft.com/en-us/windows/win32/intl/wm-ime-composition)
+
+The [retained Unicode example](../TEZZ/examples/dx/retained_unicode_input.tn)
+demonstrates native composition, selection, clipboard, and undo in a
+resizable window.
 
 Import `tzgui_edit` to use platform text fields in a retained tree.
 Initialize a zeroed `TzEditView` with `view_init(&view, &tree, &window)`.
@@ -2289,12 +2308,14 @@ libraries. The Qualcomm driver under ARM WSL uses software rendering
 because its graphics driver can hang during shutdown.
 [DXGI device recovery](https://learn.microsoft.com/en-us/windows/uwp/gaming/handling-device-lost-scenarios)
 
-On Windows, set `TEZZ_GUI_DWRITE_GPU=1` before drawing to allow Direct2D
-to rasterize opaque DirectWrite color text and emoji into retained textures
-when GPU drawing is enabled. Shapes, glyph positioning, and text advance
-keep their existing layout. The renderer reuses one Direct2D context and
-brush per presenter. CPU captures and device-loss recovery can rasterize
-the same layout on demand. Other glyphs retain their existing texture path.
+On Windows, set `TEZZ_GUI_DWRITE_GPU=1` before opening the window to use
+DirectWrite measurement and layout for eligible single-line text. With
+retained GPU drawing enabled, Direct2D rasterizes ordinary text, color
+glyphs, and emoji into retained textures. The GPU compositor applies
+opacity to premultiplied texture color and alpha together. Measurement,
+GPU drawing, and software captures use the same layout. The renderer
+caches text formats and reuses one Direct2D context and brush per
+presenter. Device-loss recovery rasterizes the layout on the CPU.
 [DirectWrite color fonts](https://learn.microsoft.com/en-us/windows/win32/DirectWrite/color-fonts)
 
 Custom components can register `component_on_gpu_paint` when they draw using
