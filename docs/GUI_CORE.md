@@ -120,7 +120,11 @@ specimen interactive. A successful source reload starts with fresh state.
 In a project specimen, **Select widget** picks a visible component under
 the pointer. **Next widget** cycles through styled components with the
 keyboard. The outline follows the component key through layout changes.
-Width and Height shortcuts edit the selected class. Grid column and row
+Drag the lower-right handle to size a selected widget with a TCSS class.
+The outline shows the proposed size while you drag. Release to apply both
+dimensions as one undoable edit, or press Esc to cancel. The edit writes
+the scoped class rule, so it also applies to widgets that match that rule.
+Use the Width and Height shortcuts for keyboard editing. Grid column and row
 shortcuts are enabled for children of a Grid. Apply creates a missing scoped
 class rule and its first declaration as one undo step. Invalid placement
 leaves the last working grid visible.
@@ -2268,7 +2272,11 @@ changes preserve items, focus, selection, and expansion. The native controls
 continue to provide keyboard input and accessibility while using the app's
 palette. [Windows list box drawing](https://learn.microsoft.com/en-us/windows/win32/controls/about-list-boxes) · [Windows tree custom draw](https://learn.microsoft.com/en-us/windows/win32/controls/nm-customdraw-tree-view)
 
-Open work includes broader Wayland compositor coverage and the deferred
+Headless Mutter 50.1 joins Weston and Sway in the Wayland regression
+matrix. The Mutter checks exercise retained bidirectional input and direct
+EGL presentation on a virtual output. Run the fixtures with
+`dbus-run-session sh TEZZ/tests/gui/desktop-session.sh mutter <command>`.
+Open work includes full desktop integration across compositor families and the deferred
 macOS backend.
 
 Run the [retained widget example](../TEZZ/examples/dx/tzgui_core_demo.tn)

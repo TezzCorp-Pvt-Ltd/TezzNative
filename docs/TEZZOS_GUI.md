@@ -5,6 +5,11 @@ TezzNative widgets in its own x64 Limine framebuffer. Its `desktop` command
 uses Nova's kernel allocator, timer, i8042 and USB HID input, and RAM-backed
 filesystem. See the [Nova integration guide](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/blob/main/docs/nova_desktop.md).
 
+Nova's framebuffer compositor opens Notes and System in separate surfaces.
+Use F2 or the taskbar to open System, Alt+Tab to switch windows, and drag a
+title bar to move a window. Esc closes System or returns from Notes to the
+shell. [Download the x64 Nova ISO](https://tezznative.org/download/tezzos/0.1.0/tezzos-nova-x64.iso).
+
 The [reference desktop](../TEZZ/examples/tezzos/desktop.tn) uses the same
 TezzNative widgets, layout, focus, and editing API as hosted apps. It runs
 without a C runtime, desktop libraries, or an installed operating system.

@@ -14,6 +14,14 @@ struct TzDesignSelection:
     caption_width:int
     caption_height:int
     outline:[int;4]
+    grip:int
+    grip_box:TzRect
+    primary_down:bool
+    resizing:bool
+    origin:TzRect
+    draft:TzRect
+    press_x:int
+    press_y:int
     name:[char;32]
     scope:[char;32]
     selector:[char;67]
@@ -38,6 +46,7 @@ fn _class_name(classes:str, out:*char, last:bool) -> int:
 fn design_selection_target(selection:*TzDesignSelection, node:*TzDesignWidget, scope:str) -> int:
     unsafe:
         selection[0].key = node[0].key
+        selection[0].resizing = false
         selection[0].pending_rule = false
         selection[0].caption_width = 0
         selection[0].selector[0] = 0 as char
@@ -86,28 +95,43 @@ fn design_selection_init(tree:*TzWidgetTree, selection:*TzDesignSelection) -> in
             if id <= 0 || tzgui.widget_set_hit_testable(tree, id, 0) < 0 || tzgui.widget_set_z(tree, id, 1024) < 0: ret -1
             selection[0].outline[i] = id
             i += 1
+        id:int = tzgui.widget_add(tree, &spec)
+        if id <= 0 || tzgui.widget_set_hit_testable(tree, id, 0) < 0 || tzgui.widget_set_z(tree, id, 1025) < 0: ret -1
+        selection[0].grip = id
         ret 0
 
-fn design_selection_outline(tree:*TzWidgetTree, selection:*TzDesignSelection, node:*TzDesignWidget, thickness:int) -> int:
+fn design_selection_outline(tree:*TzWidgetTree, selection:*TzDesignSelection, node:*TzDesignWidget, thickness:int, handle:int) -> int:
     unsafe:
         visible:bool = node != 0 && node[0].clip.w > 0 && node[0].clip.h > 0
         edges:[TzRect;4]
+        clip:TzRect
+        grip:TzRect
         if visible:
             box:TzRect = node[0].bounds
+            clip = node[0].clip
+            if selection[0].resizing:
+                box = selection[0].draft
+                clip = node[0].viewport
             horizontal:int = frame._tz_min(thickness, box.h)
             vertical:int = frame._tz_min(thickness, box.w)
             edges[0] = TzRect{x:box.x,y:box.y,w:box.w,h:horizontal}
             edges[1] = TzRect{x:box.x,y:box.y + box.h - horizontal,w:box.w,h:horizontal}
             edges[2] = TzRect{x:box.x,y:box.y,w:vertical,h:box.h}
             edges[3] = TzRect{x:box.x + box.w - vertical,y:box.y,w:vertical,h:box.h}
+            if handle > 0 && box.w >= handle && box.h >= handle:
+                corner:TzRect = TzRect{x:box.x + box.w - handle,y:box.y + box.h - handle,w:handle,h:handle}
+                if frame.tz_rect_intersect(&grip, &corner, &clip) == 0 || grip.w != handle || grip.h != handle:
+                    grip = TzRect{}
         i:int = 0
         while i < len(selection[0].outline):
             shown:bool = false
             id:int = selection[0].outline[i]
             if visible:
                 edge:TzRect = edges[i]
-                shown = frame.tz_rect_intersect(&edge, &edge, &node[0].clip) != 0
+                shown = frame.tz_rect_intersect(&edge, &edge, &clip) != 0
                 if shown && tzgui.widget_update_bounds(tree, id, edge.x, edge.y, edge.w, edge.h) < 0: ret -1
             if tzgui.widget_set_visible(tree, id, shown) < 0: ret -1
             i += 1
-        ret 0
+        selection[0].grip_box = grip
+        if grip.w > 0 && tzgui.widget_update_bounds(tree, selection[0].grip, grip.x, grip.y, grip.w, grip.h) < 0: ret -1
+        ret tzgui.widget_set_visible(tree, selection[0].grip, grip.w > 0)

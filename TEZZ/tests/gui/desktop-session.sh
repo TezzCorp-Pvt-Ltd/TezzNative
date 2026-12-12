@@ -2,7 +2,7 @@
 set -eu
 
 if [ "$#" -lt 2 ]; then
-    printf 'usage: sh %s <x11|weston|sway> <command> [args...]\n' "$0" >&2
+    printf 'usage: sh %s <x11|weston|sway|mutter> <command> [args...]\n' "$0" >&2
     exit 2
 fi
 
@@ -14,7 +14,7 @@ if [ "$backend" = x11 ]; then
     exec xvfb-run -a -s '-screen 0 1280x1024x24 -noreset' "$@"
 fi
 
-case "$backend" in weston|sway) ;; *) exit 2 ;; esac
+case "$backend" in weston|sway|mutter) ;; *) exit 2 ;; esac
 root=$(mktemp -d)
 pid=
 cleanup() {
@@ -31,7 +31,11 @@ unset TN_TEST_WAYLAND_LAYER_SHELL TN_TEST_WAYLAND_NO_LAYER_SHELL TN_TEST_WAYLAND
 unset TN_TEST_WAYLAND_DESKTOP_SHELL
 export XDG_RUNTIME_DIR="$root" TEZZ_GUI_PLATFORM=wayland
 
-if [ "$backend" = weston ]; then
+if [ "$backend" = mutter ]; then
+    export TN_TEST_WAYLAND_NO_LAYER_SHELL=1 XDG_SESSION_TYPE=wayland
+    "${MUTTER:-mutter}" --wayland --headless --no-x11 --virtual-monitor 1280x800 \
+        --wayland-display tezz-test >"$root/compositor.log" 2>&1 &
+elif [ "$backend" = weston ]; then
     export TN_TEST_WAYLAND_NO_LAYER_SHELL=1 TN_TEST_WAYLAND_DESKTOP_SHELL=1
     config=--no-config
     if [ -n "${WESTON_LIBEXEC:-}" ]; then

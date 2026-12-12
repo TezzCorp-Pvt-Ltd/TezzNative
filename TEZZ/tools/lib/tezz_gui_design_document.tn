@@ -230,33 +230,36 @@ fn _newline(source:str) -> str:
         i += 1
     ret "\n"
 
-fn design_document_edit(document:*TzDesignDocument, index:int, property:str, value:str, diagnostic:*TzCssDiagnostic) -> int:
-    if !_single_input(property, 31): ret -1
+fn _edited_source(document:*TzDesignDocument, index:int, property:str, value:str) -> str:
+    if !_single_input(property, 31): ret 0 as str
     range:TzDesignDeclaration
     unsafe:
         name:TzCssCursor = TzCssCursor{source:property}
         word:[char;32]
-        if !tzcss.stylesheet._css_word(&name, &word[0]) || property[name.pos] != 0: ret -1
-        if _declaration(document, index, property, &range) != 0: ret -1
+        if !tzcss.stylesheet._css_word(&name, &word[0]) || property[name.pos] != 0: ret 0 as str
+        if _declaration(document, index, property, &range) != 0: ret 0 as str
         source:str = design_document_source(document)
         if value == 0:
-            if range.start < 0: ret 0
-            ret _accept(document, _splice(source, range.start, range.end, ""), diagnostic)
-        if !_single_input(value, 384): ret -1
+            if range.start < 0: ret str.str_dup(source)
+            ret _splice(source, range.start, range.end, "")
+        if !_single_input(value, 384): ret 0 as str
         if range.start >= 0:
-            ret _accept(document, _splice(source, range.value_start, range.value_end, value), diagnostic)
+            ret _splice(source, range.value_start, range.value_end, value)
         line:str = str.str_cat3(property, ": ", value)
-        if line == 0: ret -1
+        if line == 0: ret 0 as str
         defer free(line)
         terminate:str = ""
         if range.needs_semicolon: terminate = ";"
         prefix:str = str.str_cat3(terminate, _newline(source), "    ")
-        if prefix == 0: ret -1
+        if prefix == 0: ret 0 as str
         defer free(prefix)
         insertion:str = str.str_cat3(prefix, line, ";")
-        if insertion == 0: ret -1
+        if insertion == 0: ret 0 as str
         defer free(insertion)
-        ret _accept(document, _splice(source, range.insert_at, range.insert_at, insertion), diagnostic)
+        ret _splice(source, range.insert_at, range.insert_at, insertion)
+
+fn design_document_edit(document:*TzDesignDocument, index:int, property:str, value:str, diagnostic:*TzCssDiagnostic) -> int:
+    ret _accept(document, _edited_source(document, index, property, value), diagnostic)
 
 fn _add_rule(document:*TzDesignDocument, selector:str, declaration:str, diagnostic:*TzCssDiagnostic) -> int:
     if !_single_input(selector, 100) || selector[0] != '.': ret -1
@@ -276,6 +279,46 @@ fn _add_rule(document:*TzDesignDocument, selector:str, declaration:str, diagnost
 
 fn design_document_add_rule(document:*TzDesignDocument, selector:str, diagnostic:*TzCssDiagnostic) -> int:
     ret _add_rule(document, selector, "", diagnostic)
+
+fn _size_value(amount:int) -> str:
+    if amount < 1 || amount > 8192: ret 0 as str
+    number:str = str.int_to_str(amount)
+    if number == 0: ret 0 as str
+    unsafe:
+        defer free(number)
+        ret str.str_cat(number, "dp")
+
+// Both declarations share a single validation and undo step.
+fn design_document_set_size(document:*TzDesignDocument, index:int, selector:str, width:int, height:int, diagnostic:*TzCssDiagnostic) -> int:
+    unsafe:
+        wide:str = _size_value(width)
+        high:str = _size_value(height)
+        defer free(wide)
+        defer free(high)
+        if wide == 0 || high == 0: ret -1
+        if index < 0:
+            newline:str = _newline(design_document_source(document))
+            width_line:str = str.str_cat3("    width: ", wide, ";")
+            height_line:str = str.str_cat3("    height: ", high, ";")
+            defer free(width_line)
+            defer free(height_line)
+            if width_line == 0 || height_line == 0: ret -1
+            lines:str = str.str_cat3(width_line, newline, height_line)
+            if lines == 0: ret -1
+            defer free(lines)
+            body:str = str.str_cat(lines, newline)
+            if body == 0: ret -1
+            defer free(body)
+            ret _add_rule(document, selector, body, diagnostic)
+        draft:TzDesignDocument = TzDesignDocument{}
+        first:str = _edited_source(document, index, "width", wide)
+        if first == 0: ret -1
+        draft.history[0] = first
+        draft.count = 1
+        defer design_document_close(&draft)
+        status:int = tzcss.css_sheet_replace(&draft.sheet, first, diagnostic)
+        if status != 0: ret status
+        ret _accept(document, _edited_source(&draft, index, "height", high), diagnostic)
 
 fn design_document_add_property_rule(document:*TzDesignDocument, selector:str, property:str, value:str, diagnostic:*TzCssDiagnostic) -> int:
     if !_single_input(property, 31) || !_single_input(value, 384): ret -1

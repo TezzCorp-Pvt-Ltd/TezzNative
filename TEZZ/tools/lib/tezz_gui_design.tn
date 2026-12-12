@@ -443,8 +443,12 @@ fn _design_visual_selection(window:*TzAppWindow, designer:*Designer, dpi:int) ->
             if _design_refresh(window, designer) < 0: ret -1
             found = false
         if found:
+            if selection[0].resizing:
+                node.bounds.w = selection[0].draft.w
+                node.bounds.h = selection[0].draft.h
             if _design_layout_caption(tree, designer, &node, dpi) < 0: ret -1
         else:
+            selection[0].resizing = false
             selection[0].caption_width = 0
             message:str = "No widget selected"
             if selection[0].key > 0: message = "Selected widget is absent from this layout"
@@ -459,7 +463,9 @@ fn _design_visual_selection(window:*TzAppWindow, designer:*Designer, dpi:int) ->
             i += 1
         target:*TzDesignWidget = 0 as *TzDesignWidget
         if found: target = &node
-        ret tezz_gui_design_selection.design_selection_outline(tree, selection, target, _design_dp(2, dpi))
+        handle:int = 0
+        if enabled: handle = _design_dp(12, dpi)
+        ret tezz_gui_design_selection.design_selection_outline(tree, selection, target, _design_dp(2, dpi), handle)
 
 fn _design_prepare(window:*TzAppWindow, resized:bool) -> int:
     unsafe:
@@ -469,6 +475,7 @@ fn _design_prepare(window:*TzAppWindow, resized:bool) -> int:
         if dpi < 1: dpi = 96
         changed:bool = resized || designer[0].reflow || designer[0].width != tree[0].width || designer[0].height != tree[0].height || designer[0].dpi != dpi
         if changed:
+            if resized || designer[0].dpi != dpi: designer[0].selection.resizing = false
             designer[0].width = tree[0].width
             designer[0].height = tree[0].height
             designer[0].dpi = dpi
@@ -765,6 +772,55 @@ fn _design_activate(window:*TzAppWindow, widget:int) -> int:
             _design_read(designer)
         ret _design_report(window, designer, result, &diagnostic, "Stylesheet updated")
 
+fn _design_resize(window:*TzAppWindow, designer:*Designer, input:*GuiEvent) -> int:
+    unsafe:
+        selection:*TzDesignSelection = &designer[0].selection
+        kind:int = input[0].kind
+        key:int = input[0].key
+        if kind == TZ_EVENT_WINDOW && key == TZ_WINDOW_INPUT_CANCEL: selection[0].primary_down = false
+        if selection[0].resizing && ((kind == TZ_EVENT_KEY && key == 27) || (kind == TZ_EVENT_WINDOW && key == TZ_WINDOW_INPUT_CANCEL)):
+            selection[0].resizing = false
+            if _design_visual_selection(window, designer, designer[0].dpi) < 0: ret -1
+            if kind == TZ_EVENT_KEY: ret 1
+            ret 0
+        if kind != TZ_EVENT_BUTTON && kind != TZ_EVENT_POINTER: ret 0
+        primary:bool = (input[0].buttons & 1) != 0
+        pressed:bool = primary && !selection[0].primary_down
+        selection[0].primary_down = primary
+        if !selection[0].resizing:
+            grip:TzRect = selection[0].grip_box
+            if !pressed || kind != TZ_EVENT_BUTTON || grip.w <= 0: ret 0
+            if input[0].x < grip.x || input[0].x >= grip.x + grip.w || input[0].y < grip.y || input[0].y >= grip.y + grip.h: ret 0
+            node:TzDesignWidget
+            if tezz_gui_design_specimen.design_specimen_widget(&window[0].tree, &designer[0].specimen, selection[0].key, &node) != 0: ret 0
+            selection[0].origin = node.bounds
+            selection[0].draft = node.bounds
+            selection[0].press_x = input[0].x
+            selection[0].press_y = input[0].y
+            selection[0].resizing = true
+            ret 1
+        dpi:int = designer[0].dpi
+        selection[0].draft.w = frame._tz_max(1, selection[0].origin.w + input[0].x - selection[0].press_x)
+        selection[0].draft.h = frame._tz_max(1, selection[0].origin.h + input[0].y - selection[0].press_y)
+        if primary:
+            if _design_visual_selection(window, designer, dpi) < 0: ret -1
+            ret 1
+        selection[0].resizing = false
+        if _design_visual_selection(window, designer, dpi) < 0: ret -1
+        if selection[0].draft.w == selection[0].origin.w && selection[0].draft.h == selection[0].origin.h: ret 1
+        rule:int = tezz_gui_design_selection.design_selection_rule(&designer[0].document, selection)
+        width:int = frame._tz_max(1, (selection[0].draft.w * 96 + dpi / 2) / dpi)
+        height:int = frame._tz_max(1, (selection[0].draft.h * 96 + dpi / 2) / dpi)
+        diagnostic:TzCssDiagnostic = TzCssDiagnostic{}
+        result:int = tezz_gui_design_document.design_document_set_size(&designer[0].document, rule, &selection[0].selector[0], width, height, &diagnostic)
+        if result > 0:
+            designer[0].current_rule = tezz_gui_design_selection.design_selection_rule(&designer[0].document, selection)
+            selection[0].linked_rule = true
+            selection[0].pending_rule = false
+            if _design_read(designer) < 0: ret -1
+        if _design_report(window, designer, result, &diagnostic, "Widget size updated") < 0: ret -1
+        ret 1
+
 fn _design_event(window:*TzAppWindow, input:*GuiEvent) -> int:
     unsafe:
         designer:*Designer = window[0].context as *Designer
@@ -778,6 +834,8 @@ fn _design_event(window:*TzAppWindow, input:*GuiEvent) -> int:
             if input[0].data == designer[0].property.handle: ret 1 + _design_read(designer)
             if input[0].data == designer[0].selector.handle: ret 1 + _design_find(window, designer)
         selection:*TzDesignSelection = &designer[0].selection
+        resize:int = _design_resize(window, designer, input)
+        if resize != 0: ret resize
         if input[0].kind == TZ_EVENT_WINDOW && input[0].key == TZ_WINDOW_INPUT_CANCEL:
             selection[0].pressed = false
         if selection[0].picking && input[0].kind == TZ_EVENT_KEY && input[0].key == 27:

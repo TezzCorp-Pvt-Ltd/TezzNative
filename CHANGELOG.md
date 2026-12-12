@@ -8,6 +8,17 @@ support notes.
 
 **Current SDK release.** Release channel `release`, SDK API `v1`.
 
+### TCSS Designer and Nova desktop
+
+- Resize a selected project widget by dragging its corner in the TCSS
+  Designer. Releases save both dimensions to the current edit history as
+  one step. Escape cancels the preview, and Save writes the stylesheet.
+- Added headless Mutter coverage to the Wayland test runner for retained
+  bidirectional input and direct EGL presentation.
+- The separate x64 TEZZ-OS Nova release adds overlapping Notes and System
+  windows, title-bar dragging, Alt+Tab and taskbar switching, and isolated
+  input focus for each window.
+
 ### TEZZOS reference desktop and text rendering
 
 - Added a freestanding TEZZOS reference desktop for x64 and ARM64. It
