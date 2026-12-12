@@ -72,6 +72,7 @@ struct TzAppWindow:
     memory:bool
     priv borrowed_surface:bool
     priv surface_full_frame:bool
+    priv surface_font:GuiSurfaceFont
     priv gpu_drawing:bool
     priv trace:*TzFrameTrace
     priv event_observer:fn(*TzAppWindow,*GuiEvent,*char)->int
@@ -152,10 +153,7 @@ fn app_open_memory(app:*TzApp, window:*TzAppWindow, width:int, height:int) -> in
         ret _app_link_window(app, window, window[0].native, 96)
 
 fn _valid_surface(surface:*GuiSurface, capacity:int, dpi:int) -> bool:
-    if surface == 0 || dpi <= 0 || capacity < 4: ret false
-    if surface[0].addr == 0 || (surface[0].addr as int) % 4 != 0 || surface[0].bpp != 32: ret false
-    if surface[0].width < 1 || surface[0].width > 8192 || surface[0].height < 1 || surface[0].height > 8192: ret false
-    if surface[0].pitch < surface[0].width * 4 || surface[0].pitch % 4 != 0: ret false
+    if dpi <= 0 || capacity < 4 || !gui._surface_valid(surface): ret false
     ret surface[0].pitch <= capacity / surface[0].height
 
 // Mount the managed tree in a host-owned XRGB8888 framebuffer.
@@ -179,6 +177,23 @@ fn app_update_surface(window:*TzAppWindow, surface:*GuiSurface, capacity:int, dp
     unsafe:
         tzgui.geometry.tree_request_full_redraw(&window[0].tree, tzgui.state._get_TZ_FULL_REDRAW_TREE_RESET())
     ret 0
+
+fn app_set_surface_font(window:*TzAppWindow, font:*GuiSurfaceFont) -> int:
+    if _window_closing(window) || !window[0].borrowed_surface || window[0].app[0].stepping != 0: ret -1
+    if font != 0 && (font[0].paint == 0 || font[0].bounds == 0): ret -1
+    window[0].surface_font = GuiSurfaceFont{}
+    if font != 0: window[0].surface_font = font[0]
+    window[0].layout_dirty = 1
+    window[0].canvas_dirty = 1
+    unsafe:
+        tzgui.geometry.tree_request_full_redraw(&window[0].tree, tzgui.state._get_TZ_FULL_REDRAW_TREE_RESET())
+    ret 0
+
+fn _use_window_font(window:*TzAppWindow) -> *GuiSurfaceFont:
+    if window[0].surface_font.paint != 0:
+        unsafe:
+            ret gui._use_surface_font(&window[0].surface_font)
+    ret gui._use_surface_font(0 as *GuiSurfaceFont)
 
 fn app_surface_damage(window:*TzAppWindow, index:int, out:*TzRect) -> int:
     if _window_closing(window) || !window[0].borrowed_surface || index < 0 || out == 0: ret -1
@@ -345,7 +360,9 @@ fn _run_timers(app:*TzApp, now:int) -> int:
             else:
                 timer[0].due = now + timer[0].repeat_us
             previous:bool = gui._use_memory_font(window[0].memory)
+            font:*GuiSurfaceFont = _use_window_font(window)
             fired:int = callback(window, timer[0].data)
+            gui._use_surface_font(font)
             gui._use_memory_font(previous)
             if fired < 0: ret -1
         timer = timer[0].next
@@ -447,6 +464,8 @@ fn _dispatch(window:*TzAppWindow, ev:*GuiEvent) -> int:
     unsafe:
         previous_font:bool = gui._use_memory_font(window[0].memory)
         defer gui._use_memory_font(previous_font)
+        surface_font:*GuiSurfaceFont = _use_window_font(window)
+        defer gui._use_surface_font(surface_font)
         if ev[0].kind == TZ_EVENT_WINDOW && ev[0].key == TZ_WINDOW_CLOSED:
             window[0].closing = 1
             ret 0
@@ -728,6 +747,8 @@ fn _render_frame(window:*TzAppWindow, measure:bool) -> int:
 fn _render(window:*TzAppWindow) -> int:
     previous_font:bool = gui._use_memory_font(window[0].memory)
     defer gui._use_memory_font(previous_font)
+    surface_font:*GuiSurfaceFont = _use_window_font(window)
+    defer gui._use_surface_font(surface_font)
     trace:*TzFrameTrace = window[0].trace
     if window[0].measure_frames == 0 && trace == 0: ret _render_frame(window, false)
     before:int = window[0].present_count

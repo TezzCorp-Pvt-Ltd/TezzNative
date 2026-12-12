@@ -1,0 +1,113 @@
+import "./tezz_gui_design_document.tn"
+import "./tezz_gui_design_specimen.tn"
+import "frame"
+import "str"
+import "tzcss.stylesheet"
+import "tzgui"
+
+struct TzDesignSelection:
+    key:int
+    picking:bool
+    pressed:bool
+    pending_rule:bool
+    linked_rule:bool
+    caption_width:int
+    caption_height:int
+    outline:[int;4]
+    name:[char;32]
+    scope:[char;32]
+    selector:[char;67]
+
+fn _class_name(classes:str, out:*char, last:bool) -> int:
+    unsafe:
+        out[0] = 0 as char
+        cursor:TzCssCursor = TzCssCursor{source:classes}
+        while classes[cursor.pos] != 0:
+            if tzcss.stylesheet._css_space(classes[cursor.pos] as int):
+                cursor.pos += 1
+                continue
+            word:[char;32]
+            if tzcss.stylesheet._css_word(&cursor, &word[0]):
+                if classes[cursor.pos] == 0 || tzcss.stylesheet._css_space(classes[cursor.pos] as int):
+                    memcpy(out, &word[0], len((&word[0]) as str) + 1)
+                    if !last: ret 1
+            while classes[cursor.pos] != 0 && !tzcss.stylesheet._css_space(classes[cursor.pos] as int):
+                cursor.pos += 1
+        ret out[0] != 0
+
+fn design_selection_target(selection:*TzDesignSelection, node:*TzDesignWidget, scope:str) -> int:
+    unsafe:
+        selection[0].key = node[0].key
+        selection[0].pending_rule = false
+        selection[0].caption_width = 0
+        selection[0].selector[0] = 0 as char
+        if _class_name(node[0].classes, &selection[0].name[0], true) == 0: ret 0
+        _class_name(scope, &selection[0].scope[0], false)
+        selector:str = str.str_cat(".", &selection[0].name[0])
+        if selector == 0: ret -1
+        defer free(selector)
+        target:str = selector
+        if selection[0].scope[0] != 0:
+            prefix:str = str.str_cat3(".", &selection[0].scope[0], " ")
+            if prefix == 0: ret -1
+            defer free(prefix)
+            target = str.str_cat(prefix, selector)
+            if target == 0: ret -1
+        memcpy(&selection[0].selector[0], target, len(target) + 1)
+        if target != selector: free(target)
+        ret 1
+
+fn design_selection_rule(document:*TzDesignDocument, selection:*TzDesignSelection) -> int:
+    unsafe:
+        if selection[0].selector[0] == 0: ret -1
+        source:str = tezz_gui_design_document.design_document_source(document)
+        i:int = document[0].sheet.count - 1
+        while i >= 0:
+            rule:*TzCssRule = &document[0].sheet.rules[i]
+            condition:TzCssCondition = rule[0].condition
+            if !rule[0].design && condition.minimum == 0 && condition.maximum == 0 && condition.theme == 0 && condition.motion == 0:
+                if str.str_eq(&rule[0].name[0], &selection[0].name[0]) && str.str_eq(&rule[0].scope[0], &selection[0].scope[0]):
+                    cursor:TzCssCursor = TzCssCursor{source:source,pos:rule[0].source_start + 1}
+                    word:[char;32]
+                    if tzcss.stylesheet._css_word(&cursor, &word[0]) && tzcss.stylesheet._css_skip(&cursor):
+                        if rule[0].scope[0] != 0:
+                            cursor.pos += 1
+                            if !tzcss.stylesheet._css_word(&cursor, &word[0]) || !tzcss.stylesheet._css_skip(&cursor): ret -1
+                        if source[cursor.pos] == '{': ret i
+            i -= 1
+        ret -1
+
+fn design_selection_init(tree:*TzWidgetTree, selection:*TzDesignSelection) -> int:
+    unsafe:
+        spec:TzWidgetSpec = TzWidgetSpec{kind:1,visible:0,w:1,h:1,bg:0xFF9F43}
+        i:int = 0
+        while i < len(selection[0].outline):
+            id:int = tzgui.widget_add(tree, &spec)
+            if id <= 0 || tzgui.widget_set_hit_testable(tree, id, 0) < 0 || tzgui.widget_set_z(tree, id, 1024) < 0: ret -1
+            selection[0].outline[i] = id
+            i += 1
+        ret 0
+
+fn design_selection_outline(tree:*TzWidgetTree, selection:*TzDesignSelection, node:*TzDesignWidget, thickness:int) -> int:
+    unsafe:
+        visible:bool = node != 0 && node[0].clip.w > 0 && node[0].clip.h > 0
+        edges:[TzRect;4]
+        if visible:
+            box:TzRect = node[0].bounds
+            horizontal:int = frame._tz_min(thickness, box.h)
+            vertical:int = frame._tz_min(thickness, box.w)
+            edges[0] = TzRect{x:box.x,y:box.y,w:box.w,h:horizontal}
+            edges[1] = TzRect{x:box.x,y:box.y + box.h - horizontal,w:box.w,h:horizontal}
+            edges[2] = TzRect{x:box.x,y:box.y,w:vertical,h:box.h}
+            edges[3] = TzRect{x:box.x + box.w - vertical,y:box.y,w:vertical,h:box.h}
+        i:int = 0
+        while i < len(selection[0].outline):
+            shown:bool = false
+            id:int = selection[0].outline[i]
+            if visible:
+                edge:TzRect = edges[i]
+                shown = frame.tz_rect_intersect(&edge, &edge, &node[0].clip) != 0
+                if shown && tzgui.widget_update_bounds(tree, id, edge.x, edge.y, edge.w, edge.h) < 0: ret -1
+            if tzgui.widget_set_visible(tree, id, shown) < 0: ret -1
+            i += 1
+        ret 0

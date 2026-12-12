@@ -1,5 +1,6 @@
 import "./tezz_gui_design_document.tn"
 import "./tezz_gui_design_specimen.tn"
+import "./tezz_gui_design_selection.tn"
 import "event"
 import "frame"
 import "gui_win"
@@ -13,11 +14,13 @@ import "tzgui.app"
 import "tzgui.controls"
 import "tzgui.geometry"
 import "tzgui.layout"
+import "tzgui.state"
 import "tzgui.tree"
 
 struct Designer:
     document:TzDesignDocument
     specimen:TzDesignSpecimen
+    selection:TzDesignSelection
     current_rule:int
     theme:int
     narrow:bool
@@ -35,6 +38,11 @@ struct Designer:
     preview_tab:int
     preview_title:int
     reload_specimen:int
+    pick_widget:int
+    next_widget:int
+    selected_widget:int
+    layout_section:int
+    layout_actions:[int;4]
     rule_title:int
     path_title:int
     status:int
@@ -145,6 +153,19 @@ fn _design_style_shell(tree:*TzWidgetTree, designer:*Designer, dpi:int) -> int:
     _design_style(tree, designer[0].viewport, dpi, 0x273446, ink, 9, 14, 450, false)
     if designer[0].reload_specimen > 0:
         _design_style(tree, designer[0].reload_specimen, dpi, neutral, ink, 8, 13, 600, true)
+        _design_style(tree, designer[0].next_widget, dpi, neutral, ink, 8, 13, 600, true)
+        _design_style(tree, designer[0].selected_widget, dpi, white, muted, 0, 13, 550, false)
+        _design_style(tree, designer[0].layout_section, dpi, white, ink, 0, 17, 650, false)
+        pick_bg:int = neutral
+        pick_fg:int = ink
+        if designer[0].selection.picking:
+            pick_bg = accent
+            pick_fg = white
+        _design_style(tree, designer[0].pick_widget, dpi, pick_bg, pick_fg, 8, 13, 600, true)
+        action:int = 0
+        while action < len(designer[0].layout_actions):
+            _design_style(tree, designer[0].layout_actions[action], dpi, neutral, ink, 8, 13, 600, true)
+            action += 1
     i:int = 0
     while i < len(designer[0].sections):
         _design_style(tree, designer[0].sections[i], dpi, white, ink, 0, 17, 650, false)
@@ -184,6 +205,10 @@ fn _design_row(tree:*TzWidgetTree, designer:*Designer, dpi:int, commands:*int, c
 fn _design_editor_layout(tree:*TzWidgetTree, designer:*Designer, dpi:int, width:int, height:int) -> int:
     unsafe:
         content:int = 524
+        presets:int = 365
+        if designer[0].reload_specimen > 0:
+            content += 120
+            presets += 120
         tzgui.widget_set_viewport(tree, designer[0].editor, 0, _design_dp(content, dpi))
         tzgui.widget_set_scrollbars(tree, designer[0].editor, _design_dp(10, dpi))
         tzgui.widget_set_focusable(tree, designer[0].editor, content > height)
@@ -199,11 +224,18 @@ fn _design_editor_layout(tree:*TzWidgetTree, designer:*Designer, dpi:int, width:
         _design_row(tree, designer, dpi, &rule[0], len(rule), width, 64)
         _design_row(tree, designer, dpi, &search[0], len(search), width, 145)
         _design_row(tree, designer, dpi, &declarations[0], len(declarations), width, 311)
-        _design_row(tree, designer, dpi, &layout[0], len(layout), width, 392)
-        _design_row(tree, designer, dpi, &palette[0], len(palette), width, 434)
-        _design_row(tree, designer, dpi, &detail[0], len(detail), width, 476)
+        _design_row(tree, designer, dpi, &layout[0], len(layout), width, presets + 27)
+        _design_row(tree, designer, dpi, &palette[0], len(palette), width, presets + 69)
+        _design_row(tree, designer, dpi, &detail[0], len(detail), width, presets + 111)
         _design_bounds(tree, designer[0].sections[1], dpi, 16, 197, width - 32, 22)
-        _design_bounds(tree, designer[0].sections[2], dpi, 16, 365, width - 32, 22)
+        _design_bounds(tree, designer[0].sections[2], dpi, 16, presets, width - 32, 22)
+        if designer[0].reload_specimen > 0:
+            _design_bounds(tree, designer[0].layout_section, dpi, 16, 365, width - 32, 22)
+            i:int = 0
+            half:int = (width - 40) / 2
+            while i < len(designer[0].layout_actions):
+                _design_bounds(tree, designer[0].layout_actions[i], dpi, 16 + (i % 2) * (half + 8), 392 + (i / 2) * 42, half, 34)
+                i += 1
         anchors:[int;3] = [designer[0].selector.anchor, designer[0].property.anchor, designer[0].value.anchor]
         y:[int;3] = [104, 225, 268]
         i:int = 0
@@ -248,7 +280,9 @@ fn _design_layout(window:*TzAppWindow, designer:*Designer, dpi:int) -> int:
         _design_bounds(tree, designer[0].editor, dpi, margin, top, editor, body)
         _design_bounds(tree, designer[0].preview, dpi, preview_x, top, preview, body)
         _design_editor_layout(tree, designer, dpi, editor, body)
-        preview_content:int = frame._tz_max(366, body)
+        stage_top:int = 91
+        if designer[0].reload_specimen > 0: stage_top = 154
+        preview_content:int = frame._tz_max(275 + stage_top, body)
         if tzgui.widget_set_viewport(tree, designer[0].preview, 0, _design_dp(preview_content, dpi)) < 0: ret -1
         if tzgui.widget_set_scrollbars(tree, designer[0].preview, _design_dp(10, dpi)) < 0: ret -1
         if tzgui.widget_set_focusable(tree, designer[0].preview, preview_content > body) < 0: ret -1
@@ -260,8 +294,13 @@ fn _design_layout(window:*TzAppWindow, designer:*Designer, dpi:int) -> int:
         _design_bounds(tree, designer[0].preview_title, dpi, 16, 10, title_width, 24)
         options:[int;3] = [DESIGN_WIDTH, DESIGN_THEME, DESIGN_MOTION]
         _design_row(tree, designer, dpi, &options[0], len(options), preview, 43)
-        stage:int = preview_content - 133
-        _design_bounds(tree, designer[0].viewport, dpi, 16, 91, preview - 32, stage)
+        if designer[0].reload_specimen > 0:
+            half:int = (preview - 40) / 2
+            _design_bounds(tree, designer[0].pick_widget, dpi, 16, 85, half, 34)
+            _design_bounds(tree, designer[0].next_widget, dpi, 24 + half, 85, half, 34)
+            _design_bounds(tree, designer[0].selected_widget, dpi, 16, 124, preview - 32, 23)
+        stage:int = preview_content - stage_top - 42
+        _design_bounds(tree, designer[0].viewport, dpi, 16, stage_top, preview - 32, stage)
         _design_bounds(tree, designer[0].condition_title, dpi, 16, preview_content - 36, preview - 32, 26)
         if designer[0].reload_specimen == 0 && tzgui.widget_set_viewport(tree, designer[0].viewport, 0, _design_dp(stage, dpi)) < 0: ret -1
         if _design_style_shell(tree, designer, dpi) < 0: ret -1
@@ -364,6 +403,64 @@ fn _design_preview(window:*TzAppWindow, designer:*Designer) -> int:
             i += 1
         ret 0
 
+fn _design_layout_caption(tree:*TzWidgetTree, designer:*Designer, node:*TzDesignWidget, dpi:int) -> int:
+    unsafe:
+        selection:*TzDesignSelection = &designer[0].selection
+        width:int = frame._tz_max(1, (node[0].bounds.w * 96 + dpi / 2) / dpi)
+        height:int = frame._tz_max(1, (node[0].bounds.h * 96 + dpi / 2) / dpi)
+        if width == selection[0].caption_width && height == selection[0].caption_height: ret 0
+        selection[0].caption_width = width
+        selection[0].caption_height = height
+        label:str = (&selection[0].selector[0]) as str
+        if selection[0].selector[0] == 0: label = "Widget without a TCSS class"
+        wide:str = str.int_to_str(width)
+        high:str = str.int_to_str(height)
+        defer free(wide)
+        defer free(high)
+        if wide == 0 || high == 0: ret -1
+        size:str = str.str_cat3(wide, " × ", high)
+        if size == 0: ret -1
+        defer free(size)
+        detail:str = str.str_cat3(label, " · ", size)
+        if detail == 0: ret -1
+        defer free(detail)
+        caption:str = str.str_cat(detail, " dp")
+        if caption == 0: ret -1
+        defer free(caption)
+        ret tzgui.widget_set_text_copy(tree, designer[0].selected_widget, caption)
+
+fn _design_visual_selection(window:*TzAppWindow, designer:*Designer, dpi:int) -> int:
+    if designer[0].reload_specimen == 0: ret 0
+    unsafe:
+        tree:*TzWidgetTree = &window[0].tree
+        selection:*TzDesignSelection = &designer[0].selection
+        node:TzDesignWidget
+        found:bool = tezz_gui_design_specimen.design_specimen_widget(tree, &designer[0].specimen, selection[0].key, &node) == 0
+        if found && selection[0].name[0] != 0 && !tzcss.stylesheet._css_has_class(node.classes, &selection[0].name[0]):
+            selection[0].key = 0
+            selection[0].pending_rule = false
+            selection[0].linked_rule = false
+            if _design_refresh(window, designer) < 0: ret -1
+            found = false
+        if found:
+            if _design_layout_caption(tree, designer, &node, dpi) < 0: ret -1
+        else:
+            selection[0].caption_width = 0
+            message:str = "No widget selected"
+            if selection[0].key > 0: message = "Selected widget is absent from this layout"
+            if tzgui.widget_set_text_copy(tree, designer[0].selected_widget, message) < 0: ret -1
+        enabled:bool = found && selection[0].selector[0] != 0
+        grid:bool = enabled && node.parent_layout == tzgui.state._get_TZ_LAYOUT_GRID()
+        i:int = 0
+        while i < len(designer[0].layout_actions):
+            active:bool = enabled
+            if i >= 2: active = grid
+            tzgui.widget_set_enabled(tree, designer[0].layout_actions[i], active)
+            i += 1
+        target:*TzDesignWidget = 0 as *TzDesignWidget
+        if found: target = &node
+        ret tezz_gui_design_selection.design_selection_outline(tree, selection, target, _design_dp(2, dpi))
+
 fn _design_prepare(window:*TzAppWindow, resized:bool) -> int:
     unsafe:
         designer:*Designer = window[0].context as *Designer
@@ -371,13 +468,14 @@ fn _design_prepare(window:*TzAppWindow, resized:bool) -> int:
         dpi:int = window[0].dpi
         if dpi < 1: dpi = 96
         changed:bool = resized || designer[0].reflow || designer[0].width != tree[0].width || designer[0].height != tree[0].height || designer[0].dpi != dpi
-        if !changed: ret tezz_gui_design_specimen.design_specimen_schedule(window, &designer[0].specimen)
-        designer[0].width = tree[0].width
-        designer[0].height = tree[0].height
-        designer[0].dpi = dpi
-        designer[0].reflow = false
-        if _design_layout(window, designer, dpi) < 0: ret -1
-        ret _design_preview(window, designer)
+        if changed:
+            designer[0].width = tree[0].width
+            designer[0].height = tree[0].height
+            designer[0].dpi = dpi
+            designer[0].reflow = false
+            if _design_layout(window, designer, dpi) < 0 || _design_preview(window, designer) < 0: ret -1
+        else if tezz_gui_design_specimen.design_specimen_schedule(window, &designer[0].specimen) < 0: ret -1
+        ret _design_visual_selection(window, designer, dpi)
 
 fn _design_refresh(window:*TzAppWindow, designer:*Designer) -> int:
     unsafe:
@@ -398,7 +496,9 @@ fn _design_refresh(window:*TzAppWindow, designer:*Designer) -> int:
             defer free(title)
             tzgui.widget_set_text_copy(tree, designer[0].rule_title, title)
         else:
-            tzgui.widget_set_text_copy(tree, designer[0].rule_title, "No authored rule selected")
+            label:str = "No authored rule selected"
+            if designer[0].selection.pending_rule: label = (&designer[0].selection.selector[0]) as str
+            tzgui.widget_set_text_copy(tree, designer[0].rule_title, label)
         filename:str = io.path_base(designer[0].document.path)
         defer free(filename)
         path:str = filename
@@ -410,7 +510,7 @@ fn _design_refresh(window:*TzAppWindow, designer:*Designer) -> int:
         tzgui.widget_set_enabled(tree, designer[0].commands[DESIGN_NEXT], _design_seek(designer, selection + 1, 1) >= 0)
         tzgui.widget_set_enabled(tree, designer[0].commands[DESIGN_DELETE], selected)
         tzgui.widget_set_enabled(tree, designer[0].commands[DESIGN_READ], selected)
-        tzgui.widget_set_enabled(tree, designer[0].commands[DESIGN_APPLY], selected)
+        tzgui.widget_set_enabled(tree, designer[0].commands[DESIGN_APPLY], selected || designer[0].selection.pending_rule)
         tzgui.widget_set_enabled(tree, designer[0].commands[DESIGN_REMOVE], selected)
         tzgui.widget_set_enabled(tree, designer[0].commands[DESIGN_UNDO], designer[0].document.current > 0)
         tzgui.widget_set_enabled(tree, designer[0].commands[DESIGN_REDO], designer[0].document.current + 1 < designer[0].document.count)
@@ -439,6 +539,8 @@ fn _design_read(designer:*Designer) -> int:
         ret tzgui.controls.text_input_set(&designer[0].value, value)
 
 fn _design_report(window:*TzAppWindow, designer:*Designer, result:int, diagnostic:*TzCssDiagnostic, changed:str) -> int:
+    if result == tezz_gui_design_document.design_document_layout_error():
+        ret _design_status(window, designer, "This declaration does not fit the specimen layout")
     if result < 0:
         if diagnostic[0].line > 0:
             unsafe:
@@ -472,8 +574,22 @@ fn _design_edit(window:*TzAppWindow, designer:*Designer, removed:bool) -> int:
             if tzgui.controls.text_input_get(&designer[0].value, &text[0], len(text)) < 0: ret -1
             value = &text[0]
         diagnostic:TzCssDiagnostic = TzCssDiagnostic{}
-        result:int = tezz_gui_design_document.design_document_edit(&designer[0].document, designer[0].current_rule, &name[0], value, &diagnostic)
+        result:int
+        if designer[0].selection.pending_rule && !removed:
+            tree:*TzWidgetTree = &window[0].tree
+            selection:*TzDesignSelection = &designer[0].selection
+            node:TzDesignWidget
+            if tezz_gui_design_specimen.design_specimen_widget(tree, &designer[0].specimen, selection[0].key, &node) != 0 || !tzcss.stylesheet._css_has_class(node.classes, &selection[0].name[0]):
+                ret _design_status(window, designer, "Select a widget visible in the current layout")
+            result = tezz_gui_design_document.design_document_add_property_rule(&designer[0].document, &selection[0].selector[0], &name[0], value, &diagnostic)
+            if result > 0:
+                designer[0].current_rule = designer[0].document.sheet.count - 1
+                selection[0].pending_rule = false
+        else:
+            result = tezz_gui_design_document.design_document_edit(&designer[0].document, designer[0].current_rule, &name[0], value, &diagnostic)
         if result > 0 && removed: _design_read(designer)
+        if result == tezz_gui_design_document.design_document_layout_error() && _design_selectable(designer, designer[0].current_rule):
+            if _design_read(designer) < 0: ret -1
         message:str = "Property updated"
         if removed: message = "Property removed"
         ret _design_report(window, designer, result, &diagnostic, message)
@@ -494,6 +610,8 @@ fn _design_find(window:*TzAppWindow, designer:*Designer) -> int:
                 free(selected)
                 if match:
                     designer[0].current_rule = index
+                    designer[0].selection.pending_rule = false
+                    designer[0].selection.linked_rule = false
                     _design_read(designer)
                     if _design_refresh(window, designer) < 0: ret -1
                     ret _design_status(window, designer, "Matching rule selected")
@@ -508,6 +626,66 @@ fn _design_preset(window:*TzAppWindow, designer:*Designer, command:int) -> int:
         if tzgui.controls.text_input_set(&designer[0].property, names[index]) != 0 || tzgui.controls.text_input_set(&designer[0].value, values[index]) != 0: ret -1
         ret _design_edit(window, designer, false)
 
+fn _design_target(designer:*Designer, node:*TzDesignWidget) -> int:
+    unsafe:
+        selection:*TzDesignSelection = &designer[0].selection
+        target:int = tezz_gui_design_selection.design_selection_target(selection, node, designer[0].specimen.scope)
+        if target < 0: ret -1
+        selection[0].linked_rule = true
+        designer[0].current_rule = tezz_gui_design_selection.design_selection_rule(&designer[0].document, selection)
+        selection[0].pending_rule = target > 0 && designer[0].current_rule < 0
+        if target > 0 && tzgui.controls.text_input_set(&designer[0].selector, &selection[0].selector[0]) != 0: ret -1
+        ret target
+
+fn _design_select_widget(window:*TzAppWindow, designer:*Designer, node:*TzDesignWidget, show_editor:bool) -> int:
+    unsafe:
+        if _design_target(designer, node) < 0: ret -1
+        if _design_read(designer) < 0 || _design_refresh(window, designer) < 0: ret -1
+        if show_editor && designer[0].width * 96 / designer[0].dpi < 820 && designer[0].show_preview:
+            designer[0].show_preview = false
+            designer[0].reflow = true
+            if tzgui.app.app_invalidate_layout(window) < 0: ret -1
+        if designer[0].selection.selector[0] == 0:
+            ret _design_status(window, designer, "Add a TCSS class in the component to style this widget")
+        ret _design_status(window, designer, (&designer[0].selection.selector[0]) as str)
+
+fn _design_layout_field(window:*TzAppWindow, designer:*Designer, action:int) -> int:
+    unsafe:
+        tree:*TzWidgetTree = &window[0].tree
+        node:TzDesignWidget
+        if tezz_gui_design_specimen.design_specimen_widget(tree, &designer[0].specimen, designer[0].selection.key, &node) != 0: ret 0
+        if action >= 2 && node.parent_layout != tzgui.state._get_TZ_LAYOUT_GRID(): ret 0
+        target:int = _design_target(designer, &node)
+        if target <= 0: ret target
+        names:[str;4] = ["width", "height", "grid-column", "grid-row"]
+        if tzgui.controls.text_input_set(&designer[0].property, names[action]) != 0: ret -1
+        value:str = tezz_gui_design_document.design_document_value(&designer[0].document, designer[0].current_rule, names[action])
+        if value == 0:
+            if action >= 2:
+                value = str.str_dup("auto")
+            else:
+                extent:int = node.bounds.w
+                if action == 1: extent = node.bounds.h
+                amount:str = str.int_to_str(frame._tz_max(1, (extent * 96 + designer[0].dpi / 2) / designer[0].dpi))
+                if amount == 0: ret -1
+                defer free(amount)
+                value = str.str_cat(amount, "dp")
+        if value == 0: ret -1
+        defer free(value)
+        if tzgui.controls.text_input_set(&designer[0].value, value) != 0 || _design_refresh(window, designer) < 0: ret -1
+        if tzgui.widget_scroll_to(tree, designer[0].editor, 0, _design_dp(190, designer[0].dpi)) < 0: ret -1
+        if tzgui.controls.text_input_sync(&designer[0].value) < 0 || tzgui.app.app_focus(window, designer[0].value.anchor) < 0: ret -1
+        ret _design_status(window, designer, "Set the value and choose Apply")
+
+fn _design_pick_mode(window:*TzAppWindow, designer:*Designer, enabled:bool) -> int:
+    unsafe:
+        designer[0].selection.picking = enabled
+        label:str = "Select widget"
+        if enabled: label = "Done selecting"
+        if tzgui.widget_set_text_copy(&window[0].tree, designer[0].pick_widget, label) < 0: ret -1
+        designer[0].reflow = true
+        ret tzgui.app.app_invalidate_layout(window)
+
 fn _design_activate(window:*TzAppWindow, widget:int) -> int:
     unsafe:
         designer:*Designer = window[0].context as *Designer
@@ -517,6 +695,18 @@ fn _design_activate(window:*TzAppWindow, widget:int) -> int:
             ret tzgui.app.app_invalidate_layout(window)
         if widget == designer[0].reload_specimen:
             ret tezz_gui_design_specimen.design_specimen_reload(window, &designer[0].specimen)
+        if widget == designer[0].pick_widget:
+            ret _design_pick_mode(window, designer, !designer[0].selection.picking)
+        if widget == designer[0].next_widget:
+            node:TzDesignWidget
+            found:int = tezz_gui_design_specimen.design_specimen_next(&window[0].tree, &designer[0].specimen, designer[0].selection.key, &node)
+            if found < 0: ret -1
+            if found == 0: ret _design_status(window, designer, "No visible widget in this specimen")
+            ret _design_select_widget(window, designer, &node, false)
+        action:int = 0
+        while designer[0].reload_specimen > 0 && action < len(designer[0].layout_actions):
+            if widget == designer[0].layout_actions[action]: ret _design_layout_field(window, designer, action)
+            action += 1
         command:int = 0
         while command < len(designer[0].commands) && designer[0].commands[command] != widget:
             command += 1
@@ -530,6 +720,8 @@ fn _design_activate(window:*TzAppWindow, widget:int) -> int:
             direction:int = 1
             if command == DESIGN_PREVIOUS: direction = -1
             designer[0].current_rule = _design_seek(designer, designer[0].current_rule + direction, direction)
+            designer[0].selection.pending_rule = false
+            designer[0].selection.linked_rule = false
             _design_read(designer)
             ret _design_refresh(window, designer)
         if command == DESIGN_WIDTH:
@@ -556,9 +748,20 @@ fn _design_activate(window:*TzAppWindow, widget:int) -> int:
             if command == DESIGN_REDO: direction = 1
             result = tezz_gui_design_document.design_document_step(&designer[0].document, direction)
         if result > 0:
-            if selected >= designer[0].document.sheet.count: selected = designer[0].document.sheet.count - 1
-            if !_design_selectable(designer, selected): selected = _design_seek(designer, 0, 1)
-            designer[0].current_rule = selected
+            selection:*TzDesignSelection = &designer[0].selection
+            if selection[0].linked_rule && (command == DESIGN_UNDO || command == DESIGN_REDO || command == DESIGN_DELETE):
+                node:TzDesignWidget
+                if selection[0].selector[0] != 0 && tezz_gui_design_specimen.design_specimen_widget(&window[0].tree, &designer[0].specimen, selection[0].key, &node) == 0:
+                    if _design_target(designer, &node) < 0: ret -1
+                    selected = designer[0].current_rule
+            if !selection[0].pending_rule:
+                if selected >= designer[0].document.sheet.count: selected = designer[0].document.sheet.count - 1
+                if !_design_selectable(designer, selected): selected = _design_seek(designer, 0, 1)
+                designer[0].current_rule = selected
+            if command == DESIGN_ADD:
+                selection[0].pending_rule = false
+                selection[0].linked_rule = false
+                designer[0].current_rule = selected
             _design_read(designer)
         ret _design_report(window, designer, result, &diagnostic, "Stylesheet updated")
 
@@ -574,6 +777,25 @@ fn _design_event(window:*TzAppWindow, input:*GuiEvent) -> int:
             if input[0].data == designer[0].value.handle: ret 1 + _design_edit(window, designer, false)
             if input[0].data == designer[0].property.handle: ret 1 + _design_read(designer)
             if input[0].data == designer[0].selector.handle: ret 1 + _design_find(window, designer)
+        selection:*TzDesignSelection = &designer[0].selection
+        if input[0].kind == TZ_EVENT_WINDOW && input[0].key == TZ_WINDOW_INPUT_CANCEL:
+            selection[0].pressed = false
+        if selection[0].picking && input[0].kind == TZ_EVENT_KEY && input[0].key == 27:
+            if _design_pick_mode(window, designer, false) < 0: ret -1
+            ret 1
+        if input[0].kind == TZ_EVENT_BUTTON || input[0].kind == TZ_EVENT_POINTER:
+            primary:bool = (input[0].buttons & 1) != 0
+            if selection[0].pressed:
+                selection[0].pressed = primary
+                ret 1
+            if selection[0].picking && primary && input[0].kind == TZ_EVENT_BUTTON:
+                node:TzDesignWidget
+                found:int = tezz_gui_design_specimen.design_specimen_pick(&window[0].tree, &designer[0].specimen, input[0].x, input[0].y, &node)
+                if found < 0: ret -1
+                if found > 0:
+                    selection[0].pressed = true
+                    if _design_select_widget(window, designer, &node, true) < 0: ret -1
+                    ret 1
     ret 0
 
 fn _design_mount(window:*TzAppWindow, designer:*Designer) -> int:
@@ -621,7 +843,18 @@ fn _design_mount(window:*TzAppWindow, designer:*Designer) -> int:
             designer[0].specimen.status = designer[0].status
             designer[0].specimen.reload = true
             designer[0].reload_specimen = _design_node(tree, 3, designer[0].preview, "Reload specimen")
-            if designer[0].reload_specimen <= 0: ret -1
+            designer[0].pick_widget = _design_node(tree, 3, designer[0].preview, "Select widget")
+            designer[0].next_widget = _design_node(tree, 3, designer[0].preview, "Next widget")
+            designer[0].selected_widget = _design_node(tree, 2, designer[0].preview, "No widget selected")
+            designer[0].layout_section = _design_node(tree, 2, designer[0].editor, "Layout")
+            if designer[0].reload_specimen <= 0 || designer[0].pick_widget <= 0 || designer[0].next_widget <= 0 || designer[0].selected_widget <= 0 || designer[0].layout_section <= 0: ret -1
+            actions:[str;4] = ["Width", "Height", "Grid column", "Grid row"]
+            a:int = 0
+            while a < len(actions):
+                designer[0].layout_actions[a] = _design_node(tree, 3, designer[0].editor, actions[a])
+                if designer[0].layout_actions[a] <= 0: ret -1
+                a += 1
+            if tezz_gui_design_selection.design_selection_init(tree, &designer[0].selection) < 0: ret -1
             filename:str = io.path_base(designer[0].specimen.session.source)
             defer free(filename)
             title:str = str.str_cat("Preview · ", filename)
@@ -686,6 +919,12 @@ fn _design_options(specimen:*TzDesignSpecimen) -> int:
         ret 2
     ret 0
 
+fn _design_validate_layout(sheet:*TzCssSheet, context:*char) -> int:
+    unsafe:
+        window:*TzAppWindow = context as *TzAppWindow
+        designer:*Designer = window[0].context as *Designer
+        ret tezz_gui_design_specimen.design_specimen_validate_sheet(&window[0].tree, &designer[0].specimen, sheet)
+
 fn design_command() -> int:
     path:str = arg(2)
     if path != 0 && (str.str_eq(path, "--help") || str.str_eq(path, "-h")):
@@ -712,6 +951,9 @@ fn design_command() -> int:
         defer tzgui.app.app_deinit(&app)
         window.context = (&designer) as *char
         window.handlers = TzAppHandlers{event:_design_event,activate:_design_activate,prepare:_design_prepare}
+        if designer.specimen.session.source != 0:
+            designer.document.validate = _design_validate_layout
+            designer.document.validate_context = (&window) as *char
         gui_win.fb_window_limits(440, 390, 0, 0)
         gui_win.fb_close_guard(1)
         if _design_mount(&window, &designer) < 0:

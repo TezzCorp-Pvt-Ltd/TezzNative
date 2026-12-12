@@ -8,6 +8,8 @@ extern fn speech_file_open(path:str, exclusive:int) -> *char
 extern fn speech_file_replace(source:str, target:str) -> int
 extern fn speech_file_remove(path:str) -> int
 
+fn design_document_layout_error() -> int: ret -6
+
 struct TzDesignDocument:
     path:str
     saved:str
@@ -16,6 +18,8 @@ struct TzDesignDocument:
     history:[str;24]
     current:int
     count:int
+    validate:fn(*TzCssSheet,*char)->int
+    validate_context:*char
 
 struct TzDesignDeclaration:
     start:int
@@ -90,6 +94,20 @@ fn design_document_source(document:*TzDesignDocument) -> str:
 fn design_document_dirty(document:*TzDesignDocument) -> bool:
     ret !document[0].had_file || !str.str_eq(design_document_source(document), document[0].saved)
 
+fn _replace_sheet(document:*TzDesignDocument, source:str, diagnostic:*TzCssDiagnostic) -> int:
+    unsafe:
+        validate:fn(*TzCssSheet,*char)->int = document[0].validate
+        if validate == 0: ret tzcss.css_sheet_replace(&document[0].sheet, source, diagnostic)
+        candidate:TzCssSheet = TzCssSheet{}
+        status:int = tzcss.css_sheet_replace(&candidate, source, diagnostic)
+        if status != 0: ret status
+        if validate(&candidate, document[0].validate_context) != 0:
+            tzcss.css_sheet_deinit(&candidate)
+            ret design_document_layout_error()
+        tzcss.css_sheet_deinit(&document[0].sheet)
+        document[0].sheet = candidate
+        ret 0
+
 // Takes ownership of the candidate, including on failure.
 fn _accept(document:*TzDesignDocument, candidate:str, diagnostic:*TzCssDiagnostic) -> int:
     if candidate == 0: ret -1
@@ -97,7 +115,7 @@ fn _accept(document:*TzDesignDocument, candidate:str, diagnostic:*TzCssDiagnosti
         if str.str_eq(candidate, design_document_source(document)):
             free(candidate)
             ret 0
-        status:int = tzcss.css_sheet_replace(&document[0].sheet, candidate, diagnostic)
+        status:int = _replace_sheet(document, candidate, diagnostic)
         if status != 0:
             free(candidate)
             ret status
@@ -122,7 +140,8 @@ fn design_document_step(document:*TzDesignDocument, direction:int) -> int:
     next:int = document[0].current + direction
     if (direction != 1 && direction != -1) || next < 0 || next >= document[0].count: ret 0
     unsafe:
-        if tzcss.css_sheet_replace(&document[0].sheet, document[0].history[next], 0 as *TzCssDiagnostic) != 0: ret -1
+        status:int = _replace_sheet(document, document[0].history[next], 0 as *TzCssDiagnostic)
+        if status != 0: ret status
         document[0].current = next
     ret 1
 
@@ -239,21 +258,41 @@ fn design_document_edit(document:*TzDesignDocument, index:int, property:str, val
         defer free(insertion)
         ret _accept(document, _splice(source, range.insert_at, range.insert_at, insertion), diagnostic)
 
-fn design_document_add_rule(document:*TzDesignDocument, selector:str, diagnostic:*TzCssDiagnostic) -> int:
+fn _add_rule(document:*TzDesignDocument, selector:str, declaration:str, diagnostic:*TzCssDiagnostic) -> int:
     if !_single_input(selector, 100) || selector[0] != '.': ret -1
     unsafe:
         source:str = design_document_source(document)
         newline:str = _newline(source)
-        ending:str = str.str_cat3(" {", newline, "}")
+        body:str = str.str_cat3(" {", newline, declaration)
+        if body == 0: ret -1
+        defer free(body)
+        ending:str = str.str_cat3(body, "}", newline)
         if ending == 0: ret -1
         defer free(ending)
-        line:str = str.str_cat3(newline, selector, ending)
-        if line == 0: ret -1
-        defer free(line)
-        insertion:str = str.str_cat(line, newline)
+        insertion:str = str.str_cat3(newline, selector, ending)
         if insertion == 0: ret -1
         defer free(insertion)
         ret _accept(document, _splice(source, len(source), len(source), insertion), diagnostic)
+
+fn design_document_add_rule(document:*TzDesignDocument, selector:str, diagnostic:*TzCssDiagnostic) -> int:
+    ret _add_rule(document, selector, "", diagnostic)
+
+fn design_document_add_property_rule(document:*TzDesignDocument, selector:str, property:str, value:str, diagnostic:*TzCssDiagnostic) -> int:
+    if !_single_input(property, 31) || !_single_input(value, 384): ret -1
+    unsafe:
+        cursor:TzCssCursor = TzCssCursor{source:property}
+        word:[char;32]
+        if !tzcss.stylesheet._css_word(&cursor, &word[0]) || property[cursor.pos] != 0: ret -1
+        line:str = str.str_cat3(property, ": ", value)
+        if line == 0: ret -1
+        defer free(line)
+        declaration:str = str.str_cat3("    ", line, ";")
+        if declaration == 0: ret -1
+        defer free(declaration)
+        body:str = str.str_cat(declaration, _newline(design_document_source(document)))
+        if body == 0: ret -1
+        defer free(body)
+        ret _add_rule(document, selector, body, diagnostic)
 
 fn design_document_remove_rule(document:*TzDesignDocument, index:int, diagnostic:*TzCssDiagnostic) -> int:
     if !_valid_rule(document, index): ret -1

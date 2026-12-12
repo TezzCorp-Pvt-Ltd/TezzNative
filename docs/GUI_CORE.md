@@ -117,6 +117,14 @@ state through style edits, viewport changes, and undo. **Reload specimen**
 compiles the component again. A failed compile leaves the last working
 specimen interactive. A successful source reload starts with fresh state.
 
+In a project specimen, **Select widget** picks a visible component under
+the pointer. **Next widget** cycles through styled components with the
+keyboard. The outline follows the component key through layout changes.
+Width and Height shortcuts edit the selected class. Grid column and row
+shortcuts are enabled for children of a Grid. Apply creates a missing scoped
+class rule and its first declaration as one undo step. Invalid placement
+leaves the last working grid visible.
+
 ```text
 tezz gui design examples/dx/component_preview.tcss --specimen examples/dx/component_preview.tn
 tezz gui preview examples/dx/workspace.tn --app --inspect
@@ -225,9 +233,25 @@ pitch or dimensions, or select a new DPI. The next step repaints the whole
 surface. The host can reclaim the old buffer after a successful replacement,
 or the current buffer after window disposal. The host supplies window
 management and system services for this software-rendered surface.
-The Windows and Linux SDKs can exercise this boundary against an in-memory
-buffer. A freestanding TEZZOS build still needs its platform runtime,
-font services, and input and display drivers.
+Pass a `GuiSurfaceFont` to `app_set_surface_font` when the host supplies a
+font renderer. The application copies the paint and measurement callbacks.
+Keep their context alive while registered. The callbacks receive the font
+family, size and weight. Paint also receives the half-open clip in framebuffer
+pixels. Measurement returns the advance and optionally writes the left, top,
+right and bottom ink bounds relative to the draw position. Pass a null provider
+to restore the bitmap face. A provider change schedules layout and repaint.
+
+`gui_surface_fill`, `gui_surface_text`, and `gui_surface_text_bounds` work on
+caller-supplied memory without opening a desktop window. For a freestanding
+binary lowered with `tezzc buildir --target hosted-c --freestanding`, link
+`TEZZC/runtime/gui_bitmap_abi.c` to supply the bitmap font ABI. The source
+test checks compilation of the managed surface API, then executes the fill
+and font primitives in an ELF with no C runtime or desktop libraries. A full
+managed TEZZOS build needs the target's platform runtime and device services.
+
+```sh
+sh TEZZ/tests/gui/run_freestanding_surface.sh /path/to/tezzc
+```
 [Host surface regression](../TEZZ/tests/gui/host_surface.tn)
 
 Import `tzgui` for retained widgets, layout, focus, and partial redraws.
@@ -856,12 +880,12 @@ mode, and `-3` if the hardware path is unavailable.
 
 | Platform | Hardware path | Software and native controls |
 | --- | --- | --- |
-| Windows | Direct3D 11 uploads dirty framebuffer pixels and presents through DXGI. Layer textures persist across moves. | GDI handles invalid devices, interactive resize, and windows with native children. Hardware is retried after one second. |
+| Windows | Direct3D 11 presents the ordinary retained window through DXGI. Native editors and collections keep their own windows and stack above the GPU surface. | GDI handles invalid devices, interactive resize, and rounded overlays. Hardware is retried after one second. |
 | X11 | Optional system EGL and OpenGL ES 3 blend damaged retained layers with cached textures. The composed region goes to the X11 drawable. | The software compositor blends the same premultiplied pixels. X11 child windows keep their native stacking and clipping. |
 | Wayland | The same EGL compositor supplies the damaged region for `wl_shm` submission. | Wayland composes native editors and collections over the framebuffer and retains undamaged buffer regions for ordinary windows. |
 
-The Linux EGL compositor reads back only the damaged region and retries
-context failures after two seconds. Systems without a usable driver keep
+The default Linux EGL compositor reads back only the damaged region and
+retries context failures after two seconds. Systems without a usable driver keep
 software rendering. PNG pixels, font shaping, and ordinary framebuffer
 widget painting retain their CPU paths.
 [DXGI dirty rectangles](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/dxgi-1-2-presentation-improvements)
@@ -1181,6 +1205,13 @@ control APIs on the same application loop used by Notification Settings.
   Shift+Tab between retained widgets and native editors. Use
   `tzgui.app.app_focus` for explicit focus changes. Use native editing flags
   for multiline, read-only, password, and rich text where appropriate.
+- Import `tzgui.retained_input` for a retained single-line field on a
+  compositor-owned surface or inside a normal desktop widget tree.
+  Keep its `TzRetainedInput` alive until the widget is removed. It owns the
+  text and its undo history. Selection offsets count UTF-8 bytes and must
+  fall on scalar boundaries. Use `retained_input_commit` for a complete
+  multi-scalar input-method commit. `TzRetainedClipboard` lets the host
+  provide synchronous clipboard read and write operations.
 - `form_validate` takes text inputs, error label IDs and optional validators.
   It copies error messages into the labels and returns the first invalid
   input's anchor ID, zero for a valid form, or a negative error. Callers can
@@ -2204,15 +2235,20 @@ widget's reduced-motion preference. Apps that operate a widget tree directly
 can continue to call `tzgui.tree_animate_tick`.
 
 Retained windows paint the damaged regions in stacking order and retain any
-additional invalidation requested during painting for the next step. Native
-Windows editors and collections use the GDI fallback when sharing a window
-with the retained surface. Call `tzgui.app.app_set_gpu_drawing(&window, true)`
+additional invalidation requested during painting for the next step.
+Call `tzgui.app.app_set_gpu_drawing(&window, true)`
 to opt in to retained GPU drawing, or pass `--gpu` to an interactive
 component preview. Direct3D 11 on Windows and EGL on Linux execute the
 ordered and clipped shape and text commands. The host font stack shapes
-and rasterizes Unicode into cached textures for GPU composition. Linux draws
-and reads back the bounding rectangle of the changed regions for X11 or
-Wayland shared-memory presentation. The rest of the framebuffer stays intact.
+and rasterizes Unicode into cached textures for GPU composition. The default
+Linux path draws and reads back the bounding rectangle of the changed
+regions. Set `TEZZ_GUI_EGL_WINDOW=1` to request direct EGL presentation on
+X11 together with retained GPU drawing. `TZ_GUI_CAP_GPU_DIRECT` reports a
+compatible X11 surface. Direct presentation keeps a complete retained scene
+for expose and recovery. Explicit CPU framebuffer reads synchronize pixels
+on demand. Native child windows preserve their clipping. Incompatible
+configurations fall back to the damaged readback or software path. Wayland
+continues to submit damaged regions through shared memory.
 Use `app_gpu_drawing` to check whether the last frame used hardware. The
 renderer falls back to a software frame on device loss and retries hardware
 as it becomes available. Linux acceleration uses the system EGL and GLES
@@ -2222,9 +2258,14 @@ because its graphics driver can hang during shutdown.
 
 Custom components can register `component_on_gpu_paint` when they draw using
 `gui` primitives or call `gui_sync_pixels` before working directly with
-the framebuffer. Ordinary paint callbacks and native child windows use
-the software path. Changing paths preserves paint order and calls each
-paint handler once per painted region.
+the framebuffer. Ordinary paint callbacks use software. Native Win32
+editors and collections can coexist with the retained GPU surface in an
+ordinary window. Parent snapshots can replay the retained content while
+the active GPU frame stays available. Changing paths preserves paint order
+and calls each paint handler once per painted region. A partially clipped
+native EDIT can leave stale pixels on the GDI path or during its initial
+paint. The native hit region stays clipped. Retained text input is also
+available for editor surfaces that use retained painting.
 
 Set `window.measure_frames = 1` to read `window.frame_timing` after each
 app step. Paint includes native text work. Presentation includes the CPU

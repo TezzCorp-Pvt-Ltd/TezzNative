@@ -1,0 +1,161 @@
+import "event"
+import "frame"
+import "gui"
+import "str"
+import "tzgui.app"
+import "tzgui.interaction"
+import "tzgui.layout"
+import "tzgui.retained_input"
+import "tzgui.state"
+
+struct InputProbe:
+    clipboard:[char;128]
+    bytes:int
+    fail_write:bool
+    changes:int
+    submissions:int
+
+fn write_clipboard(data:*char, text:str) -> int:
+    unsafe:
+        probe:*InputProbe = data as *InputProbe
+        if probe[0].fail_write: ret -1
+        bytes:int = len(text)
+        if bytes >= len(probe[0].clipboard): ret -1
+        memcpy(&probe[0].clipboard[0],text as *char,bytes + 1)
+        probe[0].bytes = bytes
+    ret 0
+
+fn read_clipboard(data:*char, out:*char, capacity:int) -> int:
+    unsafe:
+        probe:*InputProbe = data as *InputProbe
+        if capacity <= probe[0].bytes: ret -1
+        memcpy(out,&probe[0].clipboard[0],probe[0].bytes)
+        ret probe[0].bytes
+
+fn changed(widget:int, value:str, data:*char) -> int:
+    unsafe:
+        probe:*InputProbe = data as *InputProbe
+        probe[0].changes += 1
+    ret 0
+
+fn submitted(widget:int, value:str, data:*char) -> int:
+    unsafe:
+        probe:*InputProbe = data as *InputProbe
+        if !str.str_eq(value,"A🚀é"): ret -1
+        probe[0].submissions += 1
+    ret 0
+
+fn send(window:*TzAppWindow, kind:int, key:int, mods:int, buttons:int, x:int, y:int) -> int:
+    event:GuiEvent = GuiEvent{kind:kind,key:key,mods:mods,buttons:buttons,x:x,y:y}
+    unsafe: ret tzgui.app.app_send_event(window,&event)
+
+fn keyboard(window:*TzAppWindow, key:int, mods:int) -> int:
+    ret send(window,TZ_EVENT_KEY,key,mods,0,0,0)
+
+fn scalar(window:*TzAppWindow, value:int) -> int:
+    ret send(window,TZ_EVENT_TEXT,value,0,0,0,0)
+
+fn pointer(window:*TzAppWindow, kind:int, buttons:int, x:int, y:int) -> int:
+    ret send(window,kind,0,0,buttons,x,y)
+
+fn value_is(input:*TzRetainedInput, expected:str) -> bool:
+    text:[char;128]
+    unsafe:
+        if tzgui.retained_input.retained_input_get(input,&text[0],len(text)) != len(expected): ret false
+        ret str.str_eq(&text[0],expected)
+
+fn selection_is(input:*TzRetainedInput, wanted_anchor:int, wanted_caret:int) -> bool:
+    anchor:int = 0
+    caret:int = 0
+    unsafe:
+        if tzgui.retained_input.retained_input_selection(input,&anchor,&caret) != 0: ret false
+    ret anchor == wanted_anchor && caret == wanted_caret
+
+fn edits(window:*TzAppWindow, input:*TzRetainedInput, probe:*InputProbe) -> int:
+    if pointer(window,TZ_EVENT_BUTTON,1,20,18) < 0 || pointer(window,TZ_EVENT_BUTTON,0,20,18) < 0: ret 1
+    unsafe:
+        if tzgui.interaction.tree_focus_get(&window[0].tree) != input[0].widget: ret 2
+    if scalar(window,65) < 0 || scalar(window,128640) < 0 || scalar(window,233) < 0 || !value_is(input,"A🚀é"): ret 3
+    if !selection_is(input,7,7) || tzgui.retained_input.retained_input_select(input,2,5) != -1: ret 4
+    if keyboard(window,37,1) < 0 || !selection_is(input,7,5): ret 5
+    if keyboard(window,46,0) < 0 || !value_is(input,"A🚀") || keyboard(window,90,2) < 0 || !value_is(input,"A🚀é"): ret 6
+    if tzgui.retained_input.retained_input_select(input,1,5) != 0 || !selection_is(input,1,5): ret 7
+    unsafe:
+        if keyboard(window,67,2) < 0 || probe[0].bytes != 4 || !str.str_eq(&probe[0].clipboard[0],"🚀"): ret 8
+        probe[0].fail_write = true
+        if keyboard(window,88,2) < 0 || !value_is(input,"A🚀é"): ret 9
+        probe[0].fail_write = false
+        if keyboard(window,88,2) < 0 || !value_is(input,"Aé"): ret 10
+        if keyboard(window,90,2) < 0 || !value_is(input,"A🚀é") || !selection_is(input,1,5): ret 11
+        if keyboard(window,90,3) < 0 || !value_is(input,"Aé") || !selection_is(input,1,1): ret 12
+        if keyboard(window,86,2) < 0 || !value_is(input,"A🚀é") || !selection_is(input,5,5): ret 13
+        if keyboard(window,13,0) < 0 || probe[0].submissions != 1 || probe[0].changes != 9: ret 14
+        probe[0].clipboard[0] = 10 as char
+        probe[0].bytes = 1
+        if keyboard(window,86,2) < 0 || !value_is(input,"A🚀é"): ret 15
+    if tzgui.retained_input.retained_input_commit(input,"two\nlines") != -1 || !value_is(input,"A🚀é"): ret 16
+    if keyboard(window,36,0) < 0 || !selection_is(input,0,0) || keyboard(window,39,0) < 0 || !selection_is(input,1,1): ret 17
+    if tzgui.retained_input.retained_input_commit(input,"界") != 1 || !value_is(input,"A界🚀é"): ret 18
+    ret 0
+
+fn history(input:*TzRetainedInput) -> int:
+    if tzgui.retained_input.retained_input_set(input,"") != 1: ret 1
+    i:int = 0
+    while i < 50:
+        if tzgui.retained_input.retained_input_commit(input,"x") != 1: ret 2
+        i += 1
+    i = 0
+    while i < 32:
+        if tzgui.retained_input.retained_input_undo(input) != 1: ret 3
+        i += 1
+    unsafe:
+        if tzgui.retained_input.retained_input_undo(input) != 0 || tzgui.retained_input.retained_input_get(input,0 as *char,0) != 18: ret 4
+        if tzgui.retained_input.retained_input_redo(input) != 1 || tzgui.retained_input.retained_input_get(input,0 as *char,0) != 19: ret 5
+    if tzgui.retained_input.retained_input_commit(input,"b") != 1 || tzgui.retained_input.retained_input_redo(input) != 0: ret 6
+    if tzgui.retained_input.retained_input_set(input,"0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz") != -1: ret 7
+    ret 0
+
+fn main() -> int:
+    app:TzApp = TzApp{}
+    window:TzAppWindow = TzAppWindow{}
+    pixels:[u32;13120]
+    input:TzRetainedInput = TzRetainedInput{}
+    readonly:TzRetainedInput = TzRetainedInput{}
+    probe:InputProbe = InputProbe{}
+    unsafe:
+        defer tzgui.app.app_deinit(&app)
+        surface:GuiSurface = GuiSurface{addr:(&pixels[0]) as *char,width:156,height:82,pitch:640,bpp:32}
+        if tzgui.app.app_set_clock(&app,0) != 0 || tzgui.app.app_open_surface(&app,&window,&surface,sizeof(pixels),96) != 0: ret 1
+        spec:TzWidgetSpec = TzWidgetSpec{visible:1,x:12,y:10,w:132,h:24,bg:0x223348,fg:0xF4F7FC}
+        hooks:TzRetainedClipboard = TzRetainedClipboard{read:read_clipboard,write:write_clipboard,context:(&probe) as *char}
+        options:TzRetainedInputOptions = TzRetainedInputOptions{placeholder:"Type a label",name:"Title",limit:64,clipboard:hooks,changed:changed,submit:submitted,context:(&probe) as *char,selection_background:0x357DA1}
+        if tzgui.retained_input.retained_input_mount(&window.tree,1,&spec,&input,&options) <= 0: ret 2
+        style:TzWidgetStyle = TzWidgetStyle{bg:0x223348,fg:0xF4F7FC,font_size:16,border_color:0x52627C,border_width:1,radius:5}
+        if tzgui.layout.widget_set_style(&window.tree,input.widget,&style) < 0: ret 3
+        spec.y = 42
+        options = TzRetainedInputOptions{text:"read only",read_only:true}
+        if tzgui.retained_input.retained_input_mount(&window.tree,2,&spec,&readonly,&options) <= 0: ret 4
+        if tzgui.app.app_step(&app) != 1: ret 5
+        result:int = edits(&window,&input,&probe)
+        if result != 0: ret 10 + result
+        if keyboard(&window,9,0) < 0 || tzgui.interaction.tree_focus_get(&window.tree) != readonly.widget: ret 29
+        if scalar(&window,65) < 0 || keyboard(&window,8,0) < 0 || !value_is(&readonly,"read only"): ret 30
+        if tzgui.retained_input.retained_input_set(&readonly,"locked") != 1 || !value_is(&readonly,"locked"): ret 31
+        result = history(&input)
+        if result != 0: ret 32 + result
+        if tzgui.retained_input.retained_input_set(&input,"abcdef") != 1: ret 40
+        if tzgui.app.app_step(&app) != 1: ret 41
+        if pointer(&window,TZ_EVENT_BUTTON,1,20,18) < 0 || tzgui.interaction.tree_pointer_captured(&window.tree) != input.widget: ret 42
+        if pointer(&window,TZ_EVENT_POINTER,1,50,18) < 0 || !selection_is(&input,0,3): ret 43
+        if pointer(&window,TZ_EVENT_BUTTON,0,190,18) < 0 || !selection_is(&input,0,6): ret 44
+        if tzgui.interaction.tree_pointer_captured(&window.tree) != 0 || tzgui.app.app_step(&app) != 1: ret 45
+        if (pixels[12 * 160 + 21] & 0xFFFFFF) != 0x357DA1 || (pixels[12 * 160 + 15] & 0xFFFFFF) == 0x357DA1: ret 46
+        if tzgui.retained_input.retained_input_set(&input,"0123456789abcdefghijklmnopqrstuvwxyz") != 1 || tzgui.app.app_step(&app) != 1: ret 47
+        if (pixels[12 * 160 + 135] & 0xFFFFFF) != 0xF4F7FC || (pixels[12 * 160 + 136] & 0xFFFFFF) == 0xF4F7FC: ret 48
+        damage:TzRect
+        if tzgui.app.app_surface_damage(&window,0,&damage) != 1 || damage.x > 12 || damage.w >= 156 || damage.h >= 82: ret 49
+        if tzgui.app.app_wait_timeout_ms(&app) != -1: ret 50
+        if tzgui.retained_input.retained_input_remove(&input) != 0 || input.widget != 0: ret 51
+        if tzgui.app.app_close(&window) != 0 || tzgui.app.app_step(&app) != 0 || readonly.widget != 0: ret 52
+    say "PASS retained UTF-8 input, selection, clipping, host clipboard, undo/redo, focus, submit, damage and disposal"
+    ret 0

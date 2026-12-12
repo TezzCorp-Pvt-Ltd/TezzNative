@@ -6,6 +6,7 @@ import "tzgui.accessibility"
 import "tzgui.app"
 import "tzgui.controls"
 import "tzgui.geometry"
+import "tzgui.interaction"
 import "tzgui.preview"
 import "tzgui.work"
 
@@ -16,6 +17,7 @@ struct MountedSpecimen:
     root:int
     count:int
     binding_count:int
+    env:TzCssEnvironment
     ids:[int;256]
     keys:[int;256]
     kinds:[int;256]
@@ -43,6 +45,70 @@ struct TzDesignSpecimen:
 struct SpecimenWork:
     specimen:*TzDesignSpecimen
     update:TzPreviewUpdate
+
+struct TzDesignWidget:
+    key:int
+    bounds:TzRect
+    clip:TzRect
+    classes:str
+    parent_layout:int
+
+fn _describe(tree:*TzWidgetTree, mounted:*MountedSpecimen, index:int, selected:*TzDesignWidget) -> int:
+    unsafe:
+        slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, mounted[0].ids[index])
+        if slot < 0: ret -1
+        selected[0].key = mounted[0].keys[index]
+        selected[0].classes = (&mounted[0].classes[index].text[0]) as str
+        parent:int = tree[0].widgets[slot].parent_slot
+        selected[0].parent_layout = 0
+        if parent >= 0: selected[0].parent_layout = tree[0].widgets[parent].layout_mode
+        tzgui.geometry._tree_screen_rect(tree, slot, &selected[0].bounds)
+        selected[0].clip = selected[0].bounds
+        if tzgui.geometry._tree_effective_visible(tree, slot) == 0 || tzgui.geometry._tree_clip_ancestors(tree, slot, &selected[0].clip) == 0:
+            selected[0].clip.w = 0
+            selected[0].clip.h = 0
+        ret 0
+
+fn design_specimen_widget(tree:*TzWidgetTree, specimen:*TzDesignSpecimen, key:int, selected:*TzDesignWidget) -> int:
+    mounted:*MountedSpecimen = specimen[0].mounted
+    if mounted == 0 || key <= 0: ret -1
+    i:int = 0
+    while i < mounted[0].count:
+        if mounted[0].keys[i] == key: ret _describe(tree, mounted, i, selected)
+        i += 1
+    ret -1
+
+fn design_specimen_pick(tree:*TzWidgetTree, specimen:*TzDesignSpecimen, x:int, y:int, selected:*TzDesignWidget) -> int:
+    mounted:*MountedSpecimen = specimen[0].mounted
+    if mounted == 0: ret 0
+    best:int = -1
+    slot:int = -1
+    i:int = 0
+    while i < mounted[0].count:
+        current:int = tzgui.geometry._tree_widget_slot_by_id(tree, mounted[0].ids[i])
+        if current >= 0 && tzgui.geometry._tree_effective_visible(tree, current) != 0 && tzgui.interaction._tree_point_in_widget(tree, current, x, y) != 0:
+            if slot < 0 || tree[0].widgets[current].z > tree[0].widgets[slot].z || (tree[0].widgets[current].z == tree[0].widgets[slot].z && tree[0].widgets[current].order > tree[0].widgets[slot].order):
+                best = i
+                slot = current
+        i += 1
+    if best < 0: ret 0
+    ret 1 + _describe(tree, mounted, best, selected)
+
+fn design_specimen_next(tree:*TzWidgetTree, specimen:*TzDesignSpecimen, key:int, selected:*TzDesignWidget) -> int:
+    mounted:*MountedSpecimen = specimen[0].mounted
+    if mounted == 0 || mounted[0].count == 0: ret 0
+    start:int = 0
+    i:int = 0
+    while i < mounted[0].count:
+        if mounted[0].keys[i] == key: start = i + 1
+        i += 1
+    i = 0
+    while i < mounted[0].count:
+        unsafe:
+            if _describe(tree, mounted, (start + i) % mounted[0].count, selected) != 0: ret -1
+            if selected[0].clip.w > 0 && selected[0].clip.h > 0: ret 1
+        i += 1
+    ret 0
 
 fn _report(window:*TzAppWindow, specimen:*TzDesignSpecimen, message:str) -> int:
     unsafe:
@@ -94,11 +160,29 @@ fn _fit(tree:*TzWidgetTree, specimen:*TzDesignSpecimen, mounted:*MountedSpecimen
         if tzgui.widget_set_viewport(tree, specimen[0].viewport, width, frame._tz_max(viewport.h, height)) < 0: ret -1
         ret tzgui.tree_layout(tree)
 
-fn _style(tree:*TzWidgetTree, specimen:*TzDesignSpecimen, mounted:*MountedSpecimen) -> int:
+fn _style(tree:*TzWidgetTree, specimen:*TzDesignSpecimen, mounted:*MountedSpecimen, env:TzCssEnvironment) -> int:
     unsafe:
-        if tzgui.widget_update_bounds(tree, mounted[0].root, specimen[0].x, specimen[0].y, specimen[0].env.width, specimen[0].env.height) < 0: ret -1
-        if tzcss.css_refresh(specimen[0].sheet, tree, &mounted[0].bindings[0], mounted[0].binding_count, &specimen[0].env) < 0: ret -1
-        ret _fit(tree, specimen, mounted)
+        if tzgui.widget_update_bounds(tree, mounted[0].root, specimen[0].x, specimen[0].y, env.width, env.height) < 0: ret -1
+        if tzcss.css_refresh(specimen[0].sheet, tree, &mounted[0].bindings[0], mounted[0].binding_count, &env) < 0: ret -1
+        if _fit(tree, specimen, mounted) < 0: ret -1
+        mounted[0].env = env
+        ret 0
+
+fn design_specimen_validate_sheet(tree:*TzWidgetTree, specimen:*TzDesignSpecimen, candidate:*TzCssSheet) -> int:
+    unsafe:
+        mounted:*MountedSpecimen = specimen[0].mounted
+        if mounted == 0: ret 0
+        previous:*TzCssSheet = specimen[0].sheet
+        env:TzCssEnvironment = mounted[0].env
+        x:int = 0
+        y:int = 0
+        tzgui.widget_scroll_get(tree, specimen[0].viewport, &x, &y)
+        specimen[0].sheet = candidate
+        result:int = _style(tree, specimen, mounted, specimen[0].env)
+        specimen[0].sheet = previous
+        if _style(tree, specimen, mounted, env) < 0: ret -1
+        tzgui.widget_scroll_to(tree, specimen[0].viewport, x, y)
+        ret result
 
 fn _mount(tree:*TzWidgetTree, specimen:*TzDesignSpecimen, candidate:*MountedSpecimen, view:*TzPreviewFrame) -> int:
     unsafe:
@@ -115,14 +199,14 @@ fn _mount(tree:*TzWidgetTree, specimen:*TzDesignSpecimen, candidate:*MountedSpec
             node:*TzPreviewNode = &view[0].nodes[i]
             candidate[0].keys[i] = node[0].key
             candidate[0].kinds[i] = node[0].control.kind
+            classes:*char = &candidate[0].classes[i].text[0]
+            memcpy(classes, &node[0].classes[0], len(node[0].classes))
             if node[0].classes[0] != 0:
                 n:int = candidate[0].binding_count
-                classes:*char = &candidate[0].classes[n].text[0]
-                memcpy(classes, &node[0].classes[0], len(node[0].classes))
                 if tzcss.css_bind(&candidate[0].bindings[n], tree, candidate[0].ids[i], classes as str, specimen[0].scope) < 0: ret -1
                 candidate[0].binding_count += 1
             i += 1
-        ret _style(tree, specimen, candidate)
+        ret _style(tree, specimen, candidate, specimen[0].env)
 
 fn _commit(window:*TzAppWindow, job:*SpecimenWork) -> int:
     unsafe:
@@ -138,7 +222,7 @@ fn _commit(window:*TzAppWindow, job:*SpecimenWork) -> int:
         if _mount(tree, specimen, replacement, &job[0].update.frame) != 0 || tzgui.preview.preview_accept(&specimen[0].session, &job[0].update) != 0:
             if replacement[0].root > 0: tzgui.widget_remove(tree, replacement[0].root)
             free(replacement)
-            if specimen[0].mounted != 0: _style(tree, specimen, specimen[0].mounted)
+            if specimen[0].mounted != 0: _style(tree, specimen, specimen[0].mounted, specimen[0].mounted[0].env)
             tzgui.widget_scroll_to(tree, specimen[0].viewport, x, y)
             ret -1
         previous:*MountedSpecimen = specimen[0].mounted
@@ -250,7 +334,9 @@ fn design_specimen_refresh(window:*TzAppWindow, specimen:*TzDesignSpecimen, shee
             slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, specimen[0].viewport)
             if slot < 0: ret -1
             if tzgui.widget_set_colors(tree, specimen[0].mounted[0].root, tree[0].widgets[slot].bg, tree[0].widgets[slot].fg) < 0: ret -1
-            if _style(tree, specimen, specimen[0].mounted) < 0: ret -1
+            if _style(tree, specimen, specimen[0].mounted, env) < 0:
+                if _style(tree, specimen, specimen[0].mounted, specimen[0].mounted[0].env) < 0: ret -1
+                _report(window, specimen, "The stylesheet does not fit this specimen viewport")
         ret design_specimen_schedule(window, specimen)
 
 fn design_specimen_press(window:*TzAppWindow, specimen:*TzDesignSpecimen, widget:int) -> int:

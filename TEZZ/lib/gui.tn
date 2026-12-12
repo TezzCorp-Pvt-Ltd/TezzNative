@@ -27,6 +27,22 @@ struct GuiEvent:
   mods:int
   data:int
 
+struct GuiSurfaceTextStyle:
+  x:int
+  y:int
+  color:int
+  pixel_size:int
+  weight:int
+  clip_left:int
+  clip_top:int
+  clip_right:int
+  clip_bottom:int
+
+struct GuiSurfaceFont:
+  paint:fn(*GuiSurface,str,str,*GuiSurfaceTextStyle,*char)->int
+  bounds:fn(str,int,int,str,*int,*char)->int
+  context:*char
+
 static let g_event_q:TzEventQueue
 static let g_event_ready:int = 0
 static let g_mouse_x:int = 0
@@ -44,6 +60,7 @@ static let g_clip_y:int = 0
 static let g_clip_w:int = 0
 static let g_clip_h:int = 0
 static let g_memory_font:bool = false
+static let g_surface_font:*GuiSurfaceFont
 
 struct GuiDrawBackend:
   surface:*char
@@ -109,6 +126,11 @@ fn _use_memory_font(enabled:bool) -> bool:
   previous:bool = g_memory_font
   g_memory_font = enabled
   ret previous
+
+fn _use_surface_font(font:*GuiSurfaceFont) -> *GuiSurfaceFont:
+  old:*GuiSurfaceFont = g_surface_font
+  g_surface_font = font
+  ret old
 
 fn _gui_event_ensure_ready() -> int:
   if g_event_ready == 0:
@@ -226,6 +248,35 @@ fn _fill_xrgb(s:*GuiSurface, x:int, y:int, w:int, h:int, color:int) -> bool:
         col += 1
       row += 1
   ret true
+
+fn _surface_valid(s:*GuiSurface) -> bool:
+  if s == 0 || s[0].addr == 0 || s[0].bpp != 32 || (s[0].addr as int) % 4 != 0:
+    ret false
+  if s[0].width < 1 || s[0].width > 8192 || s[0].height < 1 || s[0].height > 8192:
+    ret false
+  ret s[0].pitch >= s[0].width * 4 && s[0].pitch % 4 == 0 && s[0].pitch / 4 <= 2147483647
+
+// Draw directly into a caller-owned XRGB surface without selecting a desktop window.
+fn gui_surface_fill(s:*GuiSurface, x:int, y:int, w:int, h:int, color:int) -> int:
+  if !_surface_valid(s) || color < 0: ret -1
+  if w <= 0 || h <= 0 || x >= s[0].width || y >= s[0].height: ret 0
+  if x <= 0 - w || y <= 0 - h: ret 0
+  left:int = x
+  top:int = y
+  if left < 0: left = 0
+  if top < 0: top = 0
+  right:int = s[0].width
+  bottom:int = s[0].height
+  if x <= right - w: right = x + w
+  if y <= bottom - h: bottom = y + h
+  if g_clip_enabled != 0:
+    if g_clip_x > left: left = g_clip_x
+    if g_clip_y > top: top = g_clip_y
+    right = _gui_min(right, g_clip_x + g_clip_w)
+    bottom = _gui_min(bottom, g_clip_y + g_clip_h)
+  if right <= left || bottom <= top: ret 0
+  if _fill_xrgb(s, left, top, right - left, bottom - top, color): ret 0
+  ret -1
 
 fn gui_clear(s:*GuiSurface, color:int) -> int:
   if s == 0 || s[0].addr == 0:
@@ -673,20 +724,33 @@ fn gui_text_style(s:*GuiSurface, x:int, y:int, text:str, color:int, pixel_size:i
     ret 0
   if _draw_text(s, x, y, text, color, pixel_size, weight, family): ret 0
   if g_memory_font:
-    if s == 0 || s[0].addr == 0 || s[0].bpp != 32: ret -1
-    style:[int;9] = [x, y, color, pixel_size, weight, 0, 0, s[0].width, s[0].height]
-    if g_clip_enabled != 0:
-      style[5] = g_clip_x
-      style[6] = g_clip_y
-      style[7] = g_clip_x + g_clip_w
-      style[8] = g_clip_y + g_clip_h
-    unsafe:
-      ret gui_win.fb_memory_text(s[0].addr as *u32, s[0].width, s[0].height, s[0].pitch / 4, text, &style[0], 0 as *int)
+    if g_surface_font != 0 && g_surface_font[0].paint != 0:
+      if !_surface_valid(s): ret -1
+      style:GuiSurfaceTextStyle = _surface_text_style(s, x, y, color, pixel_size, weight)
+      if style.clip_left >= style.clip_right || style.clip_top >= style.clip_bottom: ret 0
+      paint:fn(*GuiSurface,str,str,*GuiSurfaceTextStyle,*char)->int = g_surface_font[0].paint
+      ret paint(s, text, family, &style, g_surface_font[0].context)
+    ret gui_surface_text(s, x, y, text, color, pixel_size, weight)
   if g_clip_enabled != 0 && s != 0 && s[0].addr == os.fb_addr() && os.fb_host_windowing() != 0:
     bounds:[int;4] = [g_clip_x, g_clip_y, g_clip_x + g_clip_w, g_clip_y + g_clip_h]
     unsafe:
       ret os.fb_text_style_clip(x, y, text, color, pixel_size, weight, family, &bounds[0])
   ret os.fb_text_style(x, y, text, color, pixel_size, weight, family)
+
+fn _surface_text_style(s:*GuiSurface, x:int, y:int, color:int, pixel_size:int, weight:int) -> GuiSurfaceTextStyle:
+  style:GuiSurfaceTextStyle = GuiSurfaceTextStyle{x:x, y:y, color:color, pixel_size:pixel_size, weight:weight, clip_right:s[0].width, clip_bottom:s[0].height}
+  if g_clip_enabled != 0:
+    style.clip_left = g_clip_x
+    style.clip_top = g_clip_y
+    style.clip_right = _gui_min(s[0].width, g_clip_x + g_clip_w)
+    style.clip_bottom = _gui_min(s[0].height, g_clip_y + g_clip_h)
+  ret style
+
+fn gui_surface_text(s:*GuiSurface, x:int, y:int, text:str, color:int, pixel_size:int, weight:int) -> int:
+  if !_surface_valid(s) || text == 0: ret -1
+  style:GuiSurfaceTextStyle = _surface_text_style(s, x, y, color, pixel_size, weight)
+  unsafe:
+    ret gui_win.fb_memory_text(s[0].addr as *u32, s[0].width, s[0].height, s[0].pitch / 4, text, (&style) as *int, 0 as *int)
 
 fn gui_text_measure(text:str, pixel_size:int, weight:int, family:str) -> int:
   if text == 0:
@@ -697,10 +761,17 @@ fn gui_text_measure(text:str, pixel_size:int, weight:int, family:str) -> int:
 // Bounds are left, top, right and bottom relative to the text draw position.
 fn gui_text_bounds(text:str, pixel_size:int, weight:int, family:str, bounds:*int) -> int:
   if g_memory_font:
-    style:[int;9] = [0, 0, 0, pixel_size, weight, 0, 0, 0, 0]
-    unsafe:
-      ret gui_win.fb_memory_text(0 as *u32, 0, 0, 0, text, &style[0], bounds)
+    if g_surface_font != 0 && g_surface_font[0].bounds != 0:
+      if text == 0: ret -1
+      measure:fn(str,int,int,str,*int,*char)->int = g_surface_font[0].bounds
+      ret measure(text, pixel_size, weight, family, bounds, g_surface_font[0].context)
+    ret gui_surface_text_bounds(text, pixel_size, weight, bounds)
   ret os.fb_text_bounds(text, pixel_size, weight, family, bounds)
+
+fn gui_surface_text_bounds(text:str, pixel_size:int, weight:int, bounds:*int) -> int:
+  style:[int;9] = [0, 0, 0, pixel_size, weight, 0, 0, 0, 0]
+  unsafe:
+    ret gui_win.fb_memory_text(0 as *u32, 0, 0, 0, text, &style[0], bounds)
 
 fn gui_button(s:*GuiSurface, x:int, y:int, w:int, h:int, label:str) -> int:
   // Simple boxed button (no input handling yet).

@@ -26,6 +26,12 @@ support notes.
 
 ### Live GUI tools and tests
 
+- Added project-widget selection and scoped width, height, and Grid placement
+  editing to the TCSS Designer. Layout validation keeps the last working view.
+- Added a retained single-line UTF-8 editor with selection, undo and redo,
+  host clipboard callbacks, and input-method commits for custom surfaces.
+- Added replaceable font callbacks for managed surfaces and a freestanding
+  XRGB fill and bitmap text contract.
 - The visual TCSS Designer can render a project's preview component with
   unsaved stylesheet edits. The full-app preview can wait for the first
   rendered frame and open the app's live inspector.
@@ -59,6 +65,10 @@ support notes.
 
 ### Retained layers and frame pacing
 
+- Added opt-in direct EGL presentation on compatible X11 windows, with
+  on-demand CPU synchronization and software recovery.
+- Ordinary Win32 windows can keep native editors and lists above the
+  retained Direct3D 11 surface. Parent snapshots preserve the live GPU frame.
 - Linux retained GPU drawing and readback are limited to the changed region.
   A matched Workspace benchmark measures software and GPU paths with a
   100,000-row data model.

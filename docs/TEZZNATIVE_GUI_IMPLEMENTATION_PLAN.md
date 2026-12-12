@@ -852,6 +852,44 @@ application presentation and memory is the host working set.
 [Widget benchmark](../benchmarks/gui/widget_index.tn) ·
 [Responsive component preview](GUI_CORE.md#live-inspector-preview-and-tests)
 
+### Phase 23 · Compositor surfaces and visual layout authoring
+
+**Status** · Portable surface primitives, retained input, project widget
+selection, and direct X11 presentation are implemented and verified on the
+available ARM and Intel systems. The physical deferrals in Phase 21 apply.
+
+- A compositor can register font measurement and clipped paint callbacks
+  for each managed surface. A portable XRGB renderer and the shared bitmap
+  font provider link with no C runtime or desktop libraries. The
+  freestanding test also checks hosted-C lowering of a managed GUI program.
+- A retained single-line editor adds UTF-8 text, caret and selection,
+  bounded history, and optional clipboard callbacks to compositor-owned
+  surfaces. A host can deliver a complete input-method commit as one edit.
+- The visual TCSS Designer selects live project widgets, edits scoped width
+  and height, and changes Grid placement. It preserves the working view and
+  history when an authored layout fails validation.
+- With `TEZZ_GUI_EGL_WINDOW=1`, compatible X11 surfaces present a complete
+  retained EGL scene directly. The runtime synchronizes its CPU backing
+  only when software access or recovery requires it. Native X11 children
+  preserve their clip boundaries. The default path keeps damage-region
+  readback for small updates, and Wayland continues to use shared memory.
+- In a 1000 × 700 Xvfb comparison on the Intel RTX 3060, a full direct
+  update took 4.13 ms and the offscreen readback path took 4.02 ms. This
+  establishes direct presentation and exact output in that session.
+- Ordinary Win32 windows can present retained Direct3D 11 content under
+  native edit and collection windows. The mixed-window contract exercises
+  child placement, focus, text selection, parent snapshots, and DXGI loss
+  recovery.
+
+Freestanding managed-window integration, direct GPU glyph rasterization,
+Wayland presentation without readback, and full grapheme and IME preedit
+support remain open. A partially clipped native Win32 editor can leave
+stale pixels in GDI or during its initial paint. This was reproduced on
+both Windows machines.
+
+[Surface and font contract](GUI_CORE.md#host-provided-framebuffers) ·
+[Project layout authoring](GUI_CORE.md#visual-tcss-authoring)
+
 ## Desktop foundation · Phases 1–5
 
 | Phase | Work | Acceptance |

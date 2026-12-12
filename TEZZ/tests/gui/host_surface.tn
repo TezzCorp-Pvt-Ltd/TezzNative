@@ -28,6 +28,53 @@ fn blank(pixels:*u32, count:int) -> int:
             i += 1
     ret 0
 
+struct FontProbe:
+    measured:int
+    painted:int
+
+fn font_bounds(text:str, size:int, weight:int, family:str, bounds:*int, context:*char) -> int:
+    unsafe:
+        probe:*FontProbe = context as *FontProbe
+        probe[0].measured += 1
+        if bounds != 0:
+            bounds[0] = 0
+            bounds[1] = 0
+            bounds[2] = 10
+            bounds[3] = 8
+    ret 10
+
+fn font_paint(surface:*GuiSurface, text:str, family:str, style:*GuiSurfaceTextStyle, context:*char) -> int:
+    unsafe:
+        probe:*FontProbe = context as *FontProbe
+        probe[0].painted += 1
+        if style[0].x < style[0].clip_left || style[0].y < style[0].clip_top: ret -1
+        ret gui.gui_surface_fill(surface, style[0].x, style[0].y, 10, 8, 0x7A27D6)
+
+fn exercise_font() -> int:
+    pixels:[u32;1024]
+    app:TzApp = TzApp{}
+    window:TzAppWindow = TzAppWindow{}
+    probe:FontProbe = FontProbe{}
+    unsafe:
+        defer tzgui.app.app_deinit(&app)
+        surface:GuiSurface = GuiSurface{addr:(&pixels[0]) as *char,width:32,height:32,pitch:128,bpp:32}
+        if tzgui.app.app_set_clock(&app, 1) != 0 || tzgui.app.app_open_surface(&app, &window, &surface, sizeof(pixels), 96) != 0: ret -1
+        label:TzWidgetSpec = TzWidgetSpec{kind:2,visible:1,x:4,y:4,w:24,h:20,fg:0xFFFFFF,text:"Host font"}
+        if tzgui.tree.widget_add(&window.tree, &label) <= 0: ret -2
+        font:GuiSurfaceFont = GuiSurfaceFont{paint:font_paint,bounds:font_bounds,context:(&probe) as *char}
+        if tzgui.app.app_set_surface_font(&window, &font) != 0: ret -3
+        font.paint = 0 as fn(*GuiSurface,str,str,*GuiSurfaceTextStyle,*char)->int
+        if tzgui.app.app_step(&app) != 1 || probe.measured <= 0 || probe.painted <= 0: ret -4
+        color:u32 = 0x7A27D6 as u32
+        i:int = 0
+        while i < 1024 && pixels[i] != color: i += 1
+        if i == 1024: ret -5
+        painted:int = probe.painted
+        if tzgui.app.app_set_surface_font(&window, &font) != -1: ret -6
+        if tzgui.app.app_set_surface_font(&window, 0 as *GuiSurfaceFont) != 0 || tzgui.app.app_step(&app) != 1: ret -7
+        if probe.painted != painted || pixels[i] == color: ret -8
+    ret 0
+
 fn main() -> int:
     first:[u32;2560]
     second:[u32;2560]
@@ -84,5 +131,9 @@ fn main() -> int:
         if second[60] != 0xAABBCCDD as u32 || tzgui.app.app_surface_damage(&window, 1, &damage) != 0: ret 21
         if tzgui.app.app_close(&window) != 0 || tzgui.app.app_wait_timeout_ms(&app) != 0 || tzgui.app.app_step(&app) != 0: ret 22
         if second[0] != 0x2A4055 as u32 || tzgui.app.app_surface_damage(&window, 0, &damage) != -1: ret 23
-    say "PASS host surface ownership, pitch, input, partial damage, swaps and resize"
+    font_status:int = exercise_font()
+    if font_status != 0:
+        say "Host font error ", font_status
+        ret 32
+    say "PASS host surface ownership, pitch, input, partial damage, swaps, resize and font fallback"
     ret 0
