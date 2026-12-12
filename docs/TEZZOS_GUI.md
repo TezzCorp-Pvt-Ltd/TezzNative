@@ -1,5 +1,10 @@
 # TEZZOS GUI boot and driver integration
 
+The [TEZZ-OS Nova kernel](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS) mounts
+TezzNative widgets in its own x64 Limine framebuffer. Its `desktop` command
+uses Nova's kernel allocator, timer, i8042 and USB HID input, and RAM-backed
+filesystem. See the [Nova integration guide](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/blob/main/docs/nova_desktop.md).
+
 The [reference desktop](../TEZZ/examples/tezzos/desktop.tn) uses the same
 TezzNative widgets, layout, focus, and editing API as hosted apps. It runs
 without a C runtime, desktop libraries, or an installed operating system.
@@ -63,11 +68,10 @@ reference application. Call `app_open_surface` with a mapped XRGB drawing
 buffer, deliver normalized seat events on the GUI thread, and publish the
 damage rectangles to the scanout provider.
 
-An independent TEZZOS kernel still needs physical device discovery, its own
-page tables and allocator, interrupt-driven input and wakeup, and device
-drivers for its physical display and input controllers. The Intel and
-Snapdragon hosts run QEMU for the boot gate. Their native GPU and host input
-drivers are exercised by the Windows and Linux desktop suites.
+Nova provides the x64 kernel integration. The firmware reference continues to
+exercise ARM64 and x64 in QEMU. Native ARM64 Nova boot, physical device
+verification, and vendor display drivers remain open. The Windows and Linux
+desktop suites exercise their respective GPU and host input drivers.
 
 [UEFI console protocols](https://uefi.org/specs/UEFI/2.11/12_Protocols_Console_Support.html) ·
 [UEFI boot services](https://uefi.org/specs/UEFI/2.11/07_Services_Boot_Services.html) ·
