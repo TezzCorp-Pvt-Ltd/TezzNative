@@ -1,0 +1,240 @@
+import "event"
+import "frame"
+import "gui_win"
+import "str"
+import "task"
+import "tzgui"
+import "tzgui.app"
+import "tzgui.binding"
+import "tzgui.controls"
+import "tzgui.geometry"
+import "tzgui.observable"
+import "tzgui.state"
+import "tzgui.work"
+
+struct FormRow:
+    text:str
+
+struct SharedForm:
+    name:TzValue<str>
+    options:TzValue<bool>
+    size:TzValue<int>
+    rows:TzObservableList<FormRow>
+    delivered:int
+    released:int
+    validated:int
+
+struct FormView:
+    field:int
+    status:int
+    label:int
+    rows:int
+    row_calls:int
+    slider:TzControl
+    check:TzControl
+
+fn validate(value:str, context:*char) -> str:
+    unsafe:
+        let model = context as *SharedForm
+        model[0].validated = model[0].validated + 1
+    if str.str_contains(value, "@") != 0: ret "Invalid name."
+    ret ""
+
+fn last_row(window:*TzAppWindow, widget:int, model:*TzObservableList<FormRow>, context:*char) -> int:
+    unsafe:
+        view:*FormView = context as *FormView
+        view[0].row_calls = view[0].row_calls + 1
+        count:int = tzgui.observable.list_count<FormRow>(model)
+        if count == 0: ret tzgui.widget_set_text_copy(&window[0].tree, widget, "")
+        row:FormRow
+        if tzgui.observable.list_read<FormRow>(model, count - 1, &row) < 0: ret -1
+        ret tzgui.widget_set_text_copy(&window[0].tree, widget, row.text)
+
+fn add(tree:*TzWidgetTree, kind:int, y:int) -> int:
+    spec:TzWidgetSpec = TzWidgetSpec{kind:kind, visible:1, x:10, y:y, w:280, h:28, bg:0x14283A, fg:0xFFFFFF}
+    unsafe:
+        ret tzgui.widget_add(tree, &spec)
+
+fn mount(window:*TzAppWindow, model:*SharedForm, view:*FormView, mode:int) -> int:
+    unsafe:
+        tree:*TzWidgetTree = &window[0].tree
+        view[0].field = add(tree, 1, 10)
+        view[0].status = add(tree, 2, 42)
+        view[0].label = add(tree, 2, 74)
+        view[0].rows = add(tree, 2, 106)
+        config:TzEditBindingOptions = TzEditBindingOptions{mode:mode, limit:64, label:"Shared name", required:true, error_widget:view[0].status, validate:validate, context:model as *char}
+        if tzgui.binding.bind_edit(window, view[0].field, &model[0].name, &config) < 0: ret 1
+        if tzgui.binding.bind_text(window, view[0].label, &model[0].name) < 0: ret 2
+        if tzgui.binding.bind_text(window, view[0].label, &model[0].name) >= 0: ret 3
+        if tzgui.binding.bind_list<FormRow>(window, view[0].rows, &model[0].rows, last_row, view as *char) < 0: ret 4
+        bounds:TzWidgetSpec = TzWidgetSpec{visible:1, x:10, y:138, w:280, h:28, bg:0x14283A, fg:0xFFFFFF, text:"Control size"}
+        view[0].slider = TzControl{kind:TZ_CONTROL_SLIDER, minimum:1, maximum:9, step:1}
+        if tzgui.controls.control_mount(tree, 1, &bounds, &view[0].slider) <= 0: ret 5
+        if tzgui.binding.bind_control_int(window, &view[0].slider, &model[0].size, true) < 0: ret 6
+        if tzgui.binding.bind_enabled(window, view[0].slider.widget, &model[0].options) < 0: ret 7
+        bounds.y = 170
+        bounds.text = "Show options"
+        view[0].check = TzControl{kind:TZ_CONTROL_CHECK}
+        if tzgui.controls.control_mount(tree, 2, &bounds, &view[0].check) <= 0: ret 8
+        if tzgui.binding.bind_control_bool(window, &view[0].check, &model[0].options, true) < 0: ret 9
+        if tzgui.binding.bind_visible(window, view[0].rows, &model[0].options) < 0: ret 10
+    ret 0
+
+fn equal_editor(window:*TzAppWindow, field:int, expected:str) -> bool:
+    unsafe:
+        value:[char;257]
+        ret tzgui.binding.edit_draft_get(window, field, &value[0], 257) >= 0 && str.str_eq((&value[0]) as str, expected) != 0
+
+fn equal_widget(window:*TzAppWindow, widget:int, expected:str) -> bool:
+    unsafe:
+        tree:*TzWidgetTree = &window[0].tree
+        slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, widget)
+        ret slot >= 0 && str.str_eq(tree[0].widgets[slot].text as str, expected) != 0
+
+fn fire(window:*TzAppWindow, kind:int, key:int, data:int, value:int) -> int:
+    ev:GuiEvent = GuiEvent{kind:kind, key:key, data:data, x:value}
+    unsafe:
+        ret tzgui.app.app_send_event(window, &ev)
+
+fn confirm_edits(model:*SharedForm, first:*TzAppWindow, left:*FormView, second:*TzAppWindow, right:*FormView) -> int:
+    unsafe:
+        if !equal_editor(first, left[0].field, "Ada") || !equal_editor(second, right[0].field, "Ada"): ret 1
+        handle:int = tzgui.binding.edit_handle(first, left[0].field)
+        if tzgui.binding.edit_draft_set(first, left[0].field, "") < 0: ret 2
+        if fire(first, TZ_EVENT_EDIT, TZ_EDIT_CHANGED, handle, 0) != 0 || model[0].validated != 0: ret 3
+        if fire(first, TZ_EVENT_EDIT, TZ_EDIT_SUBMIT, handle, 0) != 0 || !equal_widget(first, left[0].status, "Required."): ret 4
+        if tzgui.binding.edit_draft_set(first, left[0].field, "bad@example") != 0: ret 5
+        if tzgui.binding.edit_commit(first, left[0].field) != TZ_EDIT_REJECTED || !equal_widget(first, left[0].status, "Invalid name."): ret 6
+        if !equal_editor(first, left[0].field, "bad@example") || !equal_editor(second, right[0].field, "Ada"): ret 7
+        if tzgui.binding.edit_draft_set(first, left[0].field, "Léa 東京") != 0: ret 8
+        if fire(first, TZ_EVENT_EDIT, TZ_EDIT_SUBMIT, handle, 0) != 0 || !equal_editor(second, right[0].field, "Léa 東京"): ret 9
+        if !equal_widget(second, right[0].label, "Léa 東京") || !equal_widget(first, left[0].status, ""): ret 10
+        if tzgui.binding.edit_draft_set(second, right[0].field, "Lin") != 0: ret 11
+        if fire(second, TZ_EVENT_EDIT, TZ_EDIT_CHANGED, tzgui.binding.edit_handle(second, right[0].field), 0) != 0: ret 12
+        if !equal_editor(first, left[0].field, "Lin") || !equal_widget(first, left[0].label, "Lin"): ret 13
+        let changes = tzgui.observable.value_changes<str>(&model[0].name)
+        if tzgui.binding.edit_commit(first, left[0].field) != TZ_EDIT_UNCHANGED || tzgui.observable.changes_revision(changes) != 2: ret 14
+        if tzgui.binding.edit_draft_set(first, left[0].field, "Discard this") != 0 || tzgui.binding.edit_reset(first, left[0].field) != 0: ret 15
+        if !equal_editor(first, left[0].field, "Lin"): ret 16
+    ret 0
+
+fn confirm_bindings(model:*SharedForm, first:*TzAppWindow, left:*FormView, second:*TzAppWindow, right:*FormView) -> int:
+    unsafe:
+        if tzgui.controls.control_value(&left[0].slider) != 4 || tzgui.controls.control_value(&right[0].slider) != 4: ret 1
+        if fire(first, TZ_EVENT_ACCESS, TZ_ACCESS_SET_VALUE, left[0].slider.widget, 7) != 0: ret 2
+        if tzgui.observable.value_get<int>(&model[0].size) != 7 || tzgui.controls.control_value(&right[0].slider) != 7: ret 3
+        if fire(first, TZ_EVENT_ACCESS, TZ_ACCESS_PRESS, left[0].check.widget, 0) != 0: ret 4
+        if tzgui.observable.value_get<bool>(&model[0].options) || tzgui.controls.control_value(&right[0].check) != 0: ret 5
+        let tree = &second[0].tree
+        slider:int = tzgui.geometry._tree_widget_slot_by_id(tree, right[0].slider.widget)
+        rows:int = tzgui.geometry._tree_widget_slot_by_id(tree, right[0].rows)
+        if slider < 0 || rows < 0 || tree[0].widgets[slider].enabled != 0 || tree[0].widgets[rows].visible != 0: ret 6
+        if tzgui.observable.value_set<bool>(&model[0].options, true) != 1 || tree[0].widgets[slider].enabled != 1 || tree[0].widgets[rows].visible != 1: ret 7
+        let changes = tzgui.observable.list_changes<FormRow>(&model[0].rows)
+        if tzgui.observable.changes_begin(changes) != 0: ret 8
+        if tzgui.observable.list_append<FormRow>(&model[0].rows, FormRow{text:"One"}) != 1: ret 9
+        if tzgui.observable.list_append<FormRow>(&model[0].rows, FormRow{text:"Two"}) != 1: ret 10
+        if left[0].row_calls != 1 || right[0].row_calls != 1 || tzgui.observable.changes_end(changes) != 0: ret 11
+        if left[0].row_calls != 2 || right[0].row_calls != 2 || !equal_widget(first, left[0].rows, "Two") || !equal_widget(second, right[0].rows, "Two"): ret 12
+        if tzgui.widget_remove(&first[0].tree, left[0].rows) < 0: ret 13
+        if tzgui.observable.list_append<FormRow>(&model[0].rows, FormRow{text:"Three"}) != 1 || left[0].row_calls != 2 || right[0].row_calls != 3: ret 14
+        old_edit:int = tzgui.binding.edit_handle(first, left[0].field)
+        if tzgui.widget_remove(&first[0].tree, left[0].field) < 0 || tzgui.binding.edit_handle(first, left[0].field) != 0: ret 15
+        if gui_win.fb_edit_get_text(old_edit, 0 as *char, 0) >= 0: ret 16
+    ret 0
+
+fn compute(context:*char) -> int:
+    sleep_ms(20)
+    ret 42
+
+fn wait_cancel(context:*char) -> int:
+    wait:int = 0
+    while wait < 500 && task.cancelled() == 0:
+        sleep_ms(1)
+        wait = wait + 1
+    ret 0
+
+fn unexpected(window:*TzAppWindow, result:int, context:*char) -> int:
+    ret -1
+
+fn completed(window:*TzAppWindow, result:int, context:*char) -> int:
+    if result != 42 || gui_win.fb_width() < 1: ret -1
+    unsafe:
+        model:*SharedForm = context as *SharedForm
+        model[0].delivered = model[0].delivered + 1
+        ret tzgui.observable.value_set<str>(&model[0].name, "Worker result")
+
+fn released(context:*char) -> int:
+    unsafe:
+        model:*SharedForm = context as *SharedForm
+        model[0].released = model[0].released + 1
+    ret 0
+
+fn confirm_workers(app:*TzApp, model:*SharedForm, first:*TzAppWindow, left:*FormView, second:*TzAppWindow, right:*FormView) -> int:
+    unsafe:
+        context:*char = model as *char
+        if tzgui.work.app_work(first, left[0].label, wait_cancel, unexpected, context, released) <= 0: ret 1
+        if tzgui.work.app_work(second, right[0].label, compute, completed, context, released) <= 0: ret 2
+        if tzgui.widget_remove(&first[0].tree, left[0].label) < 0: ret 3
+        deadline:int = gui_win.fb_time_us() + 2000000
+        while model[0].released < 2 && gui_win.fb_time_us() < deadline:
+            if tzgui.app.app_step(app) != 1: ret 4
+            sleep_ms(2)
+        if model[0].released != 2 || model[0].delivered != 1: ret 5
+        if !equal_editor(second, right[0].field, "Worker result") || !equal_widget(second, right[0].label, "Worker result"): ret 6
+        if tzgui.app.app_set_owner(first, second) != 0: ret 7
+        if tzgui.work.app_work(first, 0, wait_cancel, unexpected, context, released) <= 0: ret 8
+        if tzgui.observable.value_deinit<str>(&model[0].name) != 0: ret 9
+        if tzgui.binding.edit_handle(second, right[0].field) != 0 || second[0].tree.managed_editors != 0: ret 10
+        if tzgui.observable.text_init(&model[0].name, "Rebound") != 0: ret 11
+        config:TzEditBindingOptions = TzEditBindingOptions{mode:TZ_EDIT_FROM_MODEL, label:"Read-only value"}
+        if tzgui.binding.bind_edit(second, right[0].field, &model[0].name, &config) != 0: ret 12
+        if tzgui.binding.edit_commit(second, right[0].field) != TZ_EDIT_UNCHANGED || !equal_editor(second, right[0].field, "Rebound"): ret 13
+        if tzgui.binding.binding_remove(second, right[0].field, TZ_BIND_EDITOR) != 0: ret 14
+        config = TzEditBindingOptions{mode:TZ_EDIT_ON_SUBMIT, flags:TZ_EDIT_MULTILINE, label:"Multiline value"}
+        if tzgui.binding.bind_edit(second, right[0].field, &model[0].name, &config) != 0: ret 15
+        if tzgui.binding.edit_draft_set(second, right[0].field, "Line one\r\nLine two") != 0: ret 16
+        if tzgui.binding.edit_commit(second, right[0].field) != TZ_EDIT_ACCEPTED || str.str_eq(tzgui.observable.value_get<str>(&model[0].name), "Line one\nLine two") == 0: ret 17
+        if tzgui.app.app_close(second) != 0 || tzgui.app.app_step(app) != 0: ret 18
+        if first[0].app != 0 || second[0].app != 0 || tzgui.app.app_deinit(app) != 0 || model[0].released != 3: ret 19
+        if tzgui.observable.value_set<str>(&model[0].name, "Closed") != 1: ret 20
+        if tzgui.observable.list_append<FormRow>(&model[0].rows, FormRow{text:"Closed"}) != 1 || right[0].row_calls != 3: ret 21
+    ret 0
+
+fn main() -> int:
+    app:TzApp = TzApp{}
+    first:TzAppWindow = TzAppWindow{}
+    second:TzAppWindow = TzAppWindow{}
+    model:SharedForm = SharedForm{}
+    left:FormView = FormView{}
+    right:FormView = FormView{}
+    unsafe:
+        defer tzgui.observable.value_deinit<str>(&model.name)
+        defer tzgui.observable.value_deinit<bool>(&model.options)
+        defer tzgui.observable.value_deinit<int>(&model.size)
+        defer tzgui.observable.list_deinit<FormRow>(&model.rows)
+        defer tzgui.app.app_deinit(&app)
+        if tzgui.observable.text_init(&model.name, "Ada") != 0 || tzgui.observable.bool_init(&model.options, true) != 0: ret 1
+        if tzgui.observable.int_init(&model.size, 4) != 0 || tzgui.observable.list_init<FormRow>(&model.rows) != 0: ret 2
+        if tzgui.app.app_open(&app, &first, "Observable form", 320, 230) != 0: ret 3
+        if tzgui.app.app_open(&app, &second, "Observable mirror", 320, 230) != 0: ret 4
+        l:int = mount(&first, &model, &left, TZ_EDIT_ON_SUBMIT)
+        r:int = mount(&second, &model, &right, TZ_EDIT_ON_CHANGE)
+        if l != 0 || r != 0:
+            say("Mount check ", l, " ", r)
+            ret 5
+        if tzgui.app.app_step(&app) != 1: ret 6
+        let edits = confirm_edits(&model, &first, &left, &second, &right)
+        if edits != 0:
+            say("Edit check ", edits)
+            ret 7
+        let bindings = confirm_bindings(&model, &first, &left, &second, &right)
+        if bindings != 0:
+            say("Binding check ", bindings)
+            ret 8
+        let workers = confirm_workers(&app, &model, &first, &left, &second, &right)
+        if workers != 0:
+            say("Worker and lifetime check ", workers)
+            ret 9
+    say("PASS shared form edits, validation, control bindings, batched collections, worker delivery and disposal")
+    ret 0

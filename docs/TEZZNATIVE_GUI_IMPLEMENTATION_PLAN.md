@@ -588,7 +588,7 @@ the Inspector, and restore a saved layout.
 
 ### Phase 16 · Observable state and forms
 
-**Status** · Planned.
+**Status** · Implemented for the Windows and Linux desktop baseline.
 
 - Add typed observable values and collections. Bind model properties to
   text, values, visibility, and enablement across views.
@@ -599,6 +599,24 @@ the Inspector, and restore a saved layout.
 Verify two open views of one model, rejected edits, worker results, and
 subscription lifetime through removal and window closure.
 [WPF data binding](https://learn.microsoft.com/en-us/dotnet/desktop/wpf/data/)
+
+`tzgui.observable` supplies typed values and lists with nested batches,
+ordered subscriptions, owned UTF-8 text, and safe removal during delivery.
+`tzgui.binding` covers labels, visibility, enablement, native edit controls,
+sliders, toggles, progress, and custom collection presentations. Native fields
+support live validation, explicit submission, and read-only mirrors. Bound
+widgets detach when removed, when the window closes, or when the model closes.
+Background results update the model through the UI-thread work completion API.
+
+Native and bytecode checks on Windows ARM64, x64, and x86 and on Linux ARM64
+X11, Weston, and Sway cover shared values, rejected drafts, Unicode and line
+endings, batched records, and disposal. The hosted Linux i386 contract passes
+under X11 and Weston. A separate Linux accessibility client submitted valid
+and invalid text to the Profile Forms example, observed updates in the peer
+window, and verified the background task's shared result and enablement.
+Phase 17 tracks incremental model changes, remote paging, and accessible grids.
+[Observable state and validated forms](GUI_CORE.md#observable-state-and-validated-forms) ·
+[Profile Forms source](../TEZZ/examples/dx/profile_forms.tn)
 
 ### Phase 17 · Large data and accessible grids
 

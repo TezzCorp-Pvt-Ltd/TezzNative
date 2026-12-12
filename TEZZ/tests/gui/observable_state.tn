@@ -1,0 +1,148 @@
+import "str"
+import "tzgui.observable"
+
+struct WatchProbe:
+    own:int
+    removed:int
+    calls:int
+    released:int
+    last:int
+    on_late:int
+
+fn dropped(context:*char) -> int:
+    unsafe:
+        probe:*WatchProbe = context as *WatchProbe
+        probe[0].released = probe[0].released + 1
+    ret 0
+
+fn late(model:*TzValue<int>, context:*char) -> int:
+    unsafe:
+        probe:*WatchProbe = context as *WatchProbe
+        probe[0].on_late = probe[0].on_late + 1
+        probe[0].last = tzgui.observable.value_get<int>(model)
+    ret 0
+
+fn unexpected(model:*TzValue<int>, context:*char) -> int:
+    ret -90
+
+fn first(model:*TzValue<int>, context:*char) -> int:
+    unsafe:
+        probe:*WatchProbe = context as *WatchProbe
+        probe[0].calls = probe[0].calls + 1
+        value:int = tzgui.observable.value_get<int>(model)
+        if value != 8 || probe[0].released != 0: ret -91
+        if tzgui.observable.value_set<int>(model, value) != 0 || tzgui.observable.value_set<int>(model, value + 1) != -1: ret -92
+        let changes = tzgui.observable.value_changes<int>(model)
+        if tzgui.observable.changes_unwatch(changes, probe[0].removed) != 1: ret -93
+        if tzgui.observable.value_watch<int>(model, late, context, dropped) <= 0: ret -94
+        if tzgui.observable.changes_unwatch(changes, probe[0].own) != 1 || probe[0].released != 0: ret -95
+    ret 0
+
+fn value_contract() -> int:
+    model:TzValue<int> = TzValue<int>{}
+    probe:WatchProbe = WatchProbe{}
+    unsafe:
+        if tzgui.observable.int_init(&model, 3) != 0: ret 1
+        defer tzgui.observable.value_deinit<int>(&model)
+        changes:*TzChanges = tzgui.observable.value_changes<int>(&model)
+        if tzgui.observable.changes_end(changes) != -1: ret 2
+        probe.own = tzgui.observable.value_watch<int>(&model, first, (&probe) as *char, dropped)
+        probe.removed = tzgui.observable.value_watch<int>(&model, unexpected, (&probe) as *char, dropped)
+        if probe.own <= 0 || probe.removed <= probe.own: ret 3
+        if tzgui.observable.changes_begin(changes) != 0 || tzgui.observable.changes_begin(changes) != 0: ret 4
+        if tzgui.observable.value_set<int>(&model, 7) != 1 || tzgui.observable.value_set<int>(&model, 8) != 1: ret 5
+        if tzgui.observable.value_set<int>(&model, 8) != 0 || tzgui.observable.changes_end(changes) != 0: ret 6
+        if probe.calls != 0 || tzgui.observable.changes_revision(changes) != 0: ret 7
+        if tzgui.observable.changes_end(changes) != 0: ret 8
+        if probe.calls != 1 || probe.released != 2 || probe.on_late != 0 || tzgui.observable.changes_revision(changes) != 1: ret 9
+        let failing = tzgui.observable.value_watch<int>(&model, unexpected, 0 as *char, 0 as fn(*char)->int)
+        if failing <= 0: ret 10
+        if tzgui.observable.value_set<int>(&model, 9) != -90 || probe.on_late != 1 || probe.last != 9: ret 11
+        if tzgui.observable.value_get<int>(&model) != 9 || tzgui.observable.changes_revision(changes) != 2: ret 12
+        if tzgui.observable.value_deinit<int>(&model) != 0 || probe.released != 3: ret 13
+        if tzgui.observable.changes_revision(changes) != -1: ret 14
+    ret 0
+
+struct Row:
+    key:i64
+    amount:float
+    name:str
+
+struct ListProbe:
+    calls:int
+    count:int
+
+fn list_changed(model:*TzObservableList<Row>, context:*char) -> int:
+    unsafe:
+        probe:*ListProbe = context as *ListProbe
+        probe[0].calls = probe[0].calls + 1
+        probe[0].count = tzgui.observable.list_count<Row>(model)
+        if tzgui.observable.list_append<Row>(model, Row{key:99}) != -1: ret -96
+    ret 0
+
+fn list_contract() -> int:
+    rows:TzObservableList<Row> = TzObservableList<Row>{}
+    probe:ListProbe = ListProbe{}
+    result:Row = Row{}
+    unsafe:
+        if tzgui.observable.list_init<Row>(&rows) != 0: ret 1
+        defer tzgui.observable.list_deinit<Row>(&rows)
+        if tzgui.observable.list_watch<Row>(&rows, list_changed, (&probe) as *char, 0 as fn(*char)->int) <= 0: ret 2
+        let changes = tzgui.observable.list_changes<Row>(&rows)
+        if tzgui.observable.changes_begin(changes) != 0: ret 3
+        i:int = 0
+        while i < 20:
+            if tzgui.observable.list_append<Row>(&rows, Row{key:i, amount:3.25, name:"row"}) != 1: ret 4
+            i = i + 1
+        if tzgui.observable.list_insert<Row>(&rows, 5, Row{key:33, amount:6.5, name:"inserted"}) != 1: ret 5
+        if tzgui.observable.list_set<Row>(&rows, 1, Row{key:44, amount:9.75, name:"replaced"}) != 1: ret 6
+        if tzgui.observable.list_remove<Row>(&rows, 4) != 1 || tzgui.observable.list_remove<Row>(&rows, 20) != -1: ret 7
+        if probe.calls != 0 || tzgui.observable.changes_end(changes) != 0 || probe.count != 20 || probe.calls != 1: ret 8
+        if tzgui.observable.list_read<Row>(&rows, 1, &result) != 0 || result.key != 44 || result.amount != 9.75 || str.str_eq(result.name, "replaced") == 0: ret 9
+        if tzgui.observable.list_read<Row>(&rows, 4, &result) != 0 || result.key != 33 || result.amount != 6.5: ret 10
+        if tzgui.observable.list_read<Row>(&rows, 5, &result) != 0 || result.key != 5 || result.amount != 3.25: ret 11
+        if tzgui.observable.list_read<Row>(&rows, 19, &result) != 0 || result.key != 19 || tzgui.observable.list_read<Row>(&rows, -1, &result) != -1: ret 12
+        if tzgui.observable.list_move<Row>(&rows, 1, 19) != 1 || tzgui.observable.list_read<Row>(&rows, 19, &result) != 0 || result.key != 44: ret 13
+        if tzgui.observable.list_move<Row>(&rows, 19, 1) != 1 || tzgui.observable.list_read<Row>(&rows, 1, &result) != 0 || result.key != 44: ret 14
+        if tzgui.observable.list_move<Row>(&rows, 1, 1) != 0 || tzgui.observable.list_move<Row>(&rows, 20, 1) != -1: ret 15
+        if tzgui.observable.list_clear<Row>(&rows) != 1 || tzgui.observable.list_clear<Row>(&rows) != 0 || probe.count != 0 || probe.calls != 4: ret 16
+    ret 0
+
+fn text_contract() -> int:
+    model:TzValue<str> = TzValue<str>{}
+    number:TzValue<float> = TzValue<float>{}
+    input:[char;16]
+    unsafe:
+        memcpy(&input[0], "initial" as *char, 8)
+        if tzgui.observable.text_init(&model, (&input[0]) as str) != 0: ret 1
+        defer tzgui.observable.value_deinit<str>(&model)
+        memcpy(&input[0], "updated" as *char, 8)
+        if str.str_eq(tzgui.observable.value_get<str>(&model), "initial") == 0: ret 2
+        if tzgui.observable.value_set<str>(&model, (&input[0]) as str) != 1: ret 3
+        memcpy(&input[0], "changed buffer" as *char, 15)
+        if str.str_eq(tzgui.observable.value_get<str>(&model), "updated") == 0: ret 4
+        if tzgui.observable.value_set<str>(&model, 0 as str) != -1 || tzgui.observable.value_set<str>(&model, "updated") != 0: ret 5
+        input[0] = 255 as char
+        input[1] = 0 as char
+        if tzgui.observable.value_set<str>(&model, (&input[0]) as str) != -1: ret 6
+        if tzgui.observable.float_init(&number, 1.25) != 0: ret 7
+        defer tzgui.observable.value_deinit<float>(&number)
+        if tzgui.observable.value_set<float>(&number, 2.75) != 1 || tzgui.observable.value_set<float>(&number, 2.75) != 0: ret 8
+        if tzgui.observable.value_get<float>(&number) != 2.75: ret 9
+    ret 0
+
+fn main() -> int:
+    let value = value_contract()
+    if value != 0:
+        say("Observable value check ", value)
+        ret 1
+    let list = list_contract()
+    if list != 0:
+        say("Observable list check ", list)
+        ret 2
+    let text = text_contract()
+    if text != 0:
+        say("Owned value check ", text)
+        ret 3
+    say("PASS typed values and records, nested batches, reentrant observer removal and owned UTF-8")
+    ret 0

@@ -120,6 +120,13 @@ fn app_close(window:*TzAppWindow) -> int:
     window[0].closing = 1
     ret 0
 
+fn _window_closing(window:*TzAppWindow) -> bool:
+    if window == 0 || window[0].app == 0: ret true
+    while window != 0:
+        if window[0].closing != 0 || window[0].app == 0: ret true
+        window = window[0].owner
+    ret false
+
 fn app_invalidate_canvas(window:*TzAppWindow) -> int:
     if window == 0 || window[0].app == 0: ret -1
     window[0].canvas_dirty = 1
@@ -135,7 +142,7 @@ fn app_set_icon(window:*TzAppWindow, kind:int, primary:int, accent:int) -> int:
     ret gui_win.fb_set_app_icon(kind, primary, accent)
 
 fn _timer(window:*TzAppWindow, component:int, delay_ms:int, repeat_ms:int, callback:fn(*TzAppWindow,*char)->int, data:*char, release:fn(*char)->int, cancel_ready:fn(*char)->bool) -> int:
-    if window == 0 || window[0].app == 0 || window[0].closing != 0 || callback == 0:
+    if _window_closing(window) || callback == 0:
         ret -1
     if delay_ms < 0 || repeat_ms < 0 || delay_ms > 9223372036854775 || repeat_ms > 9223372036854775:
         ret -1
@@ -207,7 +214,7 @@ fn _run_timers(app:*TzApp, now:int) -> int:
     timer:*TzAppTimer = app[0].timers
     while timer != 0 && timer[0].id <= limit:
         window:*TzAppWindow = timer[0].window
-        if window == 0 || window[0].closing != 0 || (timer[0].component > 0 && tzgui.geometry._tree_widget_slot_by_id(&window[0].tree, timer[0].component) < 0):
+        if _window_closing(window) || (timer[0].component > 0 && tzgui.geometry._tree_widget_slot_by_id(&window[0].tree, timer[0].component) < 0):
             timer[0].cancelled = 1
         if timer[0].cancelled == 0 && now >= timer[0].due:
             if tzgui_native.window_select(&window[0].native) != 0: ret -1
@@ -284,6 +291,12 @@ fn _dispatch(window:*TzAppWindow, ev:*GuiEvent) -> int:
                     tzgui.interaction.tree_focus_next(tree, ev[0].mods & 1)
                     _apply_editor_focus(tree)
                 ret 0
+        if ev[0].kind == TZ_EVENT_EDIT && (ev[0].key == TZ_EDIT_CHANGED || ev[0].key == TZ_EDIT_SUBMIT):
+            anchor:int = tzgui.component.component_editor(tree, ev[0].data)
+            if anchor > 0:
+                handled:int = tzgui.widgets._widget_editor_event(tree, anchor, ev)
+                if handled < 0: ret handled
+                if handled > 0: ret 0
         if ev[0].kind == TZ_EVENT_ACCESS:
             handled:int = tzgui.accessibility.access_virtual_event(tree, ev)
             if handled < 0: ret handled
@@ -353,6 +366,7 @@ fn _render_frame(window:*TzAppWindow, measure:bool) -> int:
         if prepare != 0 && prepare(window, resized) < 0: ret -1
         if window[0].closing != 0: ret 0
         if tzgui_native.window_select(&window[0].native) != 0: ret -1
+        if tree[0].managed_editors != 0 && tzgui.widgets._widget_sync_editors(tree) < 0: ret -1
         if measure:
             now:int = gui_win.fb_time_us()
             window[0].frame_timing.prepare_us = now - started
@@ -414,11 +428,8 @@ fn _close_windows(app:*TzApp) -> int:
         link:**TzAppWindow = &app[0].windows
         while link[0] != 0:
             window:*TzAppWindow = link[0]
-            owner:*TzAppWindow = window[0].owner
-            while owner != 0 && window[0].closing == 0:
-                if owner[0].closing != 0 || owner[0].app == 0: window[0].closing = 1
-                owner = owner[0].owner
-            if window[0].closing != 0:
+            if _window_closing(window):
+                window[0].closing = 1
                 _cancel_window(app, window)
                 if tzgui_native.window_close(&window[0].native) != 0: ret -1
                 link[0] = window[0].next
@@ -456,7 +467,7 @@ fn _step(app:*TzApp) -> int:
     unsafe:
         while window != 0:
             ev:GuiEvent
-            while window[0].closing == 0 && tzgui_native.window_event_next(&window[0].native, &ev) == 1:
+            while !_window_closing(window) && tzgui_native.window_event_next(&window[0].native, &ev) == 1:
                 if _dispatch(window, &ev) < 0: ret -1
             if tzgui_native.window_is_open(&window[0].native) == 0:
                 window[0].closing = 1
@@ -465,7 +476,7 @@ fn _step(app:*TzApp) -> int:
     if now < 0 || _run_timers(app, now) < 0: ret -1
     window = app[0].windows
     while window != 0:
-        if window[0].closing == 0:
+        if !_window_closing(window):
             _advance_animations(window, now)
             if _render(window) < 0: ret -1
         window = window[0].next

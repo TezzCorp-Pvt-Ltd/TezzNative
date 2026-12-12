@@ -1,0 +1,187 @@
+import "str"
+import "task"
+import "tzgui"
+import "tzgui.app"
+import "tzgui.binding"
+import "tzgui.controls"
+import "tzgui.data"
+import "tzgui.data_view"
+import "tzgui.observable"
+import "tzgui.state"
+import "tzgui.work"
+
+struct Activity:
+    text:str
+
+struct Profile:
+    name:TzValue<str>
+    reminders:TzValue<bool>
+    frequency:TzValue<int>
+    available:TzValue<bool>
+    activity:TzObservableList<Activity>
+
+struct ProfileView:
+    model:*Profile
+    name:int
+    apply:int
+    load:int
+    reminders:TzControl
+    frequency:TzControl
+    index:TzDataIndex
+    activity:TzDataView
+
+fn row_text(context:*char, row:int, column:int, out:*char, capacity:int) -> int:
+    unsafe:
+        item:Activity
+        if tzgui.observable.list_read<Activity>(context as *TzObservableList<Activity>, row, &item) < 0: ret -1
+        bytes:int = len(item.text)
+        if bytes >= capacity: ret -1
+        memcpy(out, item.text as *char, bytes + 1)
+        ret bytes
+
+fn activity_source(model:*TzObservableList<Activity>) -> TzDataSource:
+    unsafe:
+        ret TzDataSource{rows:tzgui.observable.list_count<Activity>(model), columns:1, context:model as *char, read:row_text}
+
+fn update_activity(window:*TzAppWindow, widget:int, model:*TzObservableList<Activity>, context:*char) -> int:
+    unsafe:
+        view:*ProfileView = context as *ProfileView
+        source:TzDataSource = activity_source(model)
+        if tzgui.data.data_replace(&view[0].index, &source) < 0: ret -1
+        ret tzgui.data_view.data_view_invalidate(&view[0].activity)
+
+fn given_name(value:str, context:*char) -> str:
+    if str.str_contains(value, "@") != 0: ret "Enter a display name without an @ sign."
+    if str.str_utf8_len(value) < 2: ret "Use at least two characters."
+    ret ""
+
+fn show_frequency(window:*TzAppWindow, widget:int, model:*TzValue<int>, context:*char) -> int:
+    unsafe:
+        count:str = str.int_to_str(tzgui.observable.value_get<int>(model))
+        if count == 0: ret -1
+        defer free(count as *char)
+        text:str = str.str_cat("Reminders per week   ", count)
+        if text == 0: ret -1
+        defer free(text as *char)
+        ret tzgui.widget_set_text_copy(&window[0].tree, widget, text)
+
+fn load_preferences(context:*char) -> int:
+    elapsed:int = 0
+    while elapsed < 250 && task.cancelled() == 0:
+        sleep_ms(10)
+        elapsed = elapsed + 10
+    ret 3
+
+fn load_completed(window:*TzAppWindow, frequency:int, context:*char) -> int:
+    unsafe:
+        profile:*Profile = context as *Profile
+        if tzgui.observable.value_set<str>(&profile[0].name, "Tezz Developer") < 0: ret -1
+        if tzgui.observable.value_set<int>(&profile[0].frequency, frequency) < 0: ret -1
+        if tzgui.observable.value_set<bool>(&profile[0].reminders, true) < 0: ret -1
+        ret tzgui.observable.list_append<Activity>(&profile[0].activity, Activity{text:"Default name and reminder settings loaded"})
+
+fn load_released(context:*char) -> int:
+    unsafe:
+        profile:*Profile = context as *Profile
+        ret tzgui.observable.value_set<bool>(&profile[0].available, true)
+
+fn activated(window:*TzAppWindow, widget:int) -> int:
+    unsafe:
+        view:*ProfileView = window[0].context as *ProfileView
+        profile:*Profile = view[0].model
+        if widget == view[0].apply:
+            result:int = tzgui.binding.edit_commit(window, view[0].name)
+            if result == TZ_EDIT_ACCEPTED:
+                ret tzgui.observable.list_append<Activity>(&profile[0].activity, Activity{text:"Display name updated"})
+            if result == TZ_EDIT_REJECTED: ret tzgui.app.app_focus(window, view[0].name)
+            ret result
+        if widget == view[0].load:
+            if tzgui.observable.value_set<bool>(&profile[0].available, false) < 0: ret -1
+            if tzgui.work.app_work(window, widget, load_preferences, load_completed, profile as *char, load_released) <= 0:
+                load_released(profile as *char)
+                ret -1
+    ret 0
+
+fn node(tree:*TzWidgetTree, parent:int, kind:int, height:int, text:str) -> int:
+    spec:TzWidgetSpec = TzWidgetSpec{parent:parent, kind:kind, visible:1, w:100, h:height, bg:0x12243A, fg:0xE9F3FE, text:text}
+    unsafe:
+        ret tzgui.widget_add_text(tree, &spec, text)
+
+fn mount(window:*TzAppWindow, view:*ProfileView, mode:int) -> int:
+    unsafe:
+        tree:*TzWidgetTree = &window[0].tree
+        profile:*Profile = view[0].model
+        window[0].context = view as *char
+        window[0].handlers.activate = activated
+        root_spec:TzWidgetSpec = TzWidgetSpec{kind:1, visible:1, w:tree[0].width, h:tree[0].height, bg:0x0B192B}
+        root:int = tzgui.widget_add(tree, &root_spec)
+        if root <= 0: ret -1
+        column:TzWidgetLayout = TzWidgetLayout{mode:2, gap:8, align:3, pad_top:16, pad_right:16, pad_bottom:16, pad_left:16}
+        if tzgui.widget_set_layout(tree, root, &column) < 0: ret -1
+        if node(tree, root, 2, 24, "Display name") <= 0: ret -1
+        view[0].name = node(tree, root, 1, 32, "")
+        error:int = node(tree, root, 2, 24, "")
+        if view[0].name <= 0 || error <= 0: ret -1
+        tzgui.widget_set_colors(tree, error, 0x0B192B, 0xFFBB9E)
+        config:TzEditBindingOptions = TzEditBindingOptions{label:"Display name", mode:mode, limit:48, required:true, error_widget:error, validate:given_name}
+        if tzgui.binding.bind_edit(window, view[0].name, &profile[0].name, &config) < 0: ret -1
+        if mode != TZ_EDIT_FROM_MODEL:
+            view[0].apply = node(tree, root, 3, 32, "Apply name")
+            if view[0].apply <= 0: ret -1
+        controls:TzWidgetSpec = TzWidgetSpec{parent:root, kind:3, visible:1, w:100, h:30, bg:0x12243A, fg:0xE9F3FE, text:"Enable reminders"}
+        view[0].reminders = TzControl{kind:TZ_CONTROL_CHECK, accent:0x45DBC5}
+        if tzgui.controls.control_mount(tree, 101, &controls, &view[0].reminders) <= 0: ret -1
+        if tzgui.binding.bind_control_bool(window, &view[0].reminders, &profile[0].reminders, true) < 0: ret -1
+        title:int = node(tree, root, 2, 24, "")
+        if title <= 0 || tzgui.binding.bind_view<int>(window, title, &profile[0].frequency, show_frequency, 0 as *char) < 0: ret -1
+        controls.text = "Reminder frequency"
+        view[0].frequency = TzControl{kind:TZ_CONTROL_SLIDER, minimum:1, maximum:7, step:1, accent:0x45DBC5}
+        if tzgui.controls.control_mount(tree, 102, &controls, &view[0].frequency) <= 0: ret -1
+        if tzgui.binding.bind_control_int(window, &view[0].frequency, &profile[0].frequency, true) < 0: ret -1
+        if tzgui.binding.bind_enabled(window, view[0].frequency.widget, &profile[0].reminders) < 0: ret -1
+        view[0].load = node(tree, root, 3, 32, "Load defaults")
+        if view[0].load <= 0 || tzgui.binding.bind_enabled(window, view[0].load, &profile[0].available) < 0: ret -1
+        if node(tree, root, 2, 24, "Activity") <= 0: ret -1
+        source:TzDataSource = activity_source(&profile[0].activity)
+        if tzgui.data.data_init(&view[0].index, &source) < 0: ret -1
+        list:TzWidgetSpec = TzWidgetSpec{parent:root, kind:1, visible:1, w:100, h:94, bg:0x12243A, fg:0xE9F3FE}
+        style:TzDataViewStyle = tzgui.data_view.data_view_style()
+        style.header_height = 0
+        widget:int = tzgui.data_view.data_view_mount(&view[0].activity, window, 103, &list, &view[0].index, &style)
+        if widget <= 0: ret -1
+        tzgui.widget_set_flex(tree, widget, 1, 1)
+        tzgui.widget_set_accessible_name(tree, widget, "Profile activity")
+        ret tzgui.binding.bind_list<Activity>(window, widget, &profile[0].activity, update_activity, view as *char)
+
+fn deinit(profile:*Profile) -> int:
+    unsafe:
+        tzgui.observable.value_deinit<str>(&profile[0].name)
+        tzgui.observable.value_deinit<bool>(&profile[0].reminders)
+        tzgui.observable.value_deinit<int>(&profile[0].frequency)
+        tzgui.observable.value_deinit<bool>(&profile[0].available)
+        ret tzgui.observable.list_deinit<Activity>(&profile[0].activity)
+
+fn main() -> int:
+    profile:Profile = Profile{}
+    app:TzApp = TzApp{}
+    settings:TzAppWindow = TzAppWindow{}
+    preview:TzAppWindow = TzAppWindow{}
+    primary:ProfileView = ProfileView{}
+    secondary:ProfileView = ProfileView{}
+    unsafe:
+        defer deinit(&profile)
+        if tzgui.observable.text_init(&profile.name, "Taylor") < 0: ret 1
+        if tzgui.observable.bool_init(&profile.available, true) < 0 || tzgui.observable.bool_init(&profile.reminders, true) < 0: ret 2
+        if tzgui.observable.int_init(&profile.frequency, 2) < 0 || tzgui.observable.list_init<Activity>(&profile.activity) < 0: ret 3
+        if tzgui.observable.list_append<Activity>(&profile.activity, Activity{text:"Profile opened"}) < 0: ret 4
+        primary.model = &profile
+        secondary.model = &profile
+        defer tzgui.data.data_deinit(&primary.index)
+        defer tzgui.data.data_deinit(&secondary.index)
+        defer tzgui.app.app_deinit(&app)
+        if tzgui.app.app_open(&app, &settings, "Profile settings", 420, 492) < 0: ret 5
+        if mount(&settings, &primary, TZ_EDIT_ON_SUBMIT) < 0: ret 6
+        if tzgui.app.app_open(&app, &preview, "Profile preview", 390, 460) < 0: ret 7
+        if mount(&preview, &secondary, TZ_EDIT_FROM_MODEL) < 0: ret 8
+        if tzgui.app.app_run(&app) < 0: ret 9
+    ret 0

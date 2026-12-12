@@ -1,0 +1,312 @@
+// UI-thread models with synchronous, ordered change delivery.
+import "str"
+
+struct TzChangeListener:
+    next:*TzChangeListener
+    previous:*TzChangeListener
+    retired:*TzChangeListener
+    ticket:int
+    callback:fn(*char,*char)->int
+    context:*char
+    release:fn(*char)->int
+    active:bool
+
+struct TzChanges:
+    subject:*char
+    first:*TzChangeListener
+    last:*TzChangeListener
+    retired:*TzChangeListener
+    serial:int
+    revision:int
+    depth:int
+    pending:bool
+    busy:bool
+    closing:bool
+
+fn _retire(changes:*TzChanges, node:*TzChangeListener) -> int:
+    node[0].active = false
+    node[0].retired = changes[0].retired
+    changes[0].retired = node
+    ret 0
+
+fn _collect(changes:*TzChanges) -> int:
+    while changes[0].retired != 0:
+        node:*TzChangeListener = changes[0].retired
+        changes[0].retired = node[0].retired
+        if node[0].previous == 0: changes[0].first = node[0].next
+        else: node[0].previous[0].next = node[0].next
+        if node[0].next == 0: changes[0].last = node[0].previous
+        else: node[0].next[0].previous = node[0].previous
+        release:fn(*char)->int = node[0].release
+        context:*char = node[0].context
+        free(node)
+        if release != 0: release(context)
+    ret 0
+
+fn _watch(changes:*TzChanges, callback:fn(*char,*char)->int, context:*char, release:fn(*char)->int) -> int:
+    if changes == 0 || changes[0].subject == 0 || changes[0].closing || callback == 0: ret -1
+    if changes[0].serial == 9223372036854775807: ret -1
+    node:*TzChangeListener = malloc(sizeof(TzChangeListener)) as *TzChangeListener
+    if node == 0: ret -2
+    changes[0].serial = changes[0].serial + 1
+    node[0] = TzChangeListener{previous:changes[0].last, ticket:changes[0].serial, callback:callback, context:context, release:release, active:true}
+    if changes[0].last == 0: changes[0].first = node
+    else: changes[0].last[0].next = node
+    changes[0].last = node
+    ret node[0].ticket
+
+fn changes_unwatch(changes:*TzChanges, ticket:int) -> int:
+    if changes == 0 || ticket <= 0: ret -1
+    node:*TzChangeListener = changes[0].first
+    while node != 0 && node[0].ticket != ticket:
+        node = node[0].next
+    if node == 0 || !node[0].active: ret 0
+    _retire(changes, node)
+    if !changes[0].busy:
+        changes[0].busy = true
+        _collect(changes)
+        changes[0].busy = false
+    ret 1
+
+fn _publish(changes:*TzChanges) -> int:
+    if changes[0].depth != 0 || !changes[0].pending: ret 0
+    changes[0].pending = false
+    changes[0].revision = changes[0].revision + 1
+    changes[0].busy = true
+    limit:int = changes[0].serial
+    result:int = 0
+    node:*TzChangeListener = changes[0].first
+    while node != 0 && node[0].ticket <= limit:
+        if node[0].active:
+            callback:fn(*char,*char)->int = node[0].callback
+            status:int = callback(changes[0].subject, node[0].context)
+            if result == 0 && status < 0: result = status
+        node = node[0].next
+    _collect(changes)
+    changes[0].busy = false
+    ret result
+
+fn _writable(changes:*TzChanges) -> bool:
+    ret changes != 0 && changes[0].subject != 0 && !changes[0].busy && !changes[0].closing && changes[0].revision < 9223372036854775807
+
+fn _changed(changes:*TzChanges) -> int:
+    changes[0].pending = true
+    let status = _publish(changes)
+    if status < 0: ret status
+    ret 1
+
+fn changes_begin(changes:*TzChanges) -> int:
+    if !_writable(changes) || changes[0].depth == 9223372036854775807: ret -1
+    changes[0].depth = changes[0].depth + 1
+    ret 0
+
+fn changes_end(changes:*TzChanges) -> int:
+    if !_writable(changes) || changes[0].depth == 0: ret -1
+    changes[0].depth = changes[0].depth - 1
+    ret _publish(changes)
+
+fn changes_revision(changes:*TzChanges) -> int:
+    if changes == 0 || changes[0].subject == 0: ret -1
+    ret changes[0].revision
+
+fn _close(changes:*TzChanges) -> int:
+    if changes[0].busy || changes[0].closing: ret -1
+    changes[0].closing = true
+    changes[0].busy = true
+    node:*TzChangeListener = changes[0].first
+    while node != 0:
+        if node[0].active: _retire(changes, node)
+        node = node[0].next
+    _collect(changes)
+    changes[0] = TzChanges{}
+    ret 0
+
+struct TzValue<T:Sized>:
+    priv value:T
+    priv changes:TzChanges
+    priv equal:fn(*T,*T)->bool
+    priv copy:fn(*T,*T)->int
+    priv release:fn(*T)->int
+
+fn value_changes<T:Sized>(model:*TzValue<T>) -> *TzChanges:
+    if model == 0: ret 0 as *TzChanges
+    ret &model[0].changes
+
+fn value_get<T:Sized>(model:*TzValue<T>) -> T:
+    ret model[0].value
+
+// Zero-initialize the model in its final address. Plain values are copied by value.
+fn value_init<T:Sized>(model:*TzValue<T>, initial:T, equal:fn(*T,*T)->bool) -> int:
+    if model == 0 || model[0].changes.subject != 0: ret -1
+    model[0] = TzValue<T>{value:initial, equal:equal}
+    model[0].changes.subject = model as *char
+    ret 0
+
+fn value_set<T:Sized>(model:*TzValue<T>, value:T) -> int:
+    if model == 0 || model[0].changes.subject == 0 || model[0].changes.closing: ret -1
+    equal:fn(*T,*T)->bool = model[0].equal
+    if equal != 0 && equal(&model[0].value, &value): ret 0
+    if !_writable(&model[0].changes): ret -1
+    copy:fn(*T,*T)->int = model[0].copy
+    if copy != 0:
+        next:T
+        let status = copy(&next, &value)
+        if status < 0: ret status
+        release:fn(*T)->int = model[0].release
+        release(&model[0].value)
+        model[0].value = next
+    else:
+        model[0].value = value
+    ret _changed(&model[0].changes)
+
+fn value_watch<T:Sized>(model:*TzValue<T>, callback:fn(*TzValue<T>,*char)->int, context:*char, release:fn(*char)->int) -> int:
+    ret _watch(value_changes<T>(model), callback as fn(*char,*char)->int, context, release)
+
+fn value_deinit<T:Sized>(model:*TzValue<T>) -> int:
+    if model == 0 || _close(&model[0].changes) < 0: ret -1
+    release:fn(*T)->int = model[0].release
+    if release != 0: release(&model[0].value)
+    model[0] = TzValue<T>{}
+    ret 0
+
+fn _int_equal(a:*int, b:*int) -> bool:
+    ret a[0] == b[0]
+
+fn _bool_equal(a:*bool, b:*bool) -> bool:
+    ret a[0] == b[0]
+
+fn _float_equal(a:*float, b:*float) -> bool:
+    ret a[0] == b[0] || (a[0] != a[0] && b[0] != b[0])
+
+fn _text_equal(a:*str, b:*str) -> bool:
+    ret str.str_eq(a[0], b[0]) != 0
+
+fn _text_copy(out:*str, source:*str) -> int:
+    if source[0] == 0 || !str.str_utf8_valid(source[0]): ret -1
+    out[0] = str.str_dup(source[0])
+    if out[0] == 0: ret -2
+    ret 0
+
+fn _text_release(value:*str) -> int:
+    if value[0] != 0: free(value[0] as *char)
+    ret 0
+
+fn int_init(model:*TzValue<int>, initial:int) -> int:
+    ret value_init<int>(model, initial, _int_equal)
+
+fn bool_init(model:*TzValue<bool>, initial:bool) -> int:
+    ret value_init<bool>(model, initial, _bool_equal)
+
+fn float_init(model:*TzValue<float>, initial:float) -> int:
+    ret value_init<float>(model, initial, _float_equal)
+
+// The model owns a UTF-8 copy. Values returned by value_get are borrowed.
+fn text_init(model:*TzValue<str>, initial:str) -> int:
+    if model == 0 || model[0].changes.subject != 0: ret -1
+    text:str
+    let status = _text_copy(&text, &initial)
+    if status < 0: ret status
+    value_init<str>(model, text, _text_equal)
+    model[0].copy = _text_copy
+    model[0].release = _text_release
+    ret 0
+
+fn _owned_text(model:*TzValue<str>) -> bool:
+    ret model != 0 && model[0].changes.subject != 0 && model[0].copy != 0
+
+struct TzObservableList<T:Sized>:
+    priv items:*T
+    priv length:int
+    priv capacity:int
+    priv changes:TzChanges
+
+fn list_init<T:Sized>(model:*TzObservableList<T>) -> int:
+    if model == 0 || model[0].changes.subject != 0: ret -1
+    model[0] = TzObservableList<T>{}
+    model[0].changes.subject = model as *char
+    ret 0
+
+fn list_changes<T:Sized>(model:*TzObservableList<T>) -> *TzChanges:
+    if model == 0: ret 0 as *TzChanges
+    ret &model[0].changes
+
+fn list_count<T:Sized>(model:*TzObservableList<T>) -> int:
+    if model == 0: ret 0
+    ret model[0].length
+
+fn list_read<T:Sized>(model:*TzObservableList<T>, index:int, out:*T) -> int:
+    if model == 0 || out == 0 || index < 0 || index >= model[0].length: ret -1
+    out[0] = model[0].items[index]
+    ret 0
+
+fn _list_reserve<T:Sized>(model:*TzObservableList<T>, count:int) -> int:
+    if count <= model[0].capacity: ret 0
+    bytes:int = sizeof(T)
+    if bytes <= 0 || count > 9223372036854775807 / bytes: ret -1
+    capacity:int = model[0].capacity
+    if capacity < 8: capacity = 8
+    while capacity < count && capacity <= 9223372036854775807 / bytes / 2:
+        capacity = capacity * 2
+    if capacity < count || capacity > 9223372036854775807 / bytes: capacity = count
+    items:*T = malloc(capacity * bytes) as *T
+    if items == 0: ret -2
+    if model[0].length > 0: memcpy(items as *char, model[0].items as *char, model[0].length * bytes)
+    if model[0].items != 0: free(model[0].items)
+    model[0].items = items
+    model[0].capacity = capacity
+    ret 0
+
+fn list_insert<T:Sized>(model:*TzObservableList<T>, index:int, item:T) -> int:
+    if !_writable(list_changes<T>(model)) || index < 0 || index > model[0].length || model[0].length == 9223372036854775807: ret -1
+    let status = _list_reserve<T>(model, model[0].length + 1)
+    if status < 0: ret status
+    items:*T = model[0].items
+    if index < model[0].length:
+        memmove((items + index + 1) as *char, (items + index) as *char, (model[0].length - index) * sizeof(T))
+    items[index] = item
+    model[0].length = model[0].length + 1
+    ret _changed(&model[0].changes)
+
+fn list_append<T:Sized>(model:*TzObservableList<T>, item:T) -> int:
+    ret list_insert<T>(model, list_count<T>(model), item)
+
+fn list_set<T:Sized>(model:*TzObservableList<T>, index:int, item:T) -> int:
+    if !_writable(list_changes<T>(model)) || index < 0 || index >= model[0].length: ret -1
+    model[0].items[index] = item
+    ret _changed(&model[0].changes)
+
+fn list_remove<T:Sized>(model:*TzObservableList<T>, index:int) -> int:
+    if !_writable(list_changes<T>(model)) || index < 0 || index >= model[0].length: ret -1
+    model[0].length = model[0].length - 1
+    if index < model[0].length:
+        items:*T = model[0].items
+        memmove((items + index) as *char, (items + index + 1) as *char, (model[0].length - index) * sizeof(T))
+    ret _changed(&model[0].changes)
+
+fn list_move<T:Sized>(model:*TzObservableList<T>, from_index:int, to_index:int) -> int:
+    if !_writable(list_changes<T>(model)) || from_index < 0 || to_index < 0: ret -1
+    if from_index >= model[0].length || to_index >= model[0].length: ret -1
+    if from_index == to_index: ret 0
+    items:*T = model[0].items
+    item:T = items[from_index]
+    if from_index < to_index:
+        memmove((items + from_index) as *char, (items + from_index + 1) as *char, (to_index - from_index) * sizeof(T))
+    else:
+        memmove((items + to_index + 1) as *char, (items + to_index) as *char, (from_index - to_index) * sizeof(T))
+    items[to_index] = item
+    ret _changed(&model[0].changes)
+
+fn list_clear<T:Sized>(model:*TzObservableList<T>) -> int:
+    if !_writable(list_changes<T>(model)): ret -1
+    if model[0].length == 0: ret 0
+    model[0].length = 0
+    ret _changed(&model[0].changes)
+
+fn list_watch<T:Sized>(model:*TzObservableList<T>, callback:fn(*TzObservableList<T>,*char)->int, context:*char, release:fn(*char)->int) -> int:
+    ret _watch(list_changes<T>(model), callback as fn(*char,*char)->int, context, release)
+
+fn list_deinit<T:Sized>(model:*TzObservableList<T>) -> int:
+    if model == 0 || _close(&model[0].changes) < 0: ret -1
+    if model[0].items != 0: free(model[0].items)
+    model[0] = TzObservableList<T>{}
+    ret 0

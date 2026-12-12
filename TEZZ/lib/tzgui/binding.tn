@@ -1,0 +1,356 @@
+// Component-owned bindings for observable GUI models.
+import "event"
+import "gui"
+import "gui_win"
+import "str"
+import "tzgui.accessibility"
+import "tzgui.app"
+import "tzgui.controls"
+import "tzgui.geometry"
+import "tzgui.interaction"
+import "tzgui.observable"
+import "tzgui.state"
+import "tzgui.widgets"
+import "tzgui_native"
+
+enum TzBindingKind:
+    TZ_BIND_TEXT = 1
+    TZ_BIND_VISIBLE = 2
+    TZ_BIND_ENABLED = 3
+    TZ_BIND_VALUE = 4
+    TZ_BIND_EDITOR = 5
+    TZ_BIND_VIEW = 6
+
+enum TzEditCommitMode:
+    TZ_EDIT_ON_CHANGE = 0
+    TZ_EDIT_ON_SUBMIT = 1
+    TZ_EDIT_FROM_MODEL = 2
+
+enum TzEditCommitResult:
+    TZ_EDIT_UNCHANGED = 0
+    TZ_EDIT_ACCEPTED = 1
+    TZ_EDIT_REJECTED = 2
+
+struct TzEditBindingOptions:
+    mode:int
+    flags:int
+    limit:int
+    label:str
+    required:bool
+    error_widget:int
+    validate:fn(str,*char)->str
+    context:*char
+
+struct TzBinding:
+    attachment:TzWidgetAttachment
+    window:*TzAppWindow
+    widget:int
+    changes:*TzChanges
+    ticket:int
+    holds:int
+    kind:int
+    update:fn(*TzBinding)->int
+    render:fn(*TzAppWindow,int,*char,*char)->int
+    context:*char
+    control:*TzControl
+    control_bool:bool
+    two_way:bool
+    prior_change:fn(*TzWidgetTree,int,int,*char)->int
+    prior_context:*char
+    editor:TzTextInput
+    edit:TzEditBindingOptions
+    committing:bool
+    accepting:bool
+
+fn _unhold(binding:*TzBinding) -> int:
+    binding[0].holds = binding[0].holds - 1
+    if binding[0].holds == 0 && binding[0].changes == 0: free(binding)
+    ret 0
+
+fn _clear_target(binding:*TzBinding) -> int:
+    window:*TzAppWindow = binding[0].window
+    binding[0].window = 0 as *TzAppWindow
+    if binding[0].editor.handle > 0 && window[0].closing == 0:
+        tzgui.controls.text_input_close(&binding[0].editor)
+    control:*TzControl = binding[0].control
+    if control != 0 && binding[0].two_way && control[0].context == binding as *char:
+        control[0].changed = binding[0].prior_change
+        control[0].context = binding[0].prior_context
+    ret 0
+
+// The change subscription owns the storage until its last callback returns.
+fn _source_removed(context:*char) -> int:
+    binding:*TzBinding = context as *TzBinding
+    window:*TzAppWindow = binding[0].window
+    if window != 0:
+        tree:*TzWidgetTree = &window[0].tree
+        slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, binding[0].widget)
+        if slot >= 0: tzgui.widgets._widget_detach(tree, slot, &binding[0].attachment)
+        _clear_target(binding)
+    binding[0].changes = 0 as *TzChanges
+    if binding[0].holds == 0: free(binding)
+    ret 0
+
+fn _target_removed(context:*char) -> int:
+    binding:*TzBinding = context as *TzBinding
+    _clear_target(binding)
+    tzgui.observable.changes_unwatch(binding[0].changes, binding[0].ticket)
+    ret 0
+
+fn _refresh(subject:*char, context:*char) -> int:
+    binding:*TzBinding = context as *TzBinding
+    if tzgui.app._window_closing(binding[0].window): ret 0
+    apply:fn(*TzBinding)->int = binding[0].update
+    ret apply(binding)
+
+fn _find(window:*TzAppWindow, widget:int, kind:int) -> *TzBinding:
+    if window == 0: ret 0 as *TzBinding
+    node:*TzWidgetAttachment = tzgui.widgets._widget_attachment(&window[0].tree, widget, kind)
+    if node == 0: ret 0 as *TzBinding
+    ret node[0].context as *TzBinding
+
+fn binding_remove(window:*TzAppWindow, widget:int, kind:int) -> int:
+    binding:*TzBinding = _find(window, widget, kind)
+    if binding == 0: ret 0
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(&window[0].tree, widget)
+    tzgui.widgets._widget_detach(&window[0].tree, slot, &binding[0].attachment)
+    ret _target_removed(binding as *char)
+
+fn _install(window:*TzAppWindow, widget:int, changes:*TzChanges, spec:*TzBinding) -> int:
+    if tzgui.app._window_closing(window) || changes == 0 || changes[0].subject == 0 || changes[0].closing: ret -1
+    tree:*TzWidgetTree = &window[0].tree
+    if tzgui.geometry._tree_widget_slot_by_id(tree, widget) < 0 || _find(window, widget, spec[0].kind) != 0: ret -1
+    binding:*TzBinding = malloc(sizeof(TzBinding)) as *TzBinding
+    if binding == 0: ret -2
+    binding[0] = spec[0]
+    binding[0].window = window
+    binding[0].widget = widget
+    binding[0].changes = changes
+    binding[0].attachment.kind = spec[0].kind
+    binding[0].attachment.context = binding as *char
+    binding[0].attachment.release = _target_removed
+    let ticket = tzgui.observable._watch(changes, _refresh, binding as *char, _source_removed)
+    if ticket < 0:
+        free(binding)
+        ret ticket
+    binding[0].ticket = ticket
+    tzgui.widgets._widget_attach(tree, widget, &binding[0].attachment)
+    binding[0].holds = 1
+    status:int = _refresh(changes[0].subject, binding as *char)
+    if status < 0 && binding[0].window != 0: binding_remove(window, widget, spec[0].kind)
+    if status >= 0 && binding[0].window == 0: status = -1
+    _unhold(binding)
+    if status < 0: ret status
+    ret 0
+
+fn _render(binding:*TzBinding) -> int:
+    render:fn(*TzAppWindow,int,*char,*char)->int = binding[0].render
+    ret render(binding[0].window, binding[0].widget, binding[0].changes[0].subject, binding[0].context)
+
+// Custom presentations are attached to the widget. The context is borrowed.
+fn bind_view<T:Sized>(window:*TzAppWindow, widget:int, model:*TzValue<T>, apply:fn(*TzAppWindow,int,*TzValue<T>,*char)->int, context:*char) -> int:
+    if apply == 0: ret -1
+    spec:TzBinding = TzBinding{kind:TZ_BIND_VIEW, update:_render, render:apply as fn(*TzAppWindow,int,*char,*char)->int, context:context}
+    ret _install(window, widget, tzgui.observable.value_changes<T>(model), &spec)
+
+fn bind_list<T:Sized>(window:*TzAppWindow, widget:int, model:*TzObservableList<T>, apply:fn(*TzAppWindow,int,*TzObservableList<T>,*char)->int, context:*char) -> int:
+    if apply == 0: ret -1
+    spec:TzBinding = TzBinding{kind:TZ_BIND_VIEW, update:_render, render:apply as fn(*TzAppWindow,int,*char,*char)->int, context:context}
+    ret _install(window, widget, tzgui.observable.list_changes<T>(model), &spec)
+
+fn _text(binding:*TzBinding) -> int:
+    model:*TzValue<str> = binding[0].changes[0].subject as *TzValue<str>
+    ret tzgui.widgets.widget_set_text_copy(&binding[0].window[0].tree, binding[0].widget, tzgui.observable.value_get<str>(model))
+
+fn bind_text(window:*TzAppWindow, widget:int, model:*TzValue<str>) -> int:
+    spec:TzBinding = TzBinding{kind:TZ_BIND_TEXT, update:_text}
+    ret _install(window, widget, tzgui.observable.value_changes<str>(model), &spec)
+
+fn _flag(binding:*TzBinding) -> int:
+    model:*TzValue<bool> = binding[0].changes[0].subject as *TzValue<bool>
+    value:bool = tzgui.observable.value_get<bool>(model)
+    tree:*TzWidgetTree = &binding[0].window[0].tree
+    if binding[0].kind == TZ_BIND_VISIBLE:
+        ret tzgui.widgets.widget_set_visible(tree, binding[0].widget, value as int)
+    ret tzgui.interaction.widget_set_enabled(tree, binding[0].widget, value as int)
+
+fn bind_visible(window:*TzAppWindow, widget:int, model:*TzValue<bool>) -> int:
+    spec:TzBinding = TzBinding{kind:TZ_BIND_VISIBLE, update:_flag}
+    ret _install(window, widget, tzgui.observable.value_changes<bool>(model), &spec)
+
+fn bind_enabled(window:*TzAppWindow, widget:int, model:*TzValue<bool>) -> int:
+    spec:TzBinding = TzBinding{kind:TZ_BIND_ENABLED, update:_flag}
+    ret _install(window, widget, tzgui.observable.value_changes<bool>(model), &spec)
+
+fn _control_refresh(binding:*TzBinding) -> int:
+    model:*char = binding[0].changes[0].subject
+    value:int
+    if binding[0].control_bool: value = tzgui.observable.value_get<bool>(model as *TzValue<bool>) as int
+    else: value = tzgui.observable.value_get<int>(model as *TzValue<int>)
+    ret tzgui.controls.control_set(&binding[0].window[0].tree, binding[0].control, value)
+
+fn _control_changed(tree:*TzWidgetTree, id:int, value:int, context:*char) -> int:
+    binding:*TzBinding = context as *TzBinding
+    window:*TzAppWindow = binding[0].window
+    binding[0].holds = binding[0].holds + 1
+    defer _unhold(binding)
+    model:*char = binding[0].changes[0].subject
+    status:int
+    if binding[0].control_bool: status = tzgui.observable.value_set<bool>(model as *TzValue<bool>, value != 0)
+    else: status = tzgui.observable.value_set<int>(model as *TzValue<int>, value)
+    if !tzgui.app._window_closing(window) && tzgui_native.window_select(&window[0].native) < 0: ret -1
+    if binding[0].window == 0: ret status
+    if status < 0:
+        _control_refresh(binding)
+        ret status
+    prior:fn(*TzWidgetTree,int,int,*char)->int = binding[0].prior_change
+    if prior != 0: ret prior(tree, id, value, binding[0].prior_context)
+    ret 0
+
+fn _bind_control(window:*TzAppWindow, control:*TzControl, changes:*TzChanges, as_bool:bool, two_way:bool) -> int:
+    if tzgui.app._window_closing(window) || control == 0: ret -1
+    widget:int = control[0].widget
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(&window[0].tree, widget)
+    if slot < 0 || window[0].tree.widgets[slot].component_state != control as *char: ret -1
+    kind:int = control[0].kind
+    if as_bool && kind != TZ_CONTROL_TOGGLE && kind != TZ_CONTROL_CHECK: ret -1
+    if !as_bool && kind != TZ_CONTROL_SLIDER && kind != TZ_CONTROL_PROGRESS: ret -1
+    if two_way && kind == TZ_CONTROL_PROGRESS: ret -1
+    spec:TzBinding = TzBinding{kind:TZ_BIND_VALUE, update:_control_refresh, control:control, control_bool:as_bool, two_way:two_way, prior_change:control[0].changed, prior_context:control[0].context}
+    status:int = _install(window, widget, changes, &spec)
+    if status == 0 && two_way:
+        control[0].context = _find(window, widget, TZ_BIND_VALUE) as *char
+        control[0].changed = _control_changed
+    ret status
+
+fn bind_control_int(window:*TzAppWindow, control:*TzControl, model:*TzValue<int>, two_way:bool) -> int:
+    ret _bind_control(window, control, tzgui.observable.value_changes<int>(model), false, two_way)
+
+fn bind_control_bool(window:*TzAppWindow, control:*TzControl, model:*TzValue<bool>, two_way:bool) -> int:
+    ret _bind_control(window, control, tzgui.observable.value_changes<bool>(model), true, two_way)
+
+fn _edit_error(binding:*TzBinding, message:str) -> int:
+    tree:*TzWidgetTree = &binding[0].window[0].tree
+    id:int = binding[0].edit.error_widget
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+    if slot < 0: ret 0
+    if message == 0: message = ""
+    if str.str_eq(tree[0].widgets[slot].text as str, message) != 0: ret 0
+    if tzgui.widgets.widget_set_text_copy(tree, id, message) < 0: ret -1
+    if message[0] == 0 as char:
+        if tree[0].access_announcement == id: tree[0].access_announcement = 0
+        ret 0
+    ret tzgui.accessibility.widget_announce(tree, id)
+
+fn _edit_refresh(binding:*TzBinding) -> int:
+    if binding[0].accepting: ret 0
+    model:*TzValue<str> = binding[0].changes[0].subject as *TzValue<str>
+    if binding[0].editor.handle == 0:
+        let options = binding[0].edit
+        if tzgui.controls.text_input_open(&binding[0].editor, binding[0].window, binding[0].widget, options.flags, options.limit) != 0: ret -1
+        if options.label != 0: tzgui.controls.text_input_label(&binding[0].editor, options.label)
+    if tzgui.controls.text_input_set(&binding[0].editor, tzgui.observable.value_get<str>(model)) != 0: ret -1
+    ret _edit_error(binding, "")
+
+fn _editor_sync(context:*char) -> int:
+    binding:*TzBinding = context as *TzBinding
+    ret tzgui.controls.text_input_sync(&binding[0].editor)
+
+fn _normalize_lines(text:*char) -> int:
+    source:int = 0
+    output:int = 0
+    while text[source] != 0 as char:
+        value:char = text[source]
+        source = source + 1
+        if value == '\r':
+            if text[source] == '\n': source = source + 1
+            value = '\n'
+        text[output] = value
+        output = output + 1
+    text[output] = 0 as char
+    ret output
+
+fn _end_edit_commit(binding:*TzBinding) -> int:
+    binding[0].committing = false
+    binding[0].accepting = false
+    ret _unhold(binding)
+
+fn _edit_commit(binding:*TzBinding) -> int:
+    if binding[0].edit.mode == TZ_EDIT_FROM_MODEL || binding[0].committing: ret TZ_EDIT_UNCHANGED
+    bytes:int = tzgui.controls.text_input_get(&binding[0].editor, 0 as *char, 0)
+    if bytes < 0 || bytes > 4 * binding[0].edit.limit: ret -1
+    draft:*char = malloc(bytes + 1)
+    if draft == 0: ret -2
+    defer free(draft)
+    if tzgui.controls.text_input_get(&binding[0].editor, draft, bytes + 1) != bytes: ret -1
+    if (binding[0].edit.flags & TZ_EDIT_MULTILINE) != 0: bytes = _normalize_lines(draft)
+    binding[0].holds = binding[0].holds + 1
+    binding[0].committing = true
+    defer _end_edit_commit(binding)
+    validation:fn(str,*char)->str = binding[0].edit.validate
+    message:str = ""
+    if bytes == 0 && binding[0].edit.required: message = "Required."
+    else if validation != 0: message = validation(draft as str, binding[0].edit.context)
+    if tzgui.app._window_closing(binding[0].window): ret TZ_EDIT_UNCHANGED
+    if _edit_error(binding, message) < 0: ret -1
+    if message != 0 && message[0] != 0 as char: ret TZ_EDIT_REJECTED
+    binding[0].accepting = true
+    model:*TzValue<str> = binding[0].changes[0].subject as *TzValue<str>
+    ret tzgui.observable.value_set<str>(model, draft as str)
+
+fn _editor_event(context:*char, event:*GuiEvent) -> int:
+    binding:*TzBinding = context as *TzBinding
+    if binding[0].editor.handle != event[0].data || binding[0].edit.mode == TZ_EDIT_FROM_MODEL: ret 0
+    if event[0].key != TZ_EDIT_SUBMIT && (event[0].key != TZ_EDIT_CHANGED || binding[0].edit.mode != TZ_EDIT_ON_CHANGE): ret 0
+    tree:*TzWidgetTree = &binding[0].window[0].tree
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, binding[0].widget)
+    if slot < 0 || tzgui.geometry._tree_effective_visible(tree, slot) == 0 || tzgui.geometry._tree_effective_enabled(tree, slot) == 0:
+        ret 1
+    status:int = _edit_commit(binding)
+    if status < 0: ret status
+    ret 1
+
+fn bind_edit(window:*TzAppWindow, widget:int, model:*TzValue<str>, options:*TzEditBindingOptions) -> int:
+    if tzgui.app._window_closing(window) || options == 0 || !tzgui.observable._owned_text(model): ret -1
+    config:TzEditBindingOptions = options[0]
+    if config.limit == 0: config.limit = 256
+    if config.limit < 1 || config.limit > 1048576 || config.mode < TZ_EDIT_ON_CHANGE || config.mode > TZ_EDIT_FROM_MODEL: ret -1
+    if config.flags < 0 || (config.flags & (TZ_EDIT_MULTILINE | TZ_EDIT_READONLY | TZ_EDIT_PASSWORD)) != config.flags: ret -1
+    if config.mode == TZ_EDIT_FROM_MODEL: config.flags = config.flags | TZ_EDIT_READONLY
+    else if (config.flags & TZ_EDIT_READONLY) != 0: ret -1
+    if config.error_widget == widget: ret -1
+    if config.required || config.validate != 0 || config.error_widget != 0:
+        if tzgui.geometry._tree_widget_slot_by_id(&window[0].tree, config.error_widget) < 0: ret -1
+    attachment:TzWidgetAttachment = TzWidgetAttachment{editor_event:_editor_event, editor_sync:_editor_sync}
+    spec:TzBinding = TzBinding{kind:TZ_BIND_EDITOR, update:_edit_refresh, edit:config, attachment:attachment}
+    status:int = _install(window, widget, tzgui.observable.value_changes<str>(model), &spec)
+    if status < 0: ret status
+    if config.error_widget != 0:
+        info:TzSemantics = TzSemantics{role:TZ_ROLE_STATUS}
+        tzgui.accessibility.widget_set_semantics(&window[0].tree, config.error_widget, &info)
+    ret 0
+
+fn edit_handle(window:*TzAppWindow, widget:int) -> int:
+    binding:*TzBinding = _find(window, widget, TZ_BIND_EDITOR)
+    if binding == 0: ret 0
+    ret binding[0].editor.handle
+
+fn edit_draft_get(window:*TzAppWindow, widget:int, out:*char, capacity:int) -> int:
+    binding:*TzBinding = _find(window, widget, TZ_BIND_EDITOR)
+    if binding == 0: ret -1
+    ret tzgui.controls.text_input_get(&binding[0].editor, out, capacity)
+
+fn edit_draft_set(window:*TzAppWindow, widget:int, draft:str) -> int:
+    binding:*TzBinding = _find(window, widget, TZ_BIND_EDITOR)
+    if binding == 0: ret -1
+    ret tzgui.controls.text_input_set(&binding[0].editor, draft)
+
+fn edit_commit(window:*TzAppWindow, widget:int) -> int:
+    binding:*TzBinding = _find(window, widget, TZ_BIND_EDITOR)
+    if binding == 0 || tzgui.app._window_closing(window): ret -1
+    ret _edit_commit(binding)
+
+fn edit_reset(window:*TzAppWindow, widget:int) -> int:
+    binding:*TzBinding = _find(window, widget, TZ_BIND_EDITOR)
+    if binding == 0 || tzgui.app._window_closing(window): ret -1
+    ret _edit_refresh(binding)

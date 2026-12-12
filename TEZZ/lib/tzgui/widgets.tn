@@ -8,7 +8,64 @@ import "tzgui.geometry"
 import "tzgui.interaction"
 import "tzgui.layout"
 
+fn _widget_attachment(tree:*TzWidgetTree, id:int, kind:int) -> *TzWidgetAttachment:
+  slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+  if slot < 0: ret 0 as *TzWidgetAttachment
+  node:*TzWidgetAttachment = tree[0].widgets[slot].attachments
+  while node != 0 && node[0].kind != kind:
+    node = node[0].next
+  ret node
+
+fn _widget_attach(tree:*TzWidgetTree, id:int, node:*TzWidgetAttachment) -> int:
+  slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+  if slot < 0: ret -1
+  node[0].next = tree[0].widgets[slot].attachments
+  tree[0].widgets[slot].attachments = node
+  if node[0].editor_sync != 0:
+    node[0].editor_next = tree[0].managed_editors
+    tree[0].managed_editors = node
+  ret 0
+
+fn _widget_detach(tree:*TzWidgetTree, slot:int, node:*TzWidgetAttachment) -> int:
+  unsafe:
+    link:**TzWidgetAttachment = &tree[0].widgets[slot].attachments
+    while link[0] != 0 && link[0] != node:
+      link = &link[0][0].next
+    if link[0] == 0: ret 0
+    link[0] = node[0].next
+    if node[0].editor_sync != 0:
+      link = &tree[0].managed_editors
+      while link[0] != 0 && link[0] != node:
+        link = &link[0][0].editor_next
+      if link[0] == node: link[0] = node[0].editor_next
+    node[0].next = 0 as *TzWidgetAttachment
+    node[0].editor_next = 0 as *TzWidgetAttachment
+  ret 0
+
+fn _widget_editor_event(tree:*TzWidgetTree, id:int, ev:*GuiEvent) -> int:
+  slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+  if slot < 0: ret 0
+  node:*TzWidgetAttachment = tree[0].widgets[slot].attachments
+  while node != 0:
+    callback:fn(*char,*GuiEvent)->int = node[0].editor_event
+    if callback != 0: ret callback(node[0].context, ev)
+    node = node[0].next
+  ret 0
+
+fn _widget_sync_editors(tree:*TzWidgetTree) -> int:
+  node:*TzWidgetAttachment = tree[0].managed_editors
+  while node != 0:
+    sync:fn(*char)->int = node[0].editor_sync
+    if sync(node[0].context) < 0: ret -1
+    node = node[0].editor_next
+  ret 0
+
 fn _widget_dispose(tree:*TzWidgetTree, slot:int) -> int:
+  while tree[0].widgets[slot].attachments != 0:
+    node:*TzWidgetAttachment = tree[0].widgets[slot].attachments
+    _widget_detach(tree, slot, node)
+    drop:fn(*char)->int = node[0].release
+    drop(node[0].context)
   payload:*char = tree[0].widgets[slot].component_state
   release:fn(*char)->int = tree[0].widgets[slot].component_dispose
   if tree[0].widgets[slot].owned_text != 0:

@@ -1044,6 +1044,66 @@ Popups keep focus within the control while open and return focus to the opener
 on dismissal. The [Workspace Tools example](../TEZZ/examples/dx/workspace_tools.tn)
 shows these controls in the docked and floating Inspector.
 
+### Observable state and validated forms
+
+Import `tzgui.observable` for models and `tzgui.binding` for managed-window
+bindings. Initialize each model in its final storage and share its address
+across views. `TzValue<T>` holds any sized value. Use `int_init`, `bool_init`,
+`float_init`, and `text_init` for the built-in comparison rules, or give
+`value_init<T>` a comparison function for a custom type. `text_init` owns a
+copy of each accepted UTF-8 string. `value_get<str>` borrows that copy until
+the next successful replacement or deinitialization.
+
+`TzObservableList<T>` stores records by value. Use `list_read` to copy an
+item and `list_insert`, `list_append`, `list_set`, `list_remove`, `list_move`,
+or `list_clear` to edit the collection. Keep storage referenced by record
+pointers live for as long as the list uses it. `value_watch` and `list_watch`
+deliver changes synchronously in subscription order. They return a ticket
+for `changes_unwatch`. An optional release callback runs once after the
+subscription detaches and any active delivery returns.
+
+Use `changes_begin` and `changes_end` on `value_changes` or `list_changes`
+to deliver one notification for a batch, including nested batches. Reads
+see the current model throughout the batch. Equal value assignments skip
+delivery. A subscriber may write another model or remove subscriptions.
+A write that changes the source during its own notification returns an
+error. Delivery continues to the other subscribers if one callback fails.
+The first callback error is returned to the caller after the committed
+write, so callers can distinguish presentation failures from field validation.
+
+| Target | Binding |
+| --- | --- |
+| Widget text, visibility, or enablement | `bind_text` takes a text value. `bind_visible` and `bind_enabled` take Boolean values. |
+| Checkbox, toggle, slider, or progress | `bind_control_bool` drives a checkbox or toggle. `bind_control_int` drives a slider or progress indicator. Set `two_way` for an editable control. Use matching slider limits and steps across views of the same model. |
+| Native text field | `bind_edit` takes an owned text value and `TzEditBindingOptions`. Commit modes include live changes, explicit submission, and a read-only mirror. Single-line and multiline text are supported. Multiline drafts commit with LF line endings. |
+| Custom view or data source | `bind_view<T>` and `bind_list<T>` call a typed presentation function at mount time and after each committed change or batch. |
+
+For a validated editor, supply an error label and set `required` or provide
+a callback that returns an error message or an empty string. A rejected
+draft stays in its editor, the error label is announced, and the committed
+value remains visible in peer views. Use `edit_commit` from a form action
+and `edit_reset` to reload the committed text. The commit result reports
+accepted, unchanged, or rejected, with negative values for operational errors.
+An update from another view replaces any pending draft with the shared value.
+
+Keep model mutations on the UI thread. Workers produce results through
+`tzgui.work.app_work`, and its completion callback can update shared models
+on the UI thread. Bindings detach when the target widget is removed, the
+window closes, or the source is deinitialized. `binding_remove` also detaches
+a single property explicitly. A bound editor follows its widget's layout,
+visibility and enablement, and closes when its binding detaches.
+
+The [Profile Forms example](../TEZZ/examples/dx/profile_forms.tn) opens two
+windows over one model. Apply a valid display name, change a reminder setting,
+or load defaults in the background to see both windows update.
+
+```powershell
+tezzc buildexe TEZZ/examples/dx/profile_forms.tn profile-forms.exe --windows-gui --verify
+.\profile-forms.exe
+```
+
+On Linux, build with `tezzc buildexe TEZZ/examples/dx/profile_forms.tn profile-forms --verify` and run `./profile-forms`.
+
 ### Virtual lists, trees, and tables
 
 `TzDataSource` specifies the row count, cell count, and callbacks. Supply one
