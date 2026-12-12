@@ -1,0 +1,64 @@
+import "io"
+import "str"
+import "tzcss"
+import "../../tools/lib/tezz_gui_design_document.tn"
+
+fn main() -> int:
+    path:str = arg(0)
+    if path == 0 || io.file_exists(path) != 0 || io.dir_exists(path) != 0: ret 1
+    document:TzDesignDocument = TzDesignDocument{}
+    reopened:TzDesignDocument = TzDesignDocument{}
+    diagnostic:TzCssDiagnostic
+    unsafe:
+        defer io.file_delete(path)
+        defer tezz_gui_design_document.design_document_close(&document)
+        defer tezz_gui_design_document.design_document_close(&reopened)
+        fixture:str = "@design;\r\n/* Keep this comment */\r\n@media (min-width: 340dp) {\r\n    .container .card { color: #e5f3fc; padding: 9dp; color: #132638 /* Keep this too */ }\r\n}\r\n"
+        if io.write_all(path, fixture) < 0: ret 2
+        opened:int = tezz_gui_design_document.design_document_open(&document, path, &diagnostic)
+        if opened != 0:
+            say("Open failed ", opened, " at ", diagnostic.line, ":", diagnostic.column)
+            ret 3
+        if tezz_gui_design_document.design_document_dirty(&document): ret 4
+        selected:int = document.sheet.count - 1
+        if selected < 1 || !document.sheet.rules[0].design || document.sheet.rules[selected].design: ret 5
+        if tezz_gui_design_document.design_document_edit(&document, 0, "color", "#000000", &diagnostic) >= 0: ret 6
+        original:str = tezz_gui_design_document.design_document_value(&document, selected, "color")
+        if original == 0: ret 7
+        defer free(original)
+        if !str.str_eq(original, "#132638"): ret 8
+        if tezz_gui_design_document.design_document_edit(&document, selected, "color", "#334455", &diagnostic) != 1: ret 9
+        if tezz_gui_design_document.design_document_step(&document, -1) != 1 || tezz_gui_design_document.design_document_dirty(&document): ret 10
+        if tezz_gui_design_document.design_document_step(&document, 1) != 1 || !tezz_gui_design_document.design_document_dirty(&document): ret 11
+        source:str = tezz_gui_design_document.design_document_source(&document)
+        if !str.str_contains(source, "#334455 /* Keep this too */") || !str.str_contains(source, "#e5f3fc;") || !str.str_contains(source, "/* Keep this comment */"): ret 12
+        if tezz_gui_design_document.design_document_edit(&document, selected, "color", "invalid", &diagnostic) >= 0 || diagnostic.line != 4: ret 13
+        if tezz_gui_design_document.design_document_source(&document) != source: ret 14
+        if tezz_gui_design_document.design_document_edit(&document, selected, "display", "grid", &diagnostic) != 1: ret 15
+        source = tezz_gui_design_document.design_document_source(&document)
+        if !str.str_contains(source, "#334455;\r\n    display: grid; /* Keep this too */"): ret 16
+        if tezz_gui_design_document.design_document_edit(&document, selected, "display", 0 as str, &diagnostic) != 1: ret 17
+        if tezz_gui_design_document.design_document_add_rule(&document, ".button:hover", &diagnostic) != 1: ret 18
+        rule:int = document.sheet.count - 1
+        if tezz_gui_design_document.design_document_edit(&document, rule, "background", "#355779", &diagnostic) != 1: ret 19
+        if tezz_gui_design_document.design_document_remove_rule(&document, rule, &diagnostic) != 1: ret 20
+        if tezz_gui_design_document.design_document_step(&document, -1) != 1: ret 21
+        if tezz_gui_design_document.design_document_save(&document) != 1 || tezz_gui_design_document.design_document_dirty(&document): ret 22
+        if tezz_gui_design_document.design_document_open(&reopened, path, &diagnostic) != 0: ret 23
+        if !str.str_eq(tezz_gui_design_document.design_document_source(&document), tezz_gui_design_document.design_document_source(&reopened)): ret 24
+        if tezz_gui_design_document.design_document_edit(&document, selected, "padding", "10dp", &diagnostic) != 1: ret 25
+        if tezz_gui_design_document.design_document_step(&document, 1) != 0: ret 26
+        if io.write_all(path, fixture) < 0: ret 27
+        if tezz_gui_design_document.design_document_save(&document) != -2: ret 28
+        disk:str = io.read_all(path)
+        if disk == 0: ret 29
+        defer free(disk)
+        if !str.str_eq(disk, fixture): ret 30
+        if io.file_delete(path) != 0: ret 31
+        tezz_gui_design_document.design_document_close(&reopened)
+        if tezz_gui_design_document.design_document_open(&reopened, path, &diagnostic) != 0: ret 32
+        if !tezz_gui_design_document.design_document_dirty(&reopened) || io.file_exists(path) != 0: ret 33
+        if tezz_gui_design_document.design_document_save(&reopened) != 1 || io.file_exists(path) == 0: ret 34
+        if tezz_gui_design_document.design_document_dirty(&reopened): ret 35
+    say("PASS visual authoring source preservation, validation, history and atomic saves")
+    ret 0

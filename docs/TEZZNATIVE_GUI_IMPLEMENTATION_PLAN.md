@@ -805,8 +805,22 @@ was 2048×1261 and Intel was 1463×900. The native child editors use GDI when
 sharing the window with retained content, so this Workspace trace measures
 the software presentation path.
 
-Open work covers widget-level GPU rendering and matched heavy-scene
-benchmarks, previews for the full control set, and broader visual authoring.
+- Retained drawing submits ordered, clipped shape and text commands to
+  Direct3D 11 on Windows and EGL on Linux. Host fonts supply cached Unicode
+  textures. Device loss and native child windows retain a software path.
+  Direct GPU outline rasterization and matched heavy-scene performance
+  characterization remain separate work.
+- Isolated preview mounts the standard retained controls with stable keys
+  and typed input. Full-app preview exercises the application's own native
+  controls, data models, and custom handlers, and keeps the previous process
+  available if a replacement fails during startup.
+- The visual TCSS editor previews responsive layout and theme conditions,
+  validates edits, supports undo and redo, and checks for external changes
+  before saving. Its canvas uses built-in specimens and edits stylesheets
+  that can be shared with application previews.
+
+[Retained GPU drawing](GUI_CORE.md#rendering-and-animation) ·
+[Visual TCSS authoring](GUI_CORE.md#visual-tcss-authoring)
 
 [Widget benchmark](../benchmarks/gui/widget_index.tn) ·
 [Responsive component preview](GUI_CORE.md#live-inspector-preview-and-tests)

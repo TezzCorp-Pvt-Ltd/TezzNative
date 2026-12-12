@@ -45,6 +45,66 @@ static let g_clip_w:int = 0
 static let g_clip_h:int = 0
 static let g_memory_font:bool = false
 
+struct GuiDrawBackend:
+  surface:*char
+  shape:fn(*int,*u32)->int
+  text:fn(int,int,str,int,int,int,str,*int)->int
+  complete:fn(int)->int
+
+static let g_draw:GuiDrawBackend
+
+fn _draw_begin(s:*GuiSurface, begin:fn()->int, shape:fn(*int,*u32)->int, text:fn(int,int,str,int,int,int,str,*int)->int, complete:fn(int)->int) -> bool:
+  if s == 0 || s[0].addr == 0 || g_draw.surface != 0: ret false
+  if begin() != 1: ret false
+  g_draw = GuiDrawBackend{surface:s[0].addr, shape:shape, text:text, complete:complete}
+  ret true
+
+fn _draw_end(commit:bool) -> int:
+  if g_draw.surface == 0: ret 0
+  g_draw.surface = 0 as *char
+  complete:fn(int)->int = g_draw.complete
+  ret complete(commit as int)
+
+fn _draw_recording(s:*GuiSurface) -> bool:
+  ret g_draw.surface != 0 && s != 0 && s[0].addr == g_draw.surface
+
+// Materialize pending GPU drawing before direct access to the host pixels.
+fn gui_sync_pixels(s:*GuiSurface) -> int:
+  if s == 0 || s[0].addr == 0: ret -1
+  if g_memory_font || g_draw.complete == 0 || s[0].addr != os.fb_addr(): ret 0
+  if _draw_recording(s): ret _draw_end(false)
+  complete:fn(int)->int = g_draw.complete
+  ret complete(0)
+
+fn _draw_shape(s:*GuiSurface, x:int, y:int, w:int, h:int, first:int, last:int, radius:int, axis:int, clip:bool) -> bool:
+  if !_draw_recording(s): ret false
+  geometry:[int;11] = [x, y, w, h, 0, 0, s[0].width, s[0].height, radius, axis, 0]
+  colors:[u32;3] = [first as u32, last as u32, 0 as u32]
+  if clip && g_clip_enabled != 0:
+    geometry[4] = g_clip_x
+    geometry[5] = g_clip_y
+    geometry[6] = g_clip_x + g_clip_w
+    geometry[7] = g_clip_y + g_clip_h
+  shape:fn(*int,*u32)->int = g_draw.shape
+  unsafe:
+    if shape(&geometry[0], &colors[0]) == 0: ret true
+  _draw_end(false)
+  ret false
+
+fn _draw_text(s:*GuiSurface, x:int, y:int, text:str, color:int, size:int, weight:int, family:str) -> bool:
+  if !_draw_recording(s): ret false
+  bounds:[int;4] = [0, 0, s[0].width, s[0].height]
+  if g_clip_enabled != 0:
+    bounds[0] = g_clip_x
+    bounds[1] = g_clip_y
+    bounds[2] = g_clip_x + g_clip_w
+    bounds[3] = g_clip_y + g_clip_h
+  draw:fn(int,int,str,int,int,int,str,*int)->int = g_draw.text
+  unsafe:
+    if draw(x, y, text, color | 0xff000000, size, weight, family, &bounds[0]) == 0: ret true
+  _draw_end(false)
+  ret false
+
 fn _use_memory_font(enabled:bool) -> bool:
   previous:bool = g_memory_font
   g_memory_font = enabled
@@ -137,6 +197,7 @@ fn gui_putpixel(s:*GuiSurface, x:int, y:int, color:int) -> int:
     ret 0
   if s[0].bpp < 24:
     ret 0
+  if _draw_shape(s, x, y, 1, 1, color | 0xff000000, color | 0xff000000, 0, 0, true): ret 0
   off:int = y * s[0].pitch + x * (s[0].bpp / 8)
   b:int = color % 256
   g:int = (color / 256) % 256
@@ -155,6 +216,7 @@ fn gui_clear(s:*GuiSurface, color:int) -> int:
     ret 0
   if s[0].bpp < 24 || s[0].pitch <= 0:
     ret 0
+  if _draw_shape(s, 0, 0, s[0].width, s[0].height, color | 0xff000000, color | 0xff000000, 0, 0, false): ret 0
   bytes_per_pixel:int = s[0].bpp / 8
   if bytes_per_pixel < 3:
     ret 0
@@ -206,6 +268,7 @@ fn gui_rect(s:*GuiSurface, x:int, y:int, w:int, h:int, color:int) -> int:
       y2 = g_clip_y + g_clip_h
   if x2 <= x1 || y2 <= y1:
     ret 0
+  if _draw_shape(s, x1, y1, x2 - x1, y2 - y1, color | 0xff000000, color | 0xff000000, 0, 0, false): ret 0
   if s[0].addr == os.fb_addr() && s[0].bpp == 32 && s[0].pitch == os.fb_pitch() && os.fb_host_windowing() != 0:
     ret os.fb_fill_rounded_clip(x1, y1, x2 - x1, y2 - y1, color, 0, 0 as *int)
   bytes_per_pixel:int = s[0].bpp / 8
@@ -326,6 +389,14 @@ fn gui_line(s:*GuiSurface, x0_in:int, y0_in:int, x1_in:int, y1_in:int, color:int
     clipped = clipped + 1
   if clipped >= 16:
     ret 0 - 2
+  if y0 == y1:
+    start:int = _gui_min(x0, x1)
+    end:int = x0 + x1 - start
+    ret gui_rect(s, start - radius, y0 - radius, end - start + width, width, color)
+  if x0 == x1:
+    start:int = _gui_min(y0, y1)
+    end:int = y0 + y1 - start
+    ret gui_rect(s, x0 - radius, start - radius, width, end - start + width, color)
 
   dx_line:int = x1 - x0
   if dx_line < 0:
@@ -364,6 +435,7 @@ fn gui_round_rect(s:*GuiSurface, x:int, y:int, w:int, h:int, color:int, radius:i
     ret 0
   if radius <= 0:
     ret gui_rect(s, x, y, w, h, color)
+  if _draw_shape(s, x, y, w, h, color | 0xff000000, color | 0xff000000, radius, 0, true): ret 0
   if s[0].addr != 0 && s[0].addr == os.fb_addr() && s[0].bpp == 32 && s[0].pitch == os.fb_pitch() && os.fb_host_windowing() != 0:
     bounds:[int;4] = [0, 0, s[0].width, s[0].height]
     if g_clip_enabled != 0:
@@ -434,6 +506,7 @@ fn _gui_lerp_color(a:int, b:int, t:int) -> int:
 fn gui_gradient_v(s:*GuiSurface, x:int, y:int, w:int, h:int, top:int, bottom:int) -> int:
   if s == 0 || w <= 0 || h <= 0:
     ret 0
+  if _draw_shape(s, x, y, w, h, top | 0xff000000, bottom | 0xff000000, 0, 1, true): ret 0
   if g_clip_enabled == 0 && s[0].addr != 0 && s[0].addr == os.fb_addr() && os.fb_host_windowing() != 0:
     ret os.fb_gradient_v(x, y, w, h, top, bottom)
   row:int = 0
@@ -456,6 +529,7 @@ fn gui_gradient_v(s:*GuiSurface, x:int, y:int, w:int, h:int, top:int, bottom:int
 fn gui_gradient_h(s:*GuiSurface, x:int, y:int, w:int, h:int, left:int, right:int) -> int:
   if s == 0 || w <= 0 || h <= 0:
     ret 0
+  if _draw_shape(s, x, y, w, h, left | 0xff000000, right | 0xff000000, 0, 0, true): ret 0
   if g_clip_enabled == 0 && s[0].addr != 0 && s[0].addr == os.fb_addr() && os.fb_host_windowing() != 0:
     ret os.fb_gradient_h(x, y, w, h, left, right)
   col:int = 0
@@ -480,6 +554,7 @@ fn gui_round_gradient_v(s:*GuiSurface, x:int, y:int, w:int, h:int, top:int, bott
     ret 0
   if radius < 0:
     radius = 0
+  if _draw_shape(s, x, y, w, h, top | 0xff000000, bottom | 0xff000000, radius, 1, true): ret 0
   max_radius:int = _gui_min(w / 2, h / 2)
   if radius > max_radius:
     radius = max_radius
@@ -517,6 +592,7 @@ fn gui_round_gradient_h(s:*GuiSurface, x:int, y:int, w:int, h:int, left:int, rig
     ret 0
   if radius < 0:
     radius = 0
+  if _draw_shape(s, x, y, w, h, left | 0xff000000, right | 0xff000000, radius, 0, true): ret 0
   max_radius:int = _gui_min(w / 2, h / 2)
   if radius > max_radius:
     radius = max_radius
@@ -553,6 +629,7 @@ fn gui_text(s:*GuiSurface, x:int, y:int, text:str, color:int) -> int:
   if text == 0:
     ret 0
   if g_memory_font: ret gui_text_style(s, x, y, text, color, 8, 400, "")
+  if _draw_recording(s): _draw_end(false)
   // Delegate to OS framebuffer text renderer when available.
   ret os.fb_text_ex(x, y, text, color, 1, 0)
 
@@ -567,6 +644,7 @@ fn gui_text_ex(s:*GuiSurface, x:int, y:int, text:str, color:int, scale:int, bold
     weight:int = 400
     if bold != 0: weight = 700
     ret gui_text_style(s, x, y, text, color, size, weight, "")
+  if _draw_recording(s): _draw_end(false)
   ret os.fb_text_ex(x, y, text, color, scale, bold)
 
 // Draw UTF-8 text with a cached host font face, pixel size, and CSS-like weight.
@@ -575,6 +653,7 @@ fn gui_text_ex(s:*GuiSurface, x:int, y:int, text:str, color:int, scale:int, bold
 fn gui_text_style(s:*GuiSurface, x:int, y:int, text:str, color:int, pixel_size:int, weight:int, family:str) -> int:
   if text == 0:
     ret 0
+  if _draw_text(s, x, y, text, color, pixel_size, weight, family): ret 0
   if g_memory_font:
     if s == 0 || s[0].addr == 0 || s[0].bpp != 32: ret -1
     style:[int;9] = [x, y, color, pixel_size, weight, 0, 0, s[0].width, s[0].height]
@@ -657,6 +736,8 @@ fn gui_frame_sync(target_fps:int) -> int:
 fn gui_alpha_rect(s:*GuiSurface, x:int, y:int, w:int, h:int, color:int, alpha:int) -> int:
   if s == 0 || s[0].addr == 0 || w <= 0 || h <= 0 || alpha <= 0:
     ret 0
+  argb:int = (color & 0xffffff) | (_gui_min(255, alpha) << 24)
+  if _draw_shape(s, x, y, w, h, argb, argb, 0, 0, true): ret 0
   if g_clip_enabled == 0 && s[0].addr == os.fb_addr() && os.fb_host_windowing() != 0:
     ret os.fb_composite_rect(x, y, w, h, color, alpha)
   if alpha >= 255:
@@ -669,6 +750,7 @@ fn gui_blit(s:*GuiSurface, sx:int, sy:int, w:int, h:int, dx:int, dy:int) -> int:
   if w <= 0 || h <= 0:
     ret 0
   if s[0].addr == os.fb_addr():
+    if gui_sync_pixels(s) < 0: ret -1
     ret os.fb_blit(sx, sy, w, h, dx, dy)
   ret -1
 
@@ -767,7 +849,7 @@ fn gui_ime_length() -> int:
 fn rgba(r:int, g:int, b:int, a:int) -> int:
   ret ((a & 255) << 24) | ((r & 255) << 16) | ((g & 255) << 8) | (b & 255)
 
-fn gui_getpixel(s:*GuiSurface, x:int, y:int) -> int:
+fn _gui_getpixel(s:*GuiSurface, x:int, y:int) -> int:
   if s == 0 || s[0].addr == 0: ret 0
   if x < 0 || y < 0 || x >= s[0].width || y >= s[0].height: ret 0
   if s[0].bpp < 24: ret 0
@@ -781,6 +863,10 @@ fn gui_getpixel(s:*GuiSurface, x:int, y:int) -> int:
     if s[0].bpp >= 32:
       a = (p[3] as int) & 255
     ret (a << 24) | (r << 16) | (g << 8) | b
+
+fn gui_getpixel(s:*GuiSurface, x:int, y:int) -> int:
+  if s != 0 && s[0].addr != 0: gui_sync_pixels(s)
+  ret _gui_getpixel(s, x, y)
 
 fn gui_blend_pixel(src:int, dst:int) -> int:
   sa:int = (src >> 24) & 255
@@ -802,6 +888,7 @@ fn gui_fill_rect_rgba(s:*GuiSurface, x:int, y:int, w:int, h:int, color:int) -> i
   if x >= s[0].width || y >= s[0].height || x <= -w || y <= -h: ret 0
   sa:int = (color >> 24) & 255
   if sa == 0: ret 0
+  if _draw_shape(s, x, y, w, h, color, color, 0, 0, true): ret 0
   left:int = x
   top:int = y
   if left < 0: left = 0
@@ -821,7 +908,7 @@ fn gui_fill_rect_rgba(s:*GuiSurface, x:int, y:int, w:int, h:int, color:int) -> i
   while py < bottom:
     px:int = left
     while px < right:
-      dst:int = gui_getpixel(s, px, py)
+      dst:int = _gui_getpixel(s, px, py)
       gui_putpixel(s, px, py, gui_blend_pixel(color, dst))
       px = px + 1
     py = py + 1
@@ -833,4 +920,5 @@ fn gui_text_rgba(s:*GuiSurface, x:int, y:int, text:str, color:int, bg_color:int)
     tlen:int = 0
     while (text as *char)[tlen] != 0 as char: tlen = tlen + 1
     gui_fill_rect_rgba(s, x, y, tlen * 8, 16, bg_color)
+  if _draw_recording(s): _draw_end(false)
   ret os.fb_text(x, y, text, color)

@@ -1,0 +1,69 @@
+import "frame"
+import "gui"
+import "gui_win"
+import "str"
+import "tzgui"
+import "tzgui.app"
+import "tzgui.component"
+import "tzgui.controls"
+import "tzgui.state"
+
+struct PaintProbe:
+    calls:int
+
+fn paint_primitives(tree:*TzWidgetTree, widget:int, surface:*GuiSurface, bounds:*TzRect, clip:*TzRect, data:*char) -> int:
+    unsafe:
+        let probe = data as *PaintProbe
+        probe[0].calls += 1
+        gui.gui_round_gradient_h(surface, bounds[0].x, bounds[0].y, bounds[0].w, bounds[0].h, 0x183C54, 0x286C88, 6)
+        gui.gui_text_style(surface, bounds[0].x + 10, bounds[0].y + 4, "GPU café • नमस्ते", 0xFFFFFF, 17, 600, "")
+        gui.gui_line(surface, bounds[0].x + 10, bounds[0].y + 29, bounds[0].x + 80, bounds[0].y + 29, 0xDAEAFF, 1)
+    ret 0
+
+fn paint_pixels(tree:*TzWidgetTree, widget:int, surface:*GuiSurface, bounds:*TzRect, clip:*TzRect, data:*char) -> int:
+    unsafe:
+        let probe = data as *PaintProbe
+        probe[0].calls += 1
+        if clip[0].w > 0 && clip[0].h > 0:
+            let pixel = (surface[0].addr + clip[0].y * surface[0].pitch + clip[0].x * 4) as *u32
+            pixel[0] = 0x0012AC7C as u32
+    ret 0
+
+fn main() -> int:
+    required:bool = args_count() > 0 && str.str_eq(arg(0), "--require-gpu") != 0
+    app:TzApp = TzApp{}
+    window:TzAppWindow = TzAppWindow{}
+    probe:PaintProbe = PaintProbe{}
+    control:TzControl = TzControl{kind:TZ_CONTROL_CHECK, value:1, accent:0x62CBB2}
+    bounds:TzRect
+    unsafe:
+        if tzgui.app.app_open(&app, &window, "TezzNative retained GPU contract", 520, 360) < 0: ret 1
+        defer tzgui.app.app_deinit(&app)
+        spec:TzWidgetSpec = TzWidgetSpec{kind:tzgui.state._get_TZ_WIDGET_PANEL(), visible:1, x:16, y:16, w:245, h:60, bg:0x405060}
+        widget:int = tzgui.component.component_mount(&window.tree, 10, &spec)
+        if widget <= 0: ret 2
+        spec.y = 96
+        spec.h = 38
+        spec.text = "Retained check"
+        if tzgui.controls.control_mount(&window.tree, 11, &spec, &control) <= 0: ret 3
+        if tzgui.component.component_borrow_state(&window.tree, widget, (&probe) as *char) != 0: ret 4
+        if tzgui.component.component_on_gpu_paint(&window.tree, widget, paint_primitives) < 0: ret 5
+        enabled:bool = tzgui.app.app_set_gpu_drawing(&window, true) == 0
+        if !enabled && required: ret 6
+        if tzgui.app.app_step(&app) != 1 || probe.calls != 1: ret 7
+        active:int = tzgui.app.app_gpu_drawing(&window)
+        if required && active != 1: ret 8
+        if tzgui.widget_get_bounds(&window.tree, widget, &bounds) != 0: ret 9
+        if tzgui.component.component_on_paint(&window.tree, widget, paint_pixels) < 0: ret 10
+        if tzgui.app.app_step(&app) != 1 || probe.calls != 2: ret 11
+        if tzgui.app.app_gpu_drawing(&window) != 0: ret 12
+        if (gui.gui_getpixel(&window.native.surf, bounds.x, bounds.y) & 0xffffff) != 0x12AC7C: ret 13
+        if tzgui.component.component_on_gpu_paint(&window.tree, widget, paint_primitives) < 0: ret 14
+        if tzgui.app.app_step(&app) != 1 || probe.calls != 3: ret 15
+        if required && tzgui.app.app_gpu_drawing(&window) != 1: ret 16
+        if tzgui.app.app_set_gpu_drawing(&window, false) != 0: ret 17
+        expected:int = 3
+        if enabled: expected = 4
+        if tzgui.app.app_step(&app) != 1 || probe.calls != expected || tzgui.app.app_gpu_drawing(&window) != 0: ret 18
+        say("PASS retained shapes, text, control and single-invocation software fallback. First GPU frame ", active)
+    ret 0

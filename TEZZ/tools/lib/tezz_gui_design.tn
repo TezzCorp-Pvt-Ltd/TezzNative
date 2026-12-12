@@ -1,0 +1,399 @@
+import "./tezz_gui_design_document.tn"
+import "event"
+import "frame"
+import "gui_win"
+import "io"
+import "str"
+import "tzcss"
+import "tzcss.stylesheet"
+import "tzgui"
+import "tzgui.accessibility"
+import "tzgui.app"
+import "tzgui.controls"
+import "tzgui.layout"
+import "tzgui.tree"
+
+struct Designer:
+    document:TzDesignDocument
+    current_rule:int
+    theme:int
+    narrow:bool
+    motion:bool
+    rule_title:int
+    path_title:int
+    status:int
+    viewport:int
+    card:int
+    condition_title:int
+    preview_style:TzCssBinding
+    property:TzTextInput
+    value:TzTextInput
+    selector:TzTextInput
+    commands:[int;21]
+
+enum DesignerCommand:
+    DESIGN_PREVIOUS = 0
+    DESIGN_NEXT = 1
+    DESIGN_ADD = 2
+    DESIGN_DELETE = 3
+    DESIGN_READ = 4
+    DESIGN_APPLY = 5
+    DESIGN_REMOVE = 6
+    DESIGN_UNDO = 7
+    DESIGN_REDO = 8
+    DESIGN_SAVE = 9
+    DESIGN_WIDTH = 10
+    DESIGN_THEME = 11
+    DESIGN_MOTION = 12
+    DESIGN_FLEX = 13
+    DESIGN_GRID = 14
+    DESIGN_OCEAN = 15
+    DESIGN_FOREST = 16
+    DESIGN_EMBER = 17
+    DESIGN_TEXT = 18
+    DESIGN_SPACING = 19
+    DESIGN_FIND = 20
+
+fn _design_node(tree:*TzWidgetTree, kind:int, parent:int, bounds:TzRect, label:str, color:int) -> int:
+    unsafe:
+        spec:TzWidgetSpec = TzWidgetSpec{kind:kind,parent:parent,visible:1,x:bounds.x,y:bounds.y,w:bounds.w,h:bounds.h,text:label,bg:color,fg:0xE6F5FC}
+        ret tzgui.widget_add(tree, &spec)
+
+fn _design_button(tree:*TzWidgetTree, x:int, y:int, width:int, label:str, color:int) -> int:
+    ret _design_node(tree, 3, 0, TzRect{x:x,y:y,w:width,h:30}, label, color)
+
+fn _design_label(tree:*TzWidgetTree, x:int, y:int, width:int, label:str) -> int:
+    ret _design_node(tree, 2, 0, TzRect{x:x,y:y,w:width,h:25}, label, 0x15222D)
+
+fn _design_status(window:*TzAppWindow, designer:*Designer, message:str) -> int:
+    unsafe:
+        tree:*TzWidgetTree = &window[0].tree
+        if tzgui.widget_set_text_copy(tree, designer[0].status, message) < 0: ret -1
+        ret tzgui.accessibility.widget_announce(tree, designer[0].status)
+
+fn _design_field(window:*TzAppWindow, editor:*TzTextInput, y:int, name:str) -> int:
+    unsafe:
+        tree:*TzWidgetTree = &window[0].tree
+        if _design_label(tree, 18, y, 100, name) <= 0: ret -1
+        anchor:int = _design_node(tree, 1, 0, TzRect{x:122,y:y,w:239,h:27}, "", 0x223744)
+        if anchor <= 0 || tzgui.controls.text_input_open(editor, window, anchor, 0, 384) != 0: ret -1
+        ret tzgui.controls.text_input_label(editor, name)
+
+fn _design_selectable(designer:*Designer, index:int) -> bool:
+    ret index >= 0 && index < designer[0].document.sheet.count && !designer[0].document.sheet.rules[index].design
+
+fn _design_seek(designer:*Designer, start:int, direction:int) -> int:
+    index:int = start
+    while index >= 0 && index < designer[0].document.sheet.count:
+        if _design_selectable(designer, index): ret index
+        index += direction
+    ret -1
+
+fn _design_preview(window:*TzAppWindow, designer:*Designer) -> int:
+    unsafe:
+        tree:*TzWidgetTree = &window[0].tree
+        available:TzRect
+        if tzgui.widget_get_bounds(tree, designer[0].viewport, &available) != 0: ret -1
+        margins:int = 24 * tree[0].width / tree[0].design_width
+        width:int = frame._tz_max(1, available.w - margins * 2)
+        if designer[0].narrow:
+            width = frame._tz_min(width, 280 * tree[0].width / tree[0].design_width)
+        height:int = frame._tz_max(1, available.h - margins * 2)
+        if tzgui.widget_update_bounds(tree, designer[0].card, (available.w - width) / 2, margins, width, height) < 0: ret -1
+        color:int = 0x111C27
+        if designer[0].theme == 1: color = 0xD7E3EA
+        if designer[0].theme == 3: color = 0
+        tzgui.widget_set_colors(tree, designer[0].viewport, color, 0xE6F5FC)
+        binding:*TzCssBinding = &designer[0].preview_style
+        binding[0].classes = ""
+        binding[0].scope = ""
+        selection:int = designer[0].current_rule
+        if _design_selectable(designer, selection):
+            rule:*TzCssRule = &designer[0].document.sheet.rules[selection]
+            binding[0].classes = (&rule[0].name[0]) as str
+            binding[0].scope = (&rule[0].scope[0]) as str
+        dpi:int = window[0].dpi
+        if dpi < 1: dpi = 96
+        environment:TzCssEnvironment = TzCssEnvironment{width:width,height:height,dpi:dpi,theme:designer[0].theme,reduced_motion:designer[0].motion}
+        condition:str = ""
+        if _design_selectable(designer, selection):
+            rule:*TzCssRule = &designer[0].document.sheet.rules[selection]
+            if !tzcss.stylesheet._css_conditions_match(&rule[0].condition, &environment):
+                condition = "Selected rule is inactive at this viewport, theme, or motion setting"
+        tzgui.widget_set_text_copy(tree, designer[0].condition_title, condition)
+        ret tzcss.css_refresh(&designer[0].document.sheet, tree, binding, 1, &environment)
+
+fn _design_prepare(window:*TzAppWindow, resized:bool) -> int:
+    if !resized: ret 0
+    unsafe:
+        designer:*Designer = window[0].context as *Designer
+        if tzgui.controls.text_input_sync(&designer[0].selector) < 0: ret -1
+        if tzgui.controls.text_input_sync(&designer[0].property) < 0: ret -1
+        if tzgui.controls.text_input_sync(&designer[0].value) < 0: ret -1
+        ret _design_preview(window, designer)
+
+fn _design_refresh(window:*TzAppWindow, designer:*Designer) -> int:
+    unsafe:
+        tree:*TzWidgetTree = &window[0].tree
+        selection:int = designer[0].current_rule
+        selected:bool = _design_selectable(designer, selection)
+        selector:str = tezz_gui_design_document.design_document_selector(&designer[0].document, selection)
+        defer free(selector)
+        if selected && selector != 0:
+            origin:TzCssDiagnostic
+            source:str = tezz_gui_design_document.design_document_source(&designer[0].document)
+            tzcss.stylesheet.sheet_diagnostic(source, 0, designer[0].document.sheet.rules[selection].source_start, &origin)
+            line:str = str.int_to_str(origin.line)
+            defer free(line)
+            position:str = str.str_cat3("Line ", line, " · ")
+            defer free(position)
+            title:str = str.str_cat(position, selector)
+            defer free(title)
+            tzgui.widget_set_text_copy(tree, designer[0].rule_title, title)
+        else:
+            tzgui.widget_set_text_copy(tree, designer[0].rule_title, "No authored rule selected")
+        filename:str = io.path_base(designer[0].document.path)
+        defer free(filename)
+        path:str = filename
+        if tezz_gui_design_document.design_document_dirty(&designer[0].document):
+            path = str.str_cat(filename, " *")
+        if path != 0: tzgui.widget_set_text_copy(tree, designer[0].path_title, path)
+        if path != filename: free(path)
+        tzgui.widget_set_enabled(tree, designer[0].commands[DESIGN_PREVIOUS], _design_seek(designer, selection - 1, -1) >= 0)
+        tzgui.widget_set_enabled(tree, designer[0].commands[DESIGN_NEXT], _design_seek(designer, selection + 1, 1) >= 0)
+        tzgui.widget_set_enabled(tree, designer[0].commands[DESIGN_DELETE], selected)
+        tzgui.widget_set_enabled(tree, designer[0].commands[DESIGN_READ], selected)
+        tzgui.widget_set_enabled(tree, designer[0].commands[DESIGN_APPLY], selected)
+        tzgui.widget_set_enabled(tree, designer[0].commands[DESIGN_REMOVE], selected)
+        tzgui.widget_set_enabled(tree, designer[0].commands[DESIGN_UNDO], designer[0].document.current > 0)
+        tzgui.widget_set_enabled(tree, designer[0].commands[DESIGN_REDO], designer[0].document.current + 1 < designer[0].document.count)
+        tzgui.widget_set_enabled(tree, designer[0].commands[DESIGN_SAVE], tezz_gui_design_document.design_document_dirty(&designer[0].document))
+        i:int = DESIGN_FLEX
+        while i <= DESIGN_SPACING:
+            tzgui.widget_set_enabled(tree, designer[0].commands[i], selected)
+            i += 1
+        width_text:str = "Viewport: Fit"
+        if designer[0].narrow: width_text = "Viewport: Narrow"
+        tzgui.widget_set_text_copy(tree, designer[0].commands[DESIGN_WIDTH], width_text)
+        themes:[str;3] = ["Theme: Light", "Theme: Dark", "Theme: Contrast"]
+        tzgui.widget_set_text_copy(tree, designer[0].commands[DESIGN_THEME], themes[designer[0].theme - 1])
+        motion:str = "Motion: Normal"
+        if designer[0].motion: motion = "Motion: Reduced"
+        tzgui.widget_set_text_copy(tree, designer[0].commands[DESIGN_MOTION], motion)
+        ret _design_preview(window, designer)
+
+fn _design_read(designer:*Designer) -> int:
+    unsafe:
+        name:[char;385]
+        if tzgui.controls.text_input_get(&designer[0].property, &name[0], len(name)) < 0: ret -1
+        value:str = tezz_gui_design_document.design_document_value(&designer[0].document, designer[0].current_rule, &name[0])
+        if value == 0: ret tzgui.controls.text_input_set(&designer[0].value, "")
+        defer free(value)
+        ret tzgui.controls.text_input_set(&designer[0].value, value)
+
+fn _design_report(window:*TzAppWindow, designer:*Designer, result:int, diagnostic:*TzCssDiagnostic, changed:str) -> int:
+    if result < 0:
+        if diagnostic[0].line > 0:
+            unsafe:
+                line:str = str.int_to_str(diagnostic[0].line)
+                if line == 0: ret _design_status(window, designer, "Invalid declaration")
+                defer free(line)
+                message:str = str.str_cat("Invalid TCSS at line ", line)
+                if message == 0: ret _design_status(window, designer, "Invalid declaration")
+                defer free(message)
+                ret _design_status(window, designer, message)
+        ret _design_status(window, designer, "Invalid selector, property, or value")
+    if result == 0: ret _design_status(window, designer, "No changes")
+    if _design_refresh(window, designer) < 0: ret -1
+    ret _design_status(window, designer, changed)
+
+fn _design_save(window:*TzAppWindow, designer:*Designer) -> int:
+    unsafe:
+        status:int = tezz_gui_design_document.design_document_save(&designer[0].document)
+        if status == -2: ret _design_status(window, designer, "File changed on disk. Reopen it before saving.")
+        if status < 0: ret _design_status(window, designer, "Could not save the stylesheet")
+        if _design_refresh(window, designer) < 0: ret -1
+        ret _design_status(window, designer, "Stylesheet saved")
+
+fn _design_edit(window:*TzAppWindow, designer:*Designer, removed:bool) -> int:
+    unsafe:
+        name:[char;385]
+        text:[char;385]
+        if tzgui.controls.text_input_get(&designer[0].property, &name[0], len(name)) < 0: ret -1
+        value:str = 0 as str
+        if !removed:
+            if tzgui.controls.text_input_get(&designer[0].value, &text[0], len(text)) < 0: ret -1
+            value = &text[0]
+        diagnostic:TzCssDiagnostic = TzCssDiagnostic{}
+        result:int = tezz_gui_design_document.design_document_edit(&designer[0].document, designer[0].current_rule, &name[0], value, &diagnostic)
+        if result > 0 && removed: _design_read(designer)
+        message:str = "Property updated"
+        if removed: message = "Property removed"
+        ret _design_report(window, designer, result, &diagnostic, message)
+
+fn _design_find(window:*TzAppWindow, designer:*Designer) -> int:
+    unsafe:
+        query:[char;385]
+        if tzgui.controls.text_input_get(&designer[0].selector, &query[0], len(query)) < 0: ret -1
+        if query[0] == 0: ret _design_status(window, designer, "Enter a selector to find")
+        index:int = designer[0].current_rule
+        count:int = designer[0].document.sheet.count
+        checked:int = 0
+        while checked < count:
+            index = (index + 1) % count
+            selected:str = tezz_gui_design_document.design_document_selector(&designer[0].document, index)
+            if selected != 0:
+                match:bool = str.str_contains(selected, &query[0])
+                free(selected)
+                if match:
+                    designer[0].current_rule = index
+                    _design_read(designer)
+                    if _design_refresh(window, designer) < 0: ret -1
+                    ret _design_status(window, designer, "Matching rule selected")
+            checked += 1
+        ret _design_status(window, designer, "No matching authored rule")
+
+fn _design_preset(window:*TzAppWindow, designer:*Designer, command:int) -> int:
+    unsafe:
+        names:[str;7] = ["display","display","background","background","background","color","gap"]
+        values:[str;7] = ["flex","grid","#245772","#245a47","#863f37","#f5fafc","12dp"]
+        index:int = command - DESIGN_FLEX
+        if tzgui.controls.text_input_set(&designer[0].property, names[index]) != 0 || tzgui.controls.text_input_set(&designer[0].value, values[index]) != 0: ret -1
+        ret _design_edit(window, designer, false)
+
+fn _design_activate(window:*TzAppWindow, widget:int) -> int:
+    unsafe:
+        designer:*Designer = window[0].context as *Designer
+        command:int = 0
+        while command < len(designer[0].commands) && designer[0].commands[command] != widget:
+            command += 1
+        if command == len(designer[0].commands): ret 0
+        if command == DESIGN_FIND: ret _design_find(window, designer)
+        if command >= DESIGN_FLEX: ret _design_preset(window, designer, command)
+        if command == DESIGN_SAVE: ret _design_save(window, designer)
+        if command == DESIGN_READ: ret _design_read(designer)
+        if command == DESIGN_APPLY || command == DESIGN_REMOVE: ret _design_edit(window, designer, command == DESIGN_REMOVE)
+        if command == DESIGN_PREVIOUS || command == DESIGN_NEXT:
+            direction:int = 1
+            if command == DESIGN_PREVIOUS: direction = -1
+            designer[0].current_rule = _design_seek(designer, designer[0].current_rule + direction, direction)
+            _design_read(designer)
+            ret _design_refresh(window, designer)
+        if command == DESIGN_WIDTH:
+            designer[0].narrow = !designer[0].narrow
+            ret _design_refresh(window, designer)
+        if command == DESIGN_THEME:
+            designer[0].theme = designer[0].theme % 3 + 1
+            ret _design_refresh(window, designer)
+        if command == DESIGN_MOTION:
+            designer[0].motion = !designer[0].motion
+            ret _design_refresh(window, designer)
+        diagnostic:TzCssDiagnostic = TzCssDiagnostic{}
+        selected:int = designer[0].current_rule
+        result:int
+        if command == DESIGN_ADD:
+            selector:[char;385]
+            if tzgui.controls.text_input_get(&designer[0].selector, &selector[0], len(selector)) < 0: ret -1
+            result = tezz_gui_design_document.design_document_add_rule(&designer[0].document, &selector[0], &diagnostic)
+            if result > 0: selected = designer[0].document.sheet.count - 1
+        else if command == DESIGN_DELETE:
+            result = tezz_gui_design_document.design_document_remove_rule(&designer[0].document, selected, &diagnostic)
+        else:
+            direction:int = -1
+            if command == DESIGN_REDO: direction = 1
+            result = tezz_gui_design_document.design_document_step(&designer[0].document, direction)
+        if result > 0:
+            if selected >= designer[0].document.sheet.count: selected = designer[0].document.sheet.count - 1
+            if !_design_selectable(designer, selected): selected = _design_seek(designer, 0, 1)
+            designer[0].current_rule = selected
+            _design_read(designer)
+        ret _design_report(window, designer, result, &diagnostic, "Stylesheet updated")
+
+fn _design_event(window:*TzAppWindow, input:*GuiEvent) -> int:
+    unsafe:
+        designer:*Designer = window[0].context as *Designer
+        if input[0].kind == TZ_EVENT_WINDOW && input[0].key == TZ_WINDOW_CLOSE_REQUEST:
+            allow:bool = !tezz_gui_design_document.design_document_dirty(&designer[0].document)
+            if !allow: allow = gui_win.fb_dialog_message("Unsaved stylesheet", "Discard your stylesheet changes?", TZ_MESSAGE_YES_NO) == 1
+            gui_win.fb_close_reply(allow)
+            ret 1
+        if input[0].kind == TZ_EVENT_EDIT && input[0].key == TZ_EDIT_SUBMIT:
+            if input[0].data == designer[0].value.handle: ret 1 + _design_edit(window, designer, false)
+            if input[0].data == designer[0].property.handle: ret 1 + _design_read(designer)
+            if input[0].data == designer[0].selector.handle: ret 1 + _design_find(window, designer)
+    ret 0
+
+fn _design_mount(window:*TzAppWindow, designer:*Designer) -> int:
+    unsafe:
+        tree:*TzWidgetTree = &window[0].tree
+        if tzgui.tree.tree_set_clear_color(tree, 0x15222D) != 0: ret -1
+        designer[0].path_title = _design_label(tree, 18, 12, 325, "")
+        designer[0].rule_title = _design_label(tree, 18, 62, 344, "")
+        designer[0].status = _design_label(tree, 18, 546, 890, "")
+        designer[0].condition_title = _design_label(tree, 388, 501, 515, "")
+        if designer[0].path_title <= 0 || designer[0].rule_title <= 0 || designer[0].status <= 0 || designer[0].condition_title <= 0: ret -1
+        labels:[str;21] = ["Previous rule","Next rule","Add rule","Delete rule","Read value","Apply","Remove property","Undo","Redo","Save",
+            "Viewport: Fit","Theme: Dark","Motion: Normal","Flex","Grid","Ocean","Forest","Ember","Light text","Gap 12 dp","Find rule"]
+        xs:[int;21] = [18,134,250,250,18,114,229,512,602,692,388,555,721,18,105,18,134,250,18,190,18]
+        ys:[int;21] = [99,99,178,99,306,306,306,10,10,10,61,61,61,372,372,416,416,416,460,460,178]
+        widths:[int;21] = [111,111,111,111,90,109,132,83,83,92,158,158,158,82,82,111,111,111,164,171,111]
+        colors:[int;3] = [0x245772, 0x245A47, 0x863F37]
+        i:int = 0
+        while i < len(labels):
+            color:int = 0x264556
+            if i == DESIGN_SAVE || i == DESIGN_APPLY: color = 0x215E65
+            if i >= DESIGN_OCEAN && i <= DESIGN_EMBER: color = colors[i - DESIGN_OCEAN]
+            designer[0].commands[i] = _design_button(tree, xs[i], ys[i], widths[i], labels[i], color)
+            if designer[0].commands[i] <= 0: ret -1
+            i += 1
+        if _design_field(window, &designer[0].selector, 144, "Selector") != 0: ret -1
+        if _design_field(window, &designer[0].property, 226, "Property") != 0: ret -1
+        if _design_field(window, &designer[0].value, 265, "Value") != 0: ret -1
+        tzgui.controls.text_input_set(&designer[0].selector, ".new-rule")
+        tzgui.controls.text_input_set(&designer[0].property, "background")
+        designer[0].viewport = _design_node(tree, 1, 0, TzRect{x:388,y:106,w:516,h:385}, "", 0x111C27)
+        if designer[0].viewport <= 0: ret -1
+        if tzgui.widget_set_viewport(tree, designer[0].viewport, 516, 385) < 0: ret -1
+        designer[0].card = _design_node(tree, 1, designer[0].viewport, TzRect{x:24,y:24,w:465,h:336}, "Type sample Aa", 0x264556)
+        if designer[0].card <= 0: ret -1
+        layout:TzWidgetLayout = TzWidgetLayout{mode:2,gap:10}
+        if tzgui.widget_set_layout(tree, designer[0].card, &layout) < 0: ret -1
+        if tzgui.widget_set_padding(tree, designer[0].card, 12, 12, 12, 12) < 0: ret -1
+        if _design_node(tree, 2, designer[0].card, TzRect{x:12,y:12,w:190,h:40}, "Preview heading", 0x000000) <= 0: ret -1
+        if _design_node(tree, 2, designer[0].card, TzRect{x:12,y:57,w:208,h:42}, "Sample content", 0x000000) <= 0: ret -1
+        if _design_node(tree, 3, designer[0].card, TzRect{x:12,y:104,w:145,h:36}, "Sample action", 0x315C6D) <= 0: ret -1
+        if tzcss.css_bind(&designer[0].preview_style, tree, designer[0].card, "", "") != 0: ret -1
+        _design_read(designer)
+        ret _design_refresh(window, designer)
+
+fn design_command() -> int:
+    path:str = arg(2)
+    if path != 0 && (str.str_eq(path, "--help") || str.str_eq(path, "-h")):
+        say("tezz gui design <stylesheet.tcss>")
+        ret 0
+    if path == 0 || !str.str_ends_with(path, ".tcss"):
+        say("Usage: tezz gui design <stylesheet.tcss>")
+        ret 2
+    designer:Designer = Designer{current_rule:-1,theme:2}
+    diagnostic:TzCssDiagnostic = TzCssDiagnostic{}
+    unsafe:
+        defer tezz_gui_design_document.design_document_close(&designer.document)
+        if tezz_gui_design_document.design_document_open(&designer.document, path, &diagnostic) != 0:
+            if diagnostic.line > 0: say(path, ":", diagnostic.line, ":", diagnostic.column, ": invalid TCSS")
+            else: say("Could not open ", path)
+            ret 1
+        designer.current_rule = _design_seek(&designer, 0, 1)
+        app:TzApp = TzApp{}
+        window:TzAppWindow = TzAppWindow{}
+        if tzgui.app.app_open(&app, &window, "TezzNative TCSS Designer", 930, 590) != 0:
+            say("Could not open the designer window")
+            ret 1
+        defer tzgui.app.app_deinit(&app)
+        window.context = (&designer) as *char
+        window.handlers = TzAppHandlers{event:_design_event,activate:_design_activate,prepare:_design_prepare}
+        gui_win.fb_window_limits(760, 505, 0, 0)
+        gui_win.fb_close_guard(1)
+        if _design_mount(&window, &designer) < 0:
+            say("Could not initialize the visual editor")
+            ret 1
+        ret tzgui.app.app_run(&app)

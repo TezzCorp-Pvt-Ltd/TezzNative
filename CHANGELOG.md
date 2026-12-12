@@ -26,6 +26,12 @@ support notes.
 
 ### Live GUI tools and tests
 
+- Added opt-in GPU drawing of retained widget geometry and native text
+  textures with software recovery on Windows and Linux.
+- Component previews now exercise the standard retained controls. Whole-app
+  preview runs native editors, menus, data grids, and custom components.
+- Added a visual TCSS editor with responsive preview, validated edits,
+  undo and redo, and conflict-aware saves.
 - Component preview reflows at the current window size, applies TCSS classes
   and responsive Grid rules, and watches additional project files. Valid
   stylesheet edits keep component state and invalid edits keep the last

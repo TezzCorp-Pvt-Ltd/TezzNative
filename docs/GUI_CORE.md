@@ -32,6 +32,8 @@ frames and repaint regions directly. Timing capture is opt-in.
 ```text
 tezz gui preview src/preview.tn
 tezz gui preview src/preview.tn --check --snapshot preview.ppm
+tezz gui preview src/main.tn --app --watch-file assets/theme.tcss
+tezz gui design assets/theme.tcss
 tezz gui test tests/widget_test.tn
 tezz gui test tests/widget_test.tn -- --desktop
 ```
@@ -64,11 +66,34 @@ To make a previewable component, call `tzgui.preview.preview_serve` in
 its `main` with a positive schema ID and a callback that receives a
 `TzPreviewRequest` and fills a `TzPreviewFrame`. Use stable positive keys
 for widgets and add parents before children. The host sends viewport
-dimensions, the activated key, and the previous state. The component can
-publish up to 256 retained panels, labels, and buttons with absolute,
-Flex, or Grid layout. Its state record holds 16 integers and 511 UTF-8
-bytes. Keep the same schema ID when existing state stays compatible.
-The generated starter includes a worked example.
+dimensions, the activated key, the action kind and value, and the previous
+state. The component can publish up to 256 widgets with absolute, Flex,
+or Grid layout. In addition to panels, labels, and buttons, use
+`preview_add_control` for toggles, checks, grouped radios, sliders, and
+progress bars. Controls use their normal drawing, input, and accessible
+semantics. State holds 16 integers and 511 UTF-8 bytes. Keep the same
+schema ID when existing state stays compatible.
+[Retained controls example](../TEZZ/examples/dx/preview_controls.tn)
+
+Use `--app` to preview the entire program with its real controls. The app
+opens in its own window with its native editors, menus, data models,
+dialogs, and custom paint handlers. On save, the supervisor checks the
+candidate and replaces the old process after the candidate starts. A
+failed check or early process failure keeps the previous app running.
+Each replacement starts fresh application state. Single-instance apps
+may refuse the overlapping candidate launch. Add `--check` for
+preflight only, `--no-watch` for a single launch, and `--` before app
+arguments.
+
+### Visual TCSS authoring
+
+Run `tezz gui design assets/theme.tcss` and choose a class rule. The visual
+sample shows its typography, colors, spacing, and control styles. Adjust
+viewport width, theme, or reduced motion to check responsive conditions.
+Edit declarations, add or remove class rules, or apply a preset. Existing
+conditional rules retain their position and surrounding comments. The
+editor validates edits and offers undo and redo. **Save** updates the
+stylesheet atomically and detects changes made by another editor.
 
 Import `tzgui.testing` to mount an app component in memory, send pointer
 and keyboard events, inspect component keys and bounds, and advance time
@@ -2091,8 +2116,8 @@ changes preserve items, focus, selection, and expansion. The native controls
 continue to provide keyboard input and accessibility while using the app's
 palette. [Windows list box drawing](https://learn.microsoft.com/en-us/windows/win32/controls/about-list-boxes) · [Windows tree custom draw](https://learn.microsoft.com/en-us/windows/win32/controls/nm-customdraw-tree-view)
 
-Open work includes broader Wayland compositor coverage, the macOS backend,
-GPU rendering of retained widget trees, and direct GPU glyph rasterization.
+Open work includes broader Wayland compositor coverage and the deferred
+macOS backend.
 
 Run the [retained widget example](../TEZZ/examples/dx/tzgui_core_demo.tn)
 with `tezzc run TEZZ/examples/dx/tzgui_core_demo.tn --bc` from the repository
@@ -2121,10 +2146,24 @@ can continue to call `tzgui.tree_animate_tick`.
 Retained windows paint the damaged regions in stacking order and retain any
 additional invalidation requested during painting for the next step. Native
 Windows editors and collections use the GDI fallback when sharing a window
-with the retained surface. Eligible windows can opt in to Direct3D
-presentation. The presenter keeps the CPU surface for software fallback, and
-retries initialization when a DXGI device becomes unavailable.
+with the retained surface. Call `tzgui.app.app_set_gpu_drawing(&window, true)`
+to opt in to retained GPU drawing, or pass `--gpu` to an interactive
+component preview. Direct3D 11 on Windows and EGL on Linux execute the
+ordered and clipped shape and text commands. The host font stack shapes
+and rasterizes Unicode into cached textures for GPU composition. Linux
+reads the resulting frame back for X11 or Wayland shared-memory presentation.
+Use `app_gpu_drawing` to check whether the last frame used hardware. The
+renderer falls back to a software frame on device loss and retries hardware
+as it becomes available. Linux acceleration uses the system EGL and GLES
+libraries. The Qualcomm driver under ARM WSL uses software rendering
+because its graphics driver can hang during shutdown.
 [DXGI device recovery](https://learn.microsoft.com/en-us/windows/uwp/gaming/handling-device-lost-scenarios)
+
+Custom components can register `component_on_gpu_paint` when they draw using
+`gui` primitives or call `gui_sync_pixels` before working directly with
+the framebuffer. Ordinary paint callbacks and native child windows use
+the software path. Changing paths preserves paint order and calls each
+paint handler once per painted region.
 
 Set `window.measure_frames = 1` to read `window.frame_timing` after each
 app step. Paint includes native text work. Presentation includes the CPU

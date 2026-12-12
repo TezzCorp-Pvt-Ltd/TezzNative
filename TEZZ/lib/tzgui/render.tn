@@ -73,6 +73,7 @@ fn _paint_region(tree:*TzWidgetTree, surface:*GuiSurface, count:int, revision:in
         content:TzRect
         if frame.tz_rect_intersect(&content, &bounds, &clip) != 0:
           gui.gui_clip_set(surface, content.x, content.y, content.w, content.h)
+          if !widget[0].component_gpu_paint && gui._draw_recording(surface): gui._draw_end(false)
           status:int = paint(tree, widget[0].id, surface, &bounds, &content, widget[0].component_state)
           if status < 0: ret status
           if tree[0].render_revision != revision: ret 1
@@ -83,7 +84,27 @@ fn _paint_region(tree:*TzWidgetTree, surface:*GuiSurface, count:int, revision:in
     i = i + 1
   ret 0
 
-fn tree_render_dirty(tree:*TzWidgetTree, surface:*GuiSurface) -> int:
+fn _gpu_eligible(tree:*TzWidgetTree, count:int) -> bool:
+  i:int = 0
+  while i < count:
+    widget:*TzWidget = &tree[0].widgets[tree[0].render_items[i].slot]
+    if widget[0].component_paint != 0 && !widget[0].component_gpu_paint: ret false
+    i += 1
+  ret true
+
+fn _gpu_begin() -> int:
+  ret gui_win.fb_draw_begin()
+
+fn _gpu_shape(geometry:*int, colors:*u32) -> int:
+  ret gui_win.fb_draw_shape(geometry, colors)
+
+fn _gpu_text(x:int, y:int, text:str, color:int, size:int, weight:int, family:str, clip:*int) -> int:
+  ret gui_win.fb_draw_text(x, y, text, color, size, weight, family, clip)
+
+fn _gpu_complete(commit:int) -> int:
+  ret gui_win.fb_draw_end(commit)
+
+fn _render_dirty(tree:*TzWidgetTree, surface:*GuiSurface, gpu:bool) -> int:
   if tree == 0 || surface == 0 || tree[0].rendering != 0: ret -1
   tree[0].present_x = 0
   tree[0].present_y = 0
@@ -100,6 +121,13 @@ fn tree_render_dirty(tree:*TzWidgetTree, surface:*GuiSurface) -> int:
   tree[0].rendering = 1
   revision:int = tree[0].render_revision
   count:int = _build_display_list(tree)
+  if gpu:
+    if _gpu_eligible(tree, count) && gui._draw_begin(surface, _gpu_begin, _gpu_shape, _gpu_text, _gpu_complete):
+      frame.tz_damage_reset(&tree[0].paint_damage)
+      frame.tz_damage_add_clipped(&tree[0].paint_damage, 0, 0, tree[0].width, tree[0].height, tree[0].width, tree[0].height)
+      n = 1
+    else:
+      gui_win.fb_draw_end(0)
   bounds:TzRect = TzRect{}
   status:int = 0
   i:int = 0
@@ -110,6 +138,7 @@ fn tree_render_dirty(tree:*TzWidgetTree, surface:*GuiSurface) -> int:
       status = _paint_region(tree, surface, count, revision, &damaged)
     i = i + 1
   gui.gui_clip_reset()
+  if gpu: gui._draw_end(status == 0)
   tree[0].rendering = 0
   if status != 0:
     if tree[0].damage != 0:
@@ -121,6 +150,9 @@ fn tree_render_dirty(tree:*TzWidgetTree, surface:*GuiSurface) -> int:
   tree[0].present_w = bounds.w
   tree[0].present_h = bounds.h
   ret n
+
+fn tree_render_dirty(tree:*TzWidgetTree, surface:*GuiSurface) -> int:
+  ret _render_dirty(tree, surface, false)
 
 fn _present_damage(tree:*TzWidgetTree, surface:*GuiSurface, timing:*int) -> int:
   if tree[0].present_w > 0 && tree[0].present_h > 0 && os.fb_host_windowing() != 0:

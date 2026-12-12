@@ -70,6 +70,7 @@ struct TzAppWindow:
     animation_period_us:int
     animation_sample_us:int
     memory:bool
+    priv gpu_drawing:bool
     priv trace:*TzFrameTrace
     priv event_observer:fn(*TzAppWindow,*GuiEvent,*char)->int
     priv observer_context:*char
@@ -501,6 +502,24 @@ fn app_layer_cancel(window:*TzAppWindow, layer:int) -> int:
     unsafe:
         ret tzgui.scene.scene_cancel(&window[0].scene, layer)
 
+// Opt in to native retained drawing. Software rendering remains available.
+fn app_set_gpu_drawing(window:*TzAppWindow, enabled:bool) -> int:
+    if window == 0 || window[0].memory || _select_window(window) < 0: ret -1
+    if window[0].gpu_drawing == enabled: ret 0
+    mode:int = 0
+    if enabled: mode = 1
+    if !enabled: gui_win.fb_draw_end(0)
+    status:int = gui_win.fb_present_set_mode(mode)
+    if status != 0: ret status
+    window[0].gpu_drawing = enabled
+    tzgui.geometry.tree_request_full_redraw(&window[0].tree, tzgui.state._get_TZ_FULL_REDRAW_TREE_RESET())
+    window[0].canvas_dirty = 1
+    ret 0
+
+fn app_gpu_drawing(window:*TzAppWindow) -> int:
+    if window == 0 || window[0].memory || _select_window(window) < 0: ret 0
+    ret gui_win.fb_draw_active()
+
 fn app_trace_enable(window:*TzAppWindow) -> int:
     if _window_closing(window): ret -1
     if window[0].trace != 0: ret 0
@@ -607,6 +626,7 @@ fn _render_frame(window:*TzAppWindow, measure:bool) -> int:
         paint:fn(*TzAppWindow,*GuiSurface)->int = window[0].handlers.paint
         if paint != 0 && window[0].canvas_dirty != 0:
             window[0].canvas_dirty = 0
+            if window[0].gpu_drawing: gui_win.fb_draw_end(0)
             gui.gui_clip_reset()
             painted:int = paint(window, surface)
             gui.gui_clip_reset()
@@ -625,7 +645,7 @@ fn _render_frame(window:*TzAppWindow, measure:bool) -> int:
             ret 0
         window[0].canvas_dirty = 0
         regions:int = 0
-        if paint == 0: regions = tzgui.render.tree_render_dirty(tree, surface)
+        if paint == 0: regions = tzgui.render._render_dirty(tree, surface, window[0].gpu_drawing)
         if regions < 0: ret regions
         window[0].last_dirty_regions = regions
         present_timing:[int;2] = [0, 0]

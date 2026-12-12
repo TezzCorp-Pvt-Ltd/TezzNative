@@ -1,0 +1,305 @@
+import "gui_win"
+import "io"
+import "str"
+import "tzcss"
+import "tzcss.stylesheet"
+
+extern fn speech_file_open(path:str, exclusive:int) -> *char
+extern fn speech_file_replace(source:str, target:str) -> int
+extern fn speech_file_remove(path:str) -> int
+
+struct TzDesignDocument:
+    path:str
+    saved:str
+    had_file:bool
+    sheet:TzCssSheet
+    history:[str;24]
+    current:int
+    count:int
+
+struct TzDesignDeclaration:
+    start:int
+    value_start:int
+    value_end:int
+    end:int
+    insert_at:int
+    needs_semicolon:bool
+
+fn design_document_close(document:*TzDesignDocument) -> int:
+    unsafe:
+        tzcss.css_sheet_deinit(&document[0].sheet)
+        free(document[0].saved)
+        i:int = 0
+        while i < document[0].count:
+            free(document[0].history[i])
+            i += 1
+        document[0] = TzDesignDocument{}
+    ret 0
+
+fn _read(path:str) -> str:
+    unsafe:
+        file:*char = speech_file_open(path, 0)
+        if file == 0: ret 0 as str
+        defer fclose(file)
+        if fseek(file, 0, io.seek_end()) != 0: ret 0 as str
+        size:int = ftell(file)
+        if size < 0 || size > tzcss.stylesheet.sheet_source_limit() || fseek(file, 0, io.seek_set()) != 0: ret 0 as str
+        bytes:*char = malloc(size + 1)
+        if bytes == 0: ret 0 as str
+        extra:[char;1]
+        if fread(bytes, 1, size, file) != size || fread(&extra[0], 1, 1, file) != 0:
+            free(bytes)
+            ret 0 as str
+        bytes[size] = 0 as char
+        source:str = bytes as str
+        if len(source) != size || !str.str_utf8_valid(source):
+            free(bytes)
+            ret 0 as str
+        ret source
+
+fn design_document_open(document:*TzDesignDocument, path:str, diagnostic:*TzCssDiagnostic) -> int:
+    if document == 0 || document[0].count != 0 || path == 0 || !str.str_ends_with(path, ".tcss"): ret -1
+    unsafe:
+        if io.dir_exists(path) != 0: ret -1
+        source:str = _read(path)
+        exists:bool = source != 0
+        if !exists:
+            if io.file_exists(path) != 0: ret -1
+            source = str.str_dup(".card {\n    background: #203b48;\n    color: #edf8fc;\n    padding: 14dp;\n    border-radius: 12dp;\n    display: flex;\n    flex-direction: column;\n    gap: 8dp;\n}\n")
+            if source == 0: ret -1
+        saved:str = str.str_dup(source)
+        if saved == 0:
+            free(source)
+            ret -1
+        status:int = tzcss.css_sheet_replace(&document[0].sheet, source, diagnostic)
+        if status != 0:
+            free(source)
+            free(saved)
+            ret status
+        document[0].path = path
+        document[0].saved = saved
+        document[0].had_file = exists
+        document[0].history[0] = source
+        document[0].count = 1
+    ret 0
+
+fn design_document_source(document:*TzDesignDocument) -> str:
+    if document == 0 || document[0].count == 0: ret 0 as str
+    ret document[0].history[document[0].current]
+
+fn design_document_dirty(document:*TzDesignDocument) -> bool:
+    ret !document[0].had_file || !str.str_eq(design_document_source(document), document[0].saved)
+
+// Takes ownership of the candidate, including on failure.
+fn _accept(document:*TzDesignDocument, candidate:str, diagnostic:*TzCssDiagnostic) -> int:
+    if candidate == 0: ret -1
+    unsafe:
+        if str.str_eq(candidate, design_document_source(document)):
+            free(candidate)
+            ret 0
+        status:int = tzcss.css_sheet_replace(&document[0].sheet, candidate, diagnostic)
+        if status != 0:
+            free(candidate)
+            ret status
+        i:int = document[0].current + 1
+        while i < document[0].count:
+            free(document[0].history[i])
+            i += 1
+        document[0].count = document[0].current + 1
+        if document[0].count == len(document[0].history):
+            free(document[0].history[0])
+            i = 1
+            while i < document[0].count:
+                document[0].history[i - 1] = document[0].history[i]
+                i += 1
+            document[0].count -= 1
+        document[0].current = document[0].count
+        document[0].history[document[0].current] = candidate
+        document[0].count += 1
+        ret 1
+
+fn design_document_step(document:*TzDesignDocument, direction:int) -> int:
+    next:int = document[0].current + direction
+    if (direction != 1 && direction != -1) || next < 0 || next >= document[0].count: ret 0
+    unsafe:
+        if tzcss.css_sheet_replace(&document[0].sheet, document[0].history[next], 0 as *TzCssDiagnostic) != 0: ret -1
+        document[0].current = next
+    ret 1
+
+fn _valid_rule(document:*TzDesignDocument, rule:int) -> bool:
+    ret rule >= 0 && rule < document[0].sheet.count && !document[0].sheet.rules[rule].design
+
+fn design_document_selector(document:*TzDesignDocument, rule:int) -> str:
+    if !_valid_rule(document, rule): ret 0 as str
+    selected:*TzCssRule = &document[0].sheet.rules[rule]
+    unsafe:
+        source:str = str.str_slice(design_document_source(document), selected[0].source_start, selected[0].body_start - 1)
+        if source == 0: ret 0 as str
+        defer free(source)
+        ret str.str_trim(source)
+
+fn _declaration(document:*TzDesignDocument, index:int, property:str, out:*TzDesignDeclaration) -> int:
+    if !_valid_rule(document, index): ret -1
+    rule:*TzCssRule = &document[0].sheet.rules[index]
+    cursor:TzCssCursor = TzCssCursor{source:design_document_source(document),pos:rule[0].body_start}
+    out[0] = TzDesignDeclaration{start:-1,insert_at:rule[0].body_start}
+    unsafe:
+        while cursor.pos < rule[0].body_end:
+            if !tzcss.stylesheet._css_skip(&cursor): ret -1
+            if cursor.pos >= rule[0].body_end: break
+            if cursor.source[cursor.pos] == ';':
+                cursor.pos += 1
+                out[0].insert_at = cursor.pos
+                out[0].needs_semicolon = false
+                continue
+            start:int = cursor.pos
+            name:[char;32]
+            if !tzcss.stylesheet._css_word(&cursor, &name[0]) || !tzcss.stylesheet._css_expect(&cursor, ':') || !tzcss.stylesheet._css_skip(&cursor): ret -1
+            value_start:int = cursor.pos
+            value_end:int = value_start
+            while cursor.pos < rule[0].body_end && cursor.source[cursor.pos] != ';':
+                byte:int = cursor.source[cursor.pos] as int
+                if tzcss.stylesheet._css_space(byte) || (byte == 47 && cursor.source[cursor.pos + 1] == '*'):
+                    if !tzcss.stylesheet._css_skip(&cursor): ret -1
+                else:
+                    cursor.pos += 1
+                    value_end = cursor.pos
+            end:int = value_end
+            if cursor.source[cursor.pos] == ';': end = cursor.pos + 1
+            if str.str_eq(&name[0], property):
+                out[0].start = start
+                out[0].value_start = value_start
+                out[0].value_end = value_end
+                out[0].end = end
+            out[0].insert_at = value_end
+            out[0].needs_semicolon = true
+    ret 0
+
+fn design_document_value(document:*TzDesignDocument, index:int, property:str) -> str:
+    range:TzDesignDeclaration
+    unsafe:
+        if _declaration(document, index, property, &range) != 0 || range.start < 0: ret 0 as str
+    ret str.str_slice(design_document_source(document), range.value_start, range.value_end)
+
+fn _splice(source:str, start:int, end:int, replacement:str) -> str:
+    size:int = len(source)
+    if start < 0 || end < start || end > size: ret 0 as str
+    amount:int = len(replacement)
+    if size - (end - start) + amount > tzcss.stylesheet.sheet_source_limit(): ret 0 as str
+    unsafe:
+        result:*char = malloc(size - (end - start) + amount + 1)
+        if result == 0: ret 0 as str
+        memcpy(result, source as *char, start)
+        memcpy(result + start, replacement as *char, amount)
+        memcpy(result + start + amount, (source as *char) + end, size - end + 1)
+        ret result as str
+
+fn _single_input(value:str, limit:int) -> bool:
+    if value == 0 || len(value) == 0 || len(value) > limit || !str.str_utf8_valid(value): ret false
+    i:int = 0
+    while i < len(value):
+        byte:int = value[i] as int & 255
+        if byte < 32 || byte == 59 || byte == 123 || byte == 125: ret false
+        i += 1
+    ret true
+
+fn _newline(source:str) -> str:
+    i:int = 0
+    while source[i] != 0:
+        if source[i] == 13 && source[i + 1] == 10: ret "\r\n"
+        if source[i] == 10: break
+        i += 1
+    ret "\n"
+
+fn design_document_edit(document:*TzDesignDocument, index:int, property:str, value:str, diagnostic:*TzCssDiagnostic) -> int:
+    if !_single_input(property, 31): ret -1
+    range:TzDesignDeclaration
+    unsafe:
+        name:TzCssCursor = TzCssCursor{source:property}
+        word:[char;32]
+        if !tzcss.stylesheet._css_word(&name, &word[0]) || property[name.pos] != 0: ret -1
+        if _declaration(document, index, property, &range) != 0: ret -1
+        source:str = design_document_source(document)
+        if value == 0:
+            if range.start < 0: ret 0
+            ret _accept(document, _splice(source, range.start, range.end, ""), diagnostic)
+        if !_single_input(value, 384): ret -1
+        if range.start >= 0:
+            ret _accept(document, _splice(source, range.value_start, range.value_end, value), diagnostic)
+        line:str = str.str_cat3(property, ": ", value)
+        if line == 0: ret -1
+        defer free(line)
+        terminate:str = ""
+        if range.needs_semicolon: terminate = ";"
+        prefix:str = str.str_cat3(terminate, _newline(source), "    ")
+        if prefix == 0: ret -1
+        defer free(prefix)
+        insertion:str = str.str_cat3(prefix, line, ";")
+        if insertion == 0: ret -1
+        defer free(insertion)
+        ret _accept(document, _splice(source, range.insert_at, range.insert_at, insertion), diagnostic)
+
+fn design_document_add_rule(document:*TzDesignDocument, selector:str, diagnostic:*TzCssDiagnostic) -> int:
+    if !_single_input(selector, 100) || selector[0] != '.': ret -1
+    unsafe:
+        source:str = design_document_source(document)
+        newline:str = _newline(source)
+        ending:str = str.str_cat3(" {", newline, "}")
+        if ending == 0: ret -1
+        defer free(ending)
+        line:str = str.str_cat3(newline, selector, ending)
+        if line == 0: ret -1
+        defer free(line)
+        insertion:str = str.str_cat(line, newline)
+        if insertion == 0: ret -1
+        defer free(insertion)
+        ret _accept(document, _splice(source, len(source), len(source), insertion), diagnostic)
+
+fn design_document_remove_rule(document:*TzDesignDocument, index:int, diagnostic:*TzCssDiagnostic) -> int:
+    if !_valid_rule(document, index): ret -1
+    rule:*TzCssRule = &document[0].sheet.rules[index]
+    ret _accept(document, _splice(design_document_source(document), rule[0].source_start, rule[0].body_end + 1, ""), diagnostic)
+
+fn _disk_matches(document:*TzDesignDocument) -> bool:
+    unsafe:
+        disk:str = _read(document[0].path)
+        if disk == 0:
+            ret !document[0].had_file && io.file_exists(document[0].path) == 0 && io.dir_exists(document[0].path) == 0
+        defer free(disk)
+        ret document[0].had_file && str.str_eq(disk, document[0].saved)
+
+fn design_document_save(document:*TzDesignDocument) -> int:
+    if !design_document_dirty(document): ret 0
+    if !_disk_matches(document): ret -2
+    unsafe:
+        source:str = design_document_source(document)
+        saved:str = str.str_dup(source)
+        if saved == 0: ret -1
+        suffix:str = str.int_to_str(gui_win.fb_time_us())
+        if suffix == 0:
+            free(saved)
+            ret -1
+        defer free(suffix)
+        temporary:str = str.str_cat3(document[0].path, ".part.", suffix)
+        if temporary == 0:
+            free(saved)
+            ret -1
+        defer free(temporary)
+        file:*char = speech_file_open(temporary, 1)
+        if file == 0:
+            free(saved)
+            ret -1
+        defer speech_file_remove(temporary)
+        written:int = fwrite(source as *char, 1, len(source), file)
+        closed:int = fclose(file)
+        status:int = -1
+        if written == len(source) && closed == 0:
+            if !_disk_matches(document): status = -2
+            else if speech_file_replace(temporary, document[0].path) == 0: status = 0
+        if status != 0:
+            free(saved)
+            ret status
+        free(document[0].saved)
+        document[0].saved = saved
+        document[0].had_file = true
+        ret 1

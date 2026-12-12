@@ -5,16 +5,35 @@ import "str"
 import "tzcss"
 import "tzgui"
 import "tzgui.component"
+import "tzgui.controls"
 import "tzgui.geometry"
 import "tzgui.state"
+import "tzgui.widgets"
 
 extern fn gui_preview_start(compiler:str, source:str) -> *char
 extern fn gui_preview_exchange(worker:*char, request:*char, request_size:int, reply:*char, reply_size:int, diagnostic:*char, diagnostic_capacity:int, timeout_ms:int) -> int
 extern fn gui_preview_close(worker:*char) -> int
 extern fn gui_preview_binary_io() -> int
 
-let TZ_PREVIEW_PROTOCOL:int = 2
+let TZ_PREVIEW_PROTOCOL:int = 3
 let TZ_PREVIEW_WIDGET_LIMIT:int = 256
+
+enum TzPreviewActionKind:
+    TZ_PREVIEW_PRESS = 1
+    TZ_PREVIEW_CHANGE = 2
+
+struct TzPreviewAction:
+    key:int
+    kind:int
+    value:int
+
+struct TzPreviewControlSpec:
+    kind:int
+    value:int
+    minimum:int
+    maximum:int
+    step:int
+    group:int
 
 struct TzPreviewState:
     values:[int;16]
@@ -26,6 +45,8 @@ struct TzPreviewRequest:
     width:int
     height:int
     action:int
+    action_kind:int
+    action_value:int
     state:TzPreviewState
 
 struct TzPreviewNode:
@@ -40,6 +61,7 @@ struct TzPreviewNode:
     padding:int
     grow:int
     font_size:int
+    control:TzPreviewControlSpec
     text:[char;192]
     classes:[char;96]
 
@@ -68,6 +90,18 @@ struct TzPreviewUpdate:
     candidate:bool
     failed_transport:bool
 
+struct PreviewRadio:
+    group:TzRadioGroup
+    count:int
+
+struct PreviewControl:
+    // The mounted component holds the address of this first member.
+    control:TzControl
+    radio:*PreviewRadio
+    key:int
+    changed:fn(int,int,*char)->int
+    context:*char
+
 fn _text_valid(bytes:*char, limit:int) -> bool:
     i:int = 0
     while i < limit && bytes[i] != 0: i += 1
@@ -91,6 +125,24 @@ fn preview_add(view:*TzPreviewFrame, key:int, parent:int, kind:int, bounds:TzRec
     unsafe:
         memcpy(&view[0].nodes[index].text[0], text, length + 1)
     view[0].count += 1
+    ret index
+
+fn _control_valid(spec:TzPreviewControlSpec) -> bool:
+    if spec.kind < TZ_CONTROL_BUTTON || spec.kind > TZ_CONTROL_PROGRESS: ret false
+    if spec.kind >= TZ_CONTROL_SLIDER:
+        ret spec.group == 0 && spec.minimum >= -1000000000 && spec.maximum <= 1000000000 && spec.maximum > spec.minimum && spec.value >= spec.minimum && spec.value <= spec.maximum && spec.step >= 0 && spec.step <= 2000000000
+    if spec.minimum != 0 || spec.maximum != 0 || spec.step != 0 || spec.value < 0 || spec.value > 1: ret false
+    if spec.kind == TZ_CONTROL_RADIO: ret spec.group > 0
+    ret spec.group == 0 && (spec.kind != TZ_CONTROL_BUTTON || spec.value == 0)
+
+// Pass a stable group key for radio buttons and an inclusive range for sliders
+// and progress bars. The host mounts the same control used by desktop apps.
+fn preview_add_control(view:*TzPreviewFrame, key:int, parent:int, bounds:TzRect, text:str, spec:TzPreviewControlSpec) -> int:
+    if !_control_valid(spec): ret -1
+    kind:int = 3
+    if spec.kind == TZ_CONTROL_PROGRESS: kind = 1
+    index:int = preview_add(view, key, parent, kind, bounds, text)
+    if index >= 0: view[0].nodes[index].control = spec
     ret index
 
 fn preview_classes(view:*TzPreviewFrame, index:int, classes:str) -> int:
@@ -119,6 +171,16 @@ fn preview_validate(view:*TzPreviewFrame) -> int:
             if node[0].parent > 0 && _node_index(view, node[0].parent, i) < 0: ret -1
             if node[0].kind < 1 || node[0].kind > 3 || !_text_valid(&node[0].text[0], 192): ret -1
             if !_text_valid(&node[0].classes[0], 96): ret -1
+            control:TzPreviewControlSpec = node[0].control
+            if control.kind != 0:
+                if !_control_valid(control): ret -1
+                if (control.kind == TZ_CONTROL_PROGRESS && node[0].kind != 1) || (control.kind != TZ_CONTROL_PROGRESS && node[0].kind != 3): ret -1
+                if control.kind == TZ_CONTROL_RADIO && control.value != 0:
+                    j:int = 0
+                    while j < i:
+                        peer:TzPreviewControlSpec = view[0].nodes[j].control
+                        if peer.kind == TZ_CONTROL_RADIO && peer.group == control.group && peer.value != 0: ret -1
+                        j += 1
             rect:TzRect = node[0].bounds
             if rect.x < -8192 || rect.x > 8192 || rect.y < -8192 || rect.y > 8192: ret -1
             if rect.w < 1 || rect.w > 8192 || rect.h < 1 || rect.h > 8192: ret -1
@@ -135,6 +197,12 @@ fn _read_request(file:*char, buffer:*char, capacity:int) -> int:
         if bytes <= 0: ret received
         received += bytes
     ret received
+
+fn _action_valid(key:int, kind:int, value:int) -> bool:
+    if key == 0: ret kind == 0 && value == 0
+    if key < 0: ret false
+    if kind == TZ_PREVIEW_PRESS: ret value == 0
+    ret kind == TZ_PREVIEW_CHANGE && value >= -1000000000 && value <= 1000000000
 
 // Run from a component file's main function. A changed schema asks the
 // host to restart the preview with fresh state before switching workers.
@@ -156,7 +224,7 @@ fn preview_serve(schema:int, component:fn(*TzPreviewRequest,*TzPreviewFrame)->in
             if bytes == 0: ret 0
             if bytes != sizeof(TzPreviewRequest) || request.protocol != TZ_PREVIEW_PROTOCOL || request.schema < 0: ret 2
             if request.width < 1 || request.width > 8192 || request.height < 1 || request.height > 8192: ret 2
-            if request.action < 0 || !_text_valid(&request.state.text[0], 512): ret 2
+            if !_action_valid(request.action, request.action_kind, request.action_value) || !_text_valid(&request.state.text[0], 512): ret 2
             response[0] = TzPreviewFrame{protocol:TZ_PREVIEW_PROTOCOL, schema:schema, state:request.state}
             if request.schema != 0 && request.schema != schema:
                 response[0].status = -4
@@ -165,21 +233,26 @@ fn preview_serve(schema:int, component:fn(*TzPreviewRequest,*TzPreviewFrame)->in
             if fwrite(response as *char, 1, sizeof(TzPreviewFrame), output) != sizeof(TzPreviewFrame) || fflush(output) != 0: ret 2
     ret 0
 
-fn preview_begin(session:*TzPreviewSession, update:*TzPreviewUpdate, width:int, height:int, action:int, reload:bool, restart:bool) -> int:
+fn preview_begin_action(session:*TzPreviewSession, update:*TzPreviewUpdate, width:int, height:int, action:TzPreviewAction, reload:bool, restart:bool) -> int:
     if session == 0 || update == 0 || update[0].worker != 0 || session[0].compiler == 0 || session[0].source == 0: ret -1
-    if width < 1 || width > 8192 || height < 1 || height > 8192 || action < 0 || (restart && action != 0): ret -1
-    if action != 0 && (session[0].worker == 0 || reload): ret -1
+    if width < 1 || width > 8192 || height < 1 || height > 8192 || !_action_valid(action.key, action.kind, action.value): ret -1
+    if action.key != 0 && (session[0].worker == 0 || reload || restart): ret -1
     update[0].candidate = reload || restart || session[0].worker == 0
     update[0].failed_transport = false
     update[0].compiler = session[0].compiler
     update[0].source = session[0].source
     update[0].diagnostic[0] = 0 as char
-    update[0].request = TzPreviewRequest{protocol:TZ_PREVIEW_PROTOCOL, schema:session[0].schema, width:width, height:height, action:action, state:session[0].state}
+    update[0].request = TzPreviewRequest{protocol:TZ_PREVIEW_PROTOCOL, schema:session[0].schema, width:width, height:height, action:action.key, action_kind:action.kind, action_value:action.value, state:session[0].state}
     if restart:
         update[0].request.schema = 0
         update[0].request.state = TzPreviewState{}
     if !update[0].candidate: update[0].worker = session[0].worker
     ret 0
+
+fn preview_begin(session:*TzPreviewSession, update:*TzPreviewUpdate, width:int, height:int, action:int, reload:bool, restart:bool) -> int:
+    event:TzPreviewAction = TzPreviewAction{key:action}
+    if action != 0: event.kind = TZ_PREVIEW_PRESS
+    ret preview_begin_action(session, update, width, height, event, reload, restart)
 
 fn preview_evaluate(update:*TzPreviewUpdate, timeout_ms:int) -> int:
     if update == 0: ret -1
@@ -231,9 +304,63 @@ fn preview_close(session:*TzPreviewSession) -> int:
     session[0] = TzPreviewSession{}
     ret 0
 
-// Mount into an empty parent or a staging tree and use the returned IDs
-// to translate activation and focus back to the component's stable keys.
-fn preview_mount_styled(tree:*TzWidgetTree, view:*TzPreviewFrame, root:int, ids:*int, capacity:int, sheet:*TzCssSheet, env:*TzCssEnvironment) -> int:
+fn _control_dispose(context:*char) -> int:
+    unsafe:
+        mounted:*PreviewControl = context as *PreviewControl
+        if mounted[0].radio != 0:
+            mounted[0].radio[0].count -= 1
+            if mounted[0].radio[0].count == 0: free(mounted[0].radio)
+        free(mounted)
+    ret 0
+
+fn _control_changed(tree:*TzWidgetTree, id:int, value:int, context:*char) -> int:
+    unsafe:
+        mounted:*PreviewControl = context as *PreviewControl
+        notify:fn(int,int,*char)->int = mounted[0].changed
+        ret notify(mounted[0].key, value, mounted[0].context)
+
+fn _radio_state(tree:*TzWidgetTree, view:*TzPreviewFrame, ids:*int, before:int, group:int) -> *PreviewRadio:
+    unsafe:
+        i:int = 0
+        while i < before:
+            peer:TzPreviewControlSpec = view[0].nodes[i].control
+            if peer.group == group && peer.kind == TZ_CONTROL_RADIO:
+                previous:*PreviewControl = tzgui.component.component_state(tree, ids[i]) as *PreviewControl
+                previous[0].radio[0].count += 1
+                ret previous[0].radio
+            i += 1
+        radio:*PreviewRadio = malloc(sizeof(PreviewRadio)) as *PreviewRadio
+        if radio != 0: radio[0] = PreviewRadio{count:1}
+        ret radio
+
+fn _mount_control(tree:*TzWidgetTree, view:*TzPreviewFrame, ids:*int, index:int, widget:*TzWidgetSpec, changed:fn(int,int,*char)->int, context:*char) -> int:
+    unsafe:
+        node:*TzPreviewNode = &view[0].nodes[index]
+        spec:TzPreviewControlSpec = node[0].control
+        if spec.kind == 0 || spec.kind == TZ_CONTROL_BUTTON: ret tzgui.component.component_mount(tree, node[0].key, widget)
+        mounted:*PreviewControl = malloc(sizeof(PreviewControl)) as *PreviewControl
+        if mounted == 0: ret -1
+        mounted[0] = PreviewControl{key:node[0].key, changed:changed, context:context}
+        mounted[0].control = TzControl{kind:spec.kind, value:spec.value, minimum:spec.minimum, maximum:spec.maximum, step:spec.step, context:mounted as *char}
+        if spec.kind == TZ_CONTROL_RADIO:
+            mounted[0].radio = _radio_state(tree, view, ids, index, spec.group)
+            if mounted[0].radio == 0:
+                free(mounted)
+                ret -1
+            mounted[0].control.radio = &mounted[0].radio[0].group
+        if changed != 0: mounted[0].control.changed = _control_changed
+        id:int = tzgui.controls.control_mount(tree, node[0].key, widget, &mounted[0].control)
+        if id <= 0:
+            if mounted[0].control.widget > 0: tzgui.widgets.widget_remove(tree, mounted[0].control.widget)
+            _control_dispose(mounted as *char)
+            ret id
+        slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+        tree[0].widgets[slot].component_dispose = _control_dispose
+        ret id
+
+// Mount into an empty parent or a staging tree. Keep the returned IDs to
+// translate ordinary button presses. Value callbacks use stable keys.
+fn preview_mount_interactive(tree:*TzWidgetTree, view:*TzPreviewFrame, root:int, ids:*int, capacity:int, sheet:*TzCssSheet, env:*TzCssEnvironment, changed:fn(int,int,*char)->int, context:*char) -> int:
     if tree == 0 || preview_validate(view) != 0 || ids == 0 || capacity < view[0].count || (sheet != 0 && env == 0): ret -1
     i:int = 0
     while i < view[0].count:
@@ -243,7 +370,7 @@ fn preview_mount_styled(tree:*TzWidgetTree, view:*TzPreviewFrame, root:int, ids:
             if node[0].parent > 0: parent = ids[_node_index(view, node[0].parent, i)]
             rect:TzRect = node[0].bounds
             spec:TzWidgetSpec = TzWidgetSpec{kind:node[0].kind, parent:parent, visible:1, x:rect.x, y:rect.y, w:rect.w, h:rect.h, bg:node[0].background, fg:node[0].foreground, text:(&node[0].text[0]) as str}
-            id:int = tzgui.component.component_mount(tree, node[0].key, &spec)
+            id:int = _mount_control(tree, view, ids, i, &spec, changed, context)
             if id <= 0: ret -2
             ids[i] = id
             slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
@@ -251,14 +378,15 @@ fn preview_mount_styled(tree:*TzWidgetTree, view:*TzPreviewFrame, root:int, ids:
             widget[0].layout_mode = node[0].layout
             widget[0].layout_gap = node[0].gap
             widget[0].design_layout_gap = node[0].gap
-            widget[0].pad_top = node[0].padding
-            widget[0].pad_bottom = node[0].padding
-            widget[0].pad_left = node[0].padding
-            widget[0].pad_right = node[0].padding
-            widget[0].design_pad_top = node[0].padding
-            widget[0].design_pad_bottom = node[0].padding
-            widget[0].design_pad_left = node[0].padding
-            widget[0].design_pad_right = node[0].padding
+            if node[0].padding > 0:
+                widget[0].pad_top = node[0].padding
+                widget[0].pad_bottom = node[0].padding
+                widget[0].pad_left = node[0].padding
+                widget[0].pad_right = node[0].padding
+                widget[0].design_pad_top = node[0].padding
+                widget[0].design_pad_bottom = node[0].padding
+                widget[0].design_pad_left = node[0].padding
+                widget[0].design_pad_right = node[0].padding
             widget[0].grow = node[0].grow
             widget[0].font_size = node[0].font_size
             widget[0].design_font_size = node[0].font_size
@@ -266,6 +394,9 @@ fn preview_mount_styled(tree:*TzWidgetTree, view:*TzPreviewFrame, root:int, ids:
                 if tzcss.css_sheet_apply_in(sheet, tree, id, (&node[0].classes[0]) as str, "", env) < 0: ret -2
         i += 1
     ret i
+
+fn preview_mount_styled(tree:*TzWidgetTree, view:*TzPreviewFrame, root:int, ids:*int, capacity:int, sheet:*TzCssSheet, env:*TzCssEnvironment) -> int:
+    ret preview_mount_interactive(tree, view, root, ids, capacity, sheet, env, 0 as fn(int,int,*char)->int, 0 as *char)
 
 fn preview_mount(tree:*TzWidgetTree, view:*TzPreviewFrame, root:int, ids:*int, capacity:int) -> int:
     ret preview_mount_styled(tree, view, root, ids, capacity, 0 as *TzCssSheet, 0 as *TzCssEnvironment)
