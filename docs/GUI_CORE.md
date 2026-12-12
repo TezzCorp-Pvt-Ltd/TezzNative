@@ -135,6 +135,7 @@ portal and accessibility flags indicate compiled integration.
 | Capability | Win32 | Linux X11 or XWayland | Native Wayland |
 | --- | --- | --- | --- |
 | Window state query and requests | Yes | EWMH window managers | XDG toplevel. Maximize and restore report state after configure. Minimize is a request. |
+| Fullscreen | Borderless fullscreen on the current monitor | EWMH window managers with fullscreen support | XDG toplevel fullscreen |
 | Display information | Current monitor bounds and work area | RandR monitor bounds and EWMH work area when available | Output mode and XDG logical geometry when exposed by the compositor |
 | Native app menus | Windows menu bar | Retained context menu | Retained context menu |
 | Modeless transient windows | Owned Win32 windows | ICCCM transient hint | XDG toplevel parent |
@@ -156,6 +157,21 @@ queued maximize request does not guarantee that the compositor accepts it.
 Use the confirmed state for UI decisions.
 
 ### Desktop services and display changes
+
+Use `tzgui_native.window_show(&window, TZ_WINDOW_FULLSCREEN)` to request
+fullscreen when `TZ_GUI_CAP_FULLSCREEN` is present. Use
+`TZ_WINDOW_NORMAL` to restore an ordinary window or `TZ_WINDOW_MAXIMIZED`
+to leave fullscreen maximized. Windows restores the normal placement,
+decorations, and native menu. X11 and Wayland negotiate transitions with the
+window manager or compositor. [X11 window states](https://specifications.freedesktop.org/wm/latest-single/) · [Wayland toplevel states](https://wayland.app/protocols/xdg-shell)
+
+Read confirmed state with `tzgui_native.window_state(&window)`.
+`TZ_WINDOW_STATE_CHANGED` is a `TZ_EVENT_WINDOW` event. Its `x` field
+contains the new state and `y` contains the previous state. Process resize
+events independently before syncing the framebuffer. Windows and X11 can
+report minimization. Wayland reports normal, maximized, and fullscreen
+states received from the compositor. Fullscreen requests return `-3`
+when the selected window or desktop lacks the capability.
 
 Use `tzgui_native.window_display_info(&window, &info)` with a
 `TzDisplayInfo` to query the display associated with a window.
@@ -731,7 +747,8 @@ changes, including for windows opened with pixel dimensions. Wayland
 passes logical limits to the compositor. `fb_window_title(title)` updates
 the UTF-8 caption. Read or change the window state with
 `fb_window_state()` and `fb_window_show(state)`. The supported values are
-`TZ_WINDOW_NORMAL`, `TZ_WINDOW_MINIMIZED`, and `TZ_WINDOW_MAXIMIZED`.
+`TZ_WINDOW_NORMAL`, `TZ_WINDOW_MINIMIZED`, `TZ_WINDOW_MAXIMIZED`,
+and `TZ_WINDOW_FULLSCREEN`.
 [Microsoft window sizing documentation](https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-getminmaxinfo)
 
 

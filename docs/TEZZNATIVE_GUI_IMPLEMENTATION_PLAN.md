@@ -449,6 +449,26 @@ and check flags for a global rectangle and usable work area. Display
 changes include output moves and work-area updates on Windows and X11.
 [Desktop display query](GUI_CORE.md#desktop-services-and-display-changes)
 
+Desktop windows support fullscreen requests and confirmed state events on
+Win32, X11, and native Wayland. The tests exercise restored bounds,
+framebuffer contents, and native menu restoration on Windows, plus
+capability handling on X11 and Wayland.
+[Fullscreen API](GUI_CORE.md#desktop-services-and-display-changes)
+
+Display changes keep X11 resize limits in 96-DPI units. Windows collection
+captions and bodies stay aligned through live resize and DPI-only changes.
+The XWayland touch fixture verifies that overlays stay under the finger
+when DPI changes mid-drag. The managed app loop repaints retained widgets
+and custom canvases even when a DPI change leaves the framebuffer size
+unchanged.
+[Display and input behavior](GUI_CORE.md#windows-input-events)
+
+Windows, X11, and Wayland expose the current display through
+`window_display_info`. Apps can read output dimensions and effective DPI,
+and check flags for a global rectangle and usable work area. Display
+changes include output moves and work-area updates on Windows and X11.
+[Desktop display query](GUI_CORE.md#desktop-services-and-display-changes)
+
 Display changes keep X11 resize limits in 96-DPI units. Windows collection
 captions and bodies stay aligned through live resize and DPI-only changes.
 The XWayland touch fixture verifies that overlays stay under the finger
