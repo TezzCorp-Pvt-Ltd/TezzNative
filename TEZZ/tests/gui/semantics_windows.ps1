@@ -64,7 +64,12 @@ public static class SemanticWindow {
 function Wait-Node([scriptblock]$Probe, [string]$Label) {
     $end = [DateTime]::UtcNow.AddSeconds(9)
     do {
-        try { $value = & $Probe } catch [System.Runtime.InteropServices.COMException] { $value = $null }
+        try {
+            $value = & $Probe
+        } catch [System.Runtime.InteropServices.COMException], [System.ArgumentException] {
+            # MSAA can retire a child between enumeration and a property read.
+            $value = $null
+        }
         if ($value) { return $value }
         Start-Sleep -Milliseconds 50
     } while ([DateTime]::UtcNow -lt $end)
