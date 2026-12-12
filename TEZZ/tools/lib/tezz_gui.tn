@@ -1,5 +1,4 @@
 import "frame"
-import "io"
 import "str"
 import "tzcss"
 import "tzgui"
@@ -12,6 +11,8 @@ import "tzgui.testing"
 import "tzgui.tree"
 import "tzgui.work"
 
+extern fn gui_preview_file_stamp(path:str, fields:*i64, capacity:int) -> int
+
 struct PreviewControls:
     reload:int
     restart:int
@@ -19,9 +20,13 @@ struct PreviewControls:
     status:int
     content:int
 
+struct PreviewFileStamp:
+    status:int
+    fields:[i64;7]
+
 struct PreviewFile:
     path:str
-    fingerprint:u64
+    stamp:PreviewFileStamp
 
 struct PreviewWindow:
     session:TzPreviewSession
@@ -36,8 +41,11 @@ struct PreviewWindow:
     sheet:TzCssSheet
     env:TzCssEnvironment
     files:*PreviewFile
+    scan:*PreviewFileStamp
     file_count:int
     active:*PreviewWork
+    scanning:bool
+    watch_ready:bool
     reload:bool
     restart:bool
     refresh:bool
@@ -66,24 +74,6 @@ fn _dimension(value:str) -> int:
     size:int = str.str_to_int(value)
     if size < 160 || size > 4096: ret -1
     ret size
-
-fn _fingerprint(path:str) -> u64:
-    file:*File = io.open_rb(path)
-    if file == 0: ret 0 as u64
-    defer io.file_close(file)
-    bytes:[char;4096]
-    digest:u64 = 1469598103934665603 as u64
-    read:int = 0
-    unsafe:
-        while read <= 4194304:
-            size:int = io.file_read(file, &bytes[0], 4096)
-            if size < 1: ret digest | 1 as u64
-            i:int = 0
-            while i < size:
-                digest = (digest ^ (bytes[i] as u8) as u64) * 1099511628211 as u64
-                i += 1
-            read += size
-    ret 0 as u64
 
 fn _description(update:*TzPreviewUpdate, status:int) -> str:
     if status == -4: ret "State schema changed. Restart preview to apply the new schema."
@@ -197,7 +187,7 @@ fn _complete_work(window:*TzAppWindow, status:int, data:*char) -> int:
 fn _schedule(window:*TzAppWindow, data:*char) -> int:
     unsafe:
         view:*PreviewWindow = data as *PreviewWindow
-        if view[0].active != 0: ret 0
+        if view[0].active != 0 || !view[0].watch_ready: ret 0
         if !view[0].reload && !view[0].restart && !view[0].refresh && view[0].queued == 0: ret 0
         action:int = 0
         reload:bool = view[0].reload
@@ -234,18 +224,50 @@ fn _schedule(window:*TzAppWindow, data:*char) -> int:
             ret -1
         ret 0
 
-fn _watch(window:*TzAppWindow, data:*char) -> int:
+fn _scan_files(data:*char) -> int:
     unsafe:
         view:*PreviewWindow = data as *PreviewWindow
         i:int = 0
         while i < view[0].file_count:
-            watched:*PreviewFile = &view[0].files[i]
-            signature:u64 = _fingerprint(watched[0].path)
-            if signature != watched[0].fingerprint:
-                watched[0].fingerprint = signature
-                view[0].reload = true
+            stamp:*PreviewFileStamp = &view[0].scan[i]
+            stamp[0].status = gui_preview_file_stamp(view[0].files[i].path, &stamp[0].fields[0], len(stamp[0].fields))
             i += 1
+        ret 0
+
+fn _stamp_changed(old:*PreviewFileStamp, current:*PreviewFileStamp) -> bool:
+    if old[0].status != current[0].status: ret true
+    i:int = 0
+    while i < len(current[0].fields):
+        if old[0].fields[i] != current[0].fields[i]: ret true
+        i += 1
+    ret false
+
+fn _scan_complete(window:*TzAppWindow, status:int, data:*char) -> int:
+    unsafe:
+        view:*PreviewWindow = data as *PreviewWindow
+        i:int = 0
+        while i < view[0].file_count:
+            if view[0].scan[i].status >= 0:
+                if view[0].watch_ready && _stamp_changed(&view[0].files[i].stamp, &view[0].scan[i]):
+                    view[0].reload = true
+                view[0].files[i].stamp = view[0].scan[i]
+            i += 1
+        view[0].watch_ready = true
         ret _schedule(window, data)
+
+fn _scan_release(data:*char) -> int:
+    unsafe:
+        view:*PreviewWindow = data as *PreviewWindow
+        view[0].scanning = false
+    ret 0
+
+fn _watch(window:*TzAppWindow, data:*char) -> int:
+    unsafe:
+        view:*PreviewWindow = data as *PreviewWindow
+        if view[0].scanning: ret 0
+        if tzgui.work.app_work(window, 0, _scan_files, _scan_complete, data, _scan_release) < 0: ret -1
+        view[0].scanning = true
+    ret 0
 
 fn _watch_file(view:*PreviewWindow, path:str) -> int:
     if path == 0: ret 0
@@ -363,6 +385,10 @@ fn main() -> int:
         i += 1
     if view.session.compiler == 0 || view.width < 1 || view.height < 1: ret 2
     if check: ret _check(&view, snapshot)
+    if watch:
+        view.scan = malloc(sizeof(PreviewFileStamp) * (args_count() + 2)) as *PreviewFileStamp
+        if view.scan == 0: ret 1
+    defer free(view.scan)
     if view.width < 360: view.width = 360
     app:TzApp = TzApp{}
     window:TzAppWindow = TzAppWindow{}
@@ -378,12 +404,10 @@ fn main() -> int:
         view.env = tzcss.css_window_environment(&window.native, view.width, view.height)
         _watch_file(&view, view.session.source)
         _watch_file(&view, view.stylesheet)
-        if watch:
-            index:int = 0
-            while index < view.file_count:
-                view.files[index].fingerprint = _fingerprint(view.files[index].path)
-                index += 1
         view.reload = true
-        if _schedule(&window, (&view) as *char) < 0: ret 1
-        if watch && tzgui.app.app_timer(&window, 0, 300, 300, _watch, (&view) as *char, 0 as fn(*char)->int) < 0: ret 1
+        if watch:
+            if _watch(&window, (&view) as *char) < 0 || tzgui.app.app_timer(&window, 0, 300, 300, _watch, (&view) as *char, 0 as fn(*char)->int) < 0: ret 1
+        else:
+            view.watch_ready = true
+            if _schedule(&window, (&view) as *char) < 0: ret 1
         ret tzgui.app.app_run(&app)

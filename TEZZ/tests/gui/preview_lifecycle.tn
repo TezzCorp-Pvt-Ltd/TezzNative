@@ -7,6 +7,42 @@ import "tzgui"
 import "tzgui.geometry"
 import "tzgui.preview"
 
+extern fn gui_preview_file_stamp(path:str, fields:*i64, capacity:int) -> int
+
+fn write_asset(path:str, value:str) -> int:
+    file:*File = io.open_wb(path)
+    if file == 0: ret -1
+    defer io.file_close(file)
+    if io.file_seek(file, 5 * 1024 * 1024, io.seek_set()) < 0: ret -1
+    unsafe:
+        ret io.file_write(file, value as *char, 1)
+
+fn asset_stamp(component:str) -> int:
+    path:str = str.str_cat(component, ".asset")
+    if path == 0: ret 33
+    before:[i64;7]
+    after:[i64;7]
+    unsafe:
+        defer free(path)
+        if gui_preview_file_stamp(path, &before[0], len(before)) != 0: ret 34
+        defer io.file_delete(path)
+        if write_asset(path, "A") != 1 || io.file_size_bytes(path) != 5 * 1024 * 1024 + 1: ret 35
+        if gui_preview_file_stamp(path, &before[0], 6) != -1: ret 36
+        if gui_preview_file_stamp(path, &before[0], len(before)) != 1: ret 37
+        if gui_preview_file_stamp(path, &after[0], len(after)) != 1: ret 38
+        i:int = 0
+        while i < len(before):
+            if before[i] != after[i]: ret 39
+            i += 1
+        sleep_ms(30)
+        if write_asset(path, "B") != 1 || gui_preview_file_stamp(path, &after[0], len(after)) != 1: ret 40
+        i = 0
+        while i < len(before) && before[i] == after[i]:
+            i += 1
+        if i == len(before): ret 41
+        if io.file_delete(path) != 0 || gui_preview_file_stamp(path, &after[0], len(after)) != 0: ret 42
+    ret 0
+
 fn write_worker(path:str, schema:str, increment:str, label:str) -> int:
     unsafe:
         a:str = str.str_cat3("import \"frame\"\nimport \"tzgui.preview\"\nfn view(request:*TzPreviewRequest, frame:*TzPreviewFrame) -> int:\n    unsafe:\n        if request[0].action == 1: frame[0].state.values[0] += ", increment, "\n")
@@ -65,6 +101,8 @@ fn styled_layout(view:*TzPreviewFrame, width:int, wide:bool) -> int:
 fn main() -> int:
     if args_count() != 2: ret 1
     path:str = arg(1)
+    stamp_status:int = asset_stamp(path)
+    if stamp_status != 0: ret stamp_status
     session:TzPreviewSession = TzPreviewSession{compiler:arg(0),source:path}
     unsafe:
         defer tzgui.preview.preview_close(&session)
@@ -101,5 +139,5 @@ fn main() -> int:
         if status != 0: ret status
         status = styled_layout(&work[0].frame, 640, true)
         if status != 0: ret status
-    say("PASS component reload, state recovery, TCSS classes and responsive Flex and Grid layout")
+    say("PASS component reload, state recovery, file stamps, TCSS classes and responsive Flex and Grid layout")
     ret 0

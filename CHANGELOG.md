@@ -30,6 +30,8 @@ support notes.
   and responsive Grid rules, and watches additional project files. Valid
   stylesheet edits keep component state and invalid edits keep the last
   usable appearance.
+- Preview detects edits, removal, and recreation of large watched assets.
+  File checks run on a worker and read filesystem metadata.
 - Added a live desktop inspector with widget picking, overflow diagnostics,
   resolved TCSS provenance, repaint regions, and frame history.
 - Added `tezz gui preview` with compatible TezzNative code reload,

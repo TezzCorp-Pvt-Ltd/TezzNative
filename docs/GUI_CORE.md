@@ -43,7 +43,9 @@ worker process and validates the returned layout before applying it.
 Syntax errors, failed evaluation, and incompatible schemas leave the
 previous preview active. Choose **Reload code** to apply changes in
 imported modules, or pass `--watch-file` for each dependency you want
-watched. **Restart preview** loads a new state schema with fresh state.
+watched. The background watcher reads filesystem metadata and detects
+edits, removal, and recreation, including for large assets.
+**Restart preview** loads a new state schema with fresh state.
 Resizing the window asks the worker for a frame at the new client size.
 
 Pass `--stylesheet` with a TCSS file and use `preview_classes` to assign

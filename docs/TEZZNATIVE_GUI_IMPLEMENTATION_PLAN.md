@@ -783,10 +783,27 @@ implemented. Physical Windows display verification continues under Phase 21.
   supports 256 widgets, TCSS class styling, responsive Flex and Grid, and
   reloads explicitly watched project files. Source and stylesheet updates
   apply after validation. Errors keep the last working session available.
-- On Windows ARM64, five native runs of the 4,096-widget benchmark reduced
-  median allocation time from 14.31 to 6.65 ms. The 200,000 lookups fell
-  from 698.92 to 1.31 ms. Reverse stacking order fell from 20.21 to 0.18 ms.
-  The benchmark measures widget operations in memory.
+- File watching queries filesystem identity and timestamps on a worker. It
+  detects same-length edits, removal, and recreation of large assets while
+  the last valid preview stays interactive.
+- The Windows ARM64 and physical Intel desktop gates exercised retained
+  trees, viewport clipping, docking, forms, data grids, overflow, keyboard
+  and pointer input, and reactive preview reloads. Intel ran x64 and x86.
+  Linux ARM64 and Intel x64 WSL exercised the X11 gates. Both Windows
+  systems had a single active display.
+
+| Native Windows workload | Snapdragon X Elite ARM64 | Intel i5-12400F x64 |
+| --- | ---: | ---: |
+| Allocate 4,096 widgets, median | 14.31 → 6.65 ms | 21.31 → 11.50 ms |
+| 200,000 widget lookups, median | 698.92 → 1.31 ms | 1,293.54 → 2.18 ms |
+| Sort 4,096 widgets in reverse stacking order, median | 20.21 → 0.18 ms | 35.37 → 0.35 ms |
+| Workspace scroll through submission, p95 | 13.91 → 14.22 ms | 6.15 → 4.80 ms |
+
+The widget benchmark uses five native runs per SDK. The Workspace trace
+contains 381 warm scroll frames per SDK and machine. The ARM64 framebuffer
+was 2048×1261 and Intel was 1463×900. The native child editors use GDI when
+sharing the window with retained content, so this Workspace trace measures
+the software presentation path.
 
 Open work covers widget-level GPU rendering and matched heavy-scene
 benchmarks, previews for the full control set, and broader visual authoring.
