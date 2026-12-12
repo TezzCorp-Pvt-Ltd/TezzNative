@@ -247,6 +247,11 @@ def stage_sources(target):
     protocol = "wlr-layer-shell-unstable-v1.xml"
     shutil.copyfile(ROOT / "TEZZC/src/wayland" / protocol, target / "application" / protocol)
     (target / "application/build_linux.sh").chmod(0o755)
+    for name in ("gui_surface_heap.c", "gui_surface_heap.h", "gui_bitmap_abi.c", "gui_bitmap.h",
+                 "hardware/common/minic.c", "hardware/common/hardware.h"):
+        path = target / "runtime" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / "TEZZC/runtime" / name, path)
     for name in ("version.json", "LICENSE.txt", "README.md"):
         shutil.copyfile(ROOT / name, target / name)
     mod = (ROOT / "tezz.mod").read_text(encoding="utf-8")

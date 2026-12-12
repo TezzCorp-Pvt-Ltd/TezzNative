@@ -32,6 +32,12 @@ fn read_clipboard(data:*char, out:*char, capacity:int) -> int:
         memcpy(out,&probe[0].clipboard[0],probe[0].bytes)
         ret probe[0].bytes
 
+fn read_ime(data:*char, out:*char, capacity:int) -> int:
+    unsafe:
+        probe:*InputProbe = data as *InputProbe
+        if out == 0 && capacity == 0: ret probe[0].bytes
+        ret read_clipboard(data,out,capacity)
+
 fn changed(widget:int, value:str, data:*char) -> int:
     unsafe:
         probe:*InputProbe = data as *InputProbe
@@ -115,6 +121,70 @@ fn history(input:*TzRetainedInput) -> int:
     if tzgui.retained_input.retained_input_set(input,"0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz") != -1: ret 7
     ret 0
 
+fn graphemes(window:*TzAppWindow, input:*TzRetainedInput) -> int:
+    // Combining accent, emoji ZWJ, regional pair and Indic conjunct.
+    text:str = "é👩‍💻🇮🇳क्‍ष"
+    if tzgui.retained_input.retained_input_set(input,text) != 1: ret 1
+    if !selection_is(input,34,34) || tzgui.retained_input.retained_input_select(input,1,1) != -1: ret 2
+    if keyboard(window,37,1) < 0 || !selection_is(input,34,22): ret 3
+    if keyboard(window,37,0) < 0 || !selection_is(input,22,22): ret 4
+    if keyboard(window,37,0) < 0 || !selection_is(input,14,14): ret 5
+    if keyboard(window,37,0) < 0 || !selection_is(input,3,3): ret 6
+    if keyboard(window,8,0) < 0 || !value_is(input,"👩‍💻🇮🇳क्‍ष"): ret 7
+    if keyboard(window,46,0) < 0 || !value_is(input,"🇮🇳क्‍ष"): ret 8
+    if tzgui.retained_input.retained_input_undo(input) != 1 || !value_is(input,"👩‍💻🇮🇳क्‍ष"): ret 9
+    if tzgui.retained_input.retained_input_undo(input) != 1 || !value_is(input,text): ret 10
+    // New input can merge with the following cluster. Keep caret on a boundary.
+    if tzgui.retained_input.retained_input_set(input,"́z") != 1 || keyboard(window,36,0) < 0: ret 11
+    if scalar(window,101) < 0 || !value_is(input,"éz") || !selection_is(input,3,3): ret 12
+    if pointer(window,TZ_EVENT_BUTTON,1,33,18) < 0 || pointer(window,TZ_EVENT_BUTTON,0,33,18) < 0: ret 13
+    if !selection_is(input,3,3): ret 14
+    ret 0
+
+fn composition(app:*TzApp, window:*TzAppWindow, input:*TzRetainedInput, other:int, pixels:*u32, probe:*InputProbe) -> int:
+    unsafe:
+        tree:*TzWidgetTree = &window[0].tree
+        if tzgui.retained_input.retained_input_set(input,"leftRIGHT!") != 1: ret 1
+        if tzgui.retained_input.retained_input_select(input,4,9) != 0: ret 2
+        changes:int = probe[0].changes
+        target:int = tzgui.retained_input.retained_input_host_target(tree)
+        if target <= 0: ret 30
+        if tzgui.retained_input.retained_input_host_preedit(tree,target,"漢ab",0,3) != 1: ret 3
+        if tzgui.retained_input.retained_input_host_preedit(tree,target,"漢ab",0,3) != 0: ret 32
+        if !tzgui.retained_input.retained_input_composing(input) || !value_is(input,"leftRIGHT!") || !selection_is(input,4,9): ret 4
+        if probe[0].changes != changes || tzgui.app.app_step(app) != 1: ret 5
+        caret:TzRect
+        if tzgui.retained_input.retained_input_caret_rect(input,&caret) != 1 || caret.x != 70 || caret.y != 12 || caret.w != 1: ret 6
+        if (pixels[12*160 + 65] & 0xFFFFFF) != 0x357DA1 || (pixels[31*160 + 65] & 0xFFFFFF) != 0x80D9EF: ret 7
+        if tzgui.retained_input.retained_input_host_preedit(tree,target,"短😀",2,3) != -1 || !tzgui.retained_input.retained_input_composing(input): ret 8
+        if tzgui.retained_input.retained_input_host_preedit(tree,target,"0123456789abcdefghijklmnopqrstuvwxyz",36,36) != 1: ret 9
+        if tzgui.app.app_step(app) != 1 || tzgui.retained_input.retained_input_caret_rect(input,&caret) != 1 || caret.x != 135: ret 10
+        if (pixels[31*160 + 134] & 0xFFFFFF) != 0x80D9EF || (pixels[31*160 + 137] & 0xFFFFFF) == 0x80D9EF: ret 11
+        if tzgui.retained_input.retained_input_host_cancel(tree,target) != 1 || !value_is(input,"leftRIGHT!") || !selection_is(input,4,9): ret 12
+        if tzgui.retained_input.retained_input_host_preedit(tree,target,"候補",6,6) != 1: ret 13
+        if tzgui.app.app_focus(window,other) != 0 || tzgui.app.app_focus(window,input[0].widget) != 0: ret 14
+        if tzgui.retained_input.retained_input_composing(input) || tzgui.retained_input.retained_input_caret_rect(input,&caret) != 0: ret 15
+        if tzgui.retained_input.retained_input_host_commit(tree,target,"stale") != 0: ret 31
+        target = tzgui.retained_input.retained_input_host_target(tree)
+        if tzgui.retained_input.retained_input_host_preedit(tree,target,"最初",3,3) != 1: ret 16
+        if tzgui.retained_input.retained_input_host_preedit(tree,target,"候補",6,6) != 1: ret 17
+        if tzgui.retained_input.retained_input_host_commit(tree,target,"完成") != 1 || !value_is(input,"left完成!"): ret 18
+        if tzgui.retained_input.retained_input_composing(input) || probe[0].changes != changes + 1: ret 19
+        if tzgui.retained_input.retained_input_undo(input) != 1 || !value_is(input,"leftRIGHT!") || !selection_is(input,4,9): ret 20
+        if tzgui.retained_input.retained_input_undo(input) != 0: ret 21
+        if tzgui.retained_input.retained_input_redo(input) != 1 || !value_is(input,"left完成!"): ret 22
+
+        ime:TzRetainedImeSource = TzRetainedImeSource{read:read_ime,context:probe as *char}
+        if tzgui.retained_input.retained_input_set_ime_source(input,ime) != 0: ret 23
+        if write_clipboard(probe as *char,"日😀") != 0: ret 24
+        if send(window,TZ_EVENT_IME,1,1,0,0,0) < 0 || !tzgui.retained_input.retained_input_composing(input): ret 25
+        if send(window,TZ_EVENT_WINDOW,TZ_WINDOW_INPUT_CANCEL,0,0,0,0) < 0 || tzgui.retained_input.retained_input_composing(input): ret 26
+        if tzgui.retained_input.retained_input_host_commit(tree,target,"stale") != 0: ret 33
+        if send(window,TZ_EVENT_IME,1,1,0,0,0) < 0 || !tzgui.retained_input.retained_input_composing(input): ret 27
+        if pointer(window,TZ_EVENT_BUTTON,1,26,18) < 0 || pointer(window,TZ_EVENT_BUTTON,0,26,18) < 0: ret 28
+        if tzgui.retained_input.retained_input_composing(input) || !value_is(input,"left完成!"): ret 29
+    ret 0
+
 fn main() -> int:
     app:TzApp = TzApp{}
     window:TzAppWindow = TzAppWindow{}
@@ -155,7 +225,11 @@ fn main() -> int:
         damage:TzRect
         if tzgui.app.app_surface_damage(&window,0,&damage) != 1 || damage.x > 12 || damage.w >= 156 || damage.h >= 82: ret 49
         if tzgui.app.app_wait_timeout_ms(&app) != -1: ret 50
+        result = graphemes(&window,&input)
+        if result != 0: ret 60 + result
+        result = composition(&app,&window,&input,readonly.widget,&pixels[0],&probe)
+        if result != 0: ret 80 + result
         if tzgui.retained_input.retained_input_remove(&input) != 0 || input.widget != 0: ret 51
         if tzgui.app.app_close(&window) != 0 || tzgui.app.app_step(&app) != 0 || readonly.widget != 0: ret 52
-    say "PASS retained UTF-8 input, selection, clipping, host clipboard, undo/redo, focus, submit, damage and disposal"
+    say "PASS retained graphemes, IME composition, selection, clipping, host clipboard, undo/redo, focus, submit, damage and disposal"
     ret 0

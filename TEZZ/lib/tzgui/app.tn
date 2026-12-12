@@ -107,6 +107,11 @@ struct TzApp:
 
 fn app_time_us(app:*TzApp) -> int:
     if app != 0 && app[0].manual_clock: ret app[0].now_us
+    if __tezz_freestanding_c(): ret 0
+    ret gui_win.fb_time_us()
+
+fn _frame_clock_us(window:*TzAppWindow) -> int:
+    if __tezz_freestanding_c(): ret app_time_us(window[0].app)
     ret gui_win.fb_time_us()
 
 fn app_set_clock(app:*TzApp, now_us:int) -> int:
@@ -206,11 +211,13 @@ fn app_surface_damage(window:*TzAppWindow, index:int, out:*TzRect) -> int:
 
 fn _select_window(window:*TzAppWindow) -> int:
     if window[0].memory: ret 0
+    if __tezz_freestanding_c(): ret -3
     unsafe:
         ret tzgui_native.window_select(&window[0].native)
 
 fn _open(app:*TzApp, window:*TzAppWindow, title:str, width:int, height:int, overlay:bool) -> int:
     if app == 0 || window == 0 || window[0].app != 0 || width < 1 || height < 1: ret -1
+    if __tezz_freestanding_c(): ret -3
     native:TzWindow = TzWindow{}
     status:int
     unsafe:
@@ -242,6 +249,7 @@ fn app_set_owner(window:*TzAppWindow, owner:*TzAppWindow) -> int:
     if window[0].memory:
         window[0].owner = owner
         ret 0
+    if __tezz_freestanding_c(): ret -3
     unsafe:
         native:*TzWindow = 0 as *TzWindow
         if owner != 0: native = &owner[0].native
@@ -403,6 +411,7 @@ fn app_wait_timeout_ms(app:*TzApp) -> int:
     ret _wait_ms(app)
 
 fn _apply_editor_focus(tree:*TzWidgetTree) -> int:
+    if __tezz_freestanding_c(): ret 0
     slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, tree[0].focus_id)
     editor:int = 0
     if slot >= 0: editor = tree[0].widgets[slot].native_editor
@@ -517,10 +526,11 @@ fn _dispatch(window:*TzAppWindow, ev:*GuiEvent) -> int:
         if ev[0].kind == TZ_EVENT_SCROLL:
             target = tzgui.interaction.tree_hit_test(tree, ev[0].x, ev[0].y)
         if ev[0].kind == TZ_EVENT_ACCESS: target = ev[0].data
-        if ev[0].kind == TZ_EVENT_KEY || ev[0].kind == TZ_EVENT_TEXT:
+        if ev[0].kind == TZ_EVENT_KEY || ev[0].kind == TZ_EVENT_TEXT || ev[0].kind == TZ_EVENT_IME:
             target = tzgui.interaction.tree_focus_get(tree)
         if ev[0].kind == TZ_EVENT_WINDOW && ev[0].key == TZ_WINDOW_INPUT_CANCEL:
             target = tzgui.interaction.tree_pointer_captured(tree)
+            if target == 0: target = tzgui.interaction.tree_focus_get(tree)
         if target > 0:
             handled:int = tzgui.component.component_input(tree, target, ev)
             if handled < 0: ret handled
@@ -559,7 +569,7 @@ fn app_observe_events(window:*TzAppWindow, observer:fn(*TzAppWindow,*GuiEvent,*c
 
 fn app_layer_transition(window:*TzAppWindow, layer:int, first:TzLayerVisual, last:TzLayerVisual, duration_ms:int, easing:int) -> int:
     if _window_closing(window): ret -1
-    if window[0].memory: ret -3
+    if __tezz_freestanding_c() || window[0].memory: ret -3
     unsafe:
         if tzgui_native.window_select(&window[0].native) != 0: ret -1
         ret tzgui.scene._transition(&window[0].scene, layer, first, last, duration_ms, easing, app_time_us(window[0].app), (gui_win.fb_preferences() & 4) != 0)
@@ -641,7 +651,7 @@ fn _record_tree_regions(window:*TzAppWindow, tree:*TzWidgetTree, count:int) -> i
             frame.tz_damage_take(&tree[0].paint_damage, i, &trace[0].damage[i])
             i += 1
         trace[0].regions = count
-        if !window[0].memory:
+        if !__tezz_freestanding_c() && !window[0].memory:
             bounds:[int;4] = [0, 0, 0, 0]
             if gui_win.fb_scene_damage(&bounds[0], 4) == 1:
                 retained:TzRect = TzRect{x:bounds[0], y:bounds[1], w:bounds[2], h:bounds[3]}
@@ -659,9 +669,9 @@ fn _render_frame(window:*TzAppWindow, measure:bool) -> int:
         started:int = 0
         if measure:
             window[0].frame_timing = TzFrameTiming{}
-            started = gui_win.fb_time_us()
+            started = _frame_clock_us(window)
         changed:int = 0
-        if !window[0].memory: changed = tzgui_native.window_sync_resize(&window[0].native)
+        if !__tezz_freestanding_c() && !window[0].memory: changed = tzgui_native.window_sync_resize(&window[0].native)
         if changed < 0: ret -1
         tree:*TzWidgetTree = &window[0].tree
         surface:*GuiSurface = &window[0].native.surf
@@ -673,7 +683,7 @@ fn _render_frame(window:*TzAppWindow, measure:bool) -> int:
             if !resized && tzgui.layout.tree_layout(tree) < 0: ret -1
             window[0].layout_dirty = 0
         if measure:
-            now:int = gui_win.fb_time_us()
+            now:int = _frame_clock_us(window)
             window[0].frame_timing.layout_us = now - started
             started = now
         prepare:fn(*TzAppWindow,bool)->int = window[0].handlers.prepare
@@ -682,36 +692,36 @@ fn _render_frame(window:*TzAppWindow, measure:bool) -> int:
         if _select_window(window) != 0: ret -1
         if tree[0].managed_editors != 0 && tzgui.widgets._widget_sync_editors(tree) < 0: ret -1
         if measure:
-            now:int = gui_win.fb_time_us()
+            now:int = _frame_clock_us(window)
             window[0].frame_timing.prepare_us = now - started
             started = now
-        if !window[0].memory && (gui_win.fb_desktop_caps() & 512) != 0 && (tree[0].access_dirty != 0 || tree[0].access_committed_focus != tree[0].focus_id || frame.tz_damage_count(tree[0].damage) > 0 || window[0].canvas_dirty != 0):
+        if !__tezz_freestanding_c() && !window[0].memory && (gui_win.fb_desktop_caps() & 512) != 0 && (tree[0].access_dirty != 0 || tree[0].access_committed_focus != tree[0].focus_id || frame.tz_damage_count(tree[0].damage) > 0 || window[0].canvas_dirty != 0):
             window[0].accessibility_status = tzgui.accessibility.tree_publish_accessibility(tree)
         if measure:
-            now:int = gui_win.fb_time_us()
+            now:int = _frame_clock_us(window)
             window[0].frame_timing.accessibility_us = now - started
             started = now
         paint:fn(*TzAppWindow,*GuiSurface)->int = window[0].handlers.paint
         if paint != 0 && window[0].canvas_dirty != 0:
             window[0].canvas_dirty = 0
-            if window[0].gpu_drawing: gui_win.fb_draw_end(0)
+            if !__tezz_freestanding_c() && window[0].gpu_drawing: gui_win.fb_draw_end(0)
             gui.gui_clip_reset()
             painted:int = paint(window, surface)
             gui.gui_clip_reset()
             if painted < 0: ret -1
             if window[0].closing != 0: ret 0
             if measure:
-                now:int = gui_win.fb_time_us()
+                now:int = _frame_clock_us(window)
                 window[0].frame_timing.paint_us = now - started
                 started = now
-            if !window[0].memory && tzgui_native.window_present(&window[0].native) < 0: ret -1
+            if !__tezz_freestanding_c() && !window[0].memory && tzgui_native.window_present(&window[0].native) < 0: ret -1
             if window[0].borrowed_surface:
                 window[0].surface_full_frame = true
                 window[0].last_dirty_regions = 1
             if window[0].trace != 0:
                 window[0].trace[0].damage[0] = TzRect{w:surface[0].width, h:surface[0].height}
                 window[0].trace[0].regions = 1
-            if measure: window[0].frame_timing.present_us = gui_win.fb_time_us() - started
+            if measure: window[0].frame_timing.present_us = _frame_clock_us(window) - started
             window[0].present_count = window[0].present_count + 1
             ret 0
         window[0].canvas_dirty = 0
@@ -722,7 +732,7 @@ fn _render_frame(window:*TzAppWindow, measure:bool) -> int:
         present_timing:[int;2] = [0, 0]
         timing:*int = 0 as *int
         if measure:
-            now:int = gui_win.fb_time_us()
+            now:int = _frame_clock_us(window)
             window[0].frame_timing.paint_us = now - started
             window[0].frame_timing.candidates = tree[0].render_candidates
             timing = &present_timing[0]
@@ -730,15 +740,15 @@ fn _render_frame(window:*TzAppWindow, measure:bool) -> int:
         presented:int = 0
         if regions > 0:
             _record_tree_regions(window, tree, regions)
-            if !window[0].memory && tzgui.render._present_damage(tree, surface, timing) < 0: ret -1
+            if !__tezz_freestanding_c() && !window[0].memory && tzgui.render._present_damage(tree, surface, timing) < 0: ret -1
             presented = 1
         else:
-            if !window[0].memory:
+            if !__tezz_freestanding_c() && !window[0].memory:
                 presented = _present_layers(window, timing)
                 if presented < 0: ret -1
         if presented != 0:
             if measure:
-                window[0].frame_timing.present_us = gui_win.fb_time_us() - started
+                window[0].frame_timing.present_us = _frame_clock_us(window) - started
                 window[0].frame_timing.upload_us = present_timing[0]
                 window[0].frame_timing.submit_us = present_timing[1]
             window[0].present_count = window[0].present_count + 1
@@ -752,9 +762,10 @@ fn _render(window:*TzAppWindow) -> int:
     trace:*TzFrameTrace = window[0].trace
     if window[0].measure_frames == 0 && trace == 0: ret _render_frame(window, false)
     before:int = window[0].present_count
-    started:int = gui_win.fb_text_timing(1)
+    started:int = 0
+    if !__tezz_freestanding_c(): started = gui_win.fb_text_timing(1)
     status:int = _render_frame(window, true)
-    window[0].frame_timing.text_us = gui_win.fb_text_timing(-1) - started
+    if !__tezz_freestanding_c(): window[0].frame_timing.text_us = gui_win.fb_text_timing(-1) - started
     trace = window[0].trace
     if status == 0 && trace != 0 && window[0].present_count > before:
         unsafe:
@@ -783,7 +794,7 @@ fn _close_windows(app:*TzApp) -> int:
                     close(window)
                 if window[0].memory:
                     if !window[0].borrowed_surface: free(window[0].native.surf.addr)
-                else:
+                else if !__tezz_freestanding_c():
                     if tzgui_native.window_close(&window[0].native) != 0: ret -1
                     app[0].native_windows -= 1
                 link[0] = window[0].next
@@ -800,12 +811,12 @@ fn _animation_deadline(now:int, anchor:int, period:int) -> int:
     ret now + period - (now - anchor) % period
 
 fn _advance_animations(window:*TzAppWindow, now:int) -> int:
-    if window[0].memory || window[0].app[0].manual_clock:
+    if __tezz_freestanding_c() || window[0].memory || window[0].app[0].manual_clock:
         elapsed:int = (now - window[0].animation_last_us) / 1000
         if elapsed > 0:
             window[0].animation_last_us += elapsed * 1000
             if window[0].tree.animation_count > 0: tzgui.widgets.tree_animate_tick(&window[0].tree, elapsed)
-        if window[0].scene.active > 0:
+        if !__tezz_freestanding_c() && window[0].scene.active > 0:
             unsafe:
                 if _select_window(window) != 0: ret -1
                 tzgui.scene._tick(&window[0].scene, now, (gui_win.fb_preferences() & 4) != 0)
@@ -851,7 +862,7 @@ fn _advance_animations(window:*TzAppWindow, now:int) -> int:
             window[0].animation_last_us = 0
     ret 0
 
-fn _step(app:*TzApp) -> int:
+fn _poll_native(app:*TzApp) -> int:
     if app[0].native_windows > 0 && gui_win.fb_pump_events() < 0: ret -1
     window:*TzAppWindow = app[0].windows
     unsafe:
@@ -865,9 +876,13 @@ fn _step(app:*TzApp) -> int:
             if tzgui_native.window_is_open(&window[0].native) == 0:
                 window[0].closing = 1
             window = window[0].next
+    ret 0
+
+fn _step(app:*TzApp) -> int:
+    if !__tezz_freestanding_c() && _poll_native(app) < 0: ret -1
     now:int = app_time_us(app)
     if now < 0 || _run_timers(app, now) < 0: ret -1
-    window = app[0].windows
+    window:*TzAppWindow = app[0].windows
     while window != 0:
         if !_window_closing(window):
             if _advance_animations(window, now) < 0: ret -1
@@ -885,6 +900,7 @@ fn app_step(app:*TzApp) -> int:
     ret status
 
 fn app_run(app:*TzApp) -> int:
+    if __tezz_freestanding_c(): ret -3
     if app == 0 || app[0].manual_clock || (app[0].windows != 0 && app[0].native_windows == 0): ret -1
     while true:
         status:int = app_step(app)

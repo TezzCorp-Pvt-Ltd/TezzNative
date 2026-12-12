@@ -242,12 +242,24 @@ right and bottom ink bounds relative to the draw position. Pass a null provider
 to restore the bitmap face. A provider change schedules layout and repaint.
 
 `gui_surface_fill`, `gui_surface_text`, and `gui_surface_text_bounds` work on
-caller-supplied memory without opening a desktop window. For a freestanding
-binary lowered with `tezzc buildir --target hosted-c --freestanding`, link
-`TEZZC/runtime/gui_bitmap_abi.c` to supply the bitmap font ABI. The source
-test checks compilation of the managed surface API, then executes the fill
-and font primitives in an ELF with no C runtime or desktop libraries. A full
-managed TEZZOS build needs the target's platform runtime and device services.
+caller-supplied memory. For `tezzc buildir program.tn program.c --target
+hosted-c --freestanding`, compile the generated C with GCC using
+`-O2 -ffreestanding -fbuiltin` so the optimizer can fold the generated
+memory copies and remove desktop branches. Link the SDK's
+`runtime/gui_surface_heap.c`, `runtime/gui_bitmap_abi.c`, and
+`runtime/hardware/common/minic.c`. Compile those providers with
+`-ffreestanding -fno-builtin`. A C host supplies its entry point and
+`tn_hw_finish` as declared in `runtime/hardware/common/hardware.h`.
+
+Call `tn_gui_surface_heap_install` with writable arena storage before
+entering the program, and `tn_gui_surface_heap_reset` after the GUI
+releases all allocations. Keep the arena alive and serialize access on the
+GUI thread. The host supplies the clock, framebuffer, input, and display
+commit. The embedded GUI supports retained layout and controls along with
+the drawing primitives. The static regression exercises display damage,
+pointer activation, timers, surface replacement, custom fonts, and cleanup
+on AArch64 and x86-64. TEZZOS display and seat drivers belong to the OS
+integration.
 
 ```sh
 sh TEZZ/tests/gui/run_freestanding_surface.sh /path/to/tezzc
@@ -2049,6 +2061,23 @@ there are no visible focusable descendants.
 
 ### Retained text fields
 
+Use `tzgui.retained_input` for a renderer-owned single-line field on a
+caller-provided framebuffer. Selection offsets are UTF-8 byte indices and
+must land on Unicode 17 extended grapheme boundaries. Keyboard movement,
+selection and deletion keep combining sequences and joined emoji together.
+The committed value and undo history stay intact while preedit is active.
+
+A compositor obtains a focus token from `retained_input_host_target`, then
+passes it to `retained_input_host_preedit`, `retained_input_host_commit`, or
+`retained_input_host_cancel`. The token expires when the field loses
+focus. Preedit anchor and caret offsets are relative to its UTF-8 text.
+Commit replaces the original selection in a single undo step.
+`retained_input_caret_rect` returns the caret in framebuffer pixels for
+positioning the platform's candidate window. The optional
+`tzgui.retained_input_native` module uses preedit snapshots on compatible
+X11 and Wayland input methods. Win32 applications can use its platform text
+controls for native IME. [Unicode grapheme boundary rules](https://www.unicode.org/reports/tr29/tr29-47.html)
+
 Import `tzgui_edit` to use platform text fields in a retained tree.
 Initialize a zeroed `TzEditView` with `view_init(&view, &tree, &window)`.
 `field_add(&view, &spec, flags, text_limit, initial_text)` returns a retained
@@ -2243,12 +2272,14 @@ ordered and clipped shape and text commands. The host font stack shapes
 and rasterizes Unicode into cached textures for GPU composition. The default
 Linux path draws and reads back the bounding rectangle of the changed
 regions. Set `TEZZ_GUI_EGL_WINDOW=1` to request direct EGL presentation on
-X11 together with retained GPU drawing. `TZ_GUI_CAP_GPU_DIRECT` reports a
-compatible X11 surface. Direct presentation keeps a complete retained scene
-for expose and recovery. Explicit CPU framebuffer reads synchronize pixels
-on demand. Native child windows preserve their clipping. Incompatible
-configurations fall back to the damaged readback or software path. Wayland
-continues to submit damaged regions through shared memory.
+X11 together with retained GPU drawing, or `TEZZ_GUI_EGL_WAYLAND=1` for
+compatible ordinary Wayland windows. `TZ_GUI_CAP_GPU_DIRECT` reports the
+direct path. Wayland presents the retained content in an EGL subsurface and
+uses the parent for the window chrome and input. Direct presentation keeps
+a complete retained scene for expose and recovery. Explicit CPU
+framebuffer reads synchronize pixels on demand. Wayland native editors,
+collections, overlays, and unavailable EGL paths use shared-memory
+presentation. X11 native child windows preserve their clipping.
 Use `app_gpu_drawing` to check whether the last frame used hardware. The
 renderer falls back to a software frame on device loss and retries hardware
 as it becomes available. Linux acceleration uses the system EGL and GLES
@@ -2262,10 +2293,9 @@ the framebuffer. Ordinary paint callbacks use software. Native Win32
 editors and collections can coexist with the retained GPU surface in an
 ordinary window. Parent snapshots can replay the retained content while
 the active GPU frame stays available. Changing paths preserves paint order
-and calls each paint handler once per painted region. A partially clipped
-native EDIT can leave stale pixels on the GDI path or during its initial
-paint. The native hit region stays clipped. Retained text input is also
-available for editor surfaces that use retained painting.
+and calls each paint handler once per painted region. Win32 clips native
+edit repainting to its visible region on initial presentation, during GDI
+fallback, and after hardware recovery.
 
 Set `window.measure_frames = 1` to read `window.frame_timing` after each
 app step. Paint includes native text work. Presentation includes the CPU

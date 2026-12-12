@@ -1,0 +1,82 @@
+// Default extended grapheme clusters from Unicode 17.0, UAX #29 revision 47.
+// http://www.unicode.org/reports/tr29/tr29-47.html
+import "str.utf8"
+import "str.grapheme_data"
+
+enum GraphemeProperty:
+    _GCB_CR = 1
+    _GCB_LF = 2
+    _GCB_CONTROL = 3
+    _GCB_EXTEND = 4
+    _GCB_ZWJ = 5
+    _GCB_REGIONAL = 6
+    _GCB_PREPEND = 7
+    _GCB_SPACING_MARK = 8
+    _GCB_L = 9
+    _GCB_V = 10
+    _GCB_T = 11
+    _GCB_LV = 12
+    _GCB_LVT = 13
+
+struct GraphemeState:
+    previous:int
+    regional_odd:bool
+    pictographic:int
+    conjunct:int
+
+fn _append(state:*GraphemeState, properties:int) -> int:
+    kind:int = properties & 15
+    indic:int = properties >> 5
+    // An odd regional run can join one more indicator.
+    state[0].regional_odd = kind == _GCB_REGIONAL && !state[0].regional_odd
+    if (properties & 16) != 0:
+        state[0].pictographic = 1
+    else if kind == _GCB_ZWJ && state[0].pictographic == 1:
+        state[0].pictographic = 2
+    else if kind != _GCB_EXTEND || state[0].pictographic != 1:
+        state[0].pictographic = 0
+
+    if indic == 1:
+        state[0].conjunct = 1
+    else if indic == 2 && state[0].conjunct != 0:
+        state[0].conjunct = 2
+    else if indic != 3:
+        state[0].conjunct = 0
+    state[0].previous = kind
+    ret 0
+
+fn _control(kind:int) -> bool:
+    ret kind >= _GCB_CR && kind <= _GCB_CONTROL
+
+fn _join(state:*GraphemeState, properties:int) -> bool:
+    previous:int = state[0].previous
+    next:int = properties & 15
+    if previous == _GCB_CR && next == _GCB_LF: ret true
+    if _control(previous) || _control(next): ret false
+    if previous == _GCB_L && (next == _GCB_L || next == _GCB_V || next == _GCB_LV || next == _GCB_LVT): ret true
+    if (previous == _GCB_LV || previous == _GCB_V) && (next == _GCB_V || next == _GCB_T): ret true
+    if (previous == _GCB_LVT || previous == _GCB_T) && next == _GCB_T: ret true
+    if next == _GCB_EXTEND || next == _GCB_ZWJ || next == _GCB_SPACING_MARK || previous == _GCB_PREPEND: ret true
+    if state[0].conjunct == 2 && (properties >> 5) == 1: ret true
+    if state[0].pictographic == 2 && (properties & 16) != 0: ret true
+    ret state[0].regional_odd && next == _GCB_REGIONAL
+
+// Return the next UTF-8 byte boundary from a known cluster boundary.
+// The span may contain NUL bytes. Return bytes at the end, -1 for bad input.
+fn next(text:str, bytes:int, start:int) -> int:
+    if text == 0 || bytes < 0 || start < 0 || start > bytes: ret -1
+    if start == bytes: ret bytes
+    unsafe:
+        first:Utf8Scalar = str.utf8.decode((text as *char + start) as str, bytes - start)
+        if first.size == 0: ret -1
+        state:GraphemeState = GraphemeState{}
+        _append(&state,str.grapheme_data.properties(first.value))
+        offset:int = start + first.size
+        while offset < bytes:
+            scalar:Utf8Scalar = str.utf8.decode((text as *char + offset) as str, bytes - offset)
+            if scalar.size == 0: ret -1
+            properties:int = str.grapheme_data.properties(scalar.value)
+            if !_join(&state,properties): ret offset
+            _append(&state,properties)
+            offset += scalar.size
+        ret bytes

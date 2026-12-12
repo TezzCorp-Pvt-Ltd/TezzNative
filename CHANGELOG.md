@@ -26,6 +26,13 @@ support notes.
 
 ### Live GUI tools and tests
 
+- Managed framebuffer apps now link and run without a C runtime or desktop
+  libraries. The SDK includes the caller-owned heap and bitmap font providers.
+- Retained text fields edit by Unicode 17 grapheme clusters and accept
+  compositor IME preedit, commit, and cancellation. The native snapshot adapter
+  supports compatible Linux input methods.
+- Win32 native editors repaint inside their clipped region on the first
+  frame and during hardware fallback and recovery.
 - Added project-widget selection and scoped width, height, and Grid placement
   editing to the TCSS Designer. Layout validation keeps the last working view.
 - Added a retained single-line UTF-8 editor with selection, undo and redo,
@@ -65,6 +72,8 @@ support notes.
 
 ### Retained layers and frame pacing
 
+- Added opt-in direct EGL presentation for ordinary Wayland windows, with
+  compositor frame callbacks and shared-memory fallback for native controls.
 - Added opt-in direct EGL presentation on compatible X11 windows, with
   on-demand CPU synchronization and software recovery.
 - Ordinary Win32 windows can keep native editors and lists above the

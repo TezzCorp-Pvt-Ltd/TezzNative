@@ -881,14 +881,38 @@ available ARM and Intel systems. The physical deferrals in Phase 21 apply.
   child placement, focus, text selection, parent snapshots, and DXGI loss
   recovery.
 
-Freestanding managed-window integration, direct GPU glyph rasterization,
-Wayland presentation without readback, and full grapheme and IME preedit
-support remain open. A partially clipped native Win32 editor can leave
-stale pixels in GDI or during its initial paint. This was reproduced on
-both Windows machines.
-
 [Surface and font contract](GUI_CORE.md#host-provided-framebuffers) ·
 [Project layout authoring](GUI_CORE.md#visual-tcss-authoring)
+
+### Phase 24 · Managed compositor execution and input
+
+**Status** · The managed framebuffer contract runs without a C runtime.
+Unicode grapheme editing, compositor IME and direct Wayland presentation
+are implemented. Native checks cover the available ARM and Intel systems.
+
+- Static AArch64 and x86-64 regression executables run `TzApp` with a
+  caller-owned heap, borrowed XRGB surfaces and a manual clock. The
+  fixture tests input, layout, damage, surface replacement, frame traces and
+  font callbacks. The SDK ships the platform-independent runtime sources.
+- Retained single-line editing follows Unicode 17 extended grapheme
+  boundaries. Preedit replaces the selected range visually, then commits as
+  one undoable edit or cancels. Focus tokens reject delayed compositor
+  events. The Unicode conformance test covers all 766 official vectors.
+- With `TEZZ_GUI_EGL_WAYLAND=1`, compatible ordinary windows submit retained
+  frames through EGL, with compositor frame callbacks and on-demand CPU
+  synchronization. The ARM session verified presentation and fallback with
+  software EGL. The Intel RTX 3060 session confirmed hardware presentation.
+- The clipped Win32 editor regression checks the first GPU frame, an
+  independent native edit repaint during GDI fallback, and recovery. Both
+  Windows hosts passed the hardware suite at their current display scale.
+
+Direct GPU glyph rasterization and native Win32 preedit snapshots for
+renderer-owned fields remain open. Native Windows edit controls supply
+their own IME. TEZZOS still needs its platform display, input, and system
+services. The physical deferrals in Phase 21 apply.
+
+[Managed framebuffer contract](GUI_CORE.md#host-provided-framebuffers) ·
+[Retained editing and IME](GUI_CORE.md#retained-text-fields)
 
 ## Desktop foundation · Phases 1–5
 

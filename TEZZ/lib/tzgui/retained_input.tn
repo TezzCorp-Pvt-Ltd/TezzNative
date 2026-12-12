@@ -4,6 +4,7 @@ import "event"
 import "frame"
 import "gui"
 import "str"
+import "str.grapheme"
 import "str.utf8"
 import "tzgui.accessibility"
 import "tzgui.component"
@@ -25,6 +26,12 @@ struct TzRetainedClipboard:
     write:fn(*char,str)->int
     context:*char
 
+// Optional snapshot provider for TZ_EVENT_IME. Read with a null buffer and
+// capacity zero to query size, or fill a bounded buffer and return its bytes.
+struct TzRetainedImeSource:
+    read:fn(*char,*char,int)->int
+    context:*char
+
 struct TzRetainedInputOptions:
     text:str
     placeholder:str
@@ -34,7 +41,9 @@ struct TzRetainedInputOptions:
     selection_background:int
     selection_foreground:int
     placeholder_color:int
+    preedit_color:int
     clipboard:TzRetainedClipboard
+    ime:TzRetainedImeSource
     changed:fn(int,str,*char)->int
     submit:fn(int,str,*char)->int
     context:*char
@@ -49,6 +58,15 @@ struct TzRetainedInputHistory:
     entries:[TzRetainedInputSnapshot;32]
     count:int
 
+struct TzRetainedPreedit:
+    text:*char
+    bytes:int
+    first:int
+    last:int
+    anchor:int
+    caret:int
+    scroll:int
+
 // The caller owns this handle and keeps it alive until its widget is removed.
 struct TzRetainedInput:
     widget:int
@@ -57,9 +75,13 @@ struct TzRetainedInput:
     priv placeholder:*char
     priv name:*char
     priv bytes:int
+    priv boundaries:*u16
+    priv boundary_count:int
     priv anchor:int
     priv caret:int
     priv scroll:int
+    priv preedit:TzRetainedPreedit
+    priv caret_rect:TzRect
     priv dragging:bool
     priv options:TzRetainedInputOptions
     priv undo:TzRetainedInputHistory
@@ -82,24 +104,39 @@ fn _valid_line(text:str, bytes:int) -> bool:
             pos += scalar.size
     ret true
 
-fn _continuation(byte:char) -> bool:
-    ret ((byte as u8 as int) & 0xC0) == 0x80
+fn _index_boundaries(input:*TzRetainedInput, start:int) -> int:
+    input[0].boundaries[0] = 0 as u16
+    offset:int = input[0].boundaries[start] as int
+    count:int = start + 1
+    while offset < input[0].bytes:
+        following:int = str.grapheme.next(input[0].text as str,input[0].bytes,offset)
+        if following <= offset: ret -1
+        input[0].boundaries[count] = following as u16
+        count += 1
+        offset = following
+    input[0].boundary_count = count
+    ret 0
+
+fn _lower_boundary(input:*TzRetainedInput, offset:int) -> int:
+    low:int = 0
+    high:int = input[0].boundary_count - 1
+    while low < high:
+        middle:int = low + (high - low) / 2
+        if (input[0].boundaries[middle] as int) < offset: low = middle + 1
+        else: high = middle
+    ret low
 
 fn _boundary(input:*TzRetainedInput, offset:int) -> bool:
     if offset < 0 || offset > input[0].bytes: ret false
-    ret offset == input[0].bytes || !_continuation(input[0].text[offset])
+    ret input[0].boundaries[_lower_boundary(input,offset)] as int == offset
 
 fn _previous(input:*TzRetainedInput, offset:int) -> int:
     if offset <= 0: ret 0
-    offset -= 1
-    while offset > 0 && _continuation(input[0].text[offset]): offset -= 1
-    ret offset
+    ret input[0].boundaries[_lower_boundary(input,offset) - 1] as int
 
 fn _next(input:*TzRetainedInput, offset:int) -> int:
     if offset >= input[0].bytes: ret input[0].bytes
-    offset += 1
-    while offset < input[0].bytes && _continuation(input[0].text[offset]): offset += 1
-    ret offset
+    ret input[0].boundaries[_lower_boundary(input,offset) + 1] as int
 
 fn _history_clear(history:*TzRetainedInputHistory) -> int:
     while history[0].count > 0:
@@ -126,12 +163,20 @@ fn _snapshot(input:*TzRetainedInput, out:*TzRetainedInputSnapshot) -> int:
         out[0] = TzRetainedInputSnapshot{text:copy,bytes:input[0].bytes,anchor:input[0].anchor,caret:input[0].caret}
     ret 0
 
+fn _discard_preedit(input:*TzRetainedInput) -> bool:
+    if input[0].preedit.text == 0: ret false
+    free(input[0].preedit.text)
+    input[0].preedit = TzRetainedPreedit{}
+    ret true
+
 fn _dispose(data:*char) -> int:
     unsafe:
         input:*TzRetainedInput = data as *TzRetainedInput
         _history_clear(&input[0].undo)
         _history_clear(&input[0].redo)
+        _discard_preedit(input)
         free(input[0].text)
+        free(input[0].boundaries)
         free(input[0].placeholder)
         free(input[0].name)
         input[0] = TzRetainedInput{}
@@ -155,7 +200,7 @@ fn retained_input_get(input:*TzRetainedInput, out:*char, capacity:int) -> int:
     unsafe: memcpy(out, input[0].text, input[0].bytes + 1)
     ret input[0].bytes
 
-// Selection coordinates are UTF-8 byte offsets at scalar boundaries.
+// Selection coordinates are UTF-8 byte offsets at grapheme boundaries.
 fn retained_input_selection(input:*TzRetainedInput, anchor:*int, caret:*int) -> int:
     if input == 0 || input[0].widget <= 0 || anchor == 0 || caret == 0: ret -1
     anchor[0] = input[0].anchor
@@ -164,15 +209,73 @@ fn retained_input_selection(input:*TzRetainedInput, anchor:*int, caret:*int) -> 
 
 fn retained_input_select(input:*TzRetainedInput, anchor:int, caret:int) -> int:
     if input == 0 || input[0].widget <= 0 || !_boundary(input, anchor) || !_boundary(input, caret): ret -1
-    if input[0].anchor == anchor && input[0].caret == caret: ret 0
+    discarded:bool = _discard_preedit(input)
+    if !discarded && input[0].anchor == anchor && input[0].caret == caret: ret 0
     input[0].anchor = anchor
     input[0].caret = caret
     if _invalidate(input) < 0: ret -1
     ret 0
 
+fn retained_input_cancel_preedit(input:*TzRetainedInput) -> int:
+    if input == 0 || input[0].widget <= 0: ret -1
+    if !_discard_preedit(input): ret 0
+    _invalidate(input)
+    ret 1
+
+fn retained_input_composing(input:*TzRetainedInput) -> bool:
+    ret input != 0 && input[0].widget > 0 && input[0].preedit.text != 0
+
+fn _preedit_offset(text:str, bytes:int, offset:int) -> bool:
+    if offset < 0 || offset > bytes: ret false
+    ret offset == bytes || ((text[offset] as u8 as int) & 0xC0) != 0x80
+
+// Preedit is a transient replacement for the current document selection.
+// Anchor and caret are UTF-8 scalar boundaries within the composing string.
+// Editing commands, blur, or an empty preedit cancel. Commit stores one edit.
+fn retained_input_preedit(input:*TzRetainedInput, text:str, anchor:int, caret:int) -> int:
+    if input == 0 || input[0].widget <= 0 || text == 0: ret -1
+    if input[0].options.read_only: ret 0
+    bytes:int = len(text)
+    if !_preedit_offset(text,bytes,anchor) || !_preedit_offset(text,bytes,caret): ret -1
+    if bytes == 0: ret retained_input_cancel_preedit(input)
+    first:int = frame._tz_min(input[0].anchor,input[0].caret)
+    last:int = frame._tz_max(input[0].anchor,input[0].caret)
+    total:int = input[0].bytes - (last - first) + bytes
+    if total > input[0].options.limit: ret 0
+    if !_valid_line(text,bytes): ret -1
+    unsafe:
+        active:*TzRetainedPreedit = &input[0].preedit
+        if active[0].text != 0 && active[0].first == first && active[0].last - first == bytes:
+            if memcmp(active[0].text + first,text as *char,bytes) == 0:
+                if active[0].anchor == first + anchor && active[0].caret == first + caret: ret 0
+                active[0].anchor = first + anchor
+                active[0].caret = first + caret
+                _invalidate(input)
+                ret 1
+        visual:*char = malloc(total + 1)
+        if visual == 0: ret -1
+        memcpy(visual,input[0].text,first)
+        memcpy(visual + first,text as *char,bytes)
+        memcpy(visual + first + bytes,input[0].text + last,input[0].bytes - last + 1)
+        scroll:int = input[0].scroll
+        if input[0].preedit.text != 0: scroll = input[0].preedit.scroll
+        _discard_preedit(input)
+        input[0].preedit = TzRetainedPreedit{text:visual,bytes:total,first:first,last:first+bytes,anchor:first+anchor,caret:first+caret,scroll:scroll}
+    _invalidate(input)
+    ret 1
+
+// The paint-computed caret rectangle is in surface pixels. Return 0 until
+// the focused field has a visible caret, or 1 and copy its rectangle.
+fn retained_input_caret_rect(input:*TzRetainedInput, out:*TzRect) -> int:
+    if input == 0 || input[0].widget <= 0 || out == 0: ret -1
+    out[0] = input[0].caret_rect
+    ret (out[0].w > 0 && out[0].h > 0) as int
+
 fn _replace(input:*TzRetainedInput, first:int, last:int, insert:str, bytes:int) -> int:
     if input[0].options.read_only || input[0].bytes - (last - first) + bytes > input[0].options.limit: ret 0
-    if first == last && bytes == 0: ret 0
+    if first == last && bytes == 0:
+        retained_input_cancel_preedit(input)
+        ret 0
     unsafe:
         before:TzRetainedInputSnapshot
         if _snapshot(input, &before) != 0: ret -1
@@ -182,13 +285,18 @@ fn _replace(input:*TzRetainedInput, first:int, last:int, insert:str, bytes:int) 
         offset:int = (source as int) - (buffer as int)
         if bytes > 0 && offset >= 0 && offset < input[0].bytes:
             source = before.text + offset
+        // The preceding cluster can merge with the edit. Earlier boundaries
+        // belong to an unchanged prefix and need no new lookup.
+        restart:int = frame._tz_max(0,_lower_boundary(input,first) - 1)
         memmove(buffer + first + bytes, buffer + last, input[0].bytes - last + 1)
         if bytes > 0: memcpy(buffer + first, source, bytes)
         input[0].bytes = input[0].bytes - (last - first) + bytes
-        input[0].caret = first + bytes
+        _index_boundaries(input,restart)
+        input[0].caret = input[0].boundaries[_lower_boundary(input,first + bytes)] as int
         input[0].anchor = input[0].caret
         _history_push(&input[0].undo, before)
         _history_clear(&input[0].redo)
+        _discard_preedit(input)
     ret _changed(input)
 
 // Commit replaces the current selection atomically. A compositor may submit a
@@ -212,13 +320,18 @@ fn retained_input_set(input:*TzRetainedInput, text:str) -> int:
         memmove(input[0].text, text as *char, bytes + 1)
         _history_clear(&input[0].undo)
         _history_clear(&input[0].redo)
+        _discard_preedit(input)
     input[0].bytes = bytes
+    _index_boundaries(input,0)
     input[0].caret = bytes
     input[0].anchor = bytes
     ret _changed(input)
 
 fn _restore(input:*TzRetainedInput, from:*TzRetainedInputHistory, to:*TzRetainedInputHistory) -> int:
-    if input[0].options.read_only || from[0].count == 0: ret 0
+    if input[0].options.read_only: ret 0
+    if from[0].count == 0:
+        retained_input_cancel_preedit(input)
+        ret 0
     unsafe:
         saved:TzRetainedInputSnapshot
         if _snapshot(input,&saved) != 0: ret -1
@@ -227,9 +340,11 @@ fn _restore(input:*TzRetainedInput, from:*TzRetainedInputHistory, to:*TzRetained
         previous:TzRetainedInputSnapshot = from[0].entries[from[0].count]
         memcpy(input[0].text, previous.text, previous.bytes + 1)
         input[0].bytes = previous.bytes
+        _index_boundaries(input,0)
         input[0].anchor = previous.anchor
         input[0].caret = previous.caret
         free(previous.text)
+        _discard_preedit(input)
     ret _changed(input)
 
 fn retained_input_undo(input:*TzRetainedInput) -> int:
@@ -269,39 +384,40 @@ fn _font(tree:*TzWidgetTree, slot:int, height:int) -> TzRetainedInputFont:
     size:int = frame._tz_min(tzgui.geometry._tree_font_size(tree, slot), frame._tz_max(1, height))
     ret TzRetainedInputFont{size:size,weight:tzgui.geometry._tree_font_weight(tree,slot),family:tzgui.geometry._tree_font_family(tree,slot)}
 
-fn _prefix(input:*TzRetainedInput, font:TzRetainedInputFont, offset:int) -> int:
+fn _prefix(text:*char, font:TzRetainedInputFont, offset:int) -> int:
     if offset == 0: ret 0
     unsafe:
-        saved:char = input[0].text[offset]
-        input[0].text[offset] = 0 as char
-        width:int = gui.gui_text_measure(input[0].text as str, font.size, font.weight, font.family)
-        input[0].text[offset] = saved
+        saved:char = text[offset]
+        text[offset] = 0 as char
+        width:int = gui.gui_text_measure(text as str, font.size, font.weight, font.family)
+        text[offset] = saved
         ret frame._tz_max(0,width)
 
-fn _follow_caret(input:*TzRetainedInput, width:int, caret:int, total:int) -> int:
+fn _follow_caret(scroll:int, width:int, caret:int, total:int) -> int:
     visible:int = frame._tz_max(0,width - 1)
-    current:int = frame._tz_min(input[0].scroll, frame._tz_max(0,total - visible))
+    current:int = frame._tz_min(scroll, frame._tz_max(0,total - visible))
     if caret < current: current = caret
     else if caret - current > visible: current = caret - visible
-    input[0].scroll = current
     ret current
 
 fn _at_pixel(input:*TzRetainedInput, font:TzRetainedInputFont, position:int) -> int:
     if position <= 0: ret 0
     lo:int = 0
-    hi:int = input[0].bytes
-    while _next(input,lo) < hi:
+    hi:int = input[0].boundary_count - 1
+    while lo + 1 < hi:
         middle:int = lo + (hi - lo) / 2
-        while middle > lo && _continuation(input[0].text[middle]): middle -= 1
-        if middle == lo: middle = _next(input, lo)
-        if _prefix(input,font,middle) < position: lo = middle
+        offset:int = input[0].boundaries[middle] as int
+        if _prefix(input[0].text,font,offset) < position: lo = middle
         else: hi = middle
-    if position - _prefix(input,font,lo) < _prefix(input,font,hi) - position: ret lo
-    ret hi
+    start:int = input[0].boundaries[lo] as int
+    end:int = input[0].boundaries[hi] as int
+    if position - _prefix(input[0].text,font,start) < _prefix(input[0].text,font,end) - position: ret start
+    ret end
 
 fn _paint(tree:*TzWidgetTree, id:int, surface:*GuiSurface, bounds:*TzRect, clip:*TzRect, context:*char) -> int:
     unsafe:
         input:*TzRetainedInput = context as *TzRetainedInput
+        input[0].caret_rect = TzRect{}
         slot:int = tzgui.geometry._tree_widget_slot_by_id(tree,id)
         widget:*TzWidget = &tree[0].widgets[slot]
         area:TzRect = tzgui.geometry._tree_padded_rect(widget,bounds)
@@ -311,14 +427,28 @@ fn _paint(tree:*TzWidgetTree, id:int, surface:*GuiSurface, bounds:*TzRect, clip:
         defer gui.gui_clip_set(surface,clip[0].x,clip[0].y,clip[0].w,clip[0].h)
         focus:bool = tzgui.interaction.tree_focus_get(tree) == id
         font:TzRetainedInputFont = _font(tree,slot,area.h)
-        caret:int = _prefix(input,font,input[0].caret)
-        total:int = _prefix(input,font,input[0].bytes)
-        scroll:int = _follow_caret(input,area.w,caret,total)
-        text:str = input[0].text as str
+        composing:bool = focus && input[0].preedit.text != 0
+        line:*char = input[0].text
+        length:int = input[0].bytes
+        head:int = input[0].anchor
+        tail:int = input[0].caret
+        scroll:int = input[0].scroll
+        if composing:
+            line = input[0].preedit.text
+            length = input[0].preedit.bytes
+            head = input[0].preedit.anchor
+            tail = input[0].preedit.caret
+            scroll = input[0].preedit.scroll
+        caret:int = _prefix(line,font,tail)
+        total:int = _prefix(line,font,length)
+        scroll = _follow_caret(scroll,area.w,caret,total)
+        if composing: input[0].preedit.scroll = scroll
+        else: input[0].scroll = scroll
+        text:str = line as str
         color:int = widget[0].fg
         if tzgui.geometry._tree_effective_enabled(tree,slot) == 0:
             color = tzgui.geometry._tree_color_scale(color,65)
-        if input[0].bytes == 0 && input[0].placeholder != 0:
+        if length == 0 && input[0].placeholder != 0:
             text = input[0].placeholder as str
             color = input[0].options.placeholder_color
         placed:TzWidgetTextPlacement
@@ -330,8 +460,8 @@ fn _paint(tree:*TzWidgetTree, id:int, surface:*GuiSurface, bounds:*TzRect, clip:
             gui.gui_text_style(surface,origin,y,text,color,font.size,font.weight,font.family)
         line_height:int = frame._tz_min(area.h,font.size + 4)
         line_y:int = area.y + (area.h - line_height) / 2
-        if focus && input[0].anchor != input[0].caret:
-            anchor:int = _prefix(input,font,input[0].anchor)
+        if focus && head != tail:
+            anchor:int = _prefix(line,font,head)
             left:int = frame._tz_min(anchor,caret)
             right:int = frame._tz_max(anchor,caret)
             marked:TzRect = TzRect{x:origin + left,y:line_y,w:right-left,h:line_height}
@@ -340,9 +470,16 @@ fn _paint(tree:*TzWidgetTree, id:int, surface:*GuiSurface, bounds:*TzRect, clip:
                 gui.gui_rect(surface,marked.x,marked.y,marked.w,marked.h,input[0].options.selection_background)
                 gui.gui_text_style(surface,origin,y,text,input[0].options.selection_foreground,font.size,font.weight,font.family)
                 gui.gui_clip_set(surface,visible.x,visible.y,visible.w,visible.h)
+        if composing:
+            start:int = _prefix(line,font,input[0].preedit.first)
+            end:int = _prefix(line,font,input[0].preedit.last)
+            gui.gui_rect(surface,origin+start,line_y+line_height-1,end-start,1,input[0].options.preedit_color)
         if focus:
             cursor:int = frame._tz_min(area.x + area.w - 1, frame._tz_max(area.x,origin + caret))
             gui.gui_rect(surface,cursor,line_y,1,line_height,widget[0].fg)
+            caret_bounds:TzRect = TzRect{x:cursor,y:line_y,w:1,h:line_height}
+            if tzgui.geometry._tree_clip_ancestors(tree,slot,&caret_bounds) != 0:
+                input[0].caret_rect = caret_bounds
     ret 0
 
 fn _pointer(tree:*TzWidgetTree, input:*TzRetainedInput, event:*GuiEvent) -> int:
@@ -354,6 +491,7 @@ fn _pointer(tree:*TzWidgetTree, input:*TzRetainedInput, event:*GuiEvent) -> int:
         if !input[0].dragging && !down: ret 0
         if down && !input[0].dragging:
             if tzgui.interaction.tree_focus_set(tree,input[0].widget) != 0: ret 0
+            retained_input_cancel_preedit(input)
             tree[0].pointer_buttons = event[0].buttons
             if tzgui.interaction.tree_capture_pointer(tree,input[0].widget) != 0: ret 0
         slot:int = tzgui.geometry._tree_widget_slot_by_id(tree,input[0].widget)
@@ -361,6 +499,10 @@ fn _pointer(tree:*TzWidgetTree, input:*TzRetainedInput, event:*GuiEvent) -> int:
         tzgui.geometry._tree_screen_rect(tree,slot,&bounds)
         area:TzRect = tzgui.geometry._tree_padded_rect(&tree[0].widgets[slot],&bounds)
         font:TzRetainedInputFont = _font(tree,slot,area.h)
+        line:*char = input[0].text
+        caret_pixels:int = _prefix(line,font,input[0].caret)
+        total_pixels:int = _prefix(line,font,input[0].bytes)
+        input[0].scroll = _follow_caret(input[0].scroll,area.w,caret_pixels,total_pixels)
         caret:int = _at_pixel(input,font,event[0].x - area.x + input[0].scroll)
         anchor:int = input[0].anchor
         if !input[0].dragging && (event[0].mods & 1) == 0: anchor = caret
@@ -377,6 +519,7 @@ fn _keyboard(input:*TzRetainedInput, key:int, mods:int) -> int:
     shift:bool = (mods & 1) != 0
     control:bool = (mods & 2) != 0
     if (mods & 4) != 0: ret 0
+    if key == 27 && retained_input_composing(input): ret retained_input_cancel_preedit(input)
     if control:
         status:int = 0
         if key == 65: status = retained_input_select(input,0,input[0].bytes)
@@ -415,12 +558,40 @@ fn _keyboard(input:*TzRetainedInput, key:int, mods:int) -> int:
     if retained_input_select(input,anchor,following) < 0: ret -1
     ret 1
 
+fn retained_input_set_ime_source(input:*TzRetainedInput, source:TzRetainedImeSource) -> int:
+    if input == 0 || input[0].widget <= 0: ret -1
+    input[0].options.ime = source
+    ret 0
+
+fn _ime_event(input:*TzRetainedInput, event:*GuiEvent) -> int:
+    if event[0].key == 0: ret retained_input_cancel_preedit(input)
+    read:fn(*char,*char,int)->int = input[0].options.ime.read
+    if read == 0 || input[0].options.read_only: ret 0
+    unsafe:
+        context:*char = input[0].options.ime.context
+        bytes:int = read(context,0 as *char,0)
+        if bytes == 0: ret retained_input_cancel_preedit(input)
+        if bytes < 0 || bytes > input[0].options.limit: ret 0
+        buffer:*char = malloc(bytes + 1)
+        if buffer == 0: ret -1
+        defer free(buffer)
+        actual:int = read(context,buffer,bytes+1)
+        if actual < 0 || actual > bytes || !_valid_line(buffer as str,actual): ret 0
+        buffer[actual] = 0 as char
+        caret:int = actual
+        if event[0].mods >= 0:
+            offset:int = str.str_utf8_byte_offset(buffer as str,event[0].mods)
+            if offset >= 0: caret = offset
+        ret retained_input_preedit(input,buffer as str,caret,caret)
+
 fn _input(tree:*TzWidgetTree, id:int, event:*GuiEvent, context:*char) -> int:
     unsafe:
         input:*TzRetainedInput = context as *TzRetainedInput
         if event[0].kind == TZ_EVENT_WINDOW && event[0].key == TZ_WINDOW_INPUT_CANCEL:
             input[0].dragging = false
+            retained_input_cancel_preedit(input)
             ret 0
+        if event[0].kind == TZ_EVENT_IME: ret _ime_event(input,event)
         if event[0].kind == TZ_EVENT_BUTTON || event[0].kind == TZ_EVENT_POINTER:
             ret _pointer(tree,input,event)
         if event[0].kind == TZ_EVENT_KEY: ret _keyboard(input,event[0].key,event[0].mods)
@@ -431,10 +602,50 @@ fn _input(tree:*TzWidgetTree, id:int, event:*GuiEvent, context:*char) -> int:
         if retained_input_commit(input,text) < 0: ret -1
         ret 1
 
+fn _focus_input(tree:*TzWidgetTree) -> *TzRetainedInput:
+    unsafe:
+        id:int = tzgui.interaction.tree_focus_get(tree)
+        slot:int = tzgui.geometry._tree_widget_slot_by_id(tree,id)
+        if slot < 0 || tzgui.interaction._tree_can_focus(tree,slot) == 0: ret 0 as *TzRetainedInput
+        if tree[0].widgets[slot].component_input != _input: ret 0 as *TzRetainedInput
+        ret tree[0].widgets[slot].component_state as *TzRetainedInput
+
+// Capture the target on the compositor's UI thread before starting an input
+// operation. A focus handoff or input cancellation invalidates this token.
+fn retained_input_host_target(tree:*TzWidgetTree) -> int:
+    if _focus_input(tree) == 0: ret 0
+    ret tree[0].focus_epoch
+
+// Return 0 for an expired target. The token belongs to this tree lifetime.
+fn retained_input_host_preedit(tree:*TzWidgetTree, target:int, text:str, anchor:int, caret:int) -> int:
+    if tree == 0 || target <= 0 || target != tree[0].focus_epoch: ret 0
+    input:*TzRetainedInput = _focus_input(tree)
+    if input == 0: ret 0
+    ret retained_input_preedit(input,text,anchor,caret)
+
+fn retained_input_host_commit(tree:*TzWidgetTree, target:int, text:str) -> int:
+    if tree == 0 || target <= 0 || target != tree[0].focus_epoch: ret 0
+    input:*TzRetainedInput = _focus_input(tree)
+    if input == 0: ret 0
+    ret retained_input_commit(input,text)
+
+fn retained_input_host_cancel(tree:*TzWidgetTree, target:int) -> int:
+    if tree == 0 || target <= 0 || target != tree[0].focus_epoch: ret 0
+    input:*TzRetainedInput = _focus_input(tree)
+    if input == 0: ret 0
+    ret retained_input_cancel_preedit(input)
+
+fn _blur(tree:*TzWidgetTree, id:int, context:*char) -> void:
+    unsafe:
+        input:*TzRetainedInput = context as *TzRetainedInput
+        _discard_preedit(input)
+        input[0].caret_rect = TzRect{}
+
 fn _install(tree:*TzWidgetTree, id:int) -> int:
     if tzgui.layout.widget_set_hit_testable(tree,id,1) < 0 || tzgui.interaction.widget_set_focusable(tree,id,1) < 0: ret -1
     if tzgui.layout.widget_set_padding(tree,id,2,8,2,8) < 0: ret -1
     if tzgui.component.component_on_gpu_paint(tree,id,_paint) < 0: ret -1
+    if tzgui.component.component_on_blur(tree,id,_blur) < 0: ret -1
     ret tzgui.component.component_on_input(tree,id,_input)
 
 fn retained_input_mount(tree:*TzWidgetTree, key:int, spec:*TzWidgetSpec, input:*TzRetainedInput, options:*TzRetainedInputOptions) -> int:
@@ -448,17 +659,20 @@ fn retained_input_mount(tree:*TzWidgetTree, key:int, spec:*TzWidgetSpec, input:*
     if settings.selection_background == 0: settings.selection_background = 0x405F9B
     if settings.selection_foreground == 0: settings.selection_foreground = 0xFFFFFF
     if settings.placeholder_color == 0: settings.placeholder_color = 0x8997AD
+    if settings.preedit_color == 0: settings.preedit_color = 0x80D9EF
     bytes:int = len(settings.text)
     if bytes > settings.limit || !_valid_line(settings.text,bytes): ret -1
     unsafe:
         input[0] = TzRetainedInput{bytes:bytes,anchor:bytes,caret:bytes,tree:tree,options:settings}
         input[0].text = malloc(settings.limit + 1)
+        input[0].boundaries = malloc((settings.limit + 1) * sizeof(u16)) as *u16
         if settings.placeholder != 0: input[0].placeholder = str.str_dup(settings.placeholder)
         if settings.name != 0: input[0].name = str.str_dup(settings.name)
-        if input[0].text == 0 || (settings.name != 0 && input[0].name == 0) || (settings.placeholder != 0 && input[0].placeholder == 0):
+        if input[0].text == 0 || input[0].boundaries == 0 || (settings.name != 0 && input[0].name == 0) || (settings.placeholder != 0 && input[0].placeholder == 0):
             _dispose(input as *char)
             ret -1
         memcpy(input[0].text,settings.text as *char,bytes + 1)
+        _index_boundaries(input,0)
         input[0].options.text = 0 as str
         input[0].options.placeholder = 0 as str
         input[0].options.name = 0 as str

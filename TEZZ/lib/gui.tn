@@ -70,6 +70,10 @@ struct GuiDrawBackend:
 
 static let g_draw:GuiDrawBackend
 
+fn _host_surface(s:*GuiSurface) -> bool:
+  if __tezz_freestanding_c(): ret false
+  ret s != 0 && s[0].addr != 0 && s[0].addr == os.fb_addr() && os.fb_host_windowing() != 0
+
 fn _draw_begin(s:*GuiSurface, begin:fn()->int, shape:fn(*int,*u32)->int, text:fn(int,int,str,int,int,int,str,*int)->int, complete:fn(int)->int) -> bool:
   if s == 0 || s[0].addr == 0 || g_draw.surface != 0: ret false
   if begin() != 1: ret false
@@ -88,7 +92,7 @@ fn _draw_recording(s:*GuiSurface) -> bool:
 // Materialize pending GPU drawing before direct access to the host pixels.
 fn gui_sync_pixels(s:*GuiSurface) -> int:
   if s == 0 || s[0].addr == 0: ret -1
-  if g_memory_font || g_draw.complete == 0 || s[0].addr != os.fb_addr(): ret 0
+  if __tezz_freestanding_c() || g_memory_font || g_draw.complete == 0 || s[0].addr != os.fb_addr(): ret 0
   if _draw_recording(s): ret _draw_end(false)
   complete:fn(int)->int = g_draw.complete
   ret complete(0)
@@ -337,7 +341,7 @@ fn gui_rect(s:*GuiSurface, x:int, y:int, w:int, h:int, color:int) -> int:
   if x2 <= x1 || y2 <= y1:
     ret 0
   if _draw_shape(s, x1, y1, x2 - x1, y2 - y1, color | 0xff000000, color | 0xff000000, 0, 0, false): ret 0
-  if s[0].addr == os.fb_addr() && s[0].bpp == 32 && s[0].pitch == os.fb_pitch() && os.fb_host_windowing() != 0:
+  if !__tezz_freestanding_c() && _host_surface(s) && s[0].bpp == 32 && s[0].pitch == os.fb_pitch():
     ret os.fb_fill_rounded_clip(x1, y1, x2 - x1, y2 - y1, color, 0, 0 as *int)
   if _fill_xrgb(s, x1, y1, x2 - x1, y2 - y1, color): ret 0
   bytes_per_pixel:int = s[0].bpp / 8
@@ -505,7 +509,7 @@ fn gui_round_rect(s:*GuiSurface, x:int, y:int, w:int, h:int, color:int, radius:i
   if radius <= 0:
     ret gui_rect(s, x, y, w, h, color)
   if _draw_shape(s, x, y, w, h, color | 0xff000000, color | 0xff000000, radius, 0, true): ret 0
-  if s[0].addr != 0 && s[0].addr == os.fb_addr() && s[0].bpp == 32 && s[0].pitch == os.fb_pitch() && os.fb_host_windowing() != 0:
+  if !__tezz_freestanding_c() && _host_surface(s) && s[0].bpp == 32 && s[0].pitch == os.fb_pitch():
     bounds:[int;4] = [0, 0, s[0].width, s[0].height]
     if g_clip_enabled != 0:
       bounds[0] = g_clip_x
@@ -576,7 +580,7 @@ fn gui_gradient_v(s:*GuiSurface, x:int, y:int, w:int, h:int, top:int, bottom:int
   if s == 0 || w <= 0 || h <= 0:
     ret 0
   if _draw_shape(s, x, y, w, h, top | 0xff000000, bottom | 0xff000000, 0, 1, true): ret 0
-  if g_clip_enabled == 0 && s[0].addr != 0 && s[0].addr == os.fb_addr() && os.fb_host_windowing() != 0:
+  if !__tezz_freestanding_c() && g_clip_enabled == 0 && _host_surface(s):
     ret os.fb_gradient_v(x, y, w, h, top, bottom)
   row:int = 0
   row_end:int = h
@@ -599,7 +603,7 @@ fn gui_gradient_h(s:*GuiSurface, x:int, y:int, w:int, h:int, left:int, right:int
   if s == 0 || w <= 0 || h <= 0:
     ret 0
   if _draw_shape(s, x, y, w, h, left | 0xff000000, right | 0xff000000, 0, 0, true): ret 0
-  if g_clip_enabled == 0 && s[0].addr != 0 && s[0].addr == os.fb_addr() && os.fb_host_windowing() != 0:
+  if !__tezz_freestanding_c() && g_clip_enabled == 0 && _host_surface(s):
     ret os.fb_gradient_h(x, y, w, h, left, right)
   col:int = 0
   col_end:int = w
@@ -697,7 +701,7 @@ fn gui_round_gradient_h(s:*GuiSurface, x:int, y:int, w:int, h:int, left:int, rig
 fn gui_text(s:*GuiSurface, x:int, y:int, text:str, color:int) -> int:
   if text == 0:
     ret 0
-  if g_memory_font: ret gui_text_style(s, x, y, text, color, 8, 400, "")
+  if __tezz_freestanding_c() || g_memory_font: ret gui_text_style(s, x, y, text, color, 8, 400, "")
   if _draw_recording(s): _draw_end(false)
   // Delegate to OS framebuffer text renderer when available.
   ret os.fb_text_ex(x, y, text, color, 1, 0)
@@ -707,7 +711,7 @@ fn gui_text(s:*GuiSurface, x:int, y:int, text:str, color:int) -> int:
 fn gui_text_ex(s:*GuiSurface, x:int, y:int, text:str, color:int, scale:int, bold:int) -> int:
   if text == 0:
     ret 0
-  if g_memory_font:
+  if __tezz_freestanding_c() || g_memory_font:
     size:int = 8
     if scale >= 1 && scale <= 6: size = 8 * scale
     weight:int = 400
@@ -723,7 +727,7 @@ fn gui_text_style(s:*GuiSurface, x:int, y:int, text:str, color:int, pixel_size:i
   if text == 0:
     ret 0
   if _draw_text(s, x, y, text, color, pixel_size, weight, family): ret 0
-  if g_memory_font:
+  if __tezz_freestanding_c() || g_memory_font:
     if g_surface_font != 0 && g_surface_font[0].paint != 0:
       if !_surface_valid(s): ret -1
       style:GuiSurfaceTextStyle = _surface_text_style(s, x, y, color, pixel_size, weight)
@@ -731,7 +735,7 @@ fn gui_text_style(s:*GuiSurface, x:int, y:int, text:str, color:int, pixel_size:i
       paint:fn(*GuiSurface,str,str,*GuiSurfaceTextStyle,*char)->int = g_surface_font[0].paint
       ret paint(s, text, family, &style, g_surface_font[0].context)
     ret gui_surface_text(s, x, y, text, color, pixel_size, weight)
-  if g_clip_enabled != 0 && s != 0 && s[0].addr == os.fb_addr() && os.fb_host_windowing() != 0:
+  if g_clip_enabled != 0 && _host_surface(s):
     bounds:[int;4] = [g_clip_x, g_clip_y, g_clip_x + g_clip_w, g_clip_y + g_clip_h]
     unsafe:
       ret os.fb_text_style_clip(x, y, text, color, pixel_size, weight, family, &bounds[0])
@@ -755,12 +759,12 @@ fn gui_surface_text(s:*GuiSurface, x:int, y:int, text:str, color:int, pixel_size
 fn gui_text_measure(text:str, pixel_size:int, weight:int, family:str) -> int:
   if text == 0:
     ret 0
-  if g_memory_font: ret gui_text_bounds(text, pixel_size, weight, family, 0 as *int)
+  if __tezz_freestanding_c() || g_memory_font: ret gui_text_bounds(text, pixel_size, weight, family, 0 as *int)
   ret os.fb_text_measure(text, pixel_size, weight, family)
 
 // Bounds are left, top, right and bottom relative to the text draw position.
 fn gui_text_bounds(text:str, pixel_size:int, weight:int, family:str, bounds:*int) -> int:
-  if g_memory_font:
+  if __tezz_freestanding_c() || g_memory_font:
     if g_surface_font != 0 && g_surface_font[0].bounds != 0:
       if text == 0: ret -1
       measure:fn(str,int,int,str,*int,*char)->int = g_surface_font[0].bounds
@@ -827,7 +831,7 @@ fn gui_alpha_rect(s:*GuiSurface, x:int, y:int, w:int, h:int, color:int, alpha:in
     ret 0
   argb:int = (color & 0xffffff) | (_gui_min(255, alpha) << 24)
   if _draw_shape(s, x, y, w, h, argb, argb, 0, 0, true): ret 0
-  if g_clip_enabled == 0 && s[0].addr == os.fb_addr() && os.fb_host_windowing() != 0:
+  if !__tezz_freestanding_c() && g_clip_enabled == 0 && _host_surface(s):
     ret os.fb_composite_rect(x, y, w, h, color, alpha)
   if alpha >= 255:
     ret gui_rect(s, x, y, w, h, color)
@@ -1009,5 +1013,6 @@ fn gui_text_rgba(s:*GuiSurface, x:int, y:int, text:str, color:int, bg_color:int)
     tlen:int = 0
     while (text as *char)[tlen] != 0 as char: tlen = tlen + 1
     gui_fill_rect_rgba(s, x, y, tlen * 8, 16, bg_color)
+  if __tezz_freestanding_c() || g_memory_font: ret gui_text_style(s, x, y, text, color, 8, 400, "")
   if _draw_recording(s): _draw_end(false)
   ret os.fb_text(x, y, text, color)
