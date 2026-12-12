@@ -34,6 +34,7 @@ struct TzFrameTiming:
 struct TzAppWindow:
     app:*TzApp
     next:*TzAppWindow
+    owner:*TzAppWindow
     native:TzWindow
     tree:TzWidgetTree
     handlers:TzAppHandlers
@@ -98,6 +99,21 @@ fn app_open(app:*TzApp, window:*TzAppWindow, title:str, width:int, height:int) -
 
 fn app_open_overlay(app:*TzApp, window:*TzAppWindow, title:str, width:int, height:int) -> int:
     ret _open(app, window, title, width, height, true)
+
+fn app_set_owner(window:*TzAppWindow, owner:*TzAppWindow) -> int:
+    if window == 0 || window[0].app == 0 || window[0].closing != 0: ret -1
+    if owner != 0 && (owner[0].app != window[0].app || owner[0].closing != 0): ret -1
+    parent:*TzAppWindow = owner
+    while parent != 0:
+        if parent == window: ret -1
+        parent = parent[0].owner
+    unsafe:
+        native:*TzWindow = 0 as *TzWindow
+        if owner != 0: native = &owner[0].native
+        let status = tzgui_native.window_owner(&window[0].native, native)
+        if status < 0: ret status
+    window[0].owner = owner
+    ret 0
 
 fn app_close(window:*TzAppWindow) -> int:
     if window == 0 || window[0].app == 0: ret -1
@@ -398,6 +414,10 @@ fn _close_windows(app:*TzApp) -> int:
         link:**TzAppWindow = &app[0].windows
         while link[0] != 0:
             window:*TzAppWindow = link[0]
+            owner:*TzAppWindow = window[0].owner
+            while owner != 0 && window[0].closing == 0:
+                if owner[0].closing != 0 || owner[0].app == 0: window[0].closing = 1
+                owner = owner[0].owner
             if window[0].closing != 0:
                 _cancel_window(app, window)
                 if tzgui_native.window_close(&window[0].native) != 0: ret -1

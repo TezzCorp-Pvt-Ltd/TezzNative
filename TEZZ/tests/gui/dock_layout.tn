@@ -1,0 +1,88 @@
+import "event"
+import "frame"
+import "gui"
+import "io"
+import "str"
+import "tzgui"
+import "tzgui.app"
+import "tzgui.dock"
+import "tzgui.dock_layout"
+import "tzgui.geometry"
+import "tzgui.split"
+
+fn tool_mount(window:*TzAppWindow, parent:int, data:*char, floated:bool) -> int:
+    unsafe:
+        spec:TzWidgetSpec = TzWidgetSpec{parent:parent, kind:3, visible:1, w:90, h:30, fg:0xffffff, text:"Tool content"}
+        if tzgui.widget_add(&window[0].tree, &spec) <= 0: ret -1
+    ret 0
+
+fn main() -> int:
+    let path = arg(0)
+    if path == 0 || io.file_exists(path) != 0: ret 1
+    unsafe:
+        let previous = str.str_cat(path, ".previous")
+        if previous == 0: ret 1
+        defer free(previous as *char)
+        if io.file_exists(previous) != 0: ret 1
+        defer io.file_delete(path)
+        defer io.file_delete(previous)
+        app:TzApp = TzApp{}
+        window:TzAppWindow = TzAppWindow{}
+        dock:TzDock = TzDock{}
+        split:TzSplitPane = TzSplitPane{}
+        if tzgui.app.app_open(&app, &window, "Docking contract", 700, 450) != 0: ret 2
+        defer tzgui.app.app_deinit(&app)
+        if tzgui.dock.dock_init(&dock, &window) != 0: ret 3
+        outer:TzWidgetSpec = TzWidgetSpec{visible:1, w:650, h:400, fg:0xffffff}
+        ratio:TzSplitSpec = tzgui.split.split_spec()
+        if tzgui.split.split_mount(&window, 1, &outer, &ratio, &split) <= 0: ret 4
+        outer.parent = split.first
+        outer.w = 250
+        outer.h = 350
+        if tzgui.dock.dock_group_mount(&dock, 10, &outer) <= 0: ret 5
+        outer.parent = split.second
+        if tzgui.dock.dock_group_mount(&dock, 20, &outer) <= 0: ret 6
+        spec:TzDockToolSpec = TzDockToolSpec{title:"Project", mount:tool_mount}
+        if tzgui.dock.dock_add(&dock, 1, 10, &spec) <= 0: ret 7
+        spec.title = "Activity"
+        if tzgui.dock.dock_add(&dock, 2, 10, &spec) <= 0: ret 8
+        spec.title = "Inspector"
+        if tzgui.dock.dock_add(&dock, 3, 20, &spec) <= 0 || tzgui.app.app_step(&app) != 1: ret 9
+        let panel = dock.tools[1].body
+        let activity = dock.tools[1].tab
+        let tree = &window.tree
+        tab:TzRect
+        target:TzRect
+        if tzgui.widget_get_bounds(tree, activity, &tab) != 0 || tzgui.widget_get_bounds(tree, dock.groups[1].widget, &target) != 0: ret 10
+        ev:GuiEvent = GuiEvent{kind:TZ_EVENT_BUTTON, x:tab.x + 4, y:tab.y + 4, buttons:1}
+        if tzgui.app.app_send_event(&window, &ev) != 0 || tree[0].pointer_capture != activity: ret 11
+        ev = GuiEvent{kind:TZ_EVENT_BUTTON, x:target.x + 15, y:target.y + 80, buttons:0}
+        if tzgui.app.app_send_event(&window, &ev) != 0 || tree[0].pointer_capture != 0: ret 12
+        if dock.tools[1].group != 1 || dock.groups[1].active != 2 || dock.tools[1].body != panel || dock.tools[1].tab != activity: ret 13
+        if tzgui.dock.dock_move(&dock, 3, 20, 2) != 0 || dock.groups[1].active != 3: ret 14
+        let inspector_slot = tzgui.geometry._tree_widget_slot_by_id(tree, dock.tools[2].tab)
+        let activity_slot = tzgui.geometry._tree_widget_slot_by_id(tree, activity)
+        if tree[0].widgets[inspector_slot].order >= tree[0].widgets[activity_slot].order: ret 15
+        if tzgui.dock.dock_float(&dock, 3) != 0 || tzgui.app.app_step(&app) != 1: ret 16
+        let floating = &dock.tools[2].floating
+        if floating[0].owner != &window || !dock.tools[2].floated || dock.groups[1].active != 2: ret 17
+        ev = GuiEvent{kind:TZ_EVENT_WINDOW, key:TZ_WINDOW_CLOSE_REQUEST}
+        if tzgui.app.app_send_event(floating, &ev) != 0 || tzgui.app.app_step(&app) != 1 || floating[0].app != 0: ret 18
+        if dock.tools[2].floated || dock.groups[1].active != 3: ret 19
+        if tzgui.dock.dock_float(&dock, 3) != 0 || tzgui.split.split_set_position(&split, 650) < 0: ret 20
+        if tzgui.dock_layout.dock_save(&dock, &split, path) != 0: ret 21
+        if tzgui.dock.dock_redock(&dock, 3) != 0 || tzgui.app.app_step(&app) != 1: ret 22
+        if tzgui.dock.dock_move(&dock, 2, 10, 0) != 0 || tzgui.split.split_set_position(&split, 300) < 0: ret 23
+        if tzgui.dock_layout.dock_save(&dock, &split, path) != 0: ret 24
+        if io.write_all(previous, "[1,2") < 0 || tzgui.dock_layout.dock_load(&dock, &split, path) != 0: ret 25
+        if dock.tools[1].group != 1 || !dock.tools[2].floated || tzgui.split.split_position(&split) != 650: ret 26
+        if tzgui.dock_layout.dock_restore(&dock, &split, "[1,1,900,[],[2,10,200,200,0],[2,20,200,200,0]]") != -1: ret 27
+        if dock.tools[1].group != 1 || tzgui.split.split_position(&split) != 650: ret 28
+        if tzgui.dock_layout.dock_restore(&dock, &split, "[1,1,500,[10,2],[],[2,99,200,200,0],[99,20,200,200,0]]") != 1: ret 29
+        if dock.tools[1].group != 0 || dock.groups[0].active != 2 || tzgui.split.split_position(&split) != 500: ret 30
+        if tzgui.dock_layout.dock_restore(&dock, &split, "[1,1,500,[],[2,10,8192,8192,1]]") != 0: ret 31
+        let activity_window = &dock.tools[1].floating
+        if !dock.tools[1].floated || activity_window[0].owner != &window || activity_window[0].tree.width >= 8192 || activity_window[0].tree.height >= 8192: ret 32
+        if tzgui.app.app_close(&window) != 0 || tzgui.app.app_step(&app) != 0 || floating[0].app != 0 || activity_window[0].app != 0: ret 33
+    say("PASS dock moves, tab order, owned windows, redocking, saved layout recovery and shutdown")
+    ret 0

@@ -1,0 +1,206 @@
+import "event"
+import "frame"
+import "gui"
+import "tzgui"
+import "tzgui.accessibility"
+import "tzgui.app"
+import "tzgui.calendar"
+import "tzgui.choice"
+import "tzgui.component"
+import "tzgui.dock"
+import "tzgui.dock_layout"
+import "tzgui.property"
+import "tzgui.split"
+import "tzgui.state"
+
+struct Inspector:
+    priority:TzChoice
+    due:TzDatePicker
+
+struct Tools:
+    dock:TzDock
+    split:TzSplitPane
+    main_view:Inspector
+    floating_view:Inspector
+    priorities:[str;4]
+    priority:int
+    due:int
+    path:str
+    bar:int
+    save:int
+    restore:int
+    float_inspector:int
+    status:int
+
+fn node(tree:*TzWidgetTree, key:int, kind:int, parent:int, width:int, height:int, text:str) -> int:
+    spec:TzWidgetSpec = TzWidgetSpec{parent:parent, kind:kind, visible:1, w:width, h:height, bg:0x182739, fg:0xEEF5FC, text:text}
+    unsafe:
+        ret tzgui.component.component_mount(tree, key, &spec)
+
+fn flow(tree:*TzWidgetTree, id:int, mode:int, gap:int) -> int:
+    layout:TzWidgetLayout = TzWidgetLayout{mode:mode, align:tzgui.state._get_TZ_ALIGN_STRETCH(), gap:gap, pad_top:6, pad_bottom:6, pad_left:6, pad_right:6}
+    unsafe:
+        ret tzgui.widget_set_layout(tree, id, &layout)
+
+fn mount_project(window:*TzAppWindow, parent:int, data:*char, floating:bool) -> int:
+    unsafe:
+        let tree = &window[0].tree
+        if flow(tree, parent, tzgui.state._get_TZ_LAYOUT_COLUMN(), 6) < 0: ret -1
+        if node(tree, 1, 2, parent, 1, 36, "Project files") <= 0: ret -1
+        if node(tree, 2, 2, parent, 1, 36, "src/main.tn") <= 0: ret -1
+    ret 0
+
+fn mount_activity(window:*TzAppWindow, parent:int, data:*char, floating:bool) -> int:
+    unsafe:
+        let tree = &window[0].tree
+        if flow(tree, parent, tzgui.state._get_TZ_LAYOUT_COLUMN(), 6) < 0: ret -1
+        if node(tree, 1, 2, parent, 1, 36, "Recent activity") <= 0: ret -1
+        if node(tree, 2, 2, parent, 1, 36, "Workspace opened") <= 0: ret -1
+    ret 0
+
+fn change_priority(value:int, data:*char) -> int:
+    unsafe:
+        let tools = data as *Tools
+        tools[0].priority = value
+    ret 0
+
+fn change_due(value:int, data:*char) -> int:
+    unsafe:
+        let tools = data as *Tools
+        tools[0].due = value
+    ret 0
+
+fn inspector_mount(window:*TzAppWindow, parent:int, data:*char, floating:bool) -> int:
+    unsafe:
+        let tools = data as *Tools
+        view:*Inspector = &tools[0].main_view
+        if floating: view = &tools[0].floating_view
+        view[0] = Inspector{}
+        let tree = &window[0].tree
+        if flow(tree, parent, tzgui.state._get_TZ_LAYOUT_COLUMN(), 8) < 0: ret -1
+        priority:TzPropertyRow = TzPropertyRow{}
+        due:TzPropertyRow = TzPropertyRow{}
+        spec:TzWidgetSpec = TzWidgetSpec{parent:parent, visible:1, w:1, h:38, bg:0x182739, fg:0xEEF5FC, text:"Priority"}
+        if tzgui.property.property_row_mount(tree, 1, &spec, 96, &priority) <= 0: ret -1
+        spec.text = "Due date"
+        if tzgui.property.property_row_mount(tree, 2, &spec, 96, &due) <= 0: ret -1
+        spec.parent = priority.field
+        spec.bg = 0x274158
+        spec.text = "Choose priority"
+        view[0].priority.changed = change_priority
+        view[0].priority.context = data
+        if tzgui.choice.choice_mount(window, 1, &spec, &tools[0].priorities[0], len(tools[0].priorities), tools[0].priority, &view[0].priority) <= 0: ret -1
+        if tzgui.widget_set_flex(tree, view[0].priority.widget, 1, 1) < 0: ret -1
+        tzgui.accessibility.widget_set_accessible_name(tree, view[0].priority.widget, "Priority")
+        spec.parent = due.field
+        spec.text = ""
+        view[0].due.changed = change_due
+        view[0].due.context = data
+        if tzgui.calendar.date_picker_mount(window, 1, &spec, 19000101, 21001231, tools[0].due, &view[0].due) <= 0: ret -1
+        if tzgui.widget_set_flex(tree, view[0].due.widget, 1, 1) < 0: ret -1
+        tzgui.accessibility.widget_set_accessible_name(tree, view[0].due.widget, "Due date")
+    ret 0
+
+fn inspector_prepare(window:*TzAppWindow, parent:int, data:*char, floating:bool) -> int:
+    unsafe:
+        let tools = data as *Tools
+        view:*Inspector = &tools[0].main_view
+        if floating: view = &tools[0].floating_view
+        if view[0].priority.selected != tools[0].priority && view[0].priority.popup.panel == 0:
+            if tzgui.choice.choice_set(&view[0].priority, tools[0].priority) != 0: ret -1
+        if view[0].due.selected != tools[0].due && view[0].due.popup.panel == 0:
+            if tzgui.calendar.date_picker_set(&view[0].due, tools[0].due) != 0: ret -1
+        if tzgui.choice.choice_prepare(&view[0].priority) < 0: ret -1
+        ret tzgui.calendar.date_picker_prepare(&view[0].due)
+
+fn inspector_event(window:*TzAppWindow, event:*GuiEvent, data:*char, floating:bool) -> int:
+    unsafe:
+        let tools = data as *Tools
+        view:*Inspector = &tools[0].main_view
+        if floating: view = &tools[0].floating_view
+        let status = tzgui.choice.choice_event(&view[0].priority, event)
+        if status != 0: ret status
+        ret tzgui.calendar.date_picker_event(&view[0].due, event)
+
+fn event(window:*TzAppWindow, ev:*GuiEvent) -> int:
+    unsafe:
+        let tools = window[0].context as *Tools
+        ret tzgui.dock.dock_event(&tools[0].dock, ev)
+
+fn activate(window:*TzAppWindow, id:int) -> int:
+    unsafe:
+        let tools = window[0].context as *Tools
+        if id == tools[0].float_inspector:
+            if tzgui.dock.dock_float(&tools[0].dock, 3) == 0: ret 0
+            ret tzgui.widget_set_text_copy(&window[0].tree, tools[0].status, "Could not open Inspector.")
+        if id == tools[0].save:
+            let result = tzgui.dock_layout.dock_save(&tools[0].dock, &tools[0].split, tools[0].path)
+            if result == 0: ret tzgui.widget_set_text_copy(&window[0].tree, tools[0].status, "Layout saved.")
+            ret tzgui.widget_set_text_copy(&window[0].tree, tools[0].status, "Could not save layout.")
+        if id == tools[0].restore:
+            let result = tzgui.dock_layout.dock_load(&tools[0].dock, &tools[0].split, tools[0].path)
+            if result >= 0: ret tzgui.widget_set_text_copy(&window[0].tree, tools[0].status, "Layout restored.")
+            ret tzgui.widget_set_text_copy(&window[0].tree, tools[0].status, "Could not read a saved layout.")
+    ret 0
+
+fn prepare(window:*TzAppWindow, resized:bool) -> int:
+    unsafe:
+        let tools = window[0].context as *Tools
+        if resized:
+            let tree = &window[0].tree
+            let width = frame._tz_max(1, tree[0].width - 16)
+            tzgui.widget_update_bounds(tree, tools[0].bar, 8, 8, width, 48)
+            tzgui.widget_update_bounds(tree, tools[0].split.widget, 8, 62, width, frame._tz_max(1, tree[0].height - 96))
+            tzgui.widget_update_bounds(tree, tools[0].status, 8, frame._tz_max(1, tree[0].height - 30), width, 22)
+            if tzgui.tree_layout(tree) < 0: ret -1
+        ret tzgui.dock.dock_prepare(&tools[0].dock)
+
+fn setup(window:*TzAppWindow, tools:*Tools) -> int:
+    unsafe:
+        let tree = &window[0].tree
+        tzgui.tree_set_clear_color(tree, 0x101C2B)
+        tools[0].bar = node(tree, 1, 1, 0, 800, 48, "")
+        if tools[0].bar <= 0 || flow(tree, tools[0].bar, tzgui.state._get_TZ_LAYOUT_ROW(), 6) < 0: ret -1
+        tools[0].save = node(tree, 1, 3, tools[0].bar, 126, 1, "Save layout")
+        tools[0].restore = node(tree, 2, 3, tools[0].bar, 126, 1, "Restore layout")
+        tools[0].float_inspector = node(tree, 3, 3, tools[0].bar, 148, 1, "Float Inspector")
+        tools[0].status = node(tree, 2, 2, 0, 800, 22, "Drag a tab to another pane or outside the workspace.")
+        if tools[0].save <= 0 || tools[0].restore <= 0 || tools[0].float_inspector <= 0 || tools[0].status <= 0: ret -1
+        sem:TzSemantics = TzSemantics{role:TZ_ROLE_STATUS}
+        tzgui.accessibility.widget_set_semantics(tree, tools[0].status, &sem)
+        bounds:TzWidgetSpec = TzWidgetSpec{visible:1, x:8, y:62, w:800, h:430, bg:0x101C2B, fg:0x8DE4CB}
+        split:TzSplitSpec = tzgui.split.split_spec()
+        split.stack_below = 460
+        if tzgui.split.split_mount(window, 3, &bounds, &split, &tools[0].split) <= 0 || tzgui.dock.dock_init(&tools[0].dock, window) != 0: ret -1
+        if flow(tree, tools[0].split.first, tzgui.state._get_TZ_LAYOUT_COLUMN(), 0) < 0 || flow(tree, tools[0].split.second, tzgui.state._get_TZ_LAYOUT_COLUMN(), 0) < 0: ret -1
+        bounds = TzWidgetSpec{parent:tools[0].split.first, visible:1, w:1, h:1, bg:0x182739, fg:0xEEF5FC}
+        if tzgui.dock.dock_group_mount(&tools[0].dock, 10, &bounds) <= 0: ret -1
+        bounds.parent = tools[0].split.second
+        if tzgui.dock.dock_group_mount(&tools[0].dock, 20, &bounds) <= 0: ret -1
+        if tzgui.widget_set_flex(tree, tools[0].dock.groups[0].widget, 1, 1) < 0 || tzgui.widget_set_flex(tree, tools[0].dock.groups[1].widget, 1, 1) < 0: ret -1
+        tool:TzDockToolSpec = TzDockToolSpec{title:"Project", mount:mount_project}
+        if tzgui.dock.dock_add(&tools[0].dock, 1, 10, &tool) <= 0: ret -1
+        tool = TzDockToolSpec{title:"Activity", mount:mount_activity}
+        if tzgui.dock.dock_add(&tools[0].dock, 2, 10, &tool) <= 0: ret -1
+        tool = TzDockToolSpec{title:"Inspector", mount:inspector_mount, prepare:inspector_prepare, event:inspector_event, context:tools as *char}
+        if tzgui.dock.dock_add(&tools[0].dock, 3, 20, &tool) <= 0: ret -1
+        ret prepare(window, true)
+
+fn main() -> int:
+    unsafe:
+        tools:Tools = Tools{}
+        tools.priorities = ["Low", "Normal", "High", "Urgent"]
+        tools.priority = 1
+        tools.due = 20261212
+        tools.path = arg(0)
+        if tools.path == 0 || len(tools.path) == 0: tools.path = "workspace-layout.json"
+        app:TzApp = TzApp{}
+        window:TzAppWindow = TzAppWindow{}
+        if tzgui.app.app_open(&app, &window, "TezzNative Workspace Tools", 820, 530) != 0: ret 1
+        defer tzgui.app.app_deinit(&app)
+        window.context = (&tools) as *char
+        window.handlers.prepare = prepare
+        window.handlers.activate = activate
+        window.handlers.event = event
+        if setup(&window, &tools) != 0: ret 2
+        ret tzgui.app.app_run(&app)

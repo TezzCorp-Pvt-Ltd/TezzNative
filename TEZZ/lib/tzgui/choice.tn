@@ -1,0 +1,183 @@
+import "event"
+import "frame"
+import "gui"
+import "tzgui"
+import "tzgui.accessibility"
+import "tzgui.app"
+import "tzgui.component"
+import "tzgui.controls"
+import "tzgui.data"
+import "tzgui.data_view"
+import "tzgui.picker"
+import "tzgui.state"
+
+struct TzChoice:
+    window:*TzAppWindow
+    widget:int
+    labels:*str
+    count:int
+    selected:int
+    background:int
+    foreground:int
+    prompt:str
+    changed:fn(int,*char)->int
+    context:*char
+    popup:TzPickerPopup
+    search:TzTextInput
+    index:TzDataIndex
+    results:TzDataView
+    confirm:int
+
+fn _read(context:*char, row:int, column:int, out:*char, capacity:int) -> int:
+    let choice = context as *TzChoice
+    let label = choice[0].labels[row]
+    let bytes = len(label)
+    if bytes >= capacity: ret -1
+    memcpy(out, label as *char, bytes + 1)
+    ret bytes
+
+fn choice_set(choice:*TzChoice, selected:int) -> int:
+    if choice == 0 || choice[0].widget <= 0 || selected < -1 || selected >= choice[0].count: ret -1
+    text:str = choice[0].prompt
+    if selected >= 0: text = choice[0].labels[selected]
+    unsafe:
+        if tzgui.widget_set_text_copy(&choice[0].window[0].tree, choice[0].widget, text) != 0: ret -1
+    choice[0].selected = selected
+    ret 0
+
+fn choice_close(choice:*TzChoice) -> int:
+    if choice == 0 || choice[0].popup.panel == 0: ret 0
+    unsafe:
+        if choice[0].window[0].app != 0 && choice[0].search.handle > 0:
+            if tzgui.controls.text_input_close(&choice[0].search) < 0: ret -1
+        if tzgui.picker.picker_close(&choice[0].popup) < 0: ret -1
+        tzgui.data.data_deinit(&choice[0].index)
+    choice[0].search = TzTextInput{}
+    choice[0].results = TzDataView{}
+    choice[0].confirm = 0
+    ret 0
+
+fn _commit(choice:*TzChoice) -> int:
+    let selected = choice[0].index.selected
+    unsafe:
+        if tzgui.data.data_position(&choice[0].index, selected) < 0: ret 0
+    let changed = selected - 1 != choice[0].selected
+    if choice_close(choice) < 0 || choice_set(choice, selected - 1) < 0: ret -1
+    callback:fn(int,*char)->int = choice[0].changed
+    if changed && callback != 0: ret callback(selected - 1, choice[0].context)
+    ret 0
+
+fn _apply(tree:*TzWidgetTree, id:int, context:*char) -> int:
+    ret _commit(context as *TzChoice)
+
+fn _layout(choice:*TzChoice) -> int:
+    unsafe:
+        rect:TzRect
+        if tzgui.picker.picker_bounds(&choice[0].popup, &rect) < 0: ret choice_close(choice)
+        tree:*TzWidgetTree = &choice[0].window[0].tree
+        tzgui.widget_update_bounds(tree, choice[0].popup.panel, rect.x, rect.y, rect.w, rect.h)
+        tzgui.widget_update_bounds(tree, choice[0].search.anchor, 6, 6, rect.w - 12, 30)
+        tzgui.widget_update_bounds(tree, choice[0].results.widget, 6, 40, rect.w - 12, rect.h - 78)
+        tzgui.widget_update_bounds(tree, choice[0].confirm, 6, rect.h - 34, rect.w - 12, 28)
+        if tzgui.tree_layout(tree) < 0: ret -1
+        ret tzgui.controls.text_input_sync(&choice[0].search)
+
+fn _open(tree:*TzWidgetTree, id:int, context:*char) -> int:
+    let choice = context as *TzChoice
+    if choice[0].popup.panel != 0: ret choice_close(choice)
+    unsafe:
+        let root = tzgui.picker.picker_open(&choice[0].popup, choice[0].window, id, 240, 300, choice[0].background, choice[0].foreground)
+        if root <= 0: ret 0
+        source:TzDataSource = TzDataSource{columns:1, rows:choice[0].count, read:_read, context:context}
+        if tzgui.data.data_init(&choice[0].index, &source) < 0:
+            choice_close(choice)
+            ret -1
+        spec:TzWidgetSpec = TzWidgetSpec{kind:1, parent:root, visible:1, w:1, h:1, bg:choice[0].background, fg:choice[0].foreground, z:1000001}
+        let search = tzgui.component.component_mount(tree, 1, &spec)
+        style:TzDataViewStyle = tzgui.data_view.data_view_style()
+        style.header_height = 0
+        let list = tzgui.data_view.data_view_mount(&choice[0].results, choice[0].window, 2, &spec, &choice[0].index, &style)
+        spec.text = "Select"
+        spec.kind = 3
+        choice[0].confirm = tzgui.component.component_mount(tree, 3, &spec)
+        if search <= 0 || list <= 0 || choice[0].confirm <= 0 || tzgui.controls.text_input_open(&choice[0].search, choice[0].window, search, 0, 128) != 0:
+            choice_close(choice)
+            ret -1
+        tzgui.controls.text_input_label(&choice[0].search, "Filter options")
+        tzgui.accessibility.widget_set_accessible_name(tree, list, "Matching options")
+        tzgui.component.component_borrow_state(tree, choice[0].confirm, context)
+        tzgui.component.component_on_activate(tree, choice[0].confirm, _apply)
+        if _layout(choice) != 0 || tzgui.picker.picker_focus(&choice[0].popup, search) != 0:
+            choice_close(choice)
+            ret -1
+        selected:int = choice[0].selected + 1
+        if selected == 0: selected = 1
+        ret tzgui.data_view.data_view_select(&choice[0].results, selected, 0)
+
+fn _dispose(context:*char) -> int:
+    let choice = context as *TzChoice
+    unsafe:
+        if choice[0].popup.panel != 0 && choice[0].window[0].closing == 0:
+            if choice[0].search.handle > 0: tzgui.controls.text_input_close(&choice[0].search)
+            tzgui.picker.picker_detach(&choice[0].popup)
+        tzgui.data.data_deinit(&choice[0].index)
+    choice[0] = TzChoice{}
+    ret 0
+
+// Labels and callback context remain owned by the app while mounted.
+fn choice_mount(window:*TzAppWindow, key:int, bounds:*TzWidgetSpec, labels:*str, count:int, selected:int, choice:*TzChoice) -> int:
+    if window == 0 || window[0].app == 0 || bounds == 0 || labels == 0 || count < 1 || count > 4096 || selected < -1 || selected >= count || choice == 0 || choice[0].widget != 0: ret -1
+    i:int = 0
+    while i < count:
+        if labels[i] == 0 || len(labels[i]) == 0 || len(labels[i]) > 511: ret -1
+        i = i + 1
+    unsafe:
+        tree:*TzWidgetTree = &window[0].tree
+        if tzgui.component.component_find(tree, bounds[0].parent, key) > 0: ret -1
+        spec:TzWidgetSpec = bounds[0]
+        spec.kind = 3
+        if spec.text == 0: spec.text = "Choose an option"
+        let widget = tzgui.component.component_mount(tree, key, &spec)
+        if widget <= 0: ret widget
+        choice[0].widget = widget
+        choice[0].window = window
+        choice[0].labels = labels
+        choice[0].count = count
+        choice[0].prompt = spec.text
+        choice[0].background = spec.bg
+        choice[0].foreground = spec.fg
+        if tzgui.component.component_set_state(tree, widget, choice as *char, _dispose) != 0 || tzgui.component.component_on_activate(tree, widget, _open) != 0 || choice_set(choice, selected) != 0:
+            tzgui.widget_remove(tree, widget)
+            ret -1
+    ret choice[0].widget
+
+fn choice_prepare(choice:*TzChoice) -> int:
+    if choice[0].popup.panel == 0: ret 0
+    ret _layout(choice)
+
+fn choice_event(choice:*TzChoice, event:*GuiEvent) -> int:
+    if choice[0].popup.panel == 0: ret 0
+    if tzgui.picker.picker_dismissed(&choice[0].popup, event):
+        if choice_close(choice) < 0: ret -1
+        ret 1
+    unsafe:
+        if event[0].kind == TZ_EVENT_EDIT && event[0].data == choice[0].search.handle:
+            if event[0].key == TZ_EDIT_CHANGED:
+                query:[char;257]
+                if tzgui.controls.text_input_get(&choice[0].search, &query[0], len(query)) < 0: ret -1
+                let found = tzgui.data.data_filter(&choice[0].index, &query[0])
+                if found < 0: ret -1
+                if found > 0:
+                    if tzgui.data_view.data_view_select(&choice[0].results, choice[0].index.order[0] + 1, 0) < 0: ret -1
+                else:
+                    tzgui.data.data_select(&choice[0].index, 0)
+                    tzgui.data_view.data_view_scroll(&choice[0].results, 0)
+                tzgui.widget_set_enabled(&choice[0].window[0].tree, choice[0].confirm, found > 0)
+                ret 1
+            if event[0].key == TZ_EDIT_SUBMIT:
+                if _commit(choice) < 0: ret -1
+                ret 1
+        if event[0].kind == TZ_EVENT_KEY && event[0].key == 13 && choice[0].window[0].tree.focus_id == choice[0].results.widget:
+            if _commit(choice) < 0: ret -1
+            ret 1
+    ret 0

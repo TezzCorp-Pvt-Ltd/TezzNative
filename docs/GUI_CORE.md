@@ -986,6 +986,64 @@ Open **Collections** in the Workspace example to resize the Folders
 and Bookmarks views. A narrow window stacks the same views and keeps
 their selection and scroll state.
 
+### Dockable tools and saved layouts
+
+Import `tzgui.dock` to mount tabbed groups in a managed window. Initialize a
+`TzDock` with `dock_init`, give each group and tool a stable positive key, then
+use `dock_group_mount` and `dock_add`. A workspace supports eight groups and
+sixteen tools. Call `dock_event` from the window's event handler and
+`dock_prepare` from its prepare handler. Keep the dock record at the same
+address until its windows close.
+
+Tools have a mount callback and optional prepare and event callbacks. Moving a
+docked tool preserves its tab, content widget IDs, and remembered focus.
+Floating a tool mounts a view in an owned native window. Its callbacks receive
+the floating flag so they can bind that view to the same app model. Closing a
+floating window returns its tool to its remembered group. Closing the workspace
+closes its owned windows.
+
+Drag a tab into another group, drop it on a tab to insert before that tab, or
+drag it outside the workspace to float it. With the tab focused, Ctrl+Left and
+Ctrl+Right move it between groups, and Ctrl+Enter floats it. The floating view
+provides a **Dock panel** button. An app can also use `dock_move`, `dock_float`,
+and `dock_redock` from its own commands.
+
+Import `tzgui.dock_layout` to capture the group order, selected tools, floating
+sizes, and an optional split position. `dock_snapshot` returns caller-owned
+versioned JSON for `dock_restore`. Restoration checks the complete document
+before applying it. Unknown tools are skipped, and a tool whose group is absent
+returns to its original group. Floating windows open under the current window
+manager and size themselves against the workspace display when its dimensions
+are available.
+
+`dock_save` and `dock_load` offer file persistence for one workspace writer.
+They alternate between the supplied path and its `.previous` checkpoint.
+Loading selects the newest valid copy. The Workspace Tools example accepts a
+layout path as its first program argument and uses `workspace-layout.json` in
+the working directory by default.
+
+### Searchable choices, dates, and property rows
+
+`tzgui.property.property_row_mount` creates a responsive label and a field
+container. Mount the input under `row.field` and give the input an accessible
+name that describes the property.
+
+`tzgui.choice.choice_mount` creates a searchable choice backed by a borrowed
+array of labels. Use `choice_set` for a programmatic selection. In the popup,
+filter the labels, select a result, and press Enter or choose **Select**.
+The callback receives the zero-based option index.
+
+`tzgui.calendar.date_picker_mount` creates a Gregorian date picker with
+inclusive minimum and maximum dates. Dates are integers in `YYYYMMDD` form.
+Use the arrow keys to move by days or weeks, Page Up and Page Down to change
+months, and Enter to commit. The date callback runs after a user changes the
+value. `date_picker_set` assigns a date from application code.
+
+Call each control's event and prepare functions from its window handlers.
+Popups keep focus within the control while open and return focus to the opener
+on dismissal. The [Workspace Tools example](../TEZZ/examples/dx/workspace_tools.tn)
+shows these controls in the docked and floating Inspector.
+
 ### Virtual lists, trees, and tables
 
 `TzDataSource` specifies the row count, cell count, and callbacks. Supply one

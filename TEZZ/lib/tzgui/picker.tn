@@ -1,0 +1,100 @@
+import "event"
+import "frame"
+import "gui"
+import "tzgui"
+import "tzgui.app"
+import "tzgui.geometry"
+import "tzgui.state"
+
+struct TzPickerPopup:
+    window:*TzAppWindow
+    anchor:int
+    panel:int
+    width:int
+    height:int
+    scope:TzFocusScope
+
+fn picker_bounds(popup:*TzPickerPopup, rect:*TzRect) -> int:
+    if popup == 0 || popup[0].window == 0 || popup[0].window[0].app == 0: ret -1
+    unsafe:
+        tree:*TzWidgetTree = &popup[0].window[0].tree
+        let slot = tzgui.geometry._tree_widget_slot_by_id(tree, popup[0].anchor)
+        if slot < 0 || tzgui.geometry._tree_effective_visible(tree, slot) == 0 || tzgui.geometry._tree_effective_enabled(tree, slot) == 0: ret -1
+        tzgui.geometry._tree_screen_rect(tree, slot, rect)
+        if tzgui.geometry._tree_clip_ancestors(tree, slot, rect) == 0: ret -1
+        let below = rect[0].y + rect[0].h
+        rect[0].w = frame._tz_min(tree[0].width, frame._tz_max(rect[0].w, popup[0].width))
+        rect[0].h = frame._tz_min(tree[0].height, popup[0].height)
+        if rect[0].w < 128 || rect[0].h < 124: ret -1
+        rect[0].x = frame._tz_min(rect[0].x, tree[0].width - rect[0].w)
+        rect[0].y = below
+        if below + rect[0].h > tree[0].height:
+            rect[0].y = frame._tz_max(0, rect[0].y - rect[0].h - tree[0].widgets[slot].h)
+    ret 0
+
+fn picker_open(popup:*TzPickerPopup, window:*TzAppWindow, anchor:int, width:int, height:int, bg:int, fg:int) -> int:
+    if popup == 0 || popup[0].panel != 0 || window == 0 || window[0].closing != 0: ret -1
+    popup[0] = TzPickerPopup{window:window, anchor:anchor, width:width, height:height}
+    unsafe:
+        rect:TzRect
+        if picker_bounds(popup, &rect) < 0:
+            popup[0] = TzPickerPopup{}
+            ret -1
+        tree:*TzWidgetTree = &window[0].tree
+        spec:TzWidgetSpec = TzWidgetSpec{kind:1, visible:1, x:rect.x, y:rect.y, w:rect.w, h:rect.h, z:1000000, bg:bg, fg:fg}
+        popup[0].panel = tzgui.widget_add(tree, &spec)
+        if popup[0].panel <= 0:
+            popup[0] = TzPickerPopup{}
+            ret -1
+        tree[0].widgets[tzgui.geometry._tree_widget_slot_by_id(tree, popup[0].panel)].responsive.clip = 1
+    ret popup[0].panel
+
+fn picker_focus(popup:*TzPickerPopup, widget:int) -> int:
+    if popup[0].panel == 0: ret -1
+    unsafe:
+        tree:*TzWidgetTree = &popup[0].window[0].tree
+        if tzgui.tree_layout(tree) < 0 || tzgui.focus_scope_push(tree, popup[0].panel, &popup[0].scope) != 0: ret -1
+        ret tzgui.app.app_focus(popup[0].window, widget)
+
+fn picker_close(popup:*TzPickerPopup) -> int:
+    if popup == 0 || popup[0].panel == 0: ret 0
+    unsafe:
+        window:*TzAppWindow = popup[0].window
+        if window[0].app != 0:
+            if popup[0].scope.tree != 0 && tzgui.focus_scope_pop(&popup[0].scope) != 0: ret -1
+            if tzgui.widget_remove(&window[0].tree, popup[0].panel) < 0: ret -1
+            tzgui.app.app_focus(window, tzgui.tree_focus_get(&window[0].tree))
+    popup[0] = TzPickerPopup{}
+    ret 0
+
+fn _cleanup(window:*TzAppWindow, data:*char) -> int:
+    ret picker_close(data as *TzPickerPopup)
+
+fn _free(data:*char) -> int:
+    free(data)
+    ret 0
+
+// Widget disposal runs while the tree is traversing a removal queue.
+fn picker_detach(popup:*TzPickerPopup) -> int:
+    if popup[0].panel == 0 || popup[0].window[0].closing != 0: ret 0
+    unsafe:
+        window:*TzAppWindow = popup[0].window
+        tree:*TzWidgetTree = &window[0].tree
+        let slot = tzgui.geometry._tree_widget_slot_by_id(tree, popup[0].panel)
+        if slot < 0: ret 0
+        let pending = malloc(sizeof(TzPickerPopup)) as *TzPickerPopup
+        if pending == 0: ret -1
+        pending[0] = popup[0]
+        if tzgui.app.app_post(window, 0, _cleanup, pending as *char, _free) < 0:
+            free(pending)
+            ret -1
+        tree[0].widgets[slot].visible = 0
+    ret 0
+
+fn picker_dismissed(popup:*TzPickerPopup, event:*GuiEvent) -> bool:
+    if popup[0].panel == 0: ret false
+    if event[0].kind == TZ_EVENT_KEY && event[0].key == tzgui.state._get_TZ_GUI_KEY_ESCAPE(): ret true
+    let press = (event[0].kind == TZ_EVENT_BUTTON && (event[0].buttons & 1) != 0) || (event[0].kind == TZ_EVENT_TOUCH && event[0].buttons == 1)
+    if !press: ret false
+    unsafe:
+        ret tzgui.tree_hit_test(&popup[0].window[0].tree, event[0].x, event[0].y) == 0

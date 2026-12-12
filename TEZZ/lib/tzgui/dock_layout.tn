@@ -1,0 +1,233 @@
+import "io"
+import "json"
+import "str"
+import "tzgui.app"
+import "tzgui.dock"
+import "tzgui.geometry"
+import "tzgui.split"
+
+struct TzDockPosition:
+    key:int
+    group:int
+    width:int
+    height:int
+    floating:bool
+
+struct TzDockLayout:
+    generation:int
+    split:int
+    group_count:int
+    tool_count:int
+    group_keys:[int;8]
+    group_active:[int;8]
+    tools:[TzDockPosition;16]
+
+fn _append(row:*JsonVal, value:int) -> int:
+    let number = json.json_int_val(value)
+    if number == 0: ret -1
+    if json.json_array_push(row, number) != 0:
+        json.json_free(number)
+        ret -1
+    ret 0
+
+fn _row(array:*JsonVal, values:*int, count:int) -> int:
+    let row = json.json_array()
+    if row == 0: ret -1
+    i:int = 0
+    while i < count:
+        if _append(row, values[i]) != 0:
+            json.json_free(row)
+            ret -1
+        i = i + 1
+    if json.json_array_push(array, row) != 0:
+        json.json_free(row)
+        ret -1
+    ret 0
+
+fn _encode(dock:*TzDock, split:*TzSplitPane, generation:int) -> str:
+    if !tzgui.dock._live(dock): ret 0 as str
+    let array = json.json_array()
+    if array == 0: ret 0 as str
+    defer json.json_free(array)
+    if _append(array, 1) != 0 || _append(array, generation) != 0 || _append(array, tzgui.split.split_position(split)) != 0: ret 0 as str
+    unsafe:
+        i:int = 0
+        while i < dock[0].group_count:
+            let group = &dock[0].groups[i]
+            record:[int;2] = [group[0].key, group[0].active]
+            if _row(array, &record[0], 2) != 0: ret 0 as str
+            i = i + 1
+        if _row(array, 0 as *int, 0) != 0: ret 0 as str
+        tree:*TzWidgetTree = &dock[0].window[0].tree
+        after:int = 0
+        left:int = dock[0].tool_count
+        while left > 0:
+            next:int = tree[0].next_order
+            tool:*TzDockTool = 0 as *TzDockTool
+            i = 0
+            while i < dock[0].tool_count:
+                let candidate = &dock[0].tools[i]
+                let slot = tzgui.geometry._tree_widget_slot_by_id(tree, candidate[0].tab)
+                if slot < 0: ret 0 as str
+                let order = tree[0].widgets[slot].order
+                if order > after && order < next:
+                    next = order
+                    tool = candidate
+                i = i + 1
+            if tool == 0: ret 0 as str
+            record:[int;5] = [tool[0].key, dock[0].groups[tool[0].group].key, tool[0].width, tool[0].height, tool[0].floated as int]
+            if _row(array, &record[0], 5) != 0: ret 0 as str
+            after = next
+            left = left - 1
+    ret json.json_dump(array, 2)
+
+// The returned JSON text belongs to the caller.
+fn dock_snapshot(dock:*TzDock, split:*TzSplitPane) -> str:
+    ret _encode(dock, split, 1)
+
+fn _number(row:*JsonVal, index:int, low:int, high:int, result:*int) -> bool:
+    let value = json.json_at(row, index)
+    if json.json_kind(value) != JSON_INT: ret false
+    let number = json.json_int(value)
+    if number < low || number > high: ret false
+    result[0] = number
+    ret true
+
+fn _parse(text:str, size:int, state:*TzDockLayout) -> int:
+    if text == 0 || size <= 0 || size > 16384: ret -1
+    unsafe:
+        err:JsonError
+        let root = json.json_parse_bytes(text, size, 4, true, &err)
+        if root == 0: ret -1
+        defer json.json_free(root)
+        let count = json.json_len(root)
+        if json.json_kind(root) != JSON_ARRAY || count < 4 || count > 28: ret -1
+        version:int
+        if !_number(root, 0, 1, 1, &version) || !_number(root, 1, 1, 1000000000000, &state[0].generation) || !_number(root, 2, -1, 1000, &state[0].split): ret -1
+        i:int = 3
+        while i < count:
+            row:*JsonVal = json.json_at(root, i)
+            if json.json_kind(row) != JSON_ARRAY: ret -1
+            if json.json_len(row) == 0: break
+            n:int = state[0].group_count
+            if n >= 8 || json.json_len(row) != 2 || !_number(row, 0, 1, 2147483647, &state[0].group_keys[n]) || !_number(row, 1, 0, 2147483647, &state[0].group_active[n]): ret -1
+            j:int = 0
+            while j < n:
+                if state[0].group_keys[j] == state[0].group_keys[n]: ret -1
+                j = j + 1
+            state[0].group_count = n + 1
+            i = i + 1
+        if i == count: ret -1
+        i = i + 1
+        while i < count:
+            row:*JsonVal = json.json_at(root, i)
+            n:int = state[0].tool_count
+            if json.json_kind(row) != JSON_ARRAY || json.json_len(row) != 5 || n >= 16: ret -1
+            let tool = &state[0].tools[n]
+            floating:int
+            if !_number(row, 0, 1, 2147483647, &tool[0].key) || !_number(row, 1, 1, 2147483647, &tool[0].group) || !_number(row, 2, 160, 8192, &tool[0].width) || !_number(row, 3, 120, 8192, &tool[0].height) || !_number(row, 4, 0, 1, &floating): ret -1
+            j:int = 0
+            while j < n:
+                if state[0].tools[j].key == tool[0].key: ret -1
+                j = j + 1
+            tool[0].floating = floating != 0
+            state[0].tool_count = n + 1
+            i = i + 1
+    ret 0
+
+fn _apply(dock:*TzDock, split:*TzSplitPane, state:*TzDockLayout) -> int:
+    if !tzgui.dock._live(dock): ret -1
+    i:int = 0
+    recovered:int = 0
+    while i < state[0].tool_count:
+        let record = &state[0].tools[i]
+        let tool = tzgui.dock._tool(dock, record[0].key)
+        if tool != 0:
+            group:int = tzgui.dock._group(dock, record[0].group)
+            if group < 0:
+                group = tool[0].home
+                recovered = recovered + 1
+            if tzgui.dock._place(tool, group, 0) < 0: ret -1
+            if tool[0].floated && !record[0].floating:
+                unsafe:
+                    tzgui.app.app_close(&tool[0].floating)
+                tool[0].floated = false
+            if !tool[0].floated:
+                tool[0].width = record[0].width
+                tool[0].height = record[0].height
+                if record[0].floating && tzgui.dock.dock_float(dock, tool[0].key) < 0:
+                    recovered = recovered + 1
+        i = i + 1
+    i = 0
+    while i < state[0].group_count:
+        let group = tzgui.dock._group(dock, state[0].group_keys[i])
+        if group >= 0: dock[0].groups[group].active = state[0].group_active[i]
+        i = i + 1
+    i = 0
+    while i < dock[0].group_count:
+        if tzgui.dock._refresh_group(dock, i) < 0: ret -1
+        i = i + 1
+    if split != 0 && state[0].split >= 0 && tzgui.split.split_set_position(split, state[0].split) < 0: ret -1
+    ret recovered
+
+// Decode the whole layout before changing any windows.
+fn dock_restore(dock:*TzDock, split:*TzSplitPane, text:str) -> int:
+    if text == 0: ret -1
+    unsafe:
+        state:TzDockLayout = TzDockLayout{}
+        if _parse(text, len(text), &state) != 0: ret -1
+        ret _apply(dock, split, &state)
+
+fn _read(path:str, state:*TzDockLayout) -> bool:
+    let file = io.file_open(path, "rb")
+    if file == 0: ret false
+    defer io.file_close(file)
+    unsafe:
+        text:[char;16385]
+        let bytes = io.file_read(file, &text[0], len(text))
+        if bytes <= 0 || bytes > 16384: ret false
+        ret _parse((&text[0]) as str, bytes, state) == 0
+
+// Keep the newest valid copy intact while replacing the older checkpoint.
+fn dock_save(dock:*TzDock, split:*TzSplitPane, path:str) -> int:
+    if path == 0 || path[0] == 0: ret -1
+    unsafe:
+        previous:str = str.str_cat(path, ".previous")
+        if previous == 0: ret -1
+        defer free(previous as *char)
+        primary:TzDockLayout = TzDockLayout{}
+        backup:TzDockLayout = TzDockLayout{}
+        let has_primary = _read(path, &primary)
+        let has_backup = _read(previous, &backup)
+        destination:str = path
+        generation:int = 1
+        if has_primary && (!has_backup || primary.generation >= backup.generation):
+            destination = previous
+            generation = primary.generation + 1
+        else if has_backup:
+            generation = backup.generation + 1
+        if generation > 1000000000000: ret -1
+        let text = _encode(dock, split, generation)
+        if text == 0: ret -1
+        defer free(text as *char)
+        let file = io.file_open(destination, "wb")
+        if file == 0: ret -1
+        let written = io.file_write(file, text as *char, len(text))
+        let flushed = io.file_flush(file)
+        let closed = io.file_close(file)
+        if written != len(text) || flushed != 0 || closed != 0: ret -1
+    ret 0
+
+fn dock_load(dock:*TzDock, split:*TzSplitPane, path:str) -> int:
+    if path == 0 || path[0] == 0: ret -1
+    unsafe:
+        previous:str = str.str_cat(path, ".previous")
+        if previous == 0: ret -1
+        defer free(previous as *char)
+        primary:TzDockLayout = TzDockLayout{}
+        backup:TzDockLayout = TzDockLayout{}
+        let has_primary = _read(path, &primary)
+        let has_backup = _read(previous, &backup)
+        if has_primary && (!has_backup || primary.generation >= backup.generation): ret _apply(dock, split, &primary)
+        if has_backup: ret _apply(dock, split, &backup)
+    ret -1

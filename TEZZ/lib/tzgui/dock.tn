@@ -1,0 +1,411 @@
+import "event"
+import "frame"
+import "gui"
+import "tzgui"
+import "tzgui.accessibility"
+import "tzgui.app"
+import "tzgui.component"
+import "tzgui.geometry"
+import "tzgui.interaction"
+import "tzgui.state"
+import "tzgui_native"
+
+struct TzDockGroup:
+    key:int
+    widget:int
+    tabs:int
+    body:int
+    active:int
+    background:int
+    foreground:int
+
+struct TzDockToolSpec:
+    title:str
+    width:int
+    height:int
+    mount:fn(*TzAppWindow,int,*char,bool)->int
+    prepare:fn(*TzAppWindow,int,*char,bool)->int
+    event:fn(*TzAppWindow,*GuiEvent,*char,bool)->int
+    context:*char
+
+struct TzDockTool:
+    dock:*TzDock
+    key:int
+    home:int
+    group:int
+    tab:int
+    body:int
+    focus:int
+    floated:bool
+    float_view:int
+    width:int
+    height:int
+    spec:TzDockToolSpec
+    floating:TzAppWindow
+
+struct TzDock:
+    window:*TzAppWindow
+    group_count:int
+    tool_count:int
+    groups:[TzDockGroup;8]
+    tools:[TzDockTool;16]
+    drag_tab:int
+    drag_kind:int
+    contact:int
+    press_x:int
+    press_y:int
+
+fn _group(dock:*TzDock, key:int) -> int:
+    i:int = 0
+    while i < dock[0].group_count:
+        if dock[0].groups[i].key == key: ret i
+        i = i + 1
+    ret -1
+
+fn _tool(dock:*TzDock, key:int) -> *TzDockTool:
+    i:int = 0
+    while i < dock[0].tool_count:
+        if dock[0].tools[i].key == key: ret &dock[0].tools[i]
+        i = i + 1
+    ret 0 as *TzDockTool
+
+fn _live(dock:*TzDock) -> bool:
+    ret dock != 0 && dock[0].window != 0 && dock[0].window[0].app != 0 && dock[0].window[0].closing == 0
+
+fn dock_init(dock:*TzDock, window:*TzAppWindow) -> int:
+    if dock == 0 || dock[0].window != 0 || window == 0 || window[0].app == 0 || window[0].closing != 0: ret -1
+    dock[0] = TzDock{window:window}
+    ret 0
+
+fn _box(tree:*TzWidgetTree, key:int, parent:int, bg:int, fg:int, height:int) -> int:
+    bounds:TzWidgetSpec = TzWidgetSpec{kind:1, parent:parent, visible:1, w:1, h:height, bg:bg, fg:fg}
+    ret tzgui.component.component_mount(tree, key, &bounds)
+
+fn _flow(tree:*TzWidgetTree, id:int, row:bool) -> int:
+    layout:TzWidgetLayout = TzWidgetLayout{mode:tzgui.state._get_TZ_LAYOUT_COLUMN(), align:tzgui.state._get_TZ_ALIGN_STRETCH()}
+    if row:
+        layout.mode = tzgui.state._get_TZ_LAYOUT_ROW()
+        layout.gap = 3
+    unsafe:
+        ret tzgui.widget_set_layout(tree, id, &layout)
+
+fn dock_group_mount(dock:*TzDock, key:int, bounds:*TzWidgetSpec) -> int:
+    if !_live(dock) || bounds == 0 || key <= 0 || _group(dock, key) >= 0 || dock[0].group_count >= 8: ret -1
+    unsafe:
+        tree:*TzWidgetTree = &dock[0].window[0].tree
+        if tzgui.component.component_find(tree, bounds[0].parent, key) > 0: ret -1
+        spec:TzWidgetSpec = bounds[0]
+        spec.kind = 1
+        let root = tzgui.component.component_mount(tree, key, &spec)
+        if root <= 0: ret root
+        let tabs = _box(tree, 1, root, spec.bg, spec.fg, 34)
+        let body = _box(tree, 2, root, spec.bg, spec.fg, 1)
+        if tabs <= 0 || body <= 0 || _flow(tree, root, false) < 0 || _flow(tree, tabs, true) < 0 || _flow(tree, body, false) < 0 || tzgui.widget_set_flex(tree, body, 1, 1) < 0:
+            tzgui.widget_remove(tree, root)
+            ret -2
+        tree[0].widgets[tzgui.geometry._tree_widget_slot_by_id(tree, root)].responsive.clip = 1
+        tree[0].widgets[tzgui.geometry._tree_widget_slot_by_id(tree, body)].responsive.clip = 1
+        dock[0].groups[dock[0].group_count] = TzDockGroup{key:key, widget:root, tabs:tabs, body:body, background:spec.bg, foreground:spec.fg}
+    dock[0].group_count = dock[0].group_count + 1
+    tzgui.app.app_invalidate_layout(dock[0].window)
+    ret key
+
+fn _refresh_group(dock:*TzDock, group:int) -> int:
+    unsafe:
+        tree:*TzWidgetTree = &dock[0].window[0].tree
+        zone:*TzDockGroup = &dock[0].groups[group]
+        chosen:*TzDockTool = _tool(dock, zone[0].active)
+        if chosen == 0 || chosen[0].floated || chosen[0].group != group:
+            zone[0].active = 0
+            first_order:int = tree[0].next_order
+            i:int = 0
+            while i < dock[0].tool_count:
+                let tool = &dock[0].tools[i]
+                if tool[0].group == group && !tool[0].floated:
+                    let slot = tzgui.geometry._tree_widget_slot_by_id(tree, tool[0].tab)
+                    if slot >= 0 && tree[0].widgets[slot].order < first_order:
+                        first_order = tree[0].widgets[slot].order
+                        zone[0].active = tool[0].key
+                i = i + 1
+        i:int = 0
+        while i < dock[0].tool_count:
+            let tool = &dock[0].tools[i]
+            if tool[0].group == group:
+                let active = zone[0].active == tool[0].key
+                if !active && tzgui.interaction.tree_focus_get(tree) > 0:
+                    let scope = tzgui.geometry._tree_widget_slot_by_id(tree, tzgui.interaction.tree_focus_get(tree))
+                    if tzgui.geometry._tree_is_within(tree, scope, tool[0].body): tool[0].focus = tree[0].focus_id
+                if tzgui.widget_set_visible(tree, tool[0].tab, !tool[0].floated) < 0 || tzgui.widget_set_visible(tree, tool[0].body, active) < 0: ret -1
+                let slot = tzgui.geometry._tree_widget_slot_by_id(tree, tool[0].tab)
+                let state = (TZ_ACCESS_SELECTED as int) * (active as int)
+                if tree[0].widgets[slot].semantics.role != TZ_ROLE_TAB || tree[0].widgets[slot].semantics.state != state:
+                    sem:TzSemantics = TzSemantics{role:TZ_ROLE_TAB, state:state, actions:tzgui.accessibility.access_action_mask(TZ_ACCESS_PRESS) | tzgui.accessibility.access_action_mask(TZ_ACCESS_SELECT)}
+                    tzgui.accessibility.widget_set_semantics(tree, tool[0].tab, &sem)
+                    color:int = zone[0].background
+                    if active: color = 0x315674
+                    tzgui.widget_set_colors(tree, tool[0].tab, color, zone[0].foreground)
+            i = i + 1
+    ret tzgui.app.app_invalidate_layout(dock[0].window)
+
+fn dock_select(dock:*TzDock, key:int) -> int:
+    if !_live(dock): ret -1
+    let tool = _tool(dock, key)
+    if tool == 0 || tool[0].floated: ret -1
+    dock[0].groups[tool[0].group].active = key
+    if _refresh_group(dock, tool[0].group) < 0: ret -1
+    if tool[0].focus > 0 && tzgui.app.app_focus(dock[0].window, tool[0].focus) == 0: ret 0
+    tzgui.app.app_focus(dock[0].window, tool[0].tab)
+    ret 0
+
+fn _place(tool:*TzDockTool, group:int, before:int) -> int:
+    unsafe:
+        let dock = tool[0].dock
+        tree:*TzWidgetTree = &dock[0].window[0].tree
+        let destination = &dock[0].groups[group]
+        if tzgui.component_move(tree, tool[0].tab, destination[0].tabs, before) < 0: ret -1
+        if group != tool[0].group && tzgui.component_move(tree, tool[0].body, destination[0].body, 0) < 0: ret -1
+    tool[0].group = group
+    ret 0
+
+fn dock_move(dock:*TzDock, key:int, group_key:int, before_key:int) -> int:
+    if !_live(dock): ret -1
+    let tool = _tool(dock, key)
+    let group = _group(dock, group_key)
+    if tool == 0 || group < 0: ret -1
+    before:int = 0
+    if before_key > 0:
+        let placed = _tool(dock, before_key)
+        if placed == 0 || placed[0].floated || placed[0].group != group: ret -1
+        before = placed[0].tab
+    let previous = tool[0].group
+    if _place(tool, group, before) != 0: ret -1
+    if tool[0].floated:
+        if tool[0].floating.app != 0: tzgui.app.app_close(&tool[0].floating)
+        tool[0].floated = false
+    if group != previous && _refresh_group(dock, previous) < 0: ret -1
+    ret dock_select(dock, key)
+
+fn dock_redock(dock:*TzDock, key:int) -> int:
+    if !_live(dock): ret -1
+    let tool = _tool(dock, key)
+    if tool == 0: ret -1
+    // A floating tool keeps its ordered tab in the owning group.
+    if tool[0].floating.app != 0: tzgui.app.app_close(&tool[0].floating)
+    tool[0].floated = false
+    ret dock_select(dock, key)
+
+fn _float_action(tree:*TzWidgetTree, id:int, context:*char) -> int:
+    let tool = context as *TzDockTool
+    ret dock_redock(tool[0].dock, tool[0].key)
+
+fn _float_event(window:*TzAppWindow, event:*GuiEvent) -> int:
+    let tool = window[0].context as *TzDockTool
+    if event[0].kind == TZ_EVENT_WINDOW && event[0].key == TZ_WINDOW_CLOSE_REQUEST:
+        if !_live(tool[0].dock): ret tzgui.app.app_close(window)
+        if dock_redock(tool[0].dock, tool[0].key) < 0: ret -1
+        ret 1
+    handle:fn(*TzAppWindow,*GuiEvent,*char,bool)->int = tool[0].spec.event
+    if handle != 0: ret handle(window, event, tool[0].spec.context, true)
+    ret 0
+
+fn _float_prepare(window:*TzAppWindow, resized:bool) -> int:
+    let tool = window[0].context as *TzDockTool
+    if resized && window[0].dpi > 0:
+        tool[0].width = frame._tz_min(8192, frame._tz_max(160, window[0].tree.width * 96 / window[0].dpi))
+        tool[0].height = frame._tz_min(8192, frame._tz_max(120, window[0].tree.height * 96 / window[0].dpi))
+    prepare:fn(*TzAppWindow,int,*char,bool)->int = tool[0].spec.prepare
+    if prepare != 0: ret prepare(window, tool[0].float_view, tool[0].spec.context, true)
+    ret 0
+
+fn _float_view(tool:*TzDockTool, colors:*TzDockGroup) -> int:
+    unsafe:
+        window:*TzAppWindow = &tool[0].floating
+        tree:*TzWidgetTree = &window[0].tree
+        root:TzWidgetSpec = TzWidgetSpec{kind:1, visible:1, w:tree[0].width, h:tree[0].height, bg:colors[0].background, fg:colors[0].foreground}
+        let box = tzgui.component.component_mount(tree, 1, &root)
+        if box <= 0: ret box
+        root = TzWidgetSpec{kind:3, parent:box, visible:1, w:120, h:34, bg:0x315674, fg:colors[0].foreground, text:"Dock panel"}
+        let button = tzgui.component.component_mount(tree, 1, &root)
+        let body = _box(tree, 2, box, colors[0].background, colors[0].foreground, 1)
+        if button <= 0 || body <= 0 || _flow(tree, box, false) < 0 || tzgui.widget_set_flex(tree, body, 1, 1) < 0: ret -1
+        if tzgui.component.component_borrow_state(tree, button, tool as *char) != 0 || tzgui.component.component_on_activate(tree, button, _float_action) != 0: ret -1
+        tool[0].float_view = body
+        mount:fn(*TzAppWindow,int,*char,bool)->int = tool[0].spec.mount
+        ret mount(window, body, tool[0].spec.context, true)
+
+fn dock_float(dock:*TzDock, key:int) -> int:
+    if !_live(dock): ret -1
+    let tool = _tool(dock, key)
+    if tool == 0: ret -1
+    if tool[0].floated: ret 0
+    if tool[0].floating.app != 0: ret -2
+    unsafe:
+        let owner = dock[0].window
+        dpi:int = owner[0].dpi
+        if dpi <= 0: dpi = 96
+        available_w:int = owner[0].tree.width * 96 / dpi
+        available_h:int = owner[0].tree.height * 96 / dpi
+        info:TzDisplayInfo
+        if tzgui_native.window_display_info(&owner[0].native, &info) == 0 && info.dpi > 0:
+            available_w = info.pixel_width * 96 / info.dpi
+            available_h = info.pixel_height * 96 / info.dpi
+            if (info.flags & TZ_DISPLAY_WORK_AREA) != 0:
+                available_w = info.work_width * 96 / info.dpi
+                available_h = info.work_height * 96 / info.dpi
+        let width = frame._tz_min(tool[0].width, frame._tz_max(160, available_w - 48))
+        let height = frame._tz_min(tool[0].height, frame._tz_max(120, available_h - 80))
+        let window = &tool[0].floating
+        if tzgui.app.app_open(owner[0].app, window, tool[0].spec.title, width, height) != 0: ret -2
+        if tzgui.app.app_set_owner(window, owner) < 0 || tzgui_native.window_close_guard(&window[0].native, true) < 0 || _float_view(tool, &dock[0].groups[tool[0].group]) < 0:
+            tzgui.app.app_close(window)
+            ret -2
+        window[0].context = tool as *char
+        window[0].handlers.event = _float_event
+        window[0].handlers.prepare = _float_prepare
+    tool[0].floated = true
+    ret _refresh_group(dock, tool[0].group)
+
+fn _tab_activate(tree:*TzWidgetTree, id:int, context:*char) -> int:
+    let tool = context as *TzDockTool
+    ret dock_select(tool[0].dock, tool[0].key)
+
+fn _release_drag(tree:*TzWidgetTree, dock:*TzDock) -> int:
+    if tree[0].pointer_capture == dock[0].drag_tab:
+        tree[0].pointer_buttons = 0
+        tzgui.interaction.tree_capture_pointer(tree, 0)
+    dock[0].drag_tab = 0
+    dock[0].drag_kind = 0
+    ret 0
+
+fn _drop(tool:*TzDockTool, tree:*TzWidgetTree, x:int, y:int) -> int:
+    let dock = tool[0].dock
+    let distance = frame._tz_max(frame._tz_max(x - dock[0].press_x, dock[0].press_x - x), frame._tz_max(y - dock[0].press_y, dock[0].press_y - y))
+    _release_drag(tree, dock)
+    if distance < 7:
+        if tzgui.tree_hit_test(tree, x, y) == tool[0].tab: ret dock_select(dock, tool[0].key)
+        ret 0
+    zone_index:int = -1
+    top_slot:int = -1
+    i:int = 0
+    while i < dock[0].group_count:
+        let slot = tzgui.geometry._tree_widget_slot_by_id(tree, dock[0].groups[i].widget)
+        if slot >= 0 && tzgui.geometry._tree_effective_visible(tree, slot) != 0 && tzgui.geometry._tree_effective_enabled(tree, slot) != 0 && tzgui.interaction._tree_point_in_widget(tree, slot, x, y) != 0:
+            let candidate = &tree[0].widgets[slot]
+            if top_slot < 0 || candidate[0].z > tree[0].widgets[top_slot].z || (candidate[0].z == tree[0].widgets[top_slot].z && candidate[0].order > tree[0].widgets[top_slot].order):
+                top_slot = slot
+                zone_index = i
+        i = i + 1
+    if zone_index >= 0:
+        let hit = tzgui.tree_hit_test(tree, x, y)
+        before:int = 0
+        j:int = 0
+        while j < dock[0].tool_count:
+            if dock[0].tools[j].tab == hit && dock[0].tools[j].group == zone_index: before = dock[0].tools[j].key
+            j = j + 1
+        ret dock_move(dock, tool[0].key, dock[0].groups[zone_index].key, before)
+    if x < 0 || y < 0 || x >= tree[0].width || y >= tree[0].height: ret dock_float(dock, tool[0].key)
+    ret 0
+
+fn _tab_input(tree:*TzWidgetTree, id:int, event:*GuiEvent, context:*char) -> int:
+    let tool = context as *TzDockTool
+    let dock = tool[0].dock
+    let kind = event[0].kind
+    let key = event[0].key
+    if kind == TZ_EVENT_WINDOW && key == TZ_WINDOW_INPUT_CANCEL: ret _release_drag(tree, dock)
+    if kind == TZ_EVENT_ACCESS && (key == TZ_ACCESS_PRESS || key == TZ_ACCESS_SELECT):
+        if dock_select(dock, tool[0].key) < 0: ret -1
+        ret 1
+    if kind == TZ_EVENT_KEY && (event[0].mods & 2) != 0:
+        if key == 13:
+            if dock_float(dock, tool[0].key) < 0: ret 0
+            ret 1
+        if key == 37 || key == 39:
+            group:int = tool[0].group - 1
+            if key == 39: group = tool[0].group + 1
+            if group >= 0 && group < dock[0].group_count && dock_move(dock, tool[0].key, dock[0].groups[group].key, 0) < 0: ret -1
+            ret 1
+    if kind == TZ_EVENT_KEY && key == 27 && dock[0].drag_tab == id:
+        _release_drag(tree, dock)
+        ret 1
+    if kind != TZ_EVENT_TOUCH && kind != TZ_EVENT_BUTTON && kind != TZ_EVENT_POINTER: ret 0
+    source:int = TZ_EVENT_BUTTON
+    down:bool = kind == TZ_EVENT_BUTTON && (event[0].buttons & 1) != 0
+    release:bool = (event[0].buttons & 1) == 0
+    if kind == TZ_EVENT_TOUCH:
+        source = TZ_EVENT_TOUCH
+        down = event[0].buttons == 1
+        release = event[0].buttons == 3
+    if dock[0].drag_tab != 0 && tree[0].pointer_capture != dock[0].drag_tab: _release_drag(tree, dock)
+    if dock[0].drag_tab == id:
+        if dock[0].drag_kind != source || (source == TZ_EVENT_TOUCH && key != dock[0].contact): ret 1
+        if release && _drop(tool, tree, event[0].x, event[0].y) < 0: ret 0
+        ret 1
+    if !down: ret 0
+    if tzgui.app.app_focus(dock[0].window, id) < 0: ret 0
+    tree[0].pointer_buttons = 1
+    if tzgui.interaction.tree_capture_pointer(tree, id) < 0:
+        tree[0].pointer_buttons = 0
+        ret 0
+    dock[0].drag_tab = id
+    dock[0].drag_kind = source
+    dock[0].contact = key
+    dock[0].press_x = event[0].x
+    dock[0].press_y = event[0].y
+    ret 1
+
+fn dock_add(dock:*TzDock, key:int, group_key:int, spec:*TzDockToolSpec) -> int:
+    if !_live(dock) || key <= 0 || spec == 0 || spec[0].title == 0 || spec[0].mount == 0 || dock[0].tool_count >= 16 || _tool(dock, key) != 0: ret -1
+    let group = _group(dock, group_key)
+    if group < 0: ret -1
+    unsafe:
+        tree:*TzWidgetTree = &dock[0].window[0].tree
+        let zone = &dock[0].groups[group]
+        tab:TzWidgetSpec = TzWidgetSpec{kind:3, parent:zone[0].tabs, visible:1, w:126, h:34, bg:zone[0].background, fg:zone[0].foreground, text:spec[0].title}
+        let id = tzgui.component.component_mount(tree, key, &tab)
+        let body = _box(tree, key, zone[0].body, zone[0].background, zone[0].foreground, 1)
+        if id <= 0 || body <= 0:
+            if id > 0: tzgui.widget_remove(tree, id)
+            if body > 0: tzgui.widget_remove(tree, body)
+            ret -2
+        mount:fn(*TzAppWindow,int,*char,bool)->int = spec[0].mount
+        if tzgui.widget_set_flex(tree, id, 1, 1) < 0 || tzgui.widget_set_flex(tree, body, 1, 1) < 0 || mount(dock[0].window, body, spec[0].context, false) < 0:
+            tzgui.widget_remove(tree, id)
+            tzgui.widget_remove(tree, body)
+            ret -2
+        let tool = &dock[0].tools[dock[0].tool_count]
+        tool[0] = TzDockTool{dock:dock, key:key, home:group, group:group, tab:id, body:body, spec:spec[0]}
+        tool[0].width = frame._tz_min(8192, frame._tz_max(160, spec[0].width))
+        tool[0].height = frame._tz_min(8192, frame._tz_max(120, spec[0].height))
+        if spec[0].width == 0: tool[0].width = 480
+        if spec[0].height == 0: tool[0].height = 320
+        tzgui.component.component_borrow_state(tree, id, tool as *char)
+        tzgui.component.component_on_input(tree, id, _tab_input)
+        tzgui.component.component_on_activate(tree, id, _tab_activate)
+    dock[0].tool_count = dock[0].tool_count + 1
+    if _refresh_group(dock, group) < 0: ret -1
+    ret key
+
+fn dock_prepare(dock:*TzDock) -> int:
+    if !_live(dock): ret -1
+    i:int = 0
+    while i < dock[0].tool_count:
+        let tool = &dock[0].tools[i]
+        if tool[0].floated && (tool[0].floating.app == 0 || tool[0].floating.closing != 0):
+            tool[0].floated = false
+            if _refresh_group(dock, tool[0].group) != 0: ret -1
+        prepare:fn(*TzAppWindow,int,*char,bool)->int = tool[0].spec.prepare
+        if prepare != 0 && prepare(dock[0].window, tool[0].body, tool[0].spec.context, false) < 0: ret -1
+        i = i + 1
+    ret 0
+
+fn dock_event(dock:*TzDock, event:*GuiEvent) -> int:
+    if !_live(dock): ret 0
+    i:int = 0
+    while i < dock[0].tool_count:
+        let tool = &dock[0].tools[i]
+        handle:fn(*TzAppWindow,*GuiEvent,*char,bool)->int = tool[0].spec.event
+        if !tool[0].floated && dock[0].groups[tool[0].group].active == tool[0].key && handle != 0:
+            let status = handle(dock[0].window, event, tool[0].spec.context, false)
+            if status != 0: ret status
+        i = i + 1
+    ret 0

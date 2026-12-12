@@ -554,9 +554,8 @@ the verification scope under the phase that ships it.
 
 ### Phase 15 · Workspace controls and layout persistence
 
-**Status** · In progress. Resizable split panes and the Workspace
-integration are implemented. Docking, saved layouts, and the remaining
-workspace controls are open.
+**Status** · Implemented for the Windows and Linux desktop baseline.
+Phase 21 tracks physical mixed-DPI and touchscreen verification.
 
 - Add horizontal and vertical split panes with minimum sizes, responsive
   orientation, pointer and touch capture, keyboard resizing, and accessible
@@ -576,6 +575,16 @@ and RTL movement. It passes in native and bytecode builds on Windows and
 on Linux X11, Weston, and Sway. An external AT-SPI client resized the
 Workspace divider and confirmed the selected folder stayed selected.
 [Split pane API](GUI_CORE.md#resizable-split-panes)
+
+Workspace Tools exercises tab moves, floating native windows, automatic
+redocking, layout restoration, searchable selection, and calendar editing.
+Native and bytecode contracts cover tab order, floating-window ownership,
+missing groups, corrupt layout recovery, Gregorian leap dates, and popup
+focus and cleanup. On Linux, an external accessibility client used the
+actual tool window to drag a tab, filter a choice, select a date, float
+the Inspector, and restore a saved layout.
+[Docking and saved layouts](GUI_CORE.md#dockable-tools-and-saved-layouts) ·
+[Workspace Tools source](../TEZZ/examples/dx/workspace_tools.tn)
 
 ### Phase 16 · Observable state and forms
 
