@@ -11,7 +11,8 @@ import "tzgui.widgets"
 fn _grow(tree:*TzWidgetTree, capacity:int) -> int:
   widgets:*TzWidget = malloc(sizeof(TzWidget) * capacity) as *TzWidget
   if widgets == 0: ret -2
-  scratch:*int = malloc(sizeof(int) * capacity * 6) as *int
+  // Six temporary vectors, the widget index at half load, and sort workspace.
+  scratch:*int = malloc(sizeof(int) * capacity * 9) as *int
   if scratch == 0:
     free(widgets)
     ret -2
@@ -25,7 +26,8 @@ fn _grow(tree:*TzWidgetTree, capacity:int) -> int:
     free(tree[0].widgets)
     free(tree[0].scratch)
     free(tree[0].render_items)
-  i:int = tree[0].capacity
+  previous_capacity:int = tree[0].capacity
+  i:int = previous_capacity
   while i < capacity:
     widgets[i].alive = 0
     i = i + 1
@@ -34,6 +36,16 @@ fn _grow(tree:*TzWidgetTree, capacity:int) -> int:
   tree[0].render_items = render_items
   tree[0].render_revision = tree[0].render_revision + 1
   tree[0].capacity = capacity
+  index:*int = tzgui.geometry._tree_widget_index(tree)
+  i = 0
+  while i < capacity * 2:
+    index[i] = 0
+    i = i + 1
+  i = 0
+  while i < previous_capacity:
+    if widgets[i].alive != 0:
+      tzgui.geometry._tree_index_widget(tree, i)
+    i = i + 1
   ret 0
 
 fn tree_init(out:*TzWidgetTree, width:int, height:int) -> int:
@@ -193,16 +205,13 @@ fn widget_add(tree:*TzWidgetTree, spec:*TzWidgetSpec) -> int:
   parent_slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, spec[0].parent)
   if spec[0].parent > 0 && parent_slot < 0:
     ret 0 - 3
-  slot:int = 0 - 1
-  i:int = 0
-  while i < tree[0].capacity:
-    if tree[0].widgets[i].alive == 0:
-      slot = i
-      break
-    i = i + 1
-  if slot < 0:
-    slot = tree[0].capacity
+  if tree[0].next_id >= 1073741824: ret -2
+  slot:int = tree[0].first_free_slot
+  while slot < tree[0].capacity && tree[0].widgets[slot].alive != 0:
+    slot = slot + 1
+  if slot == tree[0].capacity:
     if slot >= tzgui.state._get_TZ_WIDGET_MAX() || _grow(tree, slot * 2) != 0: ret -2
+  tree[0].first_free_slot = slot + 1
   tree[0].widgets[slot] = TzWidget{}
   ww:int = spec[0].w
   hh:int = spec[0].h
@@ -216,7 +225,6 @@ fn widget_add(tree:*TzWidgetTree, spec:*TzWidgetSpec) -> int:
   vis:int = 1
   if spec[0].visible == 0:
     vis = 0
-  if tree[0].next_id >= 1073741824: ret -2
   wid:int = tree[0].next_id
   tree[0].next_id = tree[0].next_id + 1
   tree[0].widgets[slot].id = wid
@@ -332,6 +340,7 @@ fn widget_add(tree:*TzWidgetTree, spec:*TzWidgetSpec) -> int:
   if tree[0].widgets[slot].fg == 0:
     tree[0].widgets[slot].fg = 16777215
   tree[0].widgets[slot].text = spec[0].text as *char
+  tzgui.geometry._tree_index_widget(tree, slot)
   tree[0].widget_count = tree[0].widget_count + 1
   tree[0].render_revision = tree[0].render_revision + 1
   if vis != 0:

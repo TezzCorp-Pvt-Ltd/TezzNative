@@ -1,6 +1,10 @@
 // Run with the selected compiler and a writable temporary component path.
+import "frame"
 import "io"
 import "str"
+import "tzcss"
+import "tzgui"
+import "tzgui.geometry"
 import "tzgui.preview"
 
 fn write_worker(path:str, schema:str, increment:str, label:str) -> int:
@@ -22,6 +26,41 @@ fn write_worker(path:str, schema:str, increment:str, label:str) -> int:
 fn request(session:*TzPreviewSession, work:*TzPreviewUpdate, action:int, reload:bool, reset:bool) -> int:
     if tzgui.preview.preview_begin(session, work, 160, 120, action, reload, reset) != 0: ret -10
     ret tzgui.preview.preview_evaluate(work, 8000)
+
+fn styled_layout(view:*TzPreviewFrame, width:int, wide:bool) -> int:
+    tree:TzWidgetTree = TzWidgetTree{}
+    sheet:TzCssSheet = TzCssSheet{}
+    env:TzCssEnvironment = TzCssEnvironment{width:width,height:120,dpi:96,theme:1}
+    ids:[int;256]
+    unsafe:
+        view[0].count = 0
+        if tzgui.tree_init(&tree, width, env.height) != 0: ret 21
+        defer tzgui.tree_deinit(&tree)
+        defer tzcss.css_sheet_deinit(&sheet)
+        source:str = ".stack { display: flex; flex-direction: column; padding: 6px; gap: 5px; } .entry { background: #156070; } @media (min-width: 500dp) { .stack { display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 22px; } }"
+        if tzcss.css_sheet_parse(&sheet, source, 0 as *int) != 0: ret 22
+        panel:int = tzgui.preview.preview_add(view, 1, 0, 1, TzRect{w:width,h:120}, "")
+        first:int = tzgui.preview.preview_add(view, 2, 1, 2, TzRect{w:86,h:22}, "First")
+        second:int = tzgui.preview.preview_add(view, 3, 1, 2, TzRect{w:86,h:22}, "Second")
+        if panel != 0 || first != 1 || second != 2: ret 23
+        if tzgui.preview.preview_classes(view, panel, "stack") != 0: ret 24
+        if tzgui.preview.preview_classes(view, first, "entry") != 0: ret 25
+        i:int = 3
+        while i < 105:
+            if tzgui.preview.preview_add(view, i + 1, 0, 2, TzRect{x:width + 1,w:1,h:1}, "") != i: ret 26
+            i += 1
+        if tzgui.preview.preview_mount_styled(&tree, view, 0, &ids[0], len(ids), &sheet, &env) != 105: ret 27
+        if tzgui.tree_layout(&tree) < 0: ret 28
+        a:int = tzgui.geometry._tree_widget_slot_by_id(&tree, ids[first])
+        b:int = tzgui.geometry._tree_widget_slot_by_id(&tree, ids[second])
+        if a < 0 || b < 0 || tree.widgets[a].bg != 0x156070: ret 29
+        if wide:
+            if tree.widgets[a].y != tree.widgets[b].y || tree.widgets[a].x >= tree.widgets[b].x: ret 30
+        else:
+            if tree.widgets[a].x != tree.widgets[b].x || tree.widgets[a].y >= tree.widgets[b].y: ret 31
+        view[0].nodes[first].classes[0] = 255 as char
+        if tzgui.preview.preview_validate(view) >= 0: ret 32
+    ret 0
 
 fn main() -> int:
     if args_count() != 2: ret 1
@@ -58,5 +97,9 @@ fn main() -> int:
         if tzgui.preview.preview_evaluate(work, 400) != -3: ret 19
         tzgui.preview.preview_discard(&session, work)
         if request(&session, work, 1, false, false) != 0 || tzgui.preview.preview_accept(&session, work) != 0 || session.state.values[0] != 2: ret 20
-    say("PASS component code reload, state preservation, bad edits, schema restart and timeout recovery")
+        status = styled_layout(&work[0].frame, 320, false)
+        if status != 0: ret status
+        status = styled_layout(&work[0].frame, 640, true)
+        if status != 0: ret status
+    say("PASS component reload, state recovery, TCSS classes and responsive Flex and Grid layout")
     ret 0

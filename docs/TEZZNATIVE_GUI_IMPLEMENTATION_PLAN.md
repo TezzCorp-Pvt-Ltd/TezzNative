@@ -366,7 +366,7 @@ The repeatable commands are in the [rendering guide](GUI_CORE.md#rendering-and-a
 ### Phase 12 · Native desktop services and display parity
 
 **Status** · Desktop services and compositor checks implemented. Physical
-mixed-monitor and touchscreen UX verification remain open.
+mixed-monitor verification remains open. Physical touchscreen verification is deferred.
 
 - Finish capability-backed menus, transient windows, drag and drop,
   notifications, tray, and clipboard integration. Test both usable fallbacks
@@ -401,8 +401,8 @@ and tray activation. Windows checked transient ownership, tray activation,
 display-change events, and existing GUI behavior.
 
 The compositor checks use virtual outputs and injected input. Physical
-mixed-scale output moves and touchscreen UX need a session with those
-devices. XInput 2.2 now provides raw touch events to retained X11 windows and
+mixed-scale output moves need a session with those displays. Physical
+touchscreen verification is deferred. XInput 2.2 now provides raw touch events to retained X11 windows and
 draggable overlays. The Xwayland checks cover two contacts, editor focus,
 focus cancellation, and overlay movement on ARM64 and Intel.
 See the [desktop services and display checks](GUI_CORE.md#desktop-services-and-display-changes).
@@ -475,7 +475,8 @@ publishes Unicode file lists, respects target rejection and cancellation,
 and receives OLE drops through the shared file-drop queue. The Windows
 fixture covers an independent drop target and a TezzNative receiver.
 Synthetic touch runs cover copying, cancellation, and touch-to-mouse
-handoff. Physical touchscreen and mixed-DPI monitor testing remain open.
+handoff. Physical mixed-DPI monitor testing remains open. Physical touchscreen
+verification is deferred.
 [Desktop file-drag contract](GUI_CORE.md#desktop-services-and-display-changes)
 
 Desktop windows support fullscreen requests and confirmed state events on
@@ -555,7 +556,7 @@ the verification scope under the phase that ships it.
 ### Phase 15 · Workspace controls and layout persistence
 
 **Status** · Implemented for the Windows and Linux desktop baseline.
-Phase 21 tracks physical mixed-DPI and touchscreen verification.
+Phase 21 tracks physical mixed-DPI and deferred touchscreen verification.
 
 - Add horizontal and vertical split panes with minimum sizes, responsive
   orientation, pointer and touch capture, keyboard resizing, and accessible
@@ -761,11 +762,37 @@ available Windows and Linux targets.
   Linux ARM64 and x64 verify the DEB lifecycle. Linux i386 uses a separate
   dependency sysroot and install root.
 
-Physical mixed-DPI Windows displays and touchscreen input still need
-verification. Phase 14 tracks the deferred macOS backend.
+Physical mixed-DPI Windows display verification remains open. Physical
+touchscreen verification is deferred until a touchscreen is available.
+Synthetic touch remains part of the desktop checks. Phase 14 tracks the
+deferred macOS backend.
 
 [Printing and print preview](GUI_CORE.md#printing-and-print-preview)
 [Package lifecycle gates](../application/README.md#verify-a-desktop-package-release)
+
+### Phase 22 · Desktop production hardening
+
+**Status** · Retained widget scaling and responsive preview authoring are
+implemented. Physical Windows display verification continues under Phase 21.
+
+- Retained widgets use an indexed ID lookup across tree growth and slot
+  reuse. Stacking and large layout orders use merge sorting. Nested viewport
+  clips reuse the resolved scroll translation. Native and bytecode contracts
+  cover recycled IDs, descendant removal, hit testing, and scrolled painting.
+- Component preview recomputes its layout at the current client size. It
+  supports 256 widgets, TCSS class styling, responsive Flex and Grid, and
+  reloads explicitly watched project files. Source and stylesheet updates
+  apply after validation. Errors keep the last working session available.
+- On Windows ARM64, five native runs of the 4,096-widget benchmark reduced
+  median allocation time from 14.31 to 6.65 ms. The 200,000 lookups fell
+  from 698.92 to 1.31 ms. Reverse stacking order fell from 20.21 to 0.18 ms.
+  The benchmark measures widget operations in memory.
+
+Open work covers widget-level GPU rendering and matched heavy-scene
+benchmarks, previews for the full control set, and broader visual authoring.
+
+[Widget benchmark](../benchmarks/gui/widget_index.tn) ·
+[Responsive component preview](GUI_CORE.md#live-inspector-preview-and-tests)
 
 ## Desktop foundation · Phases 1–5
 

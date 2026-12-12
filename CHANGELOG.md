@@ -26,6 +26,10 @@ support notes.
 
 ### Live GUI tools and tests
 
+- Component preview reflows at the current window size, applies TCSS classes
+  and responsive Grid rules, and watches additional project files. Valid
+  stylesheet edits keep component state and invalid edits keep the last
+  usable appearance.
 - Added a live desktop inspector with widget picking, overflow diagnostics,
   resolved TCSS provenance, repaint regions, and frame history.
 - Added `tezz gui preview` with compatible TezzNative code reload,
@@ -36,6 +40,9 @@ support notes.
 
 ### Retained layers and frame pacing
 
+- Retained widget lookup uses an ID index with stable handles across storage
+  growth and slot reuse. Large stacking and layout orders use merge sorting,
+  and nested clipping reuses the ancestor scroll translation.
 - Added image, rounded shape, and UTF-8 text layers to X11 and Wayland, with
   clipped scaling, retained textures, and software compositing.
 - Added optional EGL layer composition on Linux and retained Direct3D 11

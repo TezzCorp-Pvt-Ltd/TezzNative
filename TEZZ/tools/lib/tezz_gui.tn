@@ -1,6 +1,7 @@
 import "frame"
 import "io"
 import "str"
+import "tzcss"
 import "tzgui"
 import "tzgui.app"
 import "tzgui.component"
@@ -18,29 +19,41 @@ struct PreviewControls:
     status:int
     content:int
 
+struct PreviewFile:
+    path:str
+    fingerprint:u64
+
 struct PreviewWindow:
     session:TzPreviewSession
     inspector:TzLiveInspector
     controls:PreviewControls
-    keys:[int;96]
-    ids:[int;96]
+    keys:[int;256]
+    ids:[int;256]
     count:int
     width:int
     height:int
-    fingerprint:u64
+    stylesheet:str
+    sheet:TzCssSheet
+    env:TzCssEnvironment
+    files:*PreviewFile
+    file_count:int
     active:*PreviewWork
     reload:bool
     restart:bool
+    refresh:bool
     queue:[int;32]
     queued:int
 
 struct PreviewWork:
     owner:*PreviewWindow
     update:TzPreviewUpdate
+    stylesheet:str
+    sheet:TzCssSheet
+    env:TzCssEnvironment
 
 fn usage() -> int:
-    say("tezz gui preview <component.tn> [--width N] [--height N] [--no-watch]")
-    say("tezz gui preview <component.tn> --check [--snapshot <file.ppm>]")
+    say("tezz gui preview <component.tn> [--width N] [--height N] [--stylesheet <file.tcss>]")
+    say("    [--watch-file <path>] [--no-watch] [--check] [--snapshot <file.ppm>]")
     say("tezz gui test <suite.tn> [-- <arguments>]")
     ret 0
 
@@ -75,6 +88,7 @@ fn _fingerprint(path:str) -> u64:
 fn _description(update:*TzPreviewUpdate, status:int) -> str:
     if status == -4: ret "State schema changed. Restart preview to apply the new schema."
     if status == -5: ret "Component returned an invalid preview."
+    if status == -6: ret "Stylesheet reload failed. See the terminal for details."
     if status == -3: ret "Component evaluation timed out."
     unsafe:
         if update[0].diagnostic[0] != 0:
@@ -90,9 +104,10 @@ fn _widget(tree:*TzWidgetTree, kind:int, x:int, y:int, w:int, h:int, text:str) -
 
 fn _shell(tree:*TzWidgetTree, width:int, height:int, controls:*PreviewControls) -> int:
     if tzgui.tree.tree_set_clear_color(tree, 0x14202B) != 0: ret -1
-    controls[0].reload = _widget(tree, 3, 12, 10, 105, 34, "Reload code")
-    controls[0].restart = _widget(tree, 3, 125, 10, 120, 34, "Restart preview")
-    controls[0].inspector = _widget(tree, 3, 253, 10, 82, 34, "Inspect")
+    span:int = frame._tz_min(width, 360)
+    controls[0].reload = _widget(tree, 3, 12 * span / 360, 10, 105 * span / 360, 34, "Reload code")
+    controls[0].restart = _widget(tree, 3, 125 * span / 360, 10, 120 * span / 360, 34, "Restart preview")
+    controls[0].inspector = _widget(tree, 3, 253 * span / 360, 10, 82 * span / 360, 34, "Inspect")
     controls[0].status = _widget(tree, 2, 12, 48, width - 24, 25, "")
     controls[0].content = _widget(tree, 1, 0, 80, width, height, "")
     if controls[0].reload <= 0 || controls[0].restart <= 0 || controls[0].inspector <= 0 || controls[0].status <= 0 || controls[0].content <= 0: ret -2
@@ -105,15 +120,20 @@ fn _focused_key(view:*PreviewWindow, focus:int) -> int:
         i += 1
     ret 0
 
-fn _apply_preview(window:*TzAppWindow, view:*PreviewWindow, frame:*TzPreviewFrame) -> int:
+fn _apply_preview(window:*TzAppWindow, view:*PreviewWindow, job:*PreviewWork) -> int:
     replacement:TzWidgetTree = TzWidgetTree{}
     controls:PreviewControls
-    ids:[int;96]
+    ids:[int;256]
     unsafe:
-        if tzgui.tree.tree_init(&replacement, view[0].width, view[0].height + 80) != 0: ret -1
+        width:int = job[0].update.request.width
+        height:int = job[0].update.request.height
+        if tzgui.tree.tree_init(&replacement, width, height + 80) != 0: ret -1
         defer tzgui.tree.tree_deinit(&replacement)
-        if _shell(&replacement, view[0].width, view[0].height, &controls) != 0: ret -1
-        if tzgui.preview.preview_mount(&replacement, frame, controls.content, &ids[0], 96) < 0: ret -1
+        if _shell(&replacement, width, height, &controls) != 0: ret -1
+        sheet:*TzCssSheet = &view[0].sheet
+        if job[0].stylesheet != 0: sheet = &job[0].sheet
+        preview:*TzPreviewFrame = &job[0].update.frame
+        if tzgui.preview.preview_mount_styled(&replacement, preview, controls.content, &ids[0], len(ids), sheet, &job[0].env) < 0: ret -1
         if tzgui.tree.tree_resize(&replacement, window[0].tree.width, window[0].tree.height) < 0: ret -1
         if tzgui.layout.tree_layout(&replacement) < 0: ret -1
         focus:int = _focused_key(view, window[0].tree.focus_id)
@@ -121,10 +141,10 @@ fn _apply_preview(window:*TzAppWindow, view:*PreviewWindow, frame:*TzPreviewFram
         window[0].tree = replacement
         replacement = previous
         view[0].controls = controls
-        view[0].count = frame[0].count
+        view[0].count = preview[0].count
         i:int = 0
         while i < view[0].count:
-            view[0].keys[i] = frame[0].nodes[i].key
+            view[0].keys[i] = preview[0].nodes[i].key
             view[0].ids[i] = ids[i]
             if view[0].keys[i] == focus: tzgui.app.app_focus(window, ids[i])
             i += 1
@@ -137,6 +157,11 @@ fn _status(window:*TzAppWindow, view:*PreviewWindow, text:str) -> int:
 fn _run_work(data:*char) -> int:
     unsafe:
         job:*PreviewWork = data as *PreviewWork
+        if job[0].stylesheet != 0:
+            diagnostic:TzCssDiagnostic
+            if tzcss.tcss_reload(&job[0].sheet, job[0].stylesheet, &diagnostic) < 0:
+                say(job[0].stylesheet, " stylesheet error ", diagnostic.code, " at line ", diagnostic.line, ", column ", diagnostic.column)
+                ret -6
         ret tzgui.preview.preview_evaluate(&job[0].update, 8000)
 
 fn _release_work(data:*char) -> int:
@@ -144,6 +169,7 @@ fn _release_work(data:*char) -> int:
         job:*PreviewWork = data as *PreviewWork
         view:*PreviewWindow = job[0].owner
         tzgui.preview.preview_discard(&view[0].session, &job[0].update)
+        tzcss.css_sheet_deinit(&job[0].sheet)
         if view[0].active == job: view[0].active = 0 as *PreviewWork
         free(job)
         ret 0
@@ -153,10 +179,14 @@ fn _complete_work(window:*TzAppWindow, status:int, data:*char) -> int:
         job:*PreviewWork = data as *PreviewWork
         view:*PreviewWindow = job[0].owner
         if status == 0:
-            if _apply_preview(window, view, &job[0].update.frame) != 0:
+            if _apply_preview(window, view, job) != 0:
                 _status(window, view, "Could not apply this component layout.")
             else:
                 if tzgui.preview.preview_accept(&view[0].session, &job[0].update) != 0: ret -1
+                if job[0].stylesheet != 0:
+                    tzcss.css_sheet_deinit(&view[0].sheet)
+                    view[0].sheet = job[0].sheet
+                    job[0].sheet = TzCssSheet{}
                 _status(window, view, "Preview ready")
         else:
             _status(window, view, _description(&job[0].update, status))
@@ -168,7 +198,7 @@ fn _schedule(window:*TzAppWindow, data:*char) -> int:
     unsafe:
         view:*PreviewWindow = data as *PreviewWindow
         if view[0].active != 0: ret 0
-        if !view[0].reload && !view[0].restart && view[0].queued == 0: ret 0
+        if !view[0].reload && !view[0].restart && !view[0].refresh && view[0].queued == 0: ret 0
         action:int = 0
         reload:bool = view[0].reload
         restart:bool = view[0].restart
@@ -192,6 +222,11 @@ fn _schedule(window:*TzAppWindow, data:*char) -> int:
         if tzgui.preview.preview_begin(&view[0].session, &job[0].update, view[0].width, view[0].height, action, reload, restart) != 0:
             free(job)
             ret -1
+        view[0].refresh = false
+        job[0].env = view[0].env
+        job[0].sheet = TzCssSheet{}
+        job[0].stylesheet = 0 as str
+        if job[0].update.candidate: job[0].stylesheet = view[0].stylesheet
         view[0].active = job
         if reload || restart: _status(window, view, "Loading component code")
         if tzgui.work.app_work(window, 0, _run_work, _complete_work, job as *char, _release_work) < 0:
@@ -202,11 +237,38 @@ fn _schedule(window:*TzAppWindow, data:*char) -> int:
 fn _watch(window:*TzAppWindow, data:*char) -> int:
     unsafe:
         view:*PreviewWindow = data as *PreviewWindow
-        signature:u64 = _fingerprint(view[0].session.source)
-        if signature != 0 && signature != view[0].fingerprint:
-            view[0].fingerprint = signature
-            view[0].reload = true
-            ret _schedule(window, data)
+        i:int = 0
+        while i < view[0].file_count:
+            watched:*PreviewFile = &view[0].files[i]
+            signature:u64 = _fingerprint(watched[0].path)
+            if signature != watched[0].fingerprint:
+                watched[0].fingerprint = signature
+                view[0].reload = true
+            i += 1
+        ret _schedule(window, data)
+
+fn _watch_file(view:*PreviewWindow, path:str) -> int:
+    if path == 0: ret 0
+    i:int = 0
+    while i < view[0].file_count:
+        if str.str_eq(view[0].files[i].path, path): ret 0
+        i += 1
+    view[0].files[view[0].file_count] = PreviewFile{path:path}
+    view[0].file_count += 1
+    ret 0
+
+fn _prepare(window:*TzAppWindow, resized:bool) -> int:
+    unsafe:
+        view:*PreviewWindow = window[0].context as *PreviewWindow
+        width:int = frame._tz_min(8192, window[0].tree.width)
+        height:int = frame._tz_max(1, frame._tz_min(8192, window[0].tree.height - 80))
+        current:TzCssEnvironment = tzcss.css_window_environment(&window[0].native, width, height)
+        if width != view[0].width || height != view[0].height || current.dpi != view[0].env.dpi || current.theme != view[0].env.theme || current.reduced_motion != view[0].env.reduced_motion:
+            view[0].width = width
+            view[0].height = height
+            view[0].env = current
+            view[0].refresh = true
+            ret _schedule(window, view as *char)
         ret 0
 
 fn _activate(window:*TzAppWindow, widget:int) -> int:
@@ -228,26 +290,30 @@ fn _activate(window:*TzAppWindow, widget:int) -> int:
                 view[0].queued += 1
         ret _schedule(window, view as *char)
 
-fn _check(session:*TzPreviewSession, width:int, height:int, snapshot:str) -> int:
+fn _check(view:*PreviewWindow, snapshot:str) -> int:
     unsafe:
-        job:*TzPreviewUpdate = malloc(sizeof(TzPreviewUpdate)) as *TzPreviewUpdate
+        job:*PreviewWork = malloc(sizeof(PreviewWork)) as *PreviewWork
         if job == 0: ret 1
         defer free(job)
-        job[0].worker = 0 as *char
-        if tzgui.preview.preview_begin(session, job, width, height, 0, true, false) != 0: ret 1
-        defer tzgui.preview.preview_discard(session, job)
-        status:int = tzgui.preview.preview_evaluate(job, 8000)
+        job[0].update.worker = 0 as *char
+        job[0].sheet = TzCssSheet{}
+        job[0].stylesheet = view[0].stylesheet
+        job[0].env = TzCssEnvironment{width:view[0].width, height:view[0].height, dpi:96, theme:1}
+        defer tzcss.css_sheet_deinit(&job[0].sheet)
+        if tzgui.preview.preview_begin(&view[0].session, &job[0].update, view[0].width, view[0].height, 0, true, false) != 0: ret 1
+        defer tzgui.preview.preview_discard(&view[0].session, &job[0].update)
+        status:int = _run_work(job as *char)
         if status != 0:
-            say(_description(job, status))
+            say(_description(&job[0].update, status))
             ret 1
         if snapshot != 0:
             test:TzWidgetTest = TzWidgetTest{}
-            ids:[int;96]
-            if tzgui.testing.test_open(&test, width, height) != 0: ret 1
+            ids:[int;256]
+            if tzgui.testing.test_open(&test, view[0].width, view[0].height) != 0: ret 1
             defer tzgui.testing.test_close(&test)
-            if tzgui.preview.preview_mount(&test.window.tree, &job[0].frame, 0, &ids[0], 96) < 0: ret 1
+            if tzgui.preview.preview_mount_styled(&test.window.tree, &job[0].update.frame, 0, &ids[0], len(ids), &job[0].sheet, &job[0].env) < 0: ret 1
             if tzgui.testing.test_pump(&test, 0) != 1 || tzgui.testing.screenshot_write(&test.window.native.surf, snapshot) != 0: ret 1
-        say("Preview checked with ", job[0].frame.count, " widgets and state schema ", job[0].frame.schema)
+        say("Preview checked with ", job[0].update.frame.count, " widgets and state schema ", job[0].update.frame.schema)
     ret 0
 
 fn main() -> int:
@@ -257,6 +323,9 @@ fn main() -> int:
         ret 2
     view:PreviewWindow = PreviewWindow{width:600, height:420}
     view.session.source = arg(2)
+    view.files = malloc(sizeof(PreviewFile) * (args_count() + 2)) as *PreviewFile
+    if view.files == 0: ret 1
+    defer free(view.files)
     watch:bool = true
     check:bool = false
     snapshot:str = 0 as str
@@ -281,6 +350,10 @@ fn main() -> int:
                     view.width = _dimension(arg(i))
                 else if str.str_eq(flag, "--height"):
                     view.height = _dimension(arg(i))
+                else if str.str_eq(flag, "--stylesheet"):
+                    view.stylesheet = arg(i)
+                else if str.str_eq(flag, "--watch-file"):
+                    _watch_file(&view, arg(i))
                 else if str.str_eq(flag, "--snapshot"):
                     snapshot = arg(i)
                     check = true
@@ -289,18 +362,27 @@ fn main() -> int:
                     ret 2
         i += 1
     if view.session.compiler == 0 || view.width < 1 || view.height < 1: ret 2
-    if check: ret _check(&view.session, view.width, view.height, snapshot)
+    if check: ret _check(&view, snapshot)
     if view.width < 360: view.width = 360
     app:TzApp = TzApp{}
     window:TzAppWindow = TzAppWindow{}
     unsafe:
         defer tzgui.preview.preview_close(&view.session)
+        defer tzcss.css_sheet_deinit(&view.sheet)
         if tzgui.app.app_open(&app, &window, "TezzNative Component Preview", view.width, view.height + 80) != 0: ret 1
         defer tzgui.app.app_deinit(&app)
         if _shell(&window.tree, view.width, view.height, &view.controls) != 0: ret 1
         window.context = (&view) as *char
         window.handlers.activate = _activate
-        view.fingerprint = _fingerprint(view.session.source)
+        window.handlers.prepare = _prepare
+        view.env = tzcss.css_window_environment(&window.native, view.width, view.height)
+        _watch_file(&view, view.session.source)
+        _watch_file(&view, view.stylesheet)
+        if watch:
+            index:int = 0
+            while index < view.file_count:
+                view.files[index].fingerprint = _fingerprint(view.files[index].path)
+                index += 1
         view.reload = true
         if _schedule(&window, (&view) as *char) < 0: ret 1
         if watch && tzgui.app.app_timer(&window, 0, 300, 300, _watch, (&view) as *char, 0 as fn(*char)->int) < 0: ret 1

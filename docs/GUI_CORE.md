@@ -42,16 +42,29 @@ component uses the same state schema. It compiles the new source in a
 worker process and validates the returned layout before applying it.
 Syntax errors, failed evaluation, and incompatible schemas leave the
 previous preview active. Choose **Reload code** to apply changes in
-imported modules, or **Restart preview** to load a new state schema with
-fresh state. The preview runs the source code from your project.
+imported modules, or pass `--watch-file` for each dependency you want
+watched. **Restart preview** loads a new state schema with fresh state.
+Resizing the window asks the worker for a frame at the new client size.
+
+Pass `--stylesheet` with a TCSS file and use `preview_classes` to assign
+space-separated classes to a node. The host applies TCSS using the current
+viewport, display DPI, and desktop appearance. The example switches from
+Flex to Grid as the window widens. Saving the stylesheet reloads it
+automatically. An invalid sheet leaves the previous stylesheet and layout
+available. Use `--no-watch` for manual reload. The preview runs the source
+code from your project.
+
+```text
+tezz gui preview TEZZ/examples/dx/component_preview.tn --stylesheet TEZZ/examples/dx/component_preview.tcss
+```
 
 To make a previewable component, call `tzgui.preview.preview_serve` in
 its `main` with a positive schema ID and a callback that receives a
 `TzPreviewRequest` and fills a `TzPreviewFrame`. Use stable positive keys
 for widgets and add parents before children. The host sends viewport
 dimensions, the activated key, and the previous state. The component can
-publish up to 96 retained panels, labels, and buttons, with absolute or
-Flex layout and a state record containing 16 integers and 511 UTF-8
+publish up to 256 retained panels, labels, and buttons with absolute,
+Flex, or Grid layout. Its state record holds 16 integers and 511 UTF-8
 bytes. Keep the same schema ID when existing state stays compatible.
 The generated starter includes a worked example.
 
