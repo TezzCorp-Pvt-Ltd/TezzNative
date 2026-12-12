@@ -1,0 +1,253 @@
+// A preview worker evaluates TezzNative source. The host owns the model,
+// validates each description, and can replace a worker at a frame boundary.
+import "frame"
+import "str"
+import "tzgui"
+import "tzgui.component"
+import "tzgui.geometry"
+import "tzgui.state"
+
+extern fn gui_preview_start(compiler:str, source:str) -> *char
+extern fn gui_preview_exchange(worker:*char, request:*char, request_size:int, reply:*char, reply_size:int, diagnostic:*char, diagnostic_capacity:int, timeout_ms:int) -> int
+extern fn gui_preview_close(worker:*char) -> int
+extern fn gui_preview_binary_io() -> int
+
+struct TzPreviewState:
+    values:[int;16]
+    text:[char;512]
+
+struct TzPreviewRequest:
+    protocol:int
+    schema:int
+    width:int
+    height:int
+    action:int
+    state:TzPreviewState
+
+struct TzPreviewNode:
+    key:int
+    parent:int
+    kind:int
+    bounds:TzRect
+    foreground:int
+    background:int
+    layout:int
+    gap:int
+    padding:int
+    grow:int
+    font_size:int
+    text:[char;192]
+
+struct TzPreviewFrame:
+    protocol:int
+    schema:int
+    status:int
+    count:int
+    state:TzPreviewState
+    nodes:[TzPreviewNode;96]
+
+struct TzPreviewSession:
+    compiler:str
+    source:str
+    worker:*char
+    schema:int
+    state:TzPreviewState
+
+struct TzPreviewUpdate:
+    request:TzPreviewRequest
+    frame:TzPreviewFrame
+    diagnostic:[char;4096]
+    compiler:str
+    source:str
+    worker:*char
+    candidate:bool
+    failed_transport:bool
+
+fn _text_valid(bytes:*char, limit:int) -> bool:
+    i:int = 0
+    while i < limit && bytes[i] != 0: i += 1
+    if i >= limit: ret false
+    ret str.str_utf8_valid(bytes as str)
+
+fn preview_state_text(state:*TzPreviewState, text:str) -> int:
+    if state == 0 || text == 0 || !str.str_utf8_valid(text): ret -1
+    length:int = len(text)
+    if length >= 512: ret -1
+    unsafe:
+        memcpy(&state[0].text[0], text, length + 1)
+    ret 0
+
+fn preview_add(view:*TzPreviewFrame, key:int, parent:int, kind:int, bounds:TzRect, text:str) -> int:
+    if view == 0 || view[0].count < 0 || view[0].count >= 96 || text == 0 || !str.str_utf8_valid(text): ret -1
+    length:int = len(text)
+    if length >= 192: ret -1
+    index:int = view[0].count
+    view[0].nodes[index] = TzPreviewNode{key:key, parent:parent, kind:kind, bounds:bounds, foreground:0xEAF2F8, background:0x233747}
+    unsafe:
+        memcpy(&view[0].nodes[index].text[0], text, length + 1)
+    view[0].count += 1
+    ret index
+
+fn _node_index(view:*TzPreviewFrame, key:int, before:int) -> int:
+    i:int = 0
+    while i < before:
+        if view[0].nodes[i].key == key: ret i
+        i += 1
+    ret -1
+
+fn preview_validate(view:*TzPreviewFrame) -> int:
+    if view == 0 || view[0].protocol != 1 || view[0].schema < 1 || view[0].count < 0 || view[0].count > 96: ret -1
+    if view[0].status != 0: ret view[0].status
+    unsafe:
+        if !_text_valid(&view[0].state.text[0], 512): ret -1
+        i:int = 0
+        while i < view[0].count:
+            node:*TzPreviewNode = &view[0].nodes[i]
+            if node[0].key < 1 || node[0].parent < 0 || _node_index(view, node[0].key, i) >= 0: ret -1
+            if node[0].parent > 0 && _node_index(view, node[0].parent, i) < 0: ret -1
+            if node[0].kind < 1 || node[0].kind > 3 || !_text_valid(&node[0].text[0], 192): ret -1
+            rect:TzRect = node[0].bounds
+            if rect.x < -8192 || rect.x > 8192 || rect.y < -8192 || rect.y > 8192: ret -1
+            if rect.w < 1 || rect.w > 8192 || rect.h < 1 || rect.h > 8192: ret -1
+            if node[0].foreground < 0 || node[0].foreground > 0xFFFFFF || node[0].background < 0 || node[0].background > 0xFFFFFF: ret -1
+            if node[0].layout < 0 || node[0].layout > 2 || node[0].gap < 0 || node[0].gap > 1024 || node[0].padding < 0 || node[0].padding > 1024: ret -1
+            if node[0].grow < 0 || node[0].grow > 1024 || node[0].font_size < 0 || node[0].font_size > 192: ret -1
+            i += 1
+    ret 0
+
+fn _read_request(file:*char, buffer:*char, capacity:int) -> int:
+    received:int = 0
+    while received < capacity:
+        bytes:int = fread(buffer + received, 1, capacity - received, file)
+        if bytes <= 0: ret received
+        received += bytes
+    ret received
+
+// Run from a component file's main function. A changed schema asks the
+// host to restart the preview with fresh state before switching workers.
+fn preview_serve(schema:int, component:fn(*TzPreviewRequest,*TzPreviewFrame)->int) -> int:
+    if args_count() != 1 || !str.str_eq(arg(0), "--gui-preview-worker"):
+        say("Open this component with tezz gui preview <file.tn>")
+        ret 1
+    if schema < 1 || component == 0 || gui_preview_binary_io() != 0: ret 2
+    input:*char = stdin()
+    output:*char = stdout()
+    if input == 0 || output == 0: ret 2
+    request:TzPreviewRequest
+    unsafe:
+        response:*TzPreviewFrame = malloc(sizeof(TzPreviewFrame)) as *TzPreviewFrame
+        if response == 0: ret 2
+        defer free(response)
+        while true:
+            bytes:int = _read_request(input, (&request) as *char, sizeof(TzPreviewRequest))
+            if bytes == 0: ret 0
+            if bytes != sizeof(TzPreviewRequest) || request.protocol != 1 || request.schema < 0: ret 2
+            if request.width < 1 || request.width > 8192 || request.height < 1 || request.height > 8192: ret 2
+            if request.action < 0 || !_text_valid(&request.state.text[0], 512): ret 2
+            response[0] = TzPreviewFrame{protocol:1, schema:schema, state:request.state}
+            if request.schema != 0 && request.schema != schema:
+                response[0].status = -4
+            else:
+                response[0].status = component(&request, response)
+            if fwrite(response as *char, 1, sizeof(TzPreviewFrame), output) != sizeof(TzPreviewFrame) || fflush(output) != 0: ret 2
+    ret 0
+
+fn preview_begin(session:*TzPreviewSession, update:*TzPreviewUpdate, width:int, height:int, action:int, reload:bool, restart:bool) -> int:
+    if session == 0 || update == 0 || update[0].worker != 0 || session[0].compiler == 0 || session[0].source == 0: ret -1
+    if width < 1 || width > 8192 || height < 1 || height > 8192 || action < 0 || (restart && action != 0): ret -1
+    if action != 0 && (session[0].worker == 0 || reload): ret -1
+    update[0].candidate = reload || restart || session[0].worker == 0
+    update[0].failed_transport = false
+    update[0].compiler = session[0].compiler
+    update[0].source = session[0].source
+    update[0].diagnostic[0] = 0 as char
+    update[0].request = TzPreviewRequest{protocol:1, schema:session[0].schema, width:width, height:height, action:action, state:session[0].state}
+    if restart:
+        update[0].request.schema = 0
+        update[0].request.state = TzPreviewState{}
+    if !update[0].candidate: update[0].worker = session[0].worker
+    ret 0
+
+fn preview_evaluate(update:*TzPreviewUpdate, timeout_ms:int) -> int:
+    if update == 0: ret -1
+    if update[0].candidate && update[0].worker == 0:
+        update[0].worker = gui_preview_start(update[0].compiler, update[0].source)
+    if update[0].worker == 0: ret -2
+    unsafe:
+        request:*char = (&update[0].request) as *char
+        response:*char = (&update[0].frame) as *char
+        status:int = gui_preview_exchange(update[0].worker, request, sizeof(TzPreviewRequest), response, sizeof(TzPreviewFrame), &update[0].diagnostic[0], 4096, timeout_ms)
+        if status < 0:
+            update[0].failed_transport = true
+            ret status
+        if update[0].frame.protocol != 1:
+            update[0].failed_transport = true
+            ret -5
+        if update[0].request.schema != 0 && update[0].frame.schema != update[0].request.schema: ret -4
+        if update[0].frame.status != 0: ret -5
+        if preview_validate(&update[0].frame) != 0: ret -5
+    ret 0
+
+fn preview_accept(session:*TzPreviewSession, update:*TzPreviewUpdate) -> int:
+    if session == 0 || update == 0 || update[0].worker == 0 || update[0].failed_transport: ret -1
+    if update[0].request.schema != 0 && update[0].frame.schema != update[0].request.schema: ret -1
+    unsafe:
+        if preview_validate(&update[0].frame) != 0: ret -1
+    if update[0].candidate:
+        gui_preview_close(session[0].worker)
+        session[0].worker = update[0].worker
+    session[0].schema = update[0].frame.schema
+    session[0].state = update[0].frame.state
+    update[0].worker = 0 as *char
+    ret 0
+
+fn preview_discard(session:*TzPreviewSession, update:*TzPreviewUpdate) -> int:
+    if update == 0 || update[0].worker == 0: ret 0
+    if update[0].candidate:
+        gui_preview_close(update[0].worker)
+    else:
+        if update[0].failed_transport && session != 0 && update[0].worker == session[0].worker:
+            gui_preview_close(session[0].worker)
+            session[0].worker = 0 as *char
+    update[0].worker = 0 as *char
+    ret 0
+
+fn preview_close(session:*TzPreviewSession) -> int:
+    if session == 0: ret -1
+    gui_preview_close(session[0].worker)
+    session[0] = TzPreviewSession{}
+    ret 0
+
+// Mount into an empty parent or a staging tree and use the returned IDs
+// to translate activation and focus back to the component's stable keys.
+fn preview_mount(tree:*TzWidgetTree, view:*TzPreviewFrame, root:int, ids:*int, capacity:int) -> int:
+    if tree == 0 || preview_validate(view) != 0 || ids == 0 || capacity < view[0].count: ret -1
+    i:int = 0
+    while i < view[0].count:
+        unsafe:
+            node:*TzPreviewNode = &view[0].nodes[i]
+            parent:int = root
+            if node[0].parent > 0: parent = ids[_node_index(view, node[0].parent, i)]
+            rect:TzRect = node[0].bounds
+            spec:TzWidgetSpec = TzWidgetSpec{kind:node[0].kind, parent:parent, visible:1, x:rect.x, y:rect.y, w:rect.w, h:rect.h, bg:node[0].background, fg:node[0].foreground, text:(&node[0].text[0]) as str}
+            id:int = tzgui.component.component_mount(tree, node[0].key, &spec)
+            if id <= 0: ret -2
+            ids[i] = id
+            slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+            widget:*TzWidget = &tree[0].widgets[slot]
+            widget[0].layout_mode = node[0].layout
+            widget[0].layout_gap = node[0].gap
+            widget[0].design_layout_gap = node[0].gap
+            widget[0].pad_top = node[0].padding
+            widget[0].pad_bottom = node[0].padding
+            widget[0].pad_left = node[0].padding
+            widget[0].pad_right = node[0].padding
+            widget[0].design_pad_top = node[0].padding
+            widget[0].design_pad_bottom = node[0].padding
+            widget[0].design_pad_left = node[0].padding
+            widget[0].design_pad_right = node[0].padding
+            widget[0].grow = node[0].grow
+            widget[0].font_size = node[0].font_size
+            widget[0].design_font_size = node[0].font_size
+        i += 1
+    ret i

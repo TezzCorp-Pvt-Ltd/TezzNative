@@ -10,16 +10,62 @@ navigation for TCSS. With a current SDK, it checks unsaved stylesheets.
 
 Edit `assets/theme.tcss` or `assets/caption.txt` and choose **Reload assets**.
 The app retains the current counter and widget identities. An invalid
-stylesheet or unreadable caption leaves the prior assets in use. Choose
-**Inspect** to capture the current layout, focus, widget styles, and the most
-recent frame's timing and repaint regions. The inspector uses the native
-read-only text control so the report can be selected and copied.
+stylesheet or unreadable caption leaves the prior assets in use.
+
+### Live inspector, preview, and tests
+
+Choose **Inspect** in the starter, or call `tzgui.inspector.inspector_open`
+with an application window. Select a row in the widget list, or choose
+**Pick widget** and click in the app. Layout shows bounds, clipping,
+constraints, and layout and text overflow. The preview map marks the
+selected widget and the most recent repaint regions. Styles shows computed
+typography and colors, plus declaration and token offsets for registered
+TCSS bindings. Frames shows stage timings and the last 120 recorded
+frames. Scroll the frame panel to inspect earlier samples.
 
 Applications can call `tzgui.inspector.snapshot` on the UI thread with a
 caller-owned buffer. It returns the number of bytes written, or a negative
-status for an invalid window or insufficient capacity. Set `window.measure_frames`
-to collect stage timings. Leave that flag clear in production unless timing
-capture is needed.
+status for an invalid window or insufficient capacity. Use
+`app_trace_enable`, `app_frame_sample`, and `app_frame_region` to inspect
+frames and repaint regions directly. Timing capture is opt-in.
+
+```text
+tezz gui preview src/preview.tn
+tezz gui preview src/preview.tn --check --snapshot preview.ppm
+tezz gui test tests/widget_test.tn
+tezz gui test tests/widget_test.tn -- --desktop
+```
+
+Click **Increment** in the generated preview, then edit and save
+`src/preview.tn`. The preview host preserves the counter when the updated
+component uses the same state schema. It compiles the new source in a
+worker process and validates the returned layout before applying it.
+Syntax errors, failed evaluation, and incompatible schemas leave the
+previous preview active. Choose **Reload code** to apply changes in
+imported modules, or **Restart preview** to load a new state schema with
+fresh state. The preview runs the source code from your project.
+
+To make a previewable component, call `tzgui.preview.preview_serve` in
+its `main` with a positive schema ID and a callback that receives a
+`TzPreviewRequest` and fills a `TzPreviewFrame`. Use stable positive keys
+for widgets and add parents before children. The host sends viewport
+dimensions, the activated key, and the previous state. The component can
+publish up to 96 retained panels, labels, and buttons, with absolute or
+Flex layout and a state record containing 16 integers and 511 UTF-8
+bytes. Keep the same schema ID when existing state stays compatible.
+The generated starter includes a worked example.
+
+Import `tzgui.testing` to mount an app component in memory, send pointer
+and keyboard events, inspect component keys and bounds, and advance time
+with `test_pump`. `test_expect_screenshot` compares P6 PPM goldens with a
+per-channel tolerance and a maximum changed-pixel count. It reports the
+bounds of differences. Offscreen tests use the built-in bitmap face for
+repeatable text. Use `test_open_desktop` to exercise the hosted framebuffer
+and platform font stack, and native integration tests for system controls.
+
+The generated suite contains opt-in fault cases
+`--layout-fault`, `--paint-fault`, and `--input-fault`. Pass one after
+`--` to confirm that the test rejects that regression.
 
 - [Component catalog](GUI_COMPONENT_CATALOG.md)
 - [MSI and DEB packaging](../application/README.md#package-a-desktop-project)

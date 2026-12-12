@@ -1,0 +1,221 @@
+// Drive the managed GUI through its regular layout, paint, timer and input paths.
+import "event"
+import "frame"
+import "gui"
+import "io"
+import "str"
+import "tzgui.app"
+import "tzgui.component"
+import "tzgui.geometry"
+import "tzgui.interaction"
+import "tzgui.state"
+
+struct TzWidgetTest:
+    app:TzApp
+    window:TzAppWindow
+    failures:int
+    checks:int
+
+struct TzScreenshotDiff:
+    pixels:int
+    changed:int
+    max_channel_delta:int
+    bounds:TzRect
+
+fn test_open(test:*TzWidgetTest, width:int, height:int) -> int:
+    if test == 0 || test[0].window.app != 0: ret -1
+    unsafe:
+        test[0] = TzWidgetTest{}
+        if tzgui.app.app_set_clock(&test[0].app, 0) != 0: ret -1
+        ret tzgui.app.app_open_memory(&test[0].app, &test[0].window, width, height)
+
+fn test_open_desktop(test:*TzWidgetTest, title:str, width:int, height:int) -> int:
+    if test == 0 || test[0].window.app != 0: ret -1
+    unsafe:
+        test[0] = TzWidgetTest{}
+        if tzgui.app.app_set_clock(&test[0].app, 0) != 0: ret -1
+        ret tzgui.app.app_open(&test[0].app, &test[0].window, title, width, height)
+
+fn test_close(test:*TzWidgetTest) -> int:
+    if test == 0: ret -1
+    unsafe:
+        ret tzgui.app.app_deinit(&test[0].app)
+
+fn test_mount(test:*TzWidgetTest, mount:fn(*TzAppWindow,*char)->int, context:*char) -> int:
+    if test == 0 || test[0].window.app == 0 || mount == 0: ret -1
+    previous:bool = gui._use_memory_font(test[0].window.memory)
+    defer gui._use_memory_font(previous)
+    unsafe:
+        if tzgui.app._select_window(&test[0].window) != 0: ret -1
+        ret mount(&test[0].window, context)
+
+fn test_pump(test:*TzWidgetTest, elapsed_ms:int) -> int:
+    if test == 0 || elapsed_ms < 0 || elapsed_ms > 9223372036854775: ret -1
+    unsafe:
+        now:int = tzgui.app.app_time_us(&test[0].app)
+        if now > 9223372036854775807 - elapsed_ms * 1000: ret -1
+        if tzgui.app.app_set_clock(&test[0].app, now + elapsed_ms * 1000) != 0: ret -1
+        ret tzgui.app.app_step(&test[0].app)
+
+fn test_send(test:*TzWidgetTest, event:GuiEvent) -> int:
+    if test == 0: ret -1
+    unsafe:
+        ret tzgui.app.app_send_event(&test[0].window, &event)
+
+fn test_click(test:*TzWidgetTest, x:int, y:int) -> int:
+    if test_send(test, GuiEvent{kind:TZ_EVENT_POINTER, x:x, y:y}) < 0: ret -1
+    if test_send(test, GuiEvent{kind:TZ_EVENT_BUTTON, key:1, x:x, y:y, buttons:1}) < 0: ret -1
+    ret test_send(test, GuiEvent{kind:TZ_EVENT_BUTTON, key:1, x:x, y:y})
+
+fn test_key(test:*TzWidgetTest, key:int, modifiers:int) -> int:
+    if test_send(test, GuiEvent{kind:TZ_EVENT_KEY, key:key, mods:modifiers}) < 0: ret -1
+    ret test_send(test, GuiEvent{kind:TZ_EVENT_KEY_UP, key:key, mods:modifiers})
+
+fn test_scroll(test:*TzWidgetTest, x:int, y:int, delta:int) -> int:
+    ret test_send(test, GuiEvent{kind:TZ_EVENT_SCROLL, x:x, y:y, data:delta})
+
+fn test_component(test:*TzWidgetTest, parent:int, key:int) -> int:
+    if test == 0 || test[0].window.app == 0: ret 0
+    unsafe:
+        ret tzgui.component.component_find(&test[0].window.tree, parent, key)
+
+fn test_expect(test:*TzWidgetTest, truth:bool, label:str) -> int:
+    if test == 0: ret -1
+    test[0].checks += 1
+    if truth: ret 0
+    test[0].failures += 1
+    say("FAIL ", label)
+    ret -1
+
+fn test_expect_bounds(test:*TzWidgetTest, id:int, expected:TzRect, label:str) -> int:
+    if test == 0: ret -1
+    present:TzRect
+    unsafe:
+        slot:int = tzgui.geometry._tree_widget_slot_by_id(&test[0].window.tree, id)
+        if slot < 0: ret test_expect(test, false, label)
+        tzgui.geometry._tree_screen_rect(&test[0].window.tree, slot, &present)
+    ret test_expect(test, present.x == expected.x && present.y == expected.y && present.w == expected.w && present.h == expected.h, label)
+
+fn test_expect_focus(test:*TzWidgetTest, widget:int, label:str) -> int:
+    if test == 0: ret -1
+    unsafe:
+        ret test_expect(test, tzgui.interaction.tree_focus_get(&test[0].window.tree) == widget, label)
+
+fn test_expect_text(test:*TzWidgetTest, id:int, expected:str, label:str) -> int:
+    if test == 0 || expected == 0: ret -1
+    unsafe:
+        slot:int = tzgui.geometry._tree_widget_slot_by_id(&test[0].window.tree, id)
+        if slot < 0: ret test_expect(test, false, label)
+        text:str = test[0].window.tree.widgets[slot].text as str
+        if text == 0: text = ""
+        ret test_expect(test, str.str_eq(text, expected), label)
+
+fn test_result(test:*TzWidgetTest) -> int:
+    if test == 0 || test[0].checks == 0: ret 1
+    if test[0].failures != 0:
+        say(test[0].failures, " of ", test[0].checks, " GUI assertions failed")
+        ret 1
+    say("PASS ", test[0].checks, " GUI assertions")
+    ret 0
+
+fn _screenshot_header(surface:*GuiSurface) -> str:
+    if surface == 0 || surface[0].addr == 0 || surface[0].bpp != 32: ret 0 as str
+    if surface[0].width < 1 || surface[0].height < 1 || surface[0].width > 8192 || surface[0].height > 8192: ret 0 as str
+    if surface[0].pitch < 4 * surface[0].width || surface[0].pitch % 4 != 0: ret 0 as str
+    width:str = str.int_to_str(surface[0].width)
+    height:str = str.int_to_str(surface[0].height)
+    if width == 0 || height == 0:
+        if width != 0: free(width)
+        if height != 0: free(height)
+        ret 0 as str
+    defer free(width)
+    defer free(height)
+    size:str = str.str_cat3(width, " ", height)
+    if size == 0: ret 0 as str
+    defer free(size)
+    ret str.str_cat3("P6\n", size, "\n255\n")
+
+fn screenshot_write(surface:*GuiSurface, path:str) -> int:
+    header:str = _screenshot_header(surface)
+    if header == 0 || path == 0:
+        if header != 0: free(header)
+        ret -1
+    defer free(header)
+    file:*File = io.open_wb(path)
+    if file == 0: ret -2
+    stride:int = surface[0].width * 3
+    row:*u8 = malloc(stride) as *u8
+    if row == 0:
+        io.file_close(file)
+        ret -2
+    defer free(row)
+    status:int = 0
+    unsafe:
+        if io.file_write(file, header as *char, len(header)) != len(header): status = -2
+        y:int = 0
+        while status == 0 && y < surface[0].height:
+            pixels:*u32 = (surface[0].addr + y * surface[0].pitch) as *u32
+            x:int = 0
+            while x < surface[0].width:
+                pixel:int = pixels[x] as int
+                row[3 * x] = ((pixel >> 16) & 255) as u8
+                row[3 * x + 1] = ((pixel >> 8) & 255) as u8
+                row[3 * x + 2] = (pixel & 255) as u8
+                x += 1
+            if io.file_write(file, row as *char, stride) != stride: status = -2
+            y += 1
+    if io.file_close(file) != 0: ret -2
+    ret status
+
+fn screenshot_compare(surface:*GuiSurface, golden:str, tolerance:int, diff:*TzScreenshotDiff) -> int:
+    if golden == 0 || diff == 0 || tolerance < 0 || tolerance > 255: ret -1
+    diff[0] = TzScreenshotDiff{}
+    header:str = _screenshot_header(surface)
+    if header == 0: ret -1
+    defer free(header)
+    file:*File = io.open_rb(golden)
+    if file == 0: ret -2
+    defer io.file_close(file)
+    stride:int = surface[0].width * 3
+    row:*u8 = malloc(stride + 64) as *u8
+    if row == 0: ret -2
+    defer free(row)
+    unsafe:
+        size:int = len(header)
+        if io.file_read(file, row as *char, size) != size: ret -3
+        row[size] = 0 as u8
+        if !str.str_eq(row as str, header): ret -3
+        y:int = 0
+        while y < surface[0].height:
+            if io.file_read(file, row as *char, stride) != stride: ret -3
+            pixels:*u32 = (surface[0].addr + y * surface[0].pitch) as *u32
+            x:int = 0
+            while x < surface[0].width:
+                pixel:int = pixels[x] as int
+                channel:int = 0
+                distance:int = 0
+                while channel < 3:
+                    delta:int = ((pixel >> (16 - 8 * channel)) & 255) - row[3 * x + channel] as int
+                    if delta < 0: delta = 0 - delta
+                    if delta > distance: distance = delta
+                    channel += 1
+                if distance > diff[0].max_channel_delta: diff[0].max_channel_delta = distance
+                if distance > tolerance:
+                    diff[0].changed += 1
+                    changed:TzRect = TzRect{x:x, y:y, w:1, h:1}
+                    frame.tz_rect_union(&diff[0].bounds, &diff[0].bounds, &changed)
+                x += 1
+            y += 1
+        if io.file_read(file, row as *char, 1) != 0: ret -3
+    diff[0].pixels = surface[0].width * surface[0].height
+    ret diff[0].changed
+
+fn test_expect_screenshot(test:*TzWidgetTest, golden:str, tolerance:int, allowed_pixels:int) -> int:
+    if test == 0 || test[0].window.app == 0 || allowed_pixels < 0: ret -1
+    diff:TzScreenshotDiff
+    unsafe:
+        changed:int = screenshot_compare(&test[0].window.native.surf, golden, tolerance, &diff)
+        if changed < 0: say("Screenshot comparison error ", changed)
+        if changed > allowed_pixels:
+            say("Different pixels ", changed, " largest channel delta ", diff.max_channel_delta, " bounds ", diff.bounds.x, " ", diff.bounds.y, " ", diff.bounds.w, " ", diff.bounds.h)
+        ret test_expect(test, changed >= 0 && changed <= allowed_pixels, golden)

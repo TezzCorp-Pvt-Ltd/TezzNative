@@ -1,0 +1,307 @@
+import "frame"
+import "io"
+import "str"
+import "tzgui"
+import "tzgui.app"
+import "tzgui.component"
+import "tzgui.inspector"
+import "tzgui.layout"
+import "tzgui.preview"
+import "tzgui.testing"
+import "tzgui.tree"
+import "tzgui.work"
+
+struct PreviewControls:
+    reload:int
+    restart:int
+    inspector:int
+    status:int
+    content:int
+
+struct PreviewWindow:
+    session:TzPreviewSession
+    inspector:TzLiveInspector
+    controls:PreviewControls
+    keys:[int;96]
+    ids:[int;96]
+    count:int
+    width:int
+    height:int
+    fingerprint:u64
+    active:*PreviewWork
+    reload:bool
+    restart:bool
+    queue:[int;32]
+    queued:int
+
+struct PreviewWork:
+    owner:*PreviewWindow
+    update:TzPreviewUpdate
+
+fn usage() -> int:
+    say("tezz gui preview <component.tn> [--width N] [--height N] [--no-watch]")
+    say("tezz gui preview <component.tn> --check [--snapshot <file.ppm>]")
+    say("tezz gui test <suite.tn> [-- <arguments>]")
+    ret 0
+
+fn _dimension(value:str) -> int:
+    if value == 0 || len(value) < 1 || len(value) > 4: ret -1
+    i:int = 0
+    while i < len(value):
+        if value[i] < 48 || value[i] > 57: ret -1
+        i += 1
+    size:int = str.str_to_int(value)
+    if size < 160 || size > 4096: ret -1
+    ret size
+
+fn _fingerprint(path:str) -> u64:
+    file:*File = io.open_rb(path)
+    if file == 0: ret 0 as u64
+    defer io.file_close(file)
+    bytes:[char;4096]
+    digest:u64 = 1469598103934665603 as u64
+    read:int = 0
+    unsafe:
+        while read <= 4194304:
+            size:int = io.file_read(file, &bytes[0], 4096)
+            if size < 1: ret digest | 1 as u64
+            i:int = 0
+            while i < size:
+                digest = (digest ^ (bytes[i] as u8) as u64) * 1099511628211 as u64
+                i += 1
+            read += size
+    ret 0 as u64
+
+fn _description(update:*TzPreviewUpdate, status:int) -> str:
+    if status == -4: ret "State schema changed. Restart preview to apply the new schema."
+    if status == -5: ret "Component returned an invalid preview."
+    if status == -3: ret "Component evaluation timed out."
+    unsafe:
+        if update[0].diagnostic[0] != 0:
+            diagnostic:str = (&update[0].diagnostic[0]) as str
+            if str.str_utf8_valid(diagnostic): say(diagnostic)
+            ret "Component compilation failed. See the terminal for details."
+    ret "Could not load the component."
+
+fn _widget(tree:*TzWidgetTree, kind:int, x:int, y:int, w:int, h:int, text:str) -> int:
+    unsafe:
+        spec:TzWidgetSpec = TzWidgetSpec{kind:kind, visible:1, x:x, y:y, w:w, h:h, bg:0x263E50, fg:0xEAF2F8, text:text}
+        ret tzgui.widget_add(&tree[0], &spec)
+
+fn _shell(tree:*TzWidgetTree, width:int, height:int, controls:*PreviewControls) -> int:
+    if tzgui.tree.tree_set_clear_color(tree, 0x14202B) != 0: ret -1
+    controls[0].reload = _widget(tree, 3, 12, 10, 105, 34, "Reload code")
+    controls[0].restart = _widget(tree, 3, 125, 10, 120, 34, "Restart preview")
+    controls[0].inspector = _widget(tree, 3, 253, 10, 82, 34, "Inspect")
+    controls[0].status = _widget(tree, 2, 12, 48, width - 24, 25, "")
+    controls[0].content = _widget(tree, 1, 0, 80, width, height, "")
+    if controls[0].reload <= 0 || controls[0].restart <= 0 || controls[0].inspector <= 0 || controls[0].status <= 0 || controls[0].content <= 0: ret -2
+    ret 0
+
+fn _focused_key(view:*PreviewWindow, focus:int) -> int:
+    i:int = 0
+    while i < view[0].count:
+        if view[0].ids[i] == focus: ret view[0].keys[i]
+        i += 1
+    ret 0
+
+fn _apply_preview(window:*TzAppWindow, view:*PreviewWindow, frame:*TzPreviewFrame) -> int:
+    replacement:TzWidgetTree = TzWidgetTree{}
+    controls:PreviewControls
+    ids:[int;96]
+    unsafe:
+        if tzgui.tree.tree_init(&replacement, view[0].width, view[0].height + 80) != 0: ret -1
+        defer tzgui.tree.tree_deinit(&replacement)
+        if _shell(&replacement, view[0].width, view[0].height, &controls) != 0: ret -1
+        if tzgui.preview.preview_mount(&replacement, frame, controls.content, &ids[0], 96) < 0: ret -1
+        if tzgui.tree.tree_resize(&replacement, window[0].tree.width, window[0].tree.height) < 0: ret -1
+        if tzgui.layout.tree_layout(&replacement) < 0: ret -1
+        focus:int = _focused_key(view, window[0].tree.focus_id)
+        previous:TzWidgetTree = window[0].tree
+        window[0].tree = replacement
+        replacement = previous
+        view[0].controls = controls
+        view[0].count = frame[0].count
+        i:int = 0
+        while i < view[0].count:
+            view[0].keys[i] = frame[0].nodes[i].key
+            view[0].ids[i] = ids[i]
+            if view[0].keys[i] == focus: tzgui.app.app_focus(window, ids[i])
+            i += 1
+    ret 0
+
+fn _status(window:*TzAppWindow, view:*PreviewWindow, text:str) -> int:
+    unsafe:
+        ret tzgui.widget_set_text_copy(&window[0].tree, view[0].controls.status, text)
+
+fn _run_work(data:*char) -> int:
+    unsafe:
+        job:*PreviewWork = data as *PreviewWork
+        ret tzgui.preview.preview_evaluate(&job[0].update, 8000)
+
+fn _release_work(data:*char) -> int:
+    unsafe:
+        job:*PreviewWork = data as *PreviewWork
+        view:*PreviewWindow = job[0].owner
+        tzgui.preview.preview_discard(&view[0].session, &job[0].update)
+        if view[0].active == job: view[0].active = 0 as *PreviewWork
+        free(job)
+        ret 0
+
+fn _complete_work(window:*TzAppWindow, status:int, data:*char) -> int:
+    unsafe:
+        job:*PreviewWork = data as *PreviewWork
+        view:*PreviewWindow = job[0].owner
+        if status == 0:
+            if _apply_preview(window, view, &job[0].update.frame) != 0:
+                _status(window, view, "Could not apply this component layout.")
+            else:
+                if tzgui.preview.preview_accept(&view[0].session, &job[0].update) != 0: ret -1
+                _status(window, view, "Preview ready")
+        else:
+            _status(window, view, _description(&job[0].update, status))
+        tzgui.preview.preview_discard(&view[0].session, &job[0].update)
+        view[0].active = 0 as *PreviewWork
+        ret _schedule(window, view as *char)
+
+fn _schedule(window:*TzAppWindow, data:*char) -> int:
+    unsafe:
+        view:*PreviewWindow = data as *PreviewWindow
+        if view[0].active != 0: ret 0
+        if !view[0].reload && !view[0].restart && view[0].queued == 0: ret 0
+        action:int = 0
+        reload:bool = view[0].reload
+        restart:bool = view[0].restart
+        if restart: view[0].queued = 0
+        if view[0].queued > 0 && view[0].session.worker != 0:
+            action = view[0].queue[0]
+            view[0].queued -= 1
+            i:int = 0
+            while i < view[0].queued:
+                view[0].queue[i] = view[0].queue[i + 1]
+                i += 1
+            reload = false
+        else:
+            view[0].queued = 0
+            view[0].reload = false
+            view[0].restart = false
+        job:*PreviewWork = malloc(sizeof(PreviewWork)) as *PreviewWork
+        if job == 0: ret -1
+        job[0].owner = view
+        job[0].update.worker = 0 as *char
+        if tzgui.preview.preview_begin(&view[0].session, &job[0].update, view[0].width, view[0].height, action, reload, restart) != 0:
+            free(job)
+            ret -1
+        view[0].active = job
+        if reload || restart: _status(window, view, "Loading component code")
+        if tzgui.work.app_work(window, 0, _run_work, _complete_work, job as *char, _release_work) < 0:
+            _release_work(job as *char)
+            ret -1
+        ret 0
+
+fn _watch(window:*TzAppWindow, data:*char) -> int:
+    unsafe:
+        view:*PreviewWindow = data as *PreviewWindow
+        signature:u64 = _fingerprint(view[0].session.source)
+        if signature != 0 && signature != view[0].fingerprint:
+            view[0].fingerprint = signature
+            view[0].reload = true
+            ret _schedule(window, data)
+        ret 0
+
+fn _activate(window:*TzAppWindow, widget:int) -> int:
+    unsafe:
+        view:*PreviewWindow = window[0].context as *PreviewWindow
+        if widget == view[0].controls.inspector:
+            if tzgui.inspector.inspector_open(&view[0].inspector, window) != 0: _status(window, view, "Inspector unavailable")
+            ret 0
+        if widget == view[0].controls.reload:
+            view[0].reload = true
+        else:
+            if widget == view[0].controls.restart:
+                view[0].restart = true
+            else:
+                action:int = _focused_key(view, widget)
+                if action == 0 || view[0].session.worker == 0: ret 0
+                if view[0].queued >= 32: ret _status(window, view, "Input is waiting for the component")
+                view[0].queue[view[0].queued] = action
+                view[0].queued += 1
+        ret _schedule(window, view as *char)
+
+fn _check(session:*TzPreviewSession, width:int, height:int, snapshot:str) -> int:
+    unsafe:
+        job:*TzPreviewUpdate = malloc(sizeof(TzPreviewUpdate)) as *TzPreviewUpdate
+        if job == 0: ret 1
+        defer free(job)
+        job[0].worker = 0 as *char
+        if tzgui.preview.preview_begin(session, job, width, height, 0, true, false) != 0: ret 1
+        defer tzgui.preview.preview_discard(session, job)
+        status:int = tzgui.preview.preview_evaluate(job, 8000)
+        if status != 0:
+            say(_description(job, status))
+            ret 1
+        if snapshot != 0:
+            test:TzWidgetTest = TzWidgetTest{}
+            ids:[int;96]
+            if tzgui.testing.test_open(&test, width, height) != 0: ret 1
+            defer tzgui.testing.test_close(&test)
+            if tzgui.preview.preview_mount(&test.window.tree, &job[0].frame, 0, &ids[0], 96) < 0: ret 1
+            if tzgui.testing.test_pump(&test, 0) != 1 || tzgui.testing.screenshot_write(&test.window.native.surf, snapshot) != 0: ret 1
+        say("Preview checked with ", job[0].frame.count, " widgets and state schema ", job[0].frame.schema)
+    ret 0
+
+fn main() -> int:
+    if args_count() < 2 || str.str_eq(arg(1), "--help"): ret usage()
+    if !str.str_eq(arg(1), "preview") || args_count() < 3 || !str.str_ends_with(arg(2), ".tn"):
+        usage()
+        ret 2
+    view:PreviewWindow = PreviewWindow{width:600, height:420}
+    view.session.source = arg(2)
+    watch:bool = true
+    check:bool = false
+    snapshot:str = 0 as str
+    i:int = 3
+    while i < args_count():
+        flag:str = arg(i)
+        if str.str_eq(flag, "--no-watch"):
+            watch = false
+        else:
+            if str.str_eq(flag, "--check"):
+                check = true
+            else:
+                i += 1
+                if i >= args_count(): ret 2
+                if str.str_eq(flag, "--tezzc"):
+                    view.session.compiler = arg(i)
+                else if str.str_eq(flag, "--sdk-root"):
+                    // The native launcher has already selected the SDK.
+                    i += 1
+                    continue
+                else if str.str_eq(flag, "--width"):
+                    view.width = _dimension(arg(i))
+                else if str.str_eq(flag, "--height"):
+                    view.height = _dimension(arg(i))
+                else if str.str_eq(flag, "--snapshot"):
+                    snapshot = arg(i)
+                    check = true
+                else:
+                    say("Unknown GUI option ", flag)
+                    ret 2
+        i += 1
+    if view.session.compiler == 0 || view.width < 1 || view.height < 1: ret 2
+    if check: ret _check(&view.session, view.width, view.height, snapshot)
+    if view.width < 360: view.width = 360
+    app:TzApp = TzApp{}
+    window:TzAppWindow = TzAppWindow{}
+    unsafe:
+        defer tzgui.preview.preview_close(&view.session)
+        if tzgui.app.app_open(&app, &window, "TezzNative Component Preview", view.width, view.height + 80) != 0: ret 1
+        defer tzgui.app.app_deinit(&app)
+        if _shell(&window.tree, view.width, view.height, &view.controls) != 0: ret 1
+        window.context = (&view) as *char
+        window.handlers.activate = _activate
+        view.fingerprint = _fingerprint(view.session.source)
+        view.reload = true
+        if _schedule(&window, (&view) as *char) < 0: ret 1
+        if watch && tzgui.app.app_timer(&window, 0, 300, 300, _watch, (&view) as *char, 0 as fn(*char)->int) < 0: ret 1
+        ret tzgui.app.app_run(&app)

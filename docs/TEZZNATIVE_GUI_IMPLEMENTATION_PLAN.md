@@ -705,19 +705,28 @@ setup remain open. macOS verification remains deferred.
 
 ### Phase 20 · Live GUI tools and reusable tests
 
-**Status** · Planned.
+**Status** · Implemented on Windows and Linux.
 
-- Add an interactive widget and layout inspector with live selection,
-  overflow diagnostics, resolved styles, repaint regions, and frame traces.
-- Add component previews and state-preserving component-code reload where
-  compatible. Keep the existing asset reload and diagnose incompatible edits.
-- Ship a reusable widget test runner with deterministic input and time,
-  component assertions, screenshot comparisons, and desktop integration tests.
+- The live inspector selects widgets from the tree or inside the app window.
+  It shows clipped bounds, layout and text overflow, computed styles, TCSS
+  declaration and token offsets, repaint regions, and recent frame timings.
+- The component preview recompiles saved TezzNative source in a worker and
+  preserves widget identity and model state across compatible edits. Bad
+  edits and incompatible schemas leave the last working preview active.
+  Dependencies can be reloaded manually, and restarting accepts a new
+  state schema. TCSS and caption asset reload remain available in the starter.
+- The widget test runner shares the desktop layout, paint, and input paths.
+  Suites can control time, inject pointer and keyboard events, assert widget
+  state, and compare PPM screenshots. The desktop mode also exercises the
+  hosted window and platform fonts.
 
-Verify the toolchain with a fresh SDK project and use it to catch a known
-layout, paint, and input regression.
-[Flutter inspector](https://docs.flutter.dev/tools/devtools/inspector) ·
-[Flutter widget testing](https://docs.flutter.dev/testing/overview)
+The SDK starter ships a component preview and a widget suite with layout,
+paint, and input regressions that can be enabled individually. The preview
+protocol covers retained panels, labels, and buttons with an explicit state
+schema. Desktop integration tests cover platform controls through the native
+backend. macOS verification remains deferred.
+
+[Live inspector, preview, and tests](GUI_CORE.md#live-inspector-preview-and-tests)
 
 ### Phase 21 · Desktop services and release verification
 

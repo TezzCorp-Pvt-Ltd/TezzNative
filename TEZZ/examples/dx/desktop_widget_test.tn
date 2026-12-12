@@ -1,0 +1,66 @@
+// The same suite runs headlessly or in a real SDK window with --desktop.
+import "frame"
+import "gui"
+import "str"
+import "tzgui"
+import "tzgui.app"
+import "tzgui.component"
+import "tzgui.testing"
+
+struct CounterTest:
+    activated:int
+    fault:str
+
+fn activate(tree:*TzWidgetTree, widget:int, data:*char) -> int:
+    unsafe:
+        state:*CounterTest = data as *CounterTest
+        if !str.str_eq(state[0].fault, "--input-fault"): state[0].activated += 1
+    ret 0
+
+fn mount(window:*TzAppWindow, data:*char) -> int:
+    unsafe:
+        state:*CounterTest = data as *CounterTest
+        tree:*TzWidgetTree = &window[0].tree
+        tzgui.tree_set_clear_color(tree, 0x182637)
+        offset:int = 12
+        if str.str_eq(state[0].fault, "--layout-fault"): offset = 18
+        color:int = 0x297287
+        if str.str_eq(state[0].fault, "--paint-fault"): color = 0xD87C40
+        spec:TzWidgetSpec = TzWidgetSpec{kind:3, visible:1, x:offset, y:10, w:96, h:34, text:"Increment", bg:color, fg:0xFFFFFF}
+        id:int = tzgui.component.component_mount(tree, 1, &spec)
+        if id <= 0 || tzgui.component.component_borrow_state(tree, id, data) != 0: ret -1
+        ret tzgui.component.component_on_activate(tree, id, activate)
+
+fn main() -> int:
+    test:TzWidgetTest = TzWidgetTest{}
+    model:CounterTest = CounterTest{fault:arg(0)}
+    desktop:bool = str.str_eq(model.fault, "--desktop") != 0
+    unsafe:
+        status:int = 0
+        if desktop:
+            status = tzgui.testing.test_open_desktop(&test, "Widget test", 168, 78)
+        else:
+            status = tzgui.testing.test_open(&test, 168, 78)
+        if status != 0: ret 1
+        defer tzgui.testing.test_close(&test)
+        if tzgui.testing.test_mount(&test, mount, (&model) as *char) != 0 || tzgui.testing.test_pump(&test, 0) != 1: ret 1
+        id:int = tzgui.testing.test_component(&test, 0, 1)
+        bounds:TzRect = TzRect{x:12, y:10, w:96, h:34}
+        if desktop:
+            width:int = test.window.native.surf.width
+            height:int = test.window.native.surf.height
+            bounds.x = bounds.x * width / 168
+            bounds.y = bounds.y * height / 78
+            bounds.w = bounds.w * width / 168
+            bounds.h = bounds.h * height / 78
+        tzgui.testing.test_expect_text(&test, id, "Increment", "button caption")
+        if !desktop: tzgui.testing.test_expect_bounds(&test, id, bounds, "button placement")
+        // Sample the fill above the caption so font metrics cannot mask paint changes.
+        pixel:int = gui.gui_getpixel(&test.window.native.surf, bounds.x + bounds.w / 2, bounds.y + bounds.h / 8) & 0xffffff
+        tzgui.testing.test_expect(&test, pixel == 0x297287, "button paint")
+        if tzgui.testing.test_click(&test, bounds.x + 24, bounds.y + 16) < 0 || tzgui.testing.test_pump(&test, 10) != 1: ret 1
+        tzgui.testing.test_expect(&test, model.activated == 1, "pointer activation")
+        tzgui.testing.test_expect_focus(&test, id, "keyboard focus")
+        if tzgui.testing.test_key(&test, 13, 0) < 0: ret 1
+        tzgui.testing.test_expect(&test, model.activated == 2, "keyboard activation")
+        ret tzgui.testing.test_result(&test)

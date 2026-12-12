@@ -2,6 +2,7 @@
 
 import "os"
 import "event"
+import "gui_win"
 
 struct GuiSurface:
   addr:*char
@@ -42,6 +43,12 @@ static let g_clip_x:int = 0
 static let g_clip_y:int = 0
 static let g_clip_w:int = 0
 static let g_clip_h:int = 0
+static let g_memory_font:bool = false
+
+fn _use_memory_font(enabled:bool) -> bool:
+  previous:bool = g_memory_font
+  g_memory_font = enabled
+  ret previous
 
 fn _gui_event_ensure_ready() -> int:
   if g_event_ready == 0:
@@ -545,6 +552,7 @@ fn gui_round_gradient_h(s:*GuiSurface, x:int, y:int, w:int, h:int, left:int, rig
 fn gui_text(s:*GuiSurface, x:int, y:int, text:str, color:int) -> int:
   if text == 0:
     ret 0
+  if g_memory_font: ret gui_text_style(s, x, y, text, color, 8, 400, "")
   // Delegate to OS framebuffer text renderer when available.
   ret os.fb_text_ex(x, y, text, color, 1, 0)
 
@@ -553,6 +561,12 @@ fn gui_text(s:*GuiSurface, x:int, y:int, text:str, color:int) -> int:
 fn gui_text_ex(s:*GuiSurface, x:int, y:int, text:str, color:int, scale:int, bold:int) -> int:
   if text == 0:
     ret 0
+  if g_memory_font:
+    size:int = 8
+    if scale >= 1 && scale <= 6: size = 8 * scale
+    weight:int = 400
+    if bold != 0: weight = 700
+    ret gui_text_style(s, x, y, text, color, size, weight, "")
   ret os.fb_text_ex(x, y, text, color, scale, bold)
 
 // Draw UTF-8 text with a cached host font face, pixel size, and CSS-like weight.
@@ -561,6 +575,16 @@ fn gui_text_ex(s:*GuiSurface, x:int, y:int, text:str, color:int, scale:int, bold
 fn gui_text_style(s:*GuiSurface, x:int, y:int, text:str, color:int, pixel_size:int, weight:int, family:str) -> int:
   if text == 0:
     ret 0
+  if g_memory_font:
+    if s == 0 || s[0].addr == 0 || s[0].bpp != 32: ret -1
+    style:[int;9] = [x, y, color, pixel_size, weight, 0, 0, s[0].width, s[0].height]
+    if g_clip_enabled != 0:
+      style[5] = g_clip_x
+      style[6] = g_clip_y
+      style[7] = g_clip_x + g_clip_w
+      style[8] = g_clip_y + g_clip_h
+    unsafe:
+      ret gui_win.fb_memory_text(s[0].addr as *u32, s[0].width, s[0].height, s[0].pitch / 4, text, &style[0], 0 as *int)
   if g_clip_enabled != 0 && s != 0 && s[0].addr == os.fb_addr() && os.fb_host_windowing() != 0:
     bounds:[int;4] = [g_clip_x, g_clip_y, g_clip_x + g_clip_w, g_clip_y + g_clip_h]
     unsafe:
@@ -570,10 +594,15 @@ fn gui_text_style(s:*GuiSurface, x:int, y:int, text:str, color:int, pixel_size:i
 fn gui_text_measure(text:str, pixel_size:int, weight:int, family:str) -> int:
   if text == 0:
     ret 0
+  if g_memory_font: ret gui_text_bounds(text, pixel_size, weight, family, 0 as *int)
   ret os.fb_text_measure(text, pixel_size, weight, family)
 
 // Bounds are left, top, right and bottom relative to the text draw position.
 fn gui_text_bounds(text:str, pixel_size:int, weight:int, family:str, bounds:*int) -> int:
+  if g_memory_font:
+    style:[int;9] = [0, 0, 0, pixel_size, weight, 0, 0, 0, 0]
+    unsafe:
+      ret gui_win.fb_memory_text(0 as *u32, 0, 0, 0, text, &style[0], bounds)
   ret os.fb_text_bounds(text, pixel_size, weight, family, bounds)
 
 fn gui_button(s:*GuiSurface, x:int, y:int, w:int, h:int, label:str) -> int:

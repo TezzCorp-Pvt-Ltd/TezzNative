@@ -1,5 +1,9 @@
 // Capture a managed window on its UI thread. The caller owns the buffer.
 import "str"
+import "event"
+import "frame"
+import "gui"
+import "gui_win"
 import "tzcss.stylesheet"
 import "tzgui"
 import "tzgui.app"
@@ -22,6 +26,13 @@ struct TzWidgetInspection:
     dpi:int
     native_editor:int
     visible:bool
+    overflow:int
+
+enum TzInspectOverflow:
+    TZ_INSPECT_LAYOUT_X = 1
+    TZ_INSPECT_LAYOUT_Y = 2
+    TZ_INSPECT_TEXT_X = 4
+    TZ_INSPECT_TEXT_Y = 8
 
 fn inspect_widget(tree:*TzWidgetTree, id:int, out:*TzWidgetInspection) -> int:
     if tree == 0 || out == 0: ret -1
@@ -31,10 +42,35 @@ fn inspect_widget(tree:*TzWidgetTree, id:int, out:*TzWidgetInspection) -> int:
     out[0] = TzWidgetInspection{min_width:widget[0].limit_w_min,max_width:widget[0].limit_w_max,min_height:widget[0].limit_h_min,max_height:widget[0].limit_h_max,direction:widget[0].resolved_direction,dpi:widget[0].responsive.dpi,native_editor:widget[0].native_editor}
     tzgui.geometry._tree_screen_rect(tree, slot, &out[0].bounds)
     out[0].clip = out[0].bounds
-    if tzgui.geometry._tree_effective_visible(tree, slot) != 0 && tzgui.geometry._tree_clip_ancestors(tree, slot, &out[0].clip) != 0:
-        out[0].visible = true
-    else:
+    if tzgui.geometry._tree_effective_visible(tree, slot) == 0:
         out[0].clip = TzRect{}
+        ret 0
+    out[0].visible = tzgui.geometry._tree_clip_ancestors(tree, slot, &out[0].clip) != 0
+    if !out[0].visible: out[0].clip = TzRect{}
+    if out[0].clip.w < out[0].bounds.w: out[0].overflow |= 1
+    if out[0].clip.h < out[0].bounds.h: out[0].overflow |= 2
+    unsafe:
+        parent:int = widget[0].parent_slot
+        if parent >= 0:
+            viewport:TzRect
+            tzgui.geometry._tree_screen_rect(tree, parent, &viewport)
+            tzgui.geometry._tree_viewport_size(&tree[0].widgets[parent], &viewport)
+            if out[0].bounds.x < viewport.x || out[0].bounds.x + out[0].bounds.w > viewport.x + viewport.w: out[0].overflow |= 1
+            if out[0].bounds.y < viewport.y || out[0].bounds.y + out[0].bounds.h > viewport.y + viewport.h: out[0].overflow |= 2
+        if widget[0].text != 0 && widget[0].text[0] != 0:
+            content:TzRect = tzgui.geometry._tree_content_rect(widget, &out[0].bounds)
+            if widget[0].responsive.text_wrap > 0:
+                height:int = tzgui.geometry._responsive_text(tree, slot, content.w, 0 as *GuiSurface, 0 as *TzRect, 0)
+                if content.w <= 0: out[0].overflow |= 4
+                if content.h < height: out[0].overflow |= 8
+            else:
+                area:[int;4]
+                size:int = tzgui.geometry._tree_font_size(tree, slot)
+                weight:int = tzgui.geometry._tree_font_weight(tree, slot)
+                family:str = tzgui.geometry._tree_font_family(tree, slot)
+                if gui.gui_text_bounds(widget[0].text as str, size, weight, family, &area[0]) >= 0:
+                    if area[2] - area[0] > content.w: out[0].overflow |= 4
+                    if area[3] - area[1] > content.h: out[0].overflow |= 8
     ret 0
 
 fn inspect_declarations(sheet:*TzCssSheet, binding:*TzCssBinding, env:*TzCssEnvironment, out:*TzCssResolved) -> int:
@@ -115,4 +151,344 @@ fn snapshot(window:*TzAppWindow, out:*char, capacity:int) -> int:
             if _field(&text, "  Maximum height: ", inspection.max_height) != 0: ret -2
             if _field(&text, "  Direction: ", inspection.direction) != 0: ret -2
             if _field(&text, "  Native editor: ", inspection.native_editor) != 0: ret -2
+            if _field(&text, "  Overflow flags ", inspection.overflow) != 0: ret -2
         ret text.used
+
+struct TzLiveInspector:
+    target:*TzAppWindow
+    window:TzAppWindow
+    selected:int
+    picking:bool
+    swallowing:bool
+    tab:int
+    first_widget:int
+    first_detail:int
+    last_frame:int
+    last_revision:int
+    owns_trace:bool
+    sheet:*TzCssSheet
+    bindings:*TzCssBinding
+    binding_count:int
+    environment:*TzCssEnvironment
+
+fn inspector_select_at(tree:*TzWidgetTree, x:int, y:int) -> int:
+    if tree == 0: ret 0
+    best:int = -1
+    i:int = 0
+    while i < tree[0].capacity:
+        if tree[0].widgets[i].alive != 0 && tzgui.geometry._tree_effective_visible(tree, i) != 0:
+            rect:TzRect
+            tzgui.geometry._tree_screen_rect(tree, i, &rect)
+            if tzgui.geometry._tree_clip_ancestors(tree, i, &rect) != 0 && x >= rect.x && y >= rect.y && x - rect.x < rect.w && y - rect.y < rect.h:
+                if best < 0 || tree[0].widgets[i].z > tree[0].widgets[best].z || (tree[0].widgets[i].z == tree[0].widgets[best].z && tree[0].widgets[i].order > tree[0].widgets[best].order):
+                    best = i
+        i += 1
+    if best < 0: ret 0
+    ret tree[0].widgets[best].id
+
+fn _inside(pos:int, minimum:int, width:int) -> bool:
+    ret pos >= minimum && pos - minimum < width
+
+fn _inspector_scale(view:*TzLiveInspector, value:int) -> int:
+    dpi:int = view[0].window.dpi
+    if dpi < 96: dpi = 96
+    ret value * dpi / 96
+
+fn _inspector_text(surface:*GuiSurface, view:*TzLiveInspector, x:int, y:int, text:str, color:int) -> int:
+    ret gui.gui_text_style(surface, x, y, text, color, _inspector_scale(view, 14), 400, "Segoe UI")
+
+fn _inspector_value(surface:*GuiSurface, view:*TzLiveInspector, x:int, y:int, label:str, value:int) -> int:
+    number:str = str.int_to_str(value)
+    if number == 0: ret -1
+    defer free(number)
+    text:str = str.str_cat(label, number)
+    if text == 0: ret -1
+    defer free(text)
+    ret _inspector_text(surface, view, x, y, text, 0xDAE7F0)
+
+fn _inspector_map_rect(surface:*GuiSurface, viewport:TzRect, source:TzRect, width:int, height:int, color:int) -> int:
+    if width < 1 || height < 1 || source.w < 1 || source.h < 1: ret 0
+    left:int = viewport.x + source.x * viewport.w / width
+    top:int = viewport.y + source.y * viewport.h / height
+    scaled_w:int = (source.w * viewport.w + width - 1) / width
+    scaled_h:int = (source.h * viewport.h + height - 1) / height
+    ret gui.gui_outline(surface, left, top, scaled_w, scaled_h, color, 1)
+
+fn _inspector_layout(surface:*GuiSurface, view:*TzLiveInspector, x:int, y:int, available:int, inspected:*TzWidgetInspection, tree:*TzWidgetTree) -> int:
+    unit:int = _inspector_scale(view, 23)
+    _inspector_value(surface, view, x, y, "X ", inspected[0].bounds.x)
+    _inspector_value(surface, view, x + available / 2, y, "Y ", inspected[0].bounds.y)
+    _inspector_value(surface, view, x, y + unit, "Width ", inspected[0].bounds.w)
+    _inspector_value(surface, view, x + available / 2, y + unit, "Height ", inspected[0].bounds.h)
+    _inspector_value(surface, view, x, y + 2 * unit, "Clip width ", inspected[0].clip.w)
+    _inspector_value(surface, view, x + available / 2, y + 2 * unit, "Clip height ", inspected[0].clip.h)
+    _inspector_value(surface, view, x, y + 3 * unit, "Min width ", inspected[0].min_width)
+    _inspector_value(surface, view, x + available / 2, y + 3 * unit, "Max width ", inspected[0].max_width)
+    _inspector_value(surface, view, x, y + 4 * unit, "Min height ", inspected[0].min_height)
+    _inspector_value(surface, view, x + available / 2, y + 4 * unit, "Max height ", inspected[0].max_height)
+    if inspected[0].overflow == 0:
+        _inspector_text(surface, view, x, y + 5 * unit, "Fits within its layout", 0x99C7B1)
+    else:
+        if (inspected[0].overflow & 3) != 0: _inspector_text(surface, view, x, y + 5 * unit, "Layout overflow", 0xF7BD84)
+        if (inspected[0].overflow & 12) != 0: _inspector_text(surface, view, x, y + 6 * unit, "Text overflow", 0xF7BD84)
+    _inspector_text(surface, view, x, y + 7 * unit, "Selected bounds and most recent repaint", 0xAABAC8)
+    viewport:TzRect = TzRect{x:x, y:y + 8 * unit, w:available, h:5 * unit}
+    gui.gui_rect(surface, viewport.x, viewport.y, viewport.w, viewport.h, 0x203041)
+    gui.gui_clip_set(surface, viewport.x, viewport.y, viewport.w, viewport.h)
+    unsafe:
+        i:int = 0
+        area:TzRect
+        while tzgui.app.app_frame_region(view[0].target, i, &area) == 1:
+            _inspector_map_rect(surface, viewport, area, tree[0].width, tree[0].height, 0xC69B60)
+            i += 1
+        _inspector_map_rect(surface, viewport, inspected[0].clip, tree[0].width, tree[0].height, 0x69DDCE)
+    gui.gui_clip_reset()
+    ret 0
+
+fn _inspector_style(surface:*GuiSurface, view:*TzLiveInspector, x:int, y:int, available:int, tree:*TzWidgetTree, slot:int) -> int:
+    unit:int = _inspector_scale(view, 23)
+    unsafe:
+        widget:*TzWidget = &tree[0].widgets[slot]
+        _inspector_text(surface, view, x, y, tzgui.geometry._tree_font_family(tree, slot), 0xDAE7F0)
+        _inspector_value(surface, view, x, y + unit, "Font size ", tzgui.geometry._tree_font_size(tree, slot))
+        _inspector_value(surface, view, x + available / 2, y + unit, "Weight ", tzgui.geometry._tree_font_weight(tree, slot))
+        _inspector_value(surface, view, x, y + 2 * unit, "Gap ", widget[0].layout_gap)
+        _inspector_value(surface, view, x + available / 2, y + 2 * unit, "Radius ", widget[0].radius)
+        _inspector_text(surface, view, x, y + 3 * unit, "Foreground", 0xDAE7F0)
+        _inspector_text(surface, view, x + available / 2, y + 3 * unit, "Background", 0xDAE7F0)
+        gui.gui_rect(surface, x + _inspector_scale(view, 87), y + 3 * unit, unit, unit - 4, widget[0].fg)
+        gui.gui_rect(surface, x + available / 2 + _inspector_scale(view, 88), y + 3 * unit, unit, unit - 4, widget[0].bg)
+        if view[0].sheet == 0 || view[0].environment == 0: ret 0
+        binding:int = 0
+        while binding < view[0].binding_count && view[0].bindings[binding].widget != widget[0].id:
+            binding += 1
+        if binding == view[0].binding_count: ret 0
+        resolved:TzCssResolved
+        if inspect_declarations(view[0].sheet, &view[0].bindings[binding], view[0].environment, &resolved) <= 0: ret 0
+        _inspector_text(surface, view, x, y + 4 * unit, "TCSS winning declarations and byte offsets", 0xAABAC8)
+        fields:[str;16] = ["background", "color", "font-size", "font-weight", "width", "height", "min-width", "max-width", "display", "gap", "overflow", "text-wrap", "direction", "padding-top", "padding-left", "border-radius"]
+        row:int = 0
+        seen:int = 0
+        i:int = 0
+        while i < 16:
+            name:str = fields[i]
+            property:int = tzcss.stylesheet.sheet_property_index(tzcss.stylesheet._css_property(name))
+            if property >= 0 && resolved.declarations[property] >= 0:
+                if seen >= view[0].first_detail:
+                    ty:int = y + (5 + row) * unit
+                    if ty >= surface[0].height: break
+                    _inspector_text(surface, view, x, ty, name, 0xDAE7F0)
+                    origin:str = "Sheet "
+                    if resolved.rules[property] >= 0 && view[0].sheet[0].rules[resolved.rules[property]].design: origin = "SDK "
+                    _inspector_value(surface, view, x + available / 2, ty, origin, resolved.declarations[property])
+                    if resolved.tokens[property] >= 0:
+                        token:str = "Token "
+                        if resolved.token_design[property]: token = "SDK token "
+                        _inspector_value(surface, view, x + available * 3 / 4, ty, token, resolved.tokens[property])
+                    row += 1
+                seen += 1
+            i += 1
+    ret 0
+
+fn _inspector_frames(surface:*GuiSurface, view:*TzLiveInspector, x:int, y:int, width:int) -> int:
+    unit:int = _inspector_scale(view, 22)
+    sample:TzFrameSample
+    if tzgui.app.app_frame_sample(view[0].target, view[0].first_detail, &sample) != 1:
+        ret _inspector_text(surface, view, x, y, "No frame at this position", 0xAABAC8)
+    _inspector_value(surface, view, x, y, "Frame ", sample.frame)
+    _inspector_value(surface, view, x + width / 2, y, "Repaint regions ", sample.regions)
+    names:[str;8] = ["Layout us ", "Prepare us ", "Accessibility us ", "Paint us ", "Text us ", "Present us ", "Upload us ", "Submit us "]
+    t:TzFrameTiming = sample.timing
+    values:[int;8] = [t.layout_us, t.prepare_us, t.accessibility_us, t.paint_us, t.text_us, t.present_us, t.upload_us, t.submit_us]
+    i:int = 0
+    while i < 8:
+        row:int = i / 2
+        _inspector_value(surface, view, x + (i % 2) * (width / 2), y + (row + 1) * unit, names[i], values[i])
+        i += 1
+    _inspector_text(surface, view, x, y + 6 * unit, "Recent paint and present times", 0xAABAC8)
+    scale:int = _inspector_scale(view, 2)
+    graph:TzRect = TzRect{x:x, y:y + 7 * unit, w:width, h:5 * unit}
+    gui.gui_rect(surface, graph.x, graph.y, graph.w, graph.h, 0x203041)
+    i = 0
+    while i < 120 && graph.w - (i + 1) * (scale + 1) >= 0 && tzgui.app.app_frame_sample(view[0].target, i, &sample) == 1:
+        value:int = (sample.timing.paint_us + sample.timing.present_us) * graph.h / 16667
+        if value > graph.h: value = graph.h
+        gui.gui_rect(surface, graph.x + graph.w - (i + 1) * (scale + 1), graph.y + graph.h - value, scale, value, 0x69DDCE)
+        i += 1
+    ret 0
+
+fn _inspector_paint(window:*TzAppWindow, surface:*GuiSurface) -> int:
+    unsafe:
+        view:*TzLiveInspector = window[0].context as *TzLiveInspector
+        tree:*TzWidgetTree = &view[0].target[0].tree
+        bar:int = _inspector_scale(view, 46)
+        unit:int = _inspector_scale(view, 26)
+        pad:int = _inspector_scale(view, 12)
+        sidebar:int = surface[0].width / 3
+        gui.gui_clear(surface, 0x14202B)
+        gui.gui_rect(surface, 0, 0, surface[0].width, bar, 0x203041)
+        tabs:[str;4] = ["Pick widget", "Layout", "Styles", "Frames"]
+        i:int = 0
+        while i < 4:
+            left:int = i * _inspector_scale(view, 109)
+            if (i == 0 && view[0].picking) || i == view[0].tab + 1:
+                gui.gui_rect(surface, left, 0, _inspector_scale(view, 109), bar, 0x315361)
+            _inspector_text(surface, view, left + pad, (bar - unit) / 2, tabs[i], 0xEAF2F8)
+            i += 1
+        _inspector_text(surface, view, pad, bar + pad, "Widgets", 0xAABAC8)
+        top:int = bar + unit + pad
+        gui.gui_clip_set(surface, 0, top, sidebar, surface[0].height - top)
+        row:int = 0
+        i = 0
+        while i < tree[0].capacity:
+            widget:*TzWidget = &tree[0].widgets[i]
+            if widget[0].alive != 0:
+                if row >= view[0].first_widget:
+                    ty:int = top + (row - view[0].first_widget) * unit
+                    if ty >= surface[0].height: break
+                    if widget[0].id == view[0].selected: gui.gui_rect(surface, 0, ty, sidebar, unit, 0x315361)
+                    indent:int = 0
+                    parent:int = widget[0].parent_slot
+                    while parent >= 0 && indent < 5:
+                        parent = tree[0].widgets[parent].parent_slot
+                        indent += 1
+                    label:str = "Panel "
+                    if widget[0].kind == 2: label = "Label "
+                    if widget[0].kind == 3: label = "Button "
+                    _inspector_value(surface, view, pad + indent * pad, ty, label, widget[0].id)
+                row += 1
+            i += 1
+        gui.gui_clip_reset()
+        gui.gui_rect(surface, sidebar, bar, 1, surface[0].height - bar, 0x3C5264)
+        x:int = sidebar + pad
+        available:int = surface[0].width - x - pad
+        y:int = bar + pad
+        if available <= 0: ret 0
+        gui.gui_clip_set(surface, sidebar + 1, bar, surface[0].width - sidebar - 1, surface[0].height - bar)
+        defer gui.gui_clip_reset()
+        if view[0].tab == 2: ret _inspector_frames(surface, view, x, y, available)
+        slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, view[0].selected)
+        if slot < 0: ret _inspector_text(surface, view, x, y, "Select a widget to inspect", 0xAABAC8)
+        inspected:TzWidgetInspection
+        if inspect_widget(tree, view[0].selected, &inspected) != 0: ret -1
+        _inspector_value(surface, view, x, y, "Widget ", view[0].selected)
+        text:str = tree[0].widgets[slot].text as str
+        if text != 0: _inspector_text(surface, view, x, y + unit, text, 0xAABAC8)
+        if view[0].tab == 1: ret _inspector_style(surface, view, x, y + 2 * unit, available, tree, slot)
+        ret _inspector_layout(surface, view, x, y + 2 * unit, available, &inspected, tree)
+
+fn _pick_event(target:*TzAppWindow, event:*GuiEvent, context:*char) -> int:
+    unsafe:
+        view:*TzLiveInspector = context as *TzLiveInspector
+        if event[0].kind != TZ_EVENT_BUTTON || (!view[0].picking && !view[0].swallowing): ret 0
+        if (event[0].buttons & 1) != 0:
+            view[0].selected = inspector_select_at(&target[0].tree, event[0].x, event[0].y)
+            view[0].swallowing = true
+            view[0].picking = false
+            tzgui.app.app_invalidate_canvas(&view[0].window)
+        else:
+            if !view[0].swallowing: ret 0
+            view[0].swallowing = false
+        ret 1
+
+fn _inspector_event(window:*TzAppWindow, event:*GuiEvent) -> int:
+    unsafe:
+        view:*TzLiveInspector = window[0].context as *TzLiveInspector
+        surface:*GuiSurface = &window[0].native.surf
+        tree:*TzWidgetTree = &view[0].target[0].tree
+        if event[0].kind == TZ_EVENT_KEY:
+            key:int = event[0].key
+            if key >= 49 && key <= 51:
+                view[0].tab = key - 49
+                view[0].first_detail = 0
+            else if key == 80 || key == 112:
+                view[0].picking = !view[0].picking
+            else if key == 27:
+                view[0].picking = false
+            else:
+                ret 0
+            tzgui.app.app_invalidate_canvas(window)
+            ret 1
+        if event[0].kind == TZ_EVENT_SCROLL:
+            shift:int = 3
+            if event[0].data > 0: shift = -3
+            if event[0].x < surface[0].width / 3:
+                view[0].first_widget += shift
+                if view[0].first_widget < 0: view[0].first_widget = 0
+                if view[0].first_widget >= tree[0].widget_count && tree[0].widget_count > 0: view[0].first_widget = tree[0].widget_count - 1
+            else:
+                view[0].first_detail += shift
+                if view[0].first_detail < 0: view[0].first_detail = 0
+                if view[0].first_detail > 119: view[0].first_detail = 119
+            tzgui.app.app_invalidate_canvas(window)
+            ret 1
+        if event[0].kind != TZ_EVENT_BUTTON || (event[0].buttons & 1) == 0: ret 0
+        bar:int = _inspector_scale(view, 46)
+        if _inside(event[0].y, 0, bar):
+            item:int = event[0].x / _inspector_scale(view, 109)
+            if item == 0: view[0].picking = !view[0].picking
+            if item > 0 && item <= 3:
+                view[0].tab = item - 1
+                view[0].first_detail = 0
+        else:
+            top:int = bar + _inspector_scale(view, 38)
+            if event[0].y >= top && event[0].x < surface[0].width / 3:
+                row:int = (event[0].y - top) / _inspector_scale(view, 26) + view[0].first_widget
+                i:int = 0
+                while i < tree[0].capacity:
+                    if tree[0].widgets[i].alive != 0:
+                        if row == 0:
+                            view[0].selected = tree[0].widgets[i].id
+                            view[0].first_detail = 0
+                            break
+                        row -= 1
+                    i += 1
+        tzgui.app.app_invalidate_canvas(window)
+    ret 1
+
+fn _inspector_update(window:*TzAppWindow, data:*char) -> int:
+    unsafe:
+        view:*TzLiveInspector = data as *TzLiveInspector
+        target:*TzAppWindow = view[0].target
+        if target[0].closing != 0: ret tzgui.app.app_close(window)
+        revision:int = target[0].tree.render_revision
+        presented:int = target[0].present_count
+        if view[0].last_frame == presented && view[0].last_revision == revision: ret 0
+        view[0].last_frame = presented
+        view[0].last_revision = revision
+        if view[0].first_widget >= target[0].tree.widget_count: view[0].first_widget = 0
+        ret tzgui.app.app_invalidate_canvas(window)
+
+fn _inspector_closed(window:*TzAppWindow) -> int:
+    unsafe:
+        view:*TzLiveInspector = window[0].context as *TzLiveInspector
+        if view[0].target != 0:
+            tzgui.app.app_observe_events(view[0].target, 0 as fn(*TzAppWindow,*GuiEvent,*char)->int, view as *char)
+            if view[0].owns_trace: tzgui.app.app_trace_disable(view[0].target)
+        view[0].target = 0 as *TzAppWindow
+        view[0].owns_trace = false
+        ret 0
+
+fn inspector_open(view:*TzLiveInspector, target:*TzAppWindow) -> int:
+    if view == 0 || target == 0 || target[0].app == 0 || target[0].memory: ret -1
+    if view[0].window.app != 0:
+        if view[0].target != target: ret -1
+        ret 0
+    unsafe:
+        if tzgui.app.app_observe_events(target, _pick_event, view as *char) != 0: ret -2
+        enabled:int = tzgui.app.app_trace_enable(target)
+        if enabled < 0 || tzgui.app.app_open(target[0].app, &view[0].window, "TezzNative Inspector", 790, 580) != 0:
+            tzgui.app.app_observe_events(target, 0 as fn(*TzAppWindow,*GuiEvent,*char)->int, view as *char)
+            if enabled > 0: tzgui.app.app_trace_disable(target)
+            ret -2
+        view[0].target = target
+        view[0].owns_trace = enabled > 0
+        view[0].selected = target[0].tree.focus_id
+        view[0].window.context = view as *char
+        view[0].window.handlers = TzAppHandlers{paint:_inspector_paint, event:_inspector_event, close:_inspector_closed}
+        gui_win.fb_window_limits(480, 410, 0, 0)
+        owned:int = tzgui.app.app_set_owner(&view[0].window, target)
+        if owned != 0 || tzgui.app.app_timer(&view[0].window, 0, 100, 100, _inspector_update, view as *char, 0 as fn(*char)->int) < 0:
+            tzgui.app.app_close(&view[0].window)
+            ret -2
+        ret 0

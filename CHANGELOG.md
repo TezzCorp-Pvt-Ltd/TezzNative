@@ -8,6 +8,16 @@ support notes.
 
 **Current SDK release.** Release channel `release`, SDK API `v1`.
 
+### Live GUI tools and tests
+
+- Added a live desktop inspector with widget picking, overflow diagnostics,
+  resolved TCSS provenance, repaint regions, and frame history.
+- Added `tezz gui preview` with compatible TezzNative code reload,
+  host-owned component state, and an explicit restart for schema changes.
+- Added `tezz gui test` with a manual clock, synthetic input, widget
+  assertions, and deterministic PPM comparison. New GUI projects include
+  a preview component, a widget suite, and commands for running both.
+
 ### Retained layers and frame pacing
 
 - Added image, rounded shape, and UTF-8 text layers to X11 and Wayland, with

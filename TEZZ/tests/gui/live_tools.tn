@@ -1,0 +1,78 @@
+import "event"
+import "frame"
+import "gui"
+import "str"
+import "tzgui"
+import "tzgui.app"
+import "tzgui.inspector"
+import "tzgui.testing"
+
+fn delayed(window:*TzAppWindow, data:*char) -> int:
+    unsafe:
+        hits:*int = data as *int
+        hits[0] += 1
+    ret 0
+
+fn memory_contract(golden:str) -> int:
+    if golden == 0: ret 1
+    test:TzWidgetTest = TzWidgetTest{}
+    unsafe:
+        if tzgui.testing.test_open(&test, 144, 104) != 0: ret 2
+        defer tzgui.testing.test_close(&test)
+        if tzgui.app.app_trace_enable(&test.window) != 1: ret 3
+        tree:*TzWidgetTree = &test.window.tree
+        tzgui.tree_set_clear_color(tree, 0x142235)
+        spec:TzWidgetSpec = TzWidgetSpec{kind:1, visible:1, x:10, y:12, w:38, h:40, bg:0x447788}
+        id:int = tzgui.widget_add(tree, &spec)
+        if id <= 0 || tzgui.testing.test_pump(&test, 0) != 1: ret 4
+        surface:*GuiSurface = &test.window.native.surf
+        if tzgui.testing.screenshot_write(surface, golden) != 0: ret 5
+        if tzgui.testing.test_expect_screenshot(&test, golden, 0, 0) != 0: ret 6
+        sample:TzFrameSample
+        if tzgui.app.app_frame_sample(&test.window, 0, &sample) != 1 || sample.regions != 1 || sample.frame != 1 || sample.time_us != 0: ret 7
+        area:TzRect
+        if tzgui.app.app_frame_region(&test.window, 0, &area) != 1 || area.w != 144 || area.h != 104: ret 8
+        hits:int = 0
+        if tzgui.app.app_timer(&test.window, 0, 25, 0, delayed, (&hits) as *char, 0 as fn(*char)->int) < 1: ret 9
+        if tzgui.testing.test_pump(&test, 24) != 1 || hits != 0 || tzgui.testing.test_pump(&test, 1) != 1 || hits != 1: ret 10
+        if tzgui.app.app_frame_sample(&test.window, 0, &sample) != 1 || sample.frame != 1: ret 11
+        if tzgui.widget_update_bounds(tree, id, 24, 12, 38, 40) != 0 || tzgui.testing.test_pump(&test, 5) != 1: ret 12
+        delta:TzScreenshotDiff
+        changed:int = tzgui.testing.screenshot_compare(surface, golden, 0, &delta)
+        if changed <= 0 || delta.bounds.x != 10 || delta.bounds.w != 52 || delta.bounds.h != 40:
+            say("Unexpected screenshot diff ", changed, " bounds ", delta.bounds.x, " ", delta.bounds.y, " ", delta.bounds.w, " ", delta.bounds.h)
+            ret 13
+        if tzgui.app.app_frame_sample(&test.window, 0, &sample) != 1 || sample.frame != 2 || sample.time_us != 30000: ret 14
+        if tzgui.app.app_resize_memory(&test.window, 180, 110) != 0 || tzgui.testing.test_pump(&test, 0) != 1: ret 15
+        if tzgui.testing.screenshot_compare(surface, golden, 0, &delta) != -3: ret 16
+        tzgui.testing.test_expect(&test, hits == 1, "one-shot timer with manual clock")
+        ret tzgui.testing.test_result(&test)
+
+fn inspector_contract() -> int:
+    app:TzApp = TzApp{}
+    window:TzAppWindow = TzAppWindow{}
+    view:TzLiveInspector = TzLiveInspector{}
+    unsafe:
+        if tzgui.app.app_open(&app, &window, "Inspector contract target", 180, 140) != 0: ret 20
+        defer tzgui.app.app_deinit(&app)
+        spec:TzWidgetSpec = TzWidgetSpec{kind:2, visible:1, x:10, y:20, w:32, h:15, text:"A very long caption that needs more space"}
+        label:int = tzgui.widget_add(&window.tree, &spec)
+        if label <= 0 || tzgui.inspector.inspector_open(&view, &window) != 0: ret 21
+        if tzgui.app.app_step(&app) != 1 || view.window.present_count < 1: ret 22
+        info:TzWidgetInspection
+        if tzgui.inspector.inspect_widget(&window.tree, label, &info) != 0 || (info.overflow & TZ_INSPECT_TEXT_X) == 0: ret 23
+        view.picking = true
+        event:GuiEvent = GuiEvent{kind:TZ_EVENT_BUTTON, key:1, x:info.clip.x + 2, y:info.clip.y + 2, buttons:1}
+        if tzgui.app.app_send_event(&window, &event) != 0 || view.selected != label || view.picking: ret 24
+        event.buttons = 0
+        if tzgui.app.app_send_event(&window, &event) != 0 || view.swallowing: ret 25
+        if tzgui.app.app_step(&app) != 1 || view.window.present_count < 2: ret 26
+        if tzgui.app.app_close(&view.window) != 0 || tzgui.app.app_step(&app) != 1 || view.target != 0: ret 27
+        trace:TzFrameSample
+        if tzgui.app.app_frame_sample(&window, 0, &trace) != 0: ret 28
+    say("PASS interactive inspector selection, overflow, trace and cleanup")
+    ret 0
+
+fn main() -> int:
+    if str.str_eq(arg(0), "--inspector"): ret inspector_contract()
+    ret memory_contract(arg(0))
