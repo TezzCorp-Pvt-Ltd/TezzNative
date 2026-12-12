@@ -1,0 +1,368 @@
+// Paginated desktop documents use points. One point is 1/72 of an inch.
+import "frame"
+import "gui"
+import "gui_win"
+import "io"
+import "str"
+
+enum TzPrintStatus:
+    TZ_PRINT_CANCELLED = 0
+    TZ_PRINT_DONE = 1
+    TZ_PRINT_INVALID = -1
+    TZ_PRINT_MEMORY = -2
+    TZ_PRINT_UNAVAILABLE = -3
+    TZ_PRINT_OUTPUT_ERROR = -4
+let TZ_PRINT_MAX_PAGES:int = 512
+
+struct TzPrintPaper:
+    width:int
+    height:int
+    margin:int
+    density:int
+
+struct TzPrintFlow:
+    paper:TzPrintPaper
+    page:int
+    used:int
+
+struct TzPrintPage:
+    number:int
+    total:int
+    paper:TzPrintPaper
+    body:TzRect
+    surface:GuiSurface
+    priv canvas:*char
+
+struct TzPrintDocument:
+    title:str
+    paper:TzPrintPaper
+    pages:int
+    render:fn(*TzPrintPage,*char)->int
+    context:*char
+
+fn print_a4() -> TzPrintPaper:
+    ret TzPrintPaper{width:595, height:842, margin:36, density:2}
+
+fn print_letter() -> TzPrintPaper:
+    ret TzPrintPaper{width:612, height:792, margin:36, density:2}
+
+fn print_landscape(paper:TzPrintPaper) -> TzPrintPaper:
+    if paper.width >= paper.height: ret paper
+    ret TzPrintPaper{width:paper.height, height:paper.width, margin:paper.margin, density:paper.density}
+
+fn print_paper_valid(paper:TzPrintPaper) -> bool:
+    if paper.width < 144 || paper.width > 1200 || paper.height < 144 || paper.height > 1200: ret false
+    if paper.margin < 0 || paper.margin > 288 || paper.margin * 2 >= paper.width || paper.margin * 2 >= paper.height: ret false
+    ret paper.density >= 1 && paper.density <= 3
+
+fn print_document_valid(doc:*TzPrintDocument) -> bool:
+    if doc == 0 || doc[0].title == 0 || len(doc[0].title) < 1 || len(doc[0].title) > 1024: ret false
+    if !str.str_utf8_valid(doc[0].title) || !print_paper_valid(doc[0].paper): ret false
+    ret doc[0].pages > 0 && doc[0].pages <= TZ_PRINT_MAX_PAGES && doc[0].render != 0
+
+fn print_content(paper:TzPrintPaper) -> TzRect:
+    ret TzRect{x:paper.margin, y:paper.margin, w:paper.width - 2 * paper.margin, h:paper.height - 2 * paper.margin}
+
+fn print_flow_init(flow:*TzPrintFlow, paper:TzPrintPaper) -> int:
+    if flow == 0 || !print_paper_valid(paper): ret TZ_PRINT_INVALID
+    flow[0] = TzPrintFlow{paper:paper, page:1}
+    ret 0
+
+fn print_flow_break(flow:*TzPrintFlow) -> int:
+    if flow == 0 || flow[0].page < 1 || flow[0].page >= TZ_PRINT_MAX_PAGES: ret TZ_PRINT_INVALID
+    flow[0].page += 1
+    flow[0].used = 0
+    ret flow[0].page
+
+// Reserve a block on one page. A block that cannot fit on empty paper fails.
+fn print_flow_place(flow:*TzPrintFlow, height:int, gap:int, out:*TzRect) -> int:
+    if flow == 0 || out == 0 || flow[0].page < 1 || !print_paper_valid(flow[0].paper): ret TZ_PRINT_INVALID
+    body:TzRect = print_content(flow[0].paper)
+    if height < 1 || height > body.h || gap < 0 || gap > body.h: ret TZ_PRINT_INVALID
+    before:int = gap
+    if flow[0].used == 0: before = 0
+    if flow[0].used + before + height > body.h:
+        if print_flow_break(flow) < 0: ret TZ_PRINT_INVALID
+        before = 0
+    out[0] = TzRect{x:body.x, y:body.y + flow[0].used + before, w:body.w, h:height}
+    flow[0].used += before + height
+    ret flow[0].page
+
+fn print_page_open(page:*TzPrintPage, paper:TzPrintPaper) -> int:
+    if page == 0 || page[0].canvas != 0 || !print_paper_valid(paper): ret TZ_PRINT_INVALID
+    width:int = paper.width * paper.density
+    height:int = paper.height * paper.density
+    canvas:*char = gui_win.fb_print_canvas_open(width, height)
+    if canvas == 0: ret TZ_PRINT_MEMORY
+    pixels:*char = gui_win.fb_print_canvas_pixels(canvas)
+    surface:GuiSurface = GuiSurface{addr:pixels, width:width, height:height, pitch:width * 4, bpp:32}
+    page[0] = TzPrintPage{paper:paper, body:print_content(paper), canvas:canvas, surface:surface}
+    ret 0
+
+fn print_page_close(page:*TzPrintPage) -> int:
+    if page == 0 || page[0].canvas == 0: ret 0
+    gui_win.fb_print_canvas_close(page[0].canvas)
+    page[0] = TzPrintPage{}
+    ret 0
+
+fn print_page_render(page:*TzPrintPage, doc:*TzPrintDocument, number:int) -> int:
+    if !print_document_valid(doc) || page == 0 || page[0].canvas == 0 || number < 1 || number > doc[0].pages:
+        ret TZ_PRINT_INVALID
+    paper:TzPrintPaper = doc[0].paper
+    if page[0].paper.width != paper.width || page[0].paper.height != paper.height || page[0].paper.density != paper.density:
+        ret TZ_PRINT_INVALID
+    page[0].body = print_content(paper)
+    page[0].paper = paper
+    page[0].number = number
+    page[0].total = doc[0].pages
+    blank:[int;5] = [0, 0, page[0].surface.width, page[0].surface.height, 0xFFFFFF]
+    unsafe:
+        if gui_win.fb_print_canvas_fill(page[0].canvas, &blank[0]) != 0: ret TZ_PRINT_INVALID
+    draw:fn(*TzPrintPage,*char)->int = doc[0].render
+    ret draw(page, doc[0].context)
+
+fn _paper_clip(page:*TzPrintPage, source:TzRect, out:*TzRect) -> bool:
+    if page == 0 || page[0].canvas == 0 || source.x < -4096 || source.x > 4096 || source.y < -4096 || source.y > 4096: ret false
+    if source.w < 1 || source.w > 4096 || source.h < 1 || source.h > 4096: ret false
+    sheet:TzRect = TzRect{w:page[0].paper.width, h:page[0].paper.height}
+    unsafe:
+        ret frame.tz_rect_intersect(out, &source, &sheet) != 0
+
+fn print_rect(page:*TzPrintPage, bounds:TzRect, color:int) -> int:
+    clipped:TzRect
+    unsafe:
+        if !_paper_clip(page, bounds, &clipped): ret 0
+        d:int = page[0].paper.density
+        rect:[int;5] = [clipped.x * d, clipped.y * d, clipped.w * d, clipped.h * d, color]
+        ret gui_win.fb_print_canvas_fill(page[0].canvas, &rect[0])
+
+fn print_text(page:*TzPrintPage, bounds:TzRect, text:str, size:int, weight:int, color:int, family:str) -> int:
+    if page == 0 || page[0].canvas == 0 || text == 0 || size < 1 || size > 144 || weight < 100 || weight > 900:
+        ret TZ_PRINT_INVALID
+    clipped:TzRect
+    unsafe:
+        if !_paper_clip(page, bounds, &clipped): ret 0
+        d:int = page[0].paper.density
+        right:int = (clipped.x + clipped.w) * d
+        bottom:int = (clipped.y + clipped.h) * d
+        style:[int;9] = [bounds.x * d, bounds.y * d, color, size * d, weight, clipped.x * d, clipped.y * d, right, bottom]
+        ret gui_win.fb_print_canvas_text(page[0].canvas, text, family, &style[0], 0 as *int)
+
+fn print_measure(page:*TzPrintPage, text:str, size:int, weight:int, family:str, out:*TzRect) -> int:
+    if page == 0 || page[0].canvas == 0 || out == 0 || text == 0 || size < 1 || size > 144 || weight < 100 || weight > 900:
+        ret TZ_PRINT_INVALID
+    d:int = page[0].paper.density
+    style:[int;9] = [0, 0, 0, size * d, weight, 0, 0, 0, 0]
+    bounds:[int;4]
+    unsafe:
+        advance:int = gui_win.fb_print_canvas_text(page[0].canvas, text, family, &style[0], &bounds[0])
+        if advance < 0: ret TZ_PRINT_INVALID
+        out[0] = TzRect{w:(advance + d - 1) / d, h:(frame._tz_max(bounds[3], size * d) + d - 1) / d}
+    ret 0
+
+// Fit a rendered physical page inside the destination panel and paint its damaged part.
+fn print_page_preview(page:*TzPrintPage, surface:*GuiSurface, panel:TzRect, clip:TzRect) -> int:
+    if page == 0 || page[0].canvas == 0 || surface == 0 || surface[0].addr == 0 || surface[0].bpp != 32:
+        ret TZ_PRINT_INVALID
+    if panel.w <= 0 || panel.h <= 0: ret 0
+    w:int = panel.w
+    h:int = w * page[0].paper.height / page[0].paper.width
+    if h > panel.h:
+        h = panel.h
+        w = h * page[0].paper.width / page[0].paper.height
+    if w < 1 || h < 1: ret 0
+    x:int = panel.x + (panel.w - w) / 2
+    y:int = panel.y + (panel.h - h) / 2
+    rect:[int;8] = [x, y, w, h, clip.x, clip.y, clip.w, clip.h]
+    unsafe:
+        pixels:*u32 = surface[0].addr as *u32
+        ret gui_win.fb_print_canvas_preview(page[0].canvas, pixels, surface[0].width, surface[0].height, surface[0].pitch / 4, &rect[0])
+
+struct PrintPdf:
+    file:*File
+    failed:bool
+
+fn _pdf_put(pdf:*PrintPdf, value:str) -> int:
+    if pdf[0].failed: ret TZ_PRINT_OUTPUT_ERROR
+    if value == 0:
+        pdf[0].failed = true
+        ret TZ_PRINT_OUTPUT_ERROR
+    n:int = len(value)
+    unsafe:
+        if io.file_write(pdf[0].file, value as *char, n) != n: pdf[0].failed = true
+    ret 0
+
+fn _pdf_int(pdf:*PrintPdf, value:int) -> int:
+    text:str = str.int_to_str(value)
+    defer free(text)
+    ret _pdf_put(pdf, text)
+
+fn _pdf_object(pdf:*PrintPdf, positions:*int, id:int) -> int:
+    positions[id] = io.file_tell(pdf[0].file)
+    if positions[id] < 0 || positions[id] >= 10000000000: pdf[0].failed = true
+    _pdf_int(pdf, id)
+    ret _pdf_put(pdf, " 0 obj\n")
+
+fn _pdf_page(pdf:*PrintPdf, positions:*int, page:*TzPrintPage, id:int) -> int:
+    _pdf_object(pdf, positions, id)
+    _pdf_put(pdf, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ")
+    _pdf_int(pdf, page[0].paper.width)
+    _pdf_put(pdf, " ")
+    _pdf_int(pdf, page[0].paper.height)
+    _pdf_put(pdf, "] /Resources << /XObject << /Sheet ")
+    _pdf_int(pdf, id + 1)
+    _pdf_put(pdf, " 0 R >> >> /Contents ")
+    _pdf_int(pdf, id + 3)
+    _pdf_put(pdf, " 0 R >>\nendobj\n")
+    _pdf_object(pdf, positions, id + 1)
+    _pdf_put(pdf, "<< /Type /XObject /Subtype /Image /BitsPerComponent 8 /ColorSpace /DeviceRGB /Filter /RunLengthDecode /Width ")
+    _pdf_int(pdf, page[0].surface.width)
+    _pdf_put(pdf, " /Height ")
+    _pdf_int(pdf, page[0].surface.height)
+    _pdf_put(pdf, " /Length ")
+    _pdf_int(pdf, id + 2)
+    _pdf_put(pdf, " 0 R >>\nstream\n")
+    if pdf[0].failed: ret TZ_PRINT_OUTPUT_ERROR
+    length:int = gui_win.fb_print_encode_image(page[0].canvas, pdf[0].file[0].h)
+    if length < 1: ret TZ_PRINT_OUTPUT_ERROR
+    _pdf_put(pdf, "\nendstream\nendobj\n")
+    _pdf_object(pdf, positions, id + 2)
+    _pdf_int(pdf, length)
+    _pdf_put(pdf, "\nendobj\n")
+    _pdf_object(pdf, positions, id + 3)
+    ws:str = str.int_to_str(page[0].paper.width)
+    hs:str = str.int_to_str(page[0].paper.height)
+    defer free(ws)
+    defer free(hs)
+    if ws == 0 || hs == 0: ret TZ_PRINT_MEMORY
+    _pdf_put(pdf, "<< /Length ")
+    _pdf_int(pdf, len(ws) + len(hs) + len("q  0 0  0 0 cm\n/Sheet Do\nQ\n"))
+    _pdf_put(pdf, " >>\nstream\nq ")
+    _pdf_put(pdf, ws)
+    _pdf_put(pdf, " 0 0 ")
+    _pdf_put(pdf, hs)
+    _pdf_put(pdf, " 0 0 cm\n/Sheet Do\nQ\nendstream\nendobj\n")
+    if pdf[0].failed: ret TZ_PRINT_OUTPUT_ERROR
+    ret 0
+
+fn _pdf_finish(pdf:*PrintPdf, positions:*int, count:int) -> int:
+    cross:int = io.file_tell(pdf[0].file)
+    if cross < 0 || cross >= 10000000000: ret TZ_PRINT_OUTPUT_ERROR
+    _pdf_put(pdf, "xref\n0 ")
+    _pdf_int(pdf, count)
+    _pdf_put(pdf, "\n0000000000 65535 f \n")
+    i:int = 1
+    while i < count && !pdf[0].failed:
+        entry:[char;21] = ['0','0','0','0','0','0','0','0','0','0',' ','0','0','0','0','0',' ','n',' ',10 as char,0 as char]
+        offset:int = positions[i]
+        j:int = 9
+        while offset > 0:
+            entry[j] = (48 + offset % 10) as char
+            offset /= 10
+            j -= 1
+        unsafe:
+            _pdf_put(pdf, (&entry[0]) as str)
+        i += 1
+    _pdf_put(pdf, "trailer\n<< /Size ")
+    _pdf_int(pdf, count)
+    _pdf_put(pdf, " /Root 1 0 R >>\nstartxref\n")
+    _pdf_int(pdf, cross)
+    _pdf_put(pdf, "\n%%EOF\n")
+    if pdf[0].failed || io.file_flush(pdf[0].file) != 0: ret TZ_PRINT_OUTPUT_ERROR
+    ret TZ_PRINT_DONE
+
+fn _write_pdf(doc:*TzPrintDocument, first:int, last:int, file:*File, cancel:fn(*char)->bool, data:*char) -> int:
+    count:int = last - first + 1
+    objects:int = 3 + 4 * count
+    offsets:*int = malloc(objects * sizeof(int)) as *int
+    if offsets == 0: ret TZ_PRINT_MEMORY
+    defer free(offsets)
+    pdf:PrintPdf = PrintPdf{file:file}
+    page:TzPrintPage = TzPrintPage{}
+    unsafe:
+        status:int = print_page_open(&page, doc[0].paper)
+        if status < 0: ret status
+        defer print_page_close(&page)
+        _pdf_put(&pdf, "%PDF-1.4\n%\xE2\xE3\xCF\xD3\n")
+        _pdf_object(&pdf, offsets, 1)
+        _pdf_put(&pdf, "<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+        _pdf_object(&pdf, offsets, 2)
+        _pdf_put(&pdf, "<< /Type /Pages /Count ")
+        _pdf_int(&pdf, count)
+        _pdf_put(&pdf, " /Kids [")
+        i:int = 0
+        while i < count:
+            _pdf_int(&pdf, 3 + 4 * i)
+            _pdf_put(&pdf, " 0 R ")
+            i += 1
+        _pdf_put(&pdf, "] >>\nendobj\n")
+        i = 0
+        while i < count:
+            if pdf.failed: ret TZ_PRINT_OUTPUT_ERROR
+            if cancel != 0 && cancel(data): ret TZ_PRINT_CANCELLED
+            if print_page_render(&page, doc, first + i) < 0: ret TZ_PRINT_OUTPUT_ERROR
+            status = _pdf_page(&pdf, offsets, &page, 3 + 4 * i)
+            if status < 0: ret status
+            i += 1
+        if cancel != 0 && cancel(data): ret TZ_PRINT_CANCELLED
+        ret _pdf_finish(&pdf, offsets, objects)
+
+fn _range_valid(doc:*TzPrintDocument, first:int, last:int) -> bool:
+    ret print_document_valid(doc) && first >= 1 && last >= first && last <= doc[0].pages
+
+// Atomically replace the destination after the selected pages are complete.
+fn print_export_pdf(doc:*TzPrintDocument, first:int, last:int, path:str, cancel:fn(*char)->bool, data:*char) -> int:
+    if !_range_valid(doc, first, last) || path == 0 || len(path) == 0: ret TZ_PRINT_INVALID
+    if cancel != 0 && cancel(data): ret TZ_PRINT_CANCELLED
+    output:*char = gui_win.fb_print_output_open(path)
+    if output == 0: ret TZ_PRINT_OUTPUT_ERROR
+    file:File = File{h:gui_win.fb_print_output_file(output)}
+    unsafe:
+        status:int = _write_pdf(doc, first, last, &file, cancel, data)
+        commit:int = 0
+        if status == TZ_PRINT_DONE: commit = 1
+        if gui_win.fb_print_output_close(output, commit) < 0 && commit == 1: ret TZ_PRINT_OUTPUT_ERROR
+        ret status
+
+fn _print_windows(doc:*TzPrintDocument, first:int, last:int, cancel:fn(*char)->bool, data:*char) -> int:
+    settings:[int;3]
+    unsafe:
+        result:int = gui_win.fb_print_open(doc[0].title, first, last, doc[0].paper.width, doc[0].paper.height, &settings[0])
+        if result != TZ_PRINT_DONE: ret result
+        job:*char = settings[0] as *char
+        page:TzPrintPage = TzPrintPage{}
+        defer print_page_close(&page)
+        result = print_page_open(&page, doc[0].paper)
+        if result < 0:
+            gui_win.fb_print_win_close(job, 0)
+            ret result
+        number:int = settings[1]
+        while number <= settings[2]:
+            if cancel != 0 && cancel(data):
+                gui_win.fb_print_win_close(job, 0)
+                ret TZ_PRINT_CANCELLED
+            if print_page_render(&page, doc, number) < 0 || gui_win.fb_print_win_page(job, page.canvas) < 0:
+                gui_win.fb_print_win_close(job, 0)
+                ret TZ_PRINT_OUTPUT_ERROR
+            number += 1
+        if cancel != 0 && cancel(data):
+            gui_win.fb_print_win_close(job, 0)
+            ret TZ_PRINT_CANCELLED
+        if gui_win.fb_print_win_close(job, 1) < 0: ret TZ_PRINT_OUTPUT_ERROR
+    ret TZ_PRINT_DONE
+
+// Call on the UI thread with the intended owner window selected.
+fn print_dialog(doc:*TzPrintDocument, first:int, last:int, cancel:fn(*char)->bool, data:*char) -> int:
+    if !_range_valid(doc, first, last): ret TZ_PRINT_INVALID
+    if cancel != 0 && cancel(data): ret TZ_PRINT_CANCELLED
+    backend:int = gui_win.fb_print_backend()
+    if backend == 1: ret _print_windows(doc, first, last, cancel, data)
+    if backend != 2: ret TZ_PRINT_UNAVAILABLE
+    output:*char = gui_win.fb_print_output_open(0 as str)
+    if output == 0: ret TZ_PRINT_OUTPUT_ERROR
+    defer gui_win.fb_print_output_close(output, 0)
+    file:File = File{h:gui_win.fb_print_output_file(output)}
+    unsafe:
+        status:int = _write_pdf(doc, first, last, &file, cancel, data)
+        if status != TZ_PRINT_DONE: ret status
+        ret gui_win.fb_print_portal(doc[0].title, file.h)

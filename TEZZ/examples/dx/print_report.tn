@@ -1,0 +1,78 @@
+import "frame"
+import "str"
+import "tzgui.app"
+import "tzgui.print"
+import "tzgui.print_preview"
+
+struct ReportRow:
+    page:int
+    area:TzRect
+
+struct Report:
+    rows:[ReportRow;36]
+
+fn draw_report(page:*TzPrintPage, context:*char) -> int:
+    unsafe:
+        report:*Report = context as *Report
+        body:TzRect = page[0].body
+        header:TzRect = TzRect{x:body.x, y:20, w:body.w, h:32}
+        if tzgui.print.print_text(page, header, "Workshop inventory", 22, 700, 0x142532, "") < 0: ret -1
+        index:int = 0
+        while index < len(report[0].rows):
+            row:ReportRow = report[0].rows[index]
+            if row.page == page[0].number:
+                fill:int = 0xEAF4F5
+                if index % 2 == 1: fill = 0xF5F8FA
+                tzgui.print.print_rect(page, row.area, fill)
+                number:str = str.int_to_str(index + 1)
+                if number == 0: ret -1
+                defer free(number)
+                text:str = str.str_cat("Stock item ", number)
+                if text == 0: ret -1
+                defer free(text)
+                label:TzRect = TzRect{x:row.area.x + 8, y:row.area.y + 4, w:row.area.w / 2, h:row.area.h - 6}
+                if tzgui.print.print_text(page, label, text, 11, 500, 0x142532, "") < 0: ret -1
+                label.x = row.area.x + row.area.w - 100
+                label.w = 90
+                if tzgui.print.print_text(page, label, "In stock", 11, 400, 0x225845, "") < 0: ret -1
+            index += 1
+        number:str = str.int_to_str(page[0].number)
+        if number == 0: ret -1
+        defer free(number)
+        footer:str = str.str_cat3("Inventory report · Page ", number, "")
+        if footer == 0: ret -1
+        defer free(footer)
+        area:TzRect = TzRect{x:body.x, y:page[0].paper.height - 38, w:body.w, h:16}
+        ret tzgui.print.print_text(page, area, footer, 9, 400, 0x495763, "")
+
+fn main() -> int:
+    report:Report = Report{}
+    paper:TzPrintPaper = tzgui.print.print_a4()
+    paper.margin = 54
+    flow:TzPrintFlow = TzPrintFlow{}
+    unsafe:
+        if tzgui.print.print_flow_init(&flow, paper) < 0: ret 1
+        index:int = 0
+        while index < len(report.rows):
+            report.rows[index].page = tzgui.print.print_flow_place(&flow, 28, 2, &report.rows[index].area)
+            if report.rows[index].page < 1: ret 1
+            index += 1
+        doc:TzPrintDocument = TzPrintDocument{title:"Workshop inventory", paper:paper, pages:flow.page, render:draw_report, context:(&report) as *char}
+        if args_count() != 0:
+            if args_count() != 2 || !str.str_eq(arg(0), "--pdf"):
+                say("Usage: tezz run print_report.tn -- --pdf report.pdf")
+                ret 1
+            if tzgui.print.print_export_pdf(&doc, 1, doc.pages, arg(1), 0 as fn(*char)->bool, 0 as *char) != TZ_PRINT_DONE: ret 1
+            ret 0
+        app:TzApp = TzApp{}
+        defer tzgui.app.app_deinit(&app)
+        view:TzPrintPreview = TzPrintPreview{}
+        status:int = tzgui.print_preview.print_preview_open(&view, &app, 0 as *TzAppWindow, &doc)
+        if status != 0:
+            say("Could not open print preview. Status ", status)
+            ret 1
+        status = tzgui.app.app_run(&app)
+        if status < 0:
+            say("Print preview stopped. Status ", status)
+            ret 1
+    ret 0

@@ -8,6 +8,16 @@ support notes.
 
 **Current SDK release.** Release channel `release`, SDK API `v1`.
 
+### Desktop printing and service discovery
+
+- Added physical page sizes, reusable pagination, native-font page rendering,
+  a navigable preview, and PDF export that commits after the document is complete.
+- Added print submission through the Windows standard print dialog and the Linux
+  XDG Print portal. Applications can tell cancellation, service absence, and
+  output failure apart.
+- Linux file and print dialog capability flags follow the portal interfaces
+  available in the current session. The SDK includes a printable report example.
+
 ### Live GUI tools and tests
 
 - Added a live desktop inspector with widget picking, overflow diagnostics,

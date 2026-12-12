@@ -70,6 +70,52 @@ The generated suite contains opt-in fault cases
 - [Component catalog](GUI_COMPONENT_CATALOG.md)
 - [MSI and DEB packaging](../application/README.md#package-a-desktop-project)
 
+## Printing and print preview
+
+Run the printable inventory report from the source checkout.
+
+```text
+tezz run TEZZ/examples/dx/print_report.tn
+tezz run TEZZ/examples/dx/print_report.tn -- --pdf report.pdf
+```
+
+In an installed SDK, the same program is under `examples/dx/print_report.tn`.
+Use **Previous** and **Next**, or **Page Up** and **Page Down**, to inspect
+the pages. **All pages** toggles between the entire document and the current
+page. **Save PDF** opens the system file picker. **Print** opens the desktop
+print dialog. Direct PDF export also works headlessly.
+
+Import `tzgui.print` to construct a `TzPrintDocument`. Choose A4, Letter, a
+landscape variation, or a custom size. Dimensions and margins are in points.
+`print_flow_place` reserves a block on one page, starts a new page when a block
+would overflow, and returns its page number and bounds. Use `print_flow_break`
+for explicit breaks. The report example uses the resulting page numbers to
+repeat its heading and draw the correct rows on each sheet.
+
+The document callback receives the page number, count, and content bounds.
+`print_rect`, `print_text`, and `print_measure` draw and measure in points.
+Text uses system fonts. The offscreen page is reused for preview, PDF, and
+printing. Exported PDFs contain raster pages at 72, 144, or 216 DPI and
+retain the configured physical page dimensions.
+
+Import `tzgui.print_preview` to open a managed preview window inside an
+existing app. Keep the document and its callback context alive until the
+preview closes. `print_export_pdf` and `print_dialog` accept an inclusive,
+one-based page range. Both accept an optional cancellation callback that
+runs between pages. PDF export keeps the existing destination until the new
+document is complete. The result codes distinguish completion, cancellation,
+invalid input, allocation failure, service availability, and output failure.
+
+Call `print_dialog` on the UI thread with the intended owner window selected.
+Windows draws fitted pages into the selected printer's GDI device context.
+Linux submits the selected PDF pages to the desktop Print portal through a
+read-only descriptor. `TZ_GUI_CAP_PRINT_DIALOG` reports availability on a
+desktop window. The Linux file and print capabilities can change when the
+session's portal appears or exits. The print result reports submission to the
+service. Printer completion is managed by the operating system.
+[Windows printing API](https://learn.microsoft.com/en-us/windows/win32/printdocs/gdi-print-api-functions) ·
+[XDG Print portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Print.html)
+
 ## Desktop application contract
 
 Import `tzgui` for retained widgets, layout, focus, and partial redraws.

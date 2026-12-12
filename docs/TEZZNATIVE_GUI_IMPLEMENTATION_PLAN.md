@@ -730,17 +730,32 @@ backend. macOS verification remains deferred.
 
 ### Phase 21 · Desktop services and release verification
 
-**Status** · Planned. Phase 14 tracks the deferred macOS backend.
+**Status** · Implemented print and preview workflows and portable release gates.
+Physical-device and elevated Windows verification remain open.
 
-- Add a shared print and preview workflow with pagination and platform
-  dialogs. Verify document layout and cancellation on Windows and Linux.
-- Expand desktop service checks across Linux compositors, including portal,
-  notification, tray, file drag, and overlay availability.
-- Complete physical mixed-DPI and touchscreen verification and broader
-  assistive-technology checks. Exercise MSI and DEB installation, upgrade,
-  repair where supported, and removal, including elevated ARM64 Windows.
-- Publish verified Windows and Linux SDKs and packages with matched
-  runtimes, documented dependency baselines, and public checksums.
+- Shared TezzNative pagination uses physical page dimensions and margins.
+  A document callback draws the same page in the preview, PDF export, and
+  native print paths. PDF export commits after rendering the requested pages.
+  Windows uses the system print dialog and Linux uses the desktop Print portal.
+- PDF checks render portrait and landscape output with Poppler, verify page
+  selection and clipped previews, and check that cancellation and render
+  failures preserve an existing output file. Windows UI Automation and Linux
+  AT-SPI exercise the preview and native dialog cancellation.
+- X11, Weston, and Sway checks cover file and print portal discovery, early
+  replies, owner loss, notifications, and StatusNotifier activation. Separate
+  tests exercise X11 and Wayland file transfer and compositor-specific overlay
+  availability. Sway moves a window between 125% and 150% outputs.
+- Release checks validate matched runtime hashes and use the extracted SDKs
+  and application packages. The package gates cover Windows current-user MSI
+  installation, upgrade, repair and removal, and Linux DEB lifecycle. Linux
+  i386 uses an alternate install root and an i386 dependency sysroot.
+
+Remaining verification requires physical mixed-DPI displays, touchscreen
+input, manual screen-reader sessions, and an elevated ARM64 Windows session.
+Phase 14 tracks the deferred macOS backend.
+
+[Printing and print preview](GUI_CORE.md#printing-and-print-preview)
+[Package lifecycle gates](../application/README.md#verify-a-desktop-package-release)
 
 ## Desktop foundation · Phases 1–5
 

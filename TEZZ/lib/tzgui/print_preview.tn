@@ -1,0 +1,211 @@
+import "event"
+import "frame"
+import "gui"
+import "gui_win"
+import "str"
+import "tzgui"
+import "tzgui.app"
+import "tzgui.component"
+import "tzgui.controls"
+import "tzgui.print"
+
+struct TzPrintPreview:
+    window:TzAppWindow
+    priv document:*TzPrintDocument
+    priv page:TzPrintPage
+    priv buttons:[int;5]
+    priv counter:int
+    priv status:int
+    priv image:int
+    priv current_only:bool
+    priv layout_width:int
+    priv layout_height:int
+    priv layout_dpi:int
+
+fn _set_status(view:*TzPrintPreview, text:str) -> int:
+    unsafe:
+        ret tzgui.widget_set_text(&view[0].window.tree, view[0].status, text)
+
+fn _paint(tree:*TzWidgetTree, widget:int, surface:*GuiSurface, area:*TzRect, clip:*TzRect, data:*char) -> int:
+    unsafe:
+        view:*TzPrintPreview = data as *TzPrintPreview
+        ret tzgui.print.print_page_preview(&view[0].page, surface, area[0], clip[0])
+
+fn _controls(view:*TzPrintPreview) -> int:
+    a:str = str.int_to_str(view[0].page.number)
+    b:str = str.int_to_str(view[0].document[0].pages)
+    defer free(a)
+    defer free(b)
+    if a == 0 || b == 0: ret -1
+    count:str = str.str_cat3(a, " of ", b)
+    if count == 0: ret -1
+    defer free(count)
+    label:str = str.str_cat("Page ", count)
+    if label == 0: ret -1
+    defer free(label)
+    unsafe:
+        tree:*TzWidgetTree = &view[0].window.tree
+        tzgui.widget_set_text_copy(tree, view[0].counter, label)
+        previous:int = 0
+        next:int = 0
+        if view[0].page.number > 1: previous = 1
+        if view[0].page.number < view[0].document[0].pages: next = 1
+        tzgui.widget_set_enabled(tree, view[0].buttons[0], previous)
+        tzgui.widget_set_enabled(tree, view[0].buttons[1], next)
+        if tzgui.component.component_invalidate(tree, view[0].image) < 0: ret -1
+    ret 0
+
+fn _page(view:*TzPrintPreview, number:int) -> int:
+    if number < 1 || number > view[0].document[0].pages || number == view[0].page.number: ret 0
+    page:TzPrintPage = TzPrintPage{}
+    unsafe:
+        if tzgui.print.print_page_open(&page, view[0].document[0].paper) < 0:
+            _set_status(view, "Unable to allocate the page")
+            ret 0
+        if tzgui.print.print_page_render(&page, view[0].document, number) < 0:
+            tzgui.print.print_page_close(&page)
+            _set_status(view, "Unable to render the page")
+            ret 0
+        tzgui.print.print_page_close(&view[0].page)
+        view[0].page = page
+        _set_status(view, "")
+        ret _controls(view)
+
+fn _print_action(view:*TzPrintPreview, export:bool) -> int:
+    first:int = 1
+    last:int = view[0].document[0].pages
+    if view[0].current_only:
+        first = view[0].page.number
+        last = first
+    code:int = TZ_PRINT_CANCELLED
+    unsafe:
+        if export:
+            path:[char;4096]
+            size:int = tzgui.controls.path_dialog(&view[0].window, 2, "Save PDF", "PDF documents", "*.pdf", "pdf", &path[0], 4096)
+            if size > 0:
+                code = tzgui.print.print_export_pdf(view[0].document, first, last, (&path[0]) as str, 0 as fn(*char)->bool, 0 as *char)
+            else:
+                code = size
+        else:
+            if tzgui.app._select_window(&view[0].window) < 0: ret -1
+            code = tzgui.print.print_dialog(view[0].document, first, last, 0 as fn(*char)->bool, 0 as *char)
+    if code == TZ_PRINT_CANCELLED: ret _set_status(view, "Cancelled")
+    if code == TZ_PRINT_UNAVAILABLE: ret _set_status(view, "Desktop service unavailable")
+    if code < 0: ret _set_status(view, "Could not complete the output")
+    if export: ret _set_status(view, "PDF saved")
+    ret _set_status(view, "Sent to the print service")
+
+fn _activate(window:*TzAppWindow, widget:int) -> int:
+    unsafe:
+        view:*TzPrintPreview = window[0].context as *TzPrintPreview
+        if widget == view[0].buttons[0]: ret _page(view, view[0].page.number - 1)
+        if widget == view[0].buttons[1]: ret _page(view, view[0].page.number + 1)
+        if widget == view[0].buttons[2]:
+            view[0].current_only = !view[0].current_only
+            label:str = "All pages"
+            if view[0].current_only: label = "Current page"
+            ret tzgui.widget_set_text(&window[0].tree, widget, label)
+        if widget == view[0].buttons[3]: ret _print_action(view, false)
+        if widget == view[0].buttons[4]: ret _print_action(view, true)
+    ret 0
+
+fn _event(window:*TzAppWindow, event:*GuiEvent) -> int:
+    if event[0].kind != TZ_EVENT_KEY: ret 0
+    unsafe:
+        view:*TzPrintPreview = window[0].context as *TzPrintPreview
+        if event[0].key == 33:
+            _page(view, view[0].page.number - 1)
+            ret 1
+        if event[0].key == 34:
+            _page(view, view[0].page.number + 1)
+            ret 1
+        if event[0].key == 27:
+            tzgui.app.app_close(window)
+            ret 1
+    ret 0
+
+fn _layout(window:*TzAppWindow, resized:bool) -> int:
+    unsafe:
+        view:*TzPrintPreview = window[0].context as *TzPrintPreview
+        width:int = window[0].native.surf.width
+        height:int = window[0].native.surf.height
+        dpi:int = window[0].dpi
+        if view[0].layout_width == width && view[0].layout_height == height && view[0].layout_dpi == dpi: ret 0
+        view[0].layout_width = width
+        view[0].layout_height = height
+        view[0].layout_dpi = dpi
+        pad:int = frame._tz_max(4, 12 * dpi / 96)
+        line:int = frame._tz_max(16, 32 * dpi / 96)
+        gap:int = pad / 2
+        unit:int = frame._tz_max(1, (width - 2 * pad - 2 * gap) / 3)
+        right:int = pad + 2 * (unit + gap)
+        middle:int = pad + unit + gap
+        tree:*TzWidgetTree = &window[0].tree
+        tzgui.widget_update_bounds(tree, view[0].buttons[0], pad, pad, unit, line)
+        tzgui.widget_update_bounds(tree, view[0].buttons[1], middle, pad, unit, line)
+        tzgui.widget_update_bounds(tree, view[0].counter, right, pad, unit, line)
+        y:int = pad + line + gap
+        tzgui.widget_update_bounds(tree, view[0].buttons[2], pad, y, unit, line)
+        tzgui.widget_update_bounds(tree, view[0].buttons[3], middle, y, unit, line)
+        tzgui.widget_update_bounds(tree, view[0].buttons[4], right, y, unit, line)
+        y += line + gap
+        tzgui.widget_update_bounds(tree, view[0].status, pad, y, frame._tz_max(1, width - pad * 2), line)
+        y += line + gap
+        tzgui.widget_update_bounds(tree, view[0].image, pad, y, frame._tz_max(1, width - pad * 2), frame._tz_max(1, height - y - pad))
+    ret 0
+
+fn _closed(window:*TzAppWindow) -> int:
+    unsafe:
+        view:*TzPrintPreview = window[0].context as *TzPrintPreview
+        tzgui.print.print_page_close(&view[0].page)
+        view[0].document = 0 as *TzPrintDocument
+    ret 0
+
+fn _widget(tree:*TzWidgetTree, kind:int, text:str) -> int:
+    spec:TzWidgetSpec = TzWidgetSpec{kind:kind, visible:1, w:1, h:1, text:text, bg:0x29404F, fg:0xF4F8FA}
+    unsafe:
+        ret tzgui.widget_add(tree, &spec)
+
+// The caller keeps the document and its context available until the preview closes.
+fn print_preview_open(view:*TzPrintPreview, app:*TzApp, owner:*TzAppWindow, doc:*TzPrintDocument) -> int:
+    if view == 0 || app == 0 || view[0].window.app != 0 || !tzgui.print.print_document_valid(doc): ret -1
+    view[0] = TzPrintPreview{document:doc}
+    unsafe:
+        if tzgui.print.print_page_open(&view[0].page, doc[0].paper) < 0: ret -2
+        if tzgui.print.print_page_render(&view[0].page, doc, 1) < 0:
+            tzgui.print.print_page_close(&view[0].page)
+            ret -4
+        window:*TzAppWindow = &view[0].window
+        if tzgui.app.app_open(app, window, "Print preview", 620, 720) < 0:
+            tzgui.print.print_page_close(&view[0].page)
+            ret -3
+        window[0].context = view as *char
+        window[0].handlers = TzAppHandlers{activate:_activate, event:_event, prepare:_layout, close:_closed}
+        if owner != 0 && tzgui.app.app_set_owner(window, owner) < 0:
+            tzgui.app.app_close(window)
+            ret -1
+        tree:*TzWidgetTree = &window[0].tree
+        tzgui.tree_set_clear_color(tree, 0x182630)
+        controls:[str;5] = ["Previous", "Next", "All pages", "Print", "Save PDF"]
+        i:int = 0
+        while i < 5:
+            view[0].buttons[i] = _widget(tree, 3, controls[i])
+            if view[0].buttons[i] <= 0:
+                tzgui.app.app_close(window)
+                ret -2
+            i += 1
+        view[0].counter = _widget(tree, 2, "")
+        view[0].status = _widget(tree, 2, "")
+        panel:TzWidgetSpec = TzWidgetSpec{kind:1, visible:1, w:1, h:1, bg:0x182630}
+        view[0].image = tzgui.component.component_mount(tree, 1, &panel)
+        if view[0].counter <= 0 || view[0].status <= 0 || view[0].image <= 0:
+            tzgui.app.app_close(window)
+            ret -2
+        tzgui.component.component_borrow_state(tree, view[0].image, view as *char)
+        tzgui.component.component_on_paint(tree, view[0].image, _paint)
+        if tzgui.app._select_window(window) == 0:
+            if gui_win.fb_print_backend() == 0: _set_status(view, "No desktop print service is available")
+        if _controls(view) < 0:
+            tzgui.app.app_close(window)
+            ret -1
+    ret 0
