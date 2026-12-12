@@ -957,6 +957,35 @@ control APIs on the same application loop used by Notification Settings.
   state and the mounted panel IDs valid for the lifetime of the navigation.
   A previously focused widget in a page can regain focus on return.
 
+### Resizable split panes
+
+Import `tzgui.split` and initialize a `TzSplitSpec` with `split_spec()`.
+Pass the managed window, a component key, a `TzWidgetSpec` for the
+container, the split specification, and a zero-initialized `TzSplitPane`
+to `split_mount`. Mount content under `split.first` and `split.second`.
+The container owns the two panels and the divider. Remove `split.widget`
+to release the subtree. Keep the split record and accessible label alive
+as long as it is mounted.
+
+| Setting | Behavior |
+| --- | --- |
+| `axis` | `TZ_SPLIT_HORIZONTAL` arranges panes side by side. `TZ_SPLIT_VERTICAL` stacks them. Horizontal layouts follow the container's writing direction. |
+| `minimum_first`, `minimum_second`, and `divider_size` | Measured in logical pixels at 96 DPI. When the window is too small, the panes share the shortage and their content stays clipped. |
+| `stack_below` | A positive logical width at which a horizontal split switches to vertical. Zero keeps the requested axis. |
+| `position` | The preferred size of the first pane in thousandths of the available space. A value of `500` divides it equally. |
+
+Drag the divider with the mouse or a touch contact. Focus it with Tab
+and use the arrow keys along its axis. Home and End move to the allowed
+limits. Assistive technology can read and change the divider's range
+value. `split_position` returns the preferred position for saving app
+settings. Restore it with `split_set_position`, which schedules layout
+and returns `1` for a change, `0` for the same value, or `-1` on error.
+The preferred position survives a temporary size restriction.
+
+Open **Collections** in the Workspace example to resize the Folders
+and Bookmarks views. A narrow window stacks the same views and keeps
+their selection and scroll state.
+
 ### Virtual lists, trees, and tables
 
 `TzDataSource` specifies the row count, cell count, and callbacks. Supply one

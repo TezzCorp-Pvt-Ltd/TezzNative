@@ -10,7 +10,7 @@ capabilities before using controls backed by desktop services.
 | Flex and grid, design tokens, and localized layouts | [Notification settings](../TEZZ/examples/dx/native_theme.tn) and its [stylesheet](../TEZZ/examples/dx/native_theme.tcss) | `tzcss` |
 | Document editor, dialogs, and accessibility | [Retained Notes](../TEZZ/examples/dx/retained_notes.tn) | `tzgui.controls`, `tzgui.accessibility` |
 | Native overlays, menus, and interface counters | [Network Meter](../TEZZ/examples/dx/network_meter.tn) | `tzgui_native`, `gui_win`, `net` |
-| Native menus, editors, lists, and trees | [Workspace](../TEZZ/examples/dx/workspace.tn) | `tzgui.controls`, `gui_win` |
+| Native menus, editors, lists, trees, and resizable panes | [Workspace](../TEZZ/examples/dx/workspace.tn) | `tzgui.controls`, `tzgui.split`, `gui_win` |
 
 Use the [desktop API guide](GUI_CORE.md) for layout, focus, navigation,
 virtualized collections, animation, and desktop service contracts.

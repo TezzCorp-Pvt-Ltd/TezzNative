@@ -1,0 +1,112 @@
+import "event"
+import "frame"
+import "gui"
+import "tzgui"
+import "tzgui.app"
+import "tzgui.accessibility"
+import "tzgui.geometry"
+import "tzgui.split"
+
+fn snapshot(window:*TzAppWindow, split:*TzSplitPane, rects:*TzRect) -> bool:
+    unsafe:
+        tree:*TzWidgetTree = &window[0].tree
+        ret tzgui.widget_get_bounds(tree, split[0].first, rects) == 0 && tzgui.widget_get_bounds(tree, split[0].divider, rects + 1) == 0 && tzgui.widget_get_bounds(tree, split[0].second, rects + 2) == 0
+
+fn send(window:*TzAppWindow, kind:int, key:int, x:int, y:int, buttons:int) -> int:
+    unsafe:
+        ev:GuiEvent = GuiEvent{kind:kind, key:key, x:x, y:y, buttons:buttons}
+        ret tzgui.app.app_send_event(window, &ev)
+
+fn main() -> int:
+    unsafe:
+        app:TzApp = TzApp{}
+        window:TzAppWindow = TzAppWindow{}
+        split:TzSplitPane = TzSplitPane{}
+        if tzgui.app.app_open(&app, &window, "Split pane contract", 540, 380) != 0: ret 1
+        defer tzgui.app.app_deinit(&app)
+        tree:*TzWidgetTree = &window.tree
+        outer:TzWidgetSpec = TzWidgetSpec{visible:1, x:20, y:25, w:402, h:200, fg:0x93EED5}
+        spec:TzSplitSpec = tzgui.split.split_spec()
+        spec.minimum_first = 96
+        spec.minimum_second = 96
+        spec.stack_below = 300
+        spec.position = -1
+        if tzgui.split.split_mount(&window, 1, &outer, &spec, &split) != -1 || tree[0].widget_count != 0: ret 2
+        spec.position = 500
+        if tzgui.split.split_mount(&window, 1, &outer, &spec, &split) <= 0: ret 3
+        other:TzSplitPane = TzSplitPane{}
+        if tzgui.split.split_mount(&window, 1, &outer, &spec, &other) != -1 || tree[0].widget_count != 4: ret 4
+        overflowing:TzWidgetSpec = TzWidgetSpec{parent:split.first, kind:1, visible:1, w:500, h:40, bg:0xD84A61, z:5}
+        let child = tzgui.widget_add(tree, &overflowing)
+        if child <= 0 || tzgui.app.app_step(&app) != 1: ret 5
+        if tzgui.widget_update_bounds(tree, split.widget, outer.x, outer.y, outer.w, outer.h) < 0: ret 6
+        if send(&window, TZ_EVENT_WINDOW, TZ_WINDOW_DPI_CHANGED, 96, 96, 0) != 0 || tzgui.app.app_step(&app) != 1: ret 6
+        rects:[TzRect;3]
+        if !snapshot(&window, &split, &rects[0]): ret 7
+        if rects[0].x != 20 || rects[0].w != 195 || rects[1].x != 215 || rects[1].w != 12 || rects[2].x != 227 || rects[2].w != 195: ret 8
+        if tzgui.tree_hit_test(tree, rects[1].x + 1, rects[1].y + 5) != split.divider: ret 9
+        idle:int = window.present_count
+        if tzgui.app.app_step(&app) != 1 || window.present_count != idle: ret 10
+
+        let mouse_x = rects[1].x + 2
+        let mouse_y = rects[1].y + 48
+        if send(&window, TZ_EVENT_BUTTON, 0, mouse_x, mouse_y, 1) != 0 || tree[0].pointer_capture != split.divider: ret 11
+        if send(&window, TZ_EVENT_POINTER, 0, mouse_x + 40, mouse_y, 1) != 0 || send(&window, TZ_EVENT_POINTER, 0, mouse_x + 80, mouse_y, 1) != 0: ret 12
+        if send(&window, TZ_EVENT_BUTTON, 0, mouse_x + 80, mouse_y, 0) != 0 || tree[0].pointer_capture != 0: ret 13
+        if tzgui.app.app_step(&app) != 1 || !snapshot(&window, &split, &rects[0]) || rects[0].w != 275 || rects[2].w != 115: ret 14
+
+        if tzgui.app.app_focus(&window, 0) != 0 || send(&window, TZ_EVENT_KEY, 9, 0, 0, 0) != 0: ret 15
+        if tzgui.tree_focus_get(tree) != split.divider || send(&window, TZ_EVENT_KEY, 36, 0, 0, 0) != 0: ret 16
+        if tzgui.app.app_step(&app) != 1 || !snapshot(&window, &split, &rects[0]) || rects[0].w != 96: ret 17
+        if send(&window, TZ_EVENT_KEY, 39, 0, 0, 0) != 0 || tzgui.app.app_step(&app) != 1: ret 18
+        if !snapshot(&window, &split, &rects[0]) || rects[0].w <= 96: ret 19
+        ev:GuiEvent = GuiEvent{kind:TZ_EVENT_ACCESS, key:TZ_ACCESS_SET_VALUE, x:650, data:split.divider}
+        if tzgui.app.app_send_event(&window, &ev) != 0 || tzgui.app.app_step(&app) != 1: ret 20
+        if tzgui.split.split_position(&split) != 650 || tzgui.split.split_set_position(&split, 1001) != -1: ret 21
+        let divider_slot = tzgui.geometry._tree_widget_slot_by_id(tree, split.divider)
+        let semantics = tree[0].widgets[divider_slot].semantics
+        if semantics.role != TZ_ROLE_SLIDER || semantics.value != 651 || (semantics.actions & tzgui.accessibility.access_action_mask(TZ_ACCESS_SET_VALUE)) == 0: ret 22
+
+        if tzgui.widget_update_bounds(tree, split.widget, 20, 25, 270, 320) < 0 || tzgui.app.app_invalidate_layout(&window) != 0: ret 23
+        if tzgui.app.app_step(&app) != 1 || !snapshot(&window, &split, &rects[0]) || rects[0].w != 270 || rects[0].h != 200 || rects[1].y != 225 || rects[1].h != 12: ret 24
+        let touch_x = rects[1].x + 50
+        let touch_y = rects[1].y + 1
+        if send(&window, TZ_EVENT_TOUCH, 0, touch_x, touch_y, 1) != 0 || tree[0].pointer_capture != split.divider: ret 25
+        if send(&window, TZ_EVENT_TOUCH, 23, touch_x, touch_y + 100, 2) != 0 || tzgui.split.split_position(&split) != 650: ret 26
+        if send(&window, TZ_EVENT_TOUCH, 0, touch_x, touch_y - 45, 2) != 0 || tzgui.app.app_step(&app) != 1: ret 27
+        if !snapshot(&window, &split, &rects[0]) || rects[0].h != 155: ret 28
+        if send(&window, TZ_EVENT_WINDOW, TZ_WINDOW_INPUT_CANCEL, 0, 0, 0) != 0 || tree[0].pointer_capture != 0: ret 29
+        let saved = tzgui.split.split_position(&split)
+        if send(&window, TZ_EVENT_TOUCH, 0, touch_x, touch_y - 100, 2) != 0 || tzgui.split.split_position(&split) != saved: ret 30
+
+        if tzgui.widget_update_bounds(tree, split.widget, 20, 25, 402, 200) < 0: ret 31
+        let root_slot = tzgui.geometry._tree_widget_slot_by_id(tree, split.widget)
+        tree[0].widgets[root_slot].responsive.direction = 2
+        if tzgui.split.split_set_position(&split, 650) != 1 || tzgui.app.app_step(&app) != 1: ret 32
+        if !snapshot(&window, &split, &rects[0]) || rects[2].x != 20 || rects[0].x + rects[0].w != 422: ret 33
+        if tzgui.app.app_focus(&window, split.divider) != 0 || send(&window, TZ_EVENT_KEY, 37, 0, 0, 0) != 0: ret 34
+        if tzgui.split.split_position(&split) != 675: ret 35
+        if send(&window, TZ_EVENT_WINDOW, TZ_WINDOW_DPI_CHANGED, 144, 144, 0) != 0 || tzgui.app.app_step(&app) != 1: ret 36
+        if !snapshot(&window, &split, &rects[0]) || rects[0].h != 91 || rects[1].h != 18 || rects[2].h != 91: ret 37
+        if tzgui.split.split_position(&split) != 675: ret 38
+        if send(&window, TZ_EVENT_WINDOW, TZ_WINDOW_DPI_CHANGED, 96, 96, 0) != 0 || tzgui.app.app_step(&app) != 1: ret 39
+        if !snapshot(&window, &split, &rects[0]) || rects[0].w != 263 || rects[1].w != 12: ret 40
+
+        tree[0].widgets[root_slot].responsive.direction = 1
+        if tzgui.widget_update_bounds(tree, split.widget, 20, 25, 4800, 200) < 0 || tzgui.split.split_set_position(&split, 25) != 1: ret 41
+        if tzgui.app.app_step(&app) != 1 || !snapshot(&window, &split, &rects[0]) || rects[0].w != 120: ret 42
+        let wide_x = rects[1].x + 2
+        if send(&window, TZ_EVENT_BUTTON, 0, wide_x, mouse_y, 1) != 0 || send(&window, TZ_EVENT_BUTTON, 0, wide_x + 1, mouse_y, 0) != 0: ret 43
+        if tzgui.app.app_step(&app) != 1 || !snapshot(&window, &split, &rects[0]) || rects[0].w != 121: ret 44
+        if tzgui.widget_update_bounds(tree, split.widget, 20, 25, 402, 200) < 0 || tzgui.split.split_set_position(&split, 650) != 1: ret 45
+        nested:TzWidgetSpec = TzWidgetSpec{parent:split.first, visible:1, x:4, y:50, w:100, h:100, fg:0x93EED5}
+        spec.axis = TZ_SPLIT_VERTICAL
+        spec.minimum_first = 20
+        spec.minimum_second = 20
+        if tzgui.split.split_mount(&window, 2, &nested, &spec, &other) <= 0 || tzgui.app.app_step(&app) != 1: ret 46
+        if !snapshot(&window, &other, &rects[0]) || rects[0].x != 24 || rects[0].y != 75 || rects[0].h != 44 || rects[2].h != 44: ret 47
+        if tzgui.widget_update_bounds(tree, split.widget, 20, 25, 1, 1) < 0 || tzgui.app.app_invalidate_layout(&window) != 0 || tzgui.app.app_step(&app) != 1: ret 48
+        if !snapshot(&window, &split, &rects[0]) || rects[0].w != 1 || rects[0].h != 1 || tzgui.tree_hit_test(tree, rects[1].x, rects[1].y) > 0: ret 49
+        if tzgui.widget_remove(tree, split.widget) < 0 || tree[0].widget_count != 0 || tzgui.split.split_position(&split) != -1 || tzgui.split.split_position(&other) != -1: ret 50
+    say("PASS split layout, clipping, capture, keyboard, accessibility, DPI and lifetime")
+    ret 0

@@ -1,0 +1,294 @@
+import "event"
+import "frame"
+import "gui"
+import "tzgui.accessibility"
+import "tzgui.app"
+import "tzgui.component"
+import "tzgui.geometry"
+import "tzgui.interaction"
+import "tzgui.state"
+import "tzgui.widgets"
+
+enum TzSplitAxis:
+    TZ_SPLIT_HORIZONTAL = 1
+    TZ_SPLIT_VERTICAL = 2
+
+struct TzSplitSpec:
+    axis:int
+    position:int
+    minimum_first:int
+    minimum_second:int
+    divider_size:int
+    stack_below:int
+    label:str
+
+struct TzSplitPane:
+    widget:int
+    first:int
+    divider:int
+    second:int
+    window:*TzAppWindow
+    spec:TzSplitSpec
+    fraction:int
+    axis:int
+    reversed:bool
+    available:int
+    first_size:int
+    minimum:int
+    maximum:int
+    drag_kind:int
+    contact:int
+    grab:int
+
+fn split_spec() -> TzSplitSpec:
+    ret TzSplitSpec{axis:TZ_SPLIT_HORIZONTAL, position:500, minimum_first:80, minimum_second:80, divider_size:12, label:"Resize panes"}
+
+fn split_position(split:*TzSplitPane) -> int:
+    if split == 0 || split[0].widget == 0: ret -1
+    ret (split[0].fraction + 500) / 1000
+
+fn _set_fraction(split:*TzSplitPane, fraction:int) -> int:
+    if split[0].window[0].closing != 0: ret -1
+    if split[0].fraction == fraction: ret 0
+    if tzgui.app.app_invalidate_layout(split[0].window) != 0: ret -1
+    split[0].fraction = fraction
+    ret 1
+
+// The public position is in thousandths. Pointer motion keeps finer precision.
+fn split_set_position(split:*TzSplitPane, position:int) -> int:
+    if split == 0 || split[0].widget == 0 || position < 0 || position > 1000: ret -1
+    ret _set_fraction(split, position * 1000)
+
+fn _bounded(value:int, minimum:int, maximum:int) -> int:
+    ret frame._tz_max(minimum, frame._tz_min(value, maximum))
+
+fn _proportion(size:int, available:int) -> int:
+    ret (size * 1000 + available / 2) / available
+
+fn _preferred_size(split:*TzSplitPane) -> int:
+    ret _bounded((split[0].available * split[0].fraction + 500000) / 1000000, split[0].minimum, split[0].maximum)
+
+fn _end_drag(tree:*TzWidgetTree, split:*TzSplitPane) -> int:
+    split[0].drag_kind = 0
+    if tree[0].pointer_capture == split[0].divider:
+        tree[0].pointer_buttons = 0
+        tzgui.interaction.tree_capture_pointer(tree, 0)
+    if tree[0].pressed_id == split[0].divider:
+        tree[0].pressed_id = 0
+        if tree[0].hovered_id == split[0].divider: tree[0].hovered_id = 0
+        tzgui.component.component_invalidate(tree, split[0].divider)
+    ret 0
+
+fn _pane_bounds(tree:*TzWidgetTree, slot:int, parent:*TzWidget, area:*TzRect, horizontal:bool, reversed:bool, offset:int, length:int) -> int:
+    if slot < 0: ret 0
+    tree[0].widgets[slot].responsive.clip = 1
+    // A clipped one-pixel slot gives a collapsed pane no hit or focus area.
+    if length == 0:
+        ret tzgui.geometry._tree_apply_layout_bounds(tree, slot, parent[0].x + parent[0].w + parent[0].scroll_x, parent[0].y + parent[0].h + parent[0].scroll_y, 1, 1)
+    if horizontal:
+        if reversed: offset = area[0].w - offset - length
+        ret tzgui.geometry._tree_apply_layout_bounds(tree, slot, area[0].x + offset, area[0].y, length, area[0].h)
+    ret tzgui.geometry._tree_apply_layout_bounds(tree, slot, area[0].x, area[0].y + offset, area[0].w, length)
+
+fn _step(split:*TzSplitPane) -> int:
+    ret frame._tz_max(25, (999 + split[0].available) / split[0].available)
+
+fn _arrange(tree:*TzWidgetTree, parent_slot:int, area:*TzRect, children:*int, count:int, context:*char) -> int:
+    split:*TzSplitPane = context as *TzSplitPane
+    first_slot:int = -1
+    second_slot:int = -1
+    divider_slot:int = -1
+    i:int = 0
+    while i < count:
+        let slot = children[i]
+        let id = tree[0].widgets[slot].id
+        if id == split[0].first: first_slot = slot
+        else if id == split[0].second: second_slot = slot
+        else if id == split[0].divider: divider_slot = slot
+        i = i + 1
+    parent:*TzWidget = &tree[0].widgets[parent_slot]
+    parent[0].responsive.clip = 1
+    dpi:int = split[0].window[0].dpi
+    if dpi <= 0: dpi = 96
+    dpi = frame._tz_min(dpi, 4096)
+    axis:int = split[0].spec.axis
+    if axis == TZ_SPLIT_HORIZONTAL && area[0].w * 96 < split[0].spec.stack_below * dpi:
+        axis = TZ_SPLIT_VERTICAL
+    horizontal:bool = axis == TZ_SPLIT_HORIZONTAL
+    reversed:bool = horizontal && parent[0].resolved_direction == 2
+    extent:int = area[0].h
+    if horizontal: extent = area[0].w
+    divider:int = 0
+    available:int = 0
+    minimum:int = 0
+    maximum:int = 0
+    first:int = 0
+    if first_slot >= 0 && second_slot >= 0 && divider_slot >= 0:
+        divider = frame._tz_min(frame._tz_max(1, (split[0].spec.divider_size * dpi + 48) / 96), frame._tz_max(0, extent - 2))
+        available = extent - divider
+        minimum = frame._tz_max(1, (split[0].spec.minimum_first * dpi + 48) / 96)
+        let second_minimum = frame._tz_max(1, (split[0].spec.minimum_second * dpi + 48) / 96)
+        maximum = available - second_minimum
+        if minimum > maximum:
+            // When the window cannot fit both minima, share the shortage proportionally.
+            minimum = _bounded(available * minimum / (minimum + second_minimum), 1, frame._tz_max(1, available - 1))
+            maximum = minimum
+    else if first_slot >= 0:
+        first = extent
+    if split[0].drag_kind != 0 && (axis != split[0].axis || reversed != split[0].reversed || available != split[0].available || minimum == maximum):
+        _end_drag(tree, split)
+    split[0].axis = axis
+    split[0].reversed = reversed
+    split[0].available = available
+    split[0].minimum = minimum
+    split[0].maximum = maximum
+    if available > 0: first = _preferred_size(split)
+    split[0].first_size = first
+
+    if divider_slot >= 0 && available > 0:
+        let previous = tree[0].widgets[divider_slot].semantics
+        sem:TzSemantics = previous
+        sem.minimum = _proportion(minimum, available)
+        sem.maximum = _proportion(maximum, available)
+        sem.value = _proportion(first, available)
+        sem.step = _step(split)
+        sem.state = 0
+        sem.actions = tzgui.accessibility.access_action_mask(TZ_ACCESS_SET_VALUE) | tzgui.accessibility.access_action_mask(TZ_ACCESS_INCREMENT) | tzgui.accessibility.access_action_mask(TZ_ACCESS_DECREMENT)
+        if minimum == maximum:
+            sem.state = TZ_ACCESS_READONLY
+            sem.actions = 0
+        if sem.minimum != previous.minimum || sem.maximum != previous.maximum || sem.value != previous.value || sem.step != previous.step || sem.state != previous.state || sem.actions != previous.actions:
+            tzgui.accessibility.widget_set_semantics(tree, split[0].divider, &sem)
+    changed:int = _pane_bounds(tree, first_slot, parent, area, horizontal, reversed, 0, first)
+    changed = changed + _pane_bounds(tree, divider_slot, parent, area, horizontal, reversed, first, divider)
+    ret changed + _pane_bounds(tree, second_slot, parent, area, horizontal, reversed, first + divider, extent - first - divider)
+
+fn _paint(tree:*TzWidgetTree, id:int, surface:*GuiSurface, bounds:*TzRect, clip:*TzRect, context:*char) -> int:
+    let split = context as *TzSplitPane
+    let slot = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+    let color = tree[0].widgets[slot].fg
+    if split[0].axis == TZ_SPLIT_HORIZONTAL:
+        let width = frame._tz_min(2, bounds[0].w)
+        let length = frame._tz_min(32, bounds[0].h)
+        ret gui.gui_round_rect(surface, bounds[0].x + (bounds[0].w - width) / 2, bounds[0].y + (bounds[0].h - length) / 2, width, length, color, 1)
+    let height = frame._tz_min(2, bounds[0].h)
+    let length = frame._tz_min(32, bounds[0].w)
+    ret gui.gui_round_rect(surface, bounds[0].x + (bounds[0].w - length) / 2, bounds[0].y + (bounds[0].h - height) / 2, length, height, color, 1)
+
+fn _adjust(split:*TzSplitPane, event:*GuiEvent) -> int:
+    let key = event[0].key
+    let low = _proportion(split[0].minimum, split[0].available)
+    let high = _proportion(split[0].maximum, split[0].available)
+    position:int = _bounded(split_position(split), low, high)
+    step:int = _step(split)
+    if event[0].kind == TZ_EVENT_ACCESS:
+        if key == TZ_ACCESS_SET_VALUE: position = event[0].x
+        else if key == TZ_ACCESS_INCREMENT: position = position + step
+        else if key == TZ_ACCESS_DECREMENT: position = position - step
+        else: ret 0
+    else:
+        backward:int = tzgui.state._get_TZ_GUI_KEY_LEFT()
+        forward:int = tzgui.state._get_TZ_GUI_KEY_RIGHT()
+        if split[0].axis == TZ_SPLIT_VERTICAL:
+            backward = tzgui.state._get_TZ_GUI_KEY_UP()
+            forward = tzgui.state._get_TZ_GUI_KEY_DOWN()
+        if split[0].reversed: step = 0 - step
+        if key == backward: position = position - step
+        else if key == forward: position = position + step
+        else if key == 36: position = low
+        else if key == 35: position = high
+        else: ret 0
+    if split[0].minimum < split[0].maximum && split_set_position(split, _bounded(position, low, high)) < 0: ret -1
+    ret 1
+
+fn _input(tree:*TzWidgetTree, id:int, event:*GuiEvent, context:*char) -> int:
+    let split = context as *TzSplitPane
+    let kind = event[0].kind
+    if kind == TZ_EVENT_WINDOW && event[0].key == TZ_WINDOW_INPUT_CANCEL:
+        ret _end_drag(tree, split)
+    if split[0].drag_kind != 0 && tree[0].pointer_capture != id: _end_drag(tree, split)
+    if kind == TZ_EVENT_KEY && event[0].key == tzgui.state._get_TZ_GUI_KEY_ESCAPE() && split[0].drag_kind != 0:
+        _end_drag(tree, split)
+        ret 1
+    if split[0].available <= 0: ret 0
+    if kind == TZ_EVENT_KEY || kind == TZ_EVENT_ACCESS: ret _adjust(split, event)
+    touch:bool = kind == TZ_EVENT_TOUCH
+    if !touch && kind != TZ_EVENT_BUTTON && kind != TZ_EVENT_POINTER: ret 0
+    source:int = TZ_EVENT_BUTTON
+    if touch: source = TZ_EVENT_TOUCH
+    if split[0].drag_kind != 0 && (split[0].drag_kind != source || (touch && event[0].key != split[0].contact)): ret 1
+    held:bool = (event[0].buttons & 1) != 0
+    down:bool = held && kind == TZ_EVENT_BUTTON
+    if touch:
+        held = event[0].buttons != 3
+        down = event[0].buttons == 1
+    bounds:TzRect
+    let slot = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+    tzgui.geometry._tree_screen_rect(tree, slot, &bounds)
+    offset:int = event[0].x - bounds.x
+    if split[0].axis == TZ_SPLIT_VERTICAL: offset = event[0].y - bounds.y
+    if split[0].drag_kind == 0:
+        if !down || split[0].minimum == split[0].maximum: ret 0
+        if tzgui.app.app_focus(split[0].window, id) != 0: ret -1
+        tree[0].pointer_buttons = 1
+        if tzgui.interaction.tree_capture_pointer(tree, id) != 0:
+            tree[0].pointer_buttons = 0
+            ret 0
+        split[0].drag_kind = source
+        split[0].contact = event[0].key
+        split[0].grab = offset
+        tree[0].pressed_id = id
+        tzgui.geometry._tree_mark_interaction(tree, tree[0].hovered_id)
+        tree[0].hovered_id = id
+        tzgui.component.component_invalidate(tree, id)
+        ret 1
+    let movement = offset - split[0].grab
+    size:int = split[0].first_size + movement
+    if split[0].reversed: size = split[0].first_size - movement
+    size = _bounded(size, split[0].minimum, split[0].maximum)
+    if !held: _end_drag(tree, split)
+    if size != _preferred_size(split):
+        let fraction = (size * 1000000 + split[0].available / 2) / split[0].available
+        if _set_fraction(split, fraction) < 0: ret -1
+    ret 1
+
+fn _dispose(context:*char) -> int:
+    let split = context as *TzSplitPane
+    split[0] = TzSplitPane{}
+    ret 0
+
+// The caller keeps the split record and its accessible label alive until removal.
+fn split_mount(window:*TzAppWindow, key:int, bounds:*TzWidgetSpec, options:*TzSplitSpec, split:*TzSplitPane) -> int:
+    if window == 0 || window[0].app == 0 || window[0].closing != 0 || bounds == 0 || options == 0 || split == 0 || split[0].widget != 0: ret -1
+    let spec = options[0]
+    if spec.axis < TZ_SPLIT_HORIZONTAL || spec.axis > TZ_SPLIT_VERTICAL || spec.position < 0 || spec.position > 1000: ret -1
+    if spec.minimum_first < 0 || spec.minimum_first > 16384 || spec.minimum_second < 0 || spec.minimum_second > 16384 || spec.stack_below < 0 || spec.stack_below > 16384 || spec.divider_size < 1 || spec.divider_size > 128: ret -1
+    unsafe:
+        tree:*TzWidgetTree = &window[0].tree
+        if tzgui.component.component_find(tree, bounds[0].parent, key) > 0: ret -1
+        root:TzWidgetSpec = bounds[0]
+        root.kind = 1
+        let widget = tzgui.component.component_mount(tree, key, &root)
+        if widget <= 0: ret widget
+        node:TzWidgetSpec = TzWidgetSpec{parent:widget, kind:1, w:1, h:1, visible:1, bg:root.bg, fg:root.fg, z:root.z}
+        let first = tzgui.component.component_mount(tree, 1, &node)
+        node.kind = 3
+        let divider = tzgui.component.component_mount(tree, 2, &node)
+        node.kind = 1
+        let second = tzgui.component.component_mount(tree, 3, &node)
+        if first <= 0 || divider <= 0 || second <= 0:
+            tzgui.widgets.widget_remove(tree, widget)
+            ret -2
+        split[0] = TzSplitPane{widget:widget, first:first, divider:divider, second:second, window:window, spec:spec, fraction:spec.position * 1000}
+        tzgui.component.component_set_state(tree, widget, split as *char, _dispose)
+        tzgui.component.component_borrow_state(tree, divider, split as *char)
+        tzgui.component.component_on_input(tree, divider, _input)
+        tzgui.component.component_on_paint(tree, divider, _paint)
+        name:str = spec.label
+        if name == 0 || name[0] == 0: name = "Resize panes"
+        tzgui.accessibility.widget_set_accessible_name(tree, divider, name)
+        sem:TzSemantics = TzSemantics{role:TZ_ROLE_SLIDER}
+        tzgui.accessibility.widget_set_semantics(tree, divider, &sem)
+        tree[0].widgets[tzgui.geometry._tree_widget_slot_by_id(tree, widget)].component_arrange = _arrange
+    tzgui.app.app_invalidate_layout(window)
+    ret split[0].widget

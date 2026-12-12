@@ -545,6 +545,134 @@ plans because their windowing, input, packaging, and lifecycle differ.
 and platform checks on a real Mac, including VoiceOver, multiple displays,
 and the packaged app launch.
 
+## Desktop framework parity roadmap · December 12, 2026
+
+These phases build on the released Windows, X11, and Wayland desktop
+foundation. New controls and application logic use TezzNative. The runtime
+continues to implement the platform adapters. Track completed behavior and
+the verification scope under the phase that ships it.
+
+### Phase 15 · Workspace controls and layout persistence
+
+**Status** · In progress. Resizable split panes and the Workspace
+integration are implemented. Docking, saved layouts, and the remaining
+workspace controls are open.
+
+- Add horizontal and vertical split panes with minimum sizes, responsive
+  orientation, pointer and touch capture, keyboard resizing, and accessible
+  value actions. Use the control in the Workspace example.
+- Build dockable, floating, and tabbed tool panels. Save and restore layouts
+  with stable keys and recover from missing panels or displays.
+- Add searchable selection controls, date pickers, and reusable property
+  editor rows using the shared theme, input, and accessibility contracts.
+
+Verify small, restored, and mixed-scale windows, nested panels, preserved
+focus and component state, and complete keyboard operation. Use Qt's
+[dockable windows](https://doc.qt.io/qt-6/qdockwidget.html) as a behavior reference.
+
+The split-pane contract checks nesting, clipping, pixel-precise dragging,
+touch cancellation, keyboard limits, accessible range actions, DPI changes,
+and RTL movement. It passes in native and bytecode builds on Windows and
+on Linux X11, Weston, and Sway. An external AT-SPI client resized the
+Workspace divider and confirmed the selected folder stayed selected.
+[Split pane API](GUI_CORE.md#resizable-split-panes)
+
+### Phase 16 · Observable state and forms
+
+**Status** · Planned.
+
+- Add typed observable values and collections. Bind model properties to
+  text, values, visibility, and enablement across views.
+- Provide one-way and two-way bindings with validation, batched changes,
+  feedback-loop prevention, UI-thread delivery, and automatic cleanup when
+  the window or component closes.
+
+Verify two open views of one model, rejected edits, worker results, and
+subscription lifetime through removal and window closure.
+[WPF data binding](https://learn.microsoft.com/en-us/dotnet/desktop/wpf/data/)
+
+### Phase 17 · Large data and accessible grids
+
+**Status** · Planned.
+
+- Add incremental model changes and cancellable page requests for remote
+  data. Keep painting and input responsive during sort and filter operations.
+  Make column limits and index memory costs explicit and test wider tables.
+- Add reusable cell renderers and editors, interactive column resizing and
+  reordering, and stable selection and edit state across model changes.
+- Publish individual accessible table cells, column headers, coordinates and
+  actions. Keep accessibility identities stable as visible rows change.
+
+Verify a wide table, a paged model with delayed results, and keyboard and
+screen-reader navigation while filtering, sorting, editing, and scrolling.
+[JavaFX tables](https://openjfx.io/javadoc/26/javafx.controls/javafx/scene/control/TableView.html) ·
+[Qt accessible tables](https://doc.qt.io/qt-6/qaccessibletableinterface.html)
+
+### Phase 18 · Responsive styling, localization, and input
+
+**Status** · Planned.
+
+- Expand styling for retained controls and document which theme properties
+  transfer to native child controls. Add reusable style presets and expose
+  resolved constraints, clipping, and winning declarations to the inspector.
+- Add application message catalogs, plural selection, date and number
+  formatting, and locale-aware sorting and filtering. Exercise narrow
+  layouts, longer translations, RTL text, emoji, and grapheme-safe editing.
+- Expand live IME coverage across desktops. Add reusable gesture handling
+  for pinch, trackpad, and pen input, with capability checks and cancellation.
+
+Verify with live input methods, screen readers, and available physical touch
+and mixed-DPI devices. Record fixture and device results separately.
+[Flutter localization](https://docs.flutter.dev/ui/internationalization) ·
+[GTK gestures](https://docs.gtk.org/gtk4/class.GestureZoom.html)
+
+### Phase 19 · Retained rendering and frame pacing
+
+**Status** · Planned.
+
+- Add a retained GPU renderer shared across Windows and Linux with a
+  deterministic software fallback. Cover native child controls, clipping,
+  texture reuse, resource limits, device loss, and recovery.
+- Add opacity, transform, and color transitions. Match frame scheduling to
+  the display where the backend exposes timing, and honor reduced motion.
+- Benchmark startup, idle CPU and memory, p95 scroll and input latency, and
+  frame consistency. Compare matched Qt, Flutter, and Windows WPF workloads
+  using the same machine, display scale, content, and measurement points.
+
+Verify idle repaint behavior, sustained animation, mixed-DPI moves, and
+software fallback on older machines.
+[Qt Quick scene graph](https://doc.qt.io/qt-6/qtquick-visualcanvas-scenegraph.html)
+
+### Phase 20 · Live GUI tools and reusable tests
+
+**Status** · Planned.
+
+- Add an interactive widget and layout inspector with live selection,
+  overflow diagnostics, resolved styles, repaint regions, and frame traces.
+- Add component previews and state-preserving component-code reload where
+  compatible. Keep the existing asset reload and diagnose incompatible edits.
+- Ship a reusable widget test runner with deterministic input and time,
+  component assertions, screenshot comparisons, and desktop integration tests.
+
+Verify the toolchain with a fresh SDK project and use it to catch a known
+layout, paint, and input regression.
+[Flutter inspector](https://docs.flutter.dev/tools/devtools/inspector) ·
+[Flutter widget testing](https://docs.flutter.dev/testing/overview)
+
+### Phase 21 · Desktop services and release verification
+
+**Status** · Planned. Phase 14 tracks the deferred macOS backend.
+
+- Add a shared print and preview workflow with pagination and platform
+  dialogs. Verify document layout and cancellation on Windows and Linux.
+- Expand desktop service checks across Linux compositors, including portal,
+  notification, tray, file drag, and overlay availability.
+- Complete physical mixed-DPI and touchscreen verification and broader
+  assistive-technology checks. Exercise MSI and DEB installation, upgrade,
+  repair where supported, and removal, including elevated ARM64 Windows.
+- Publish verified Windows and Linux SDKs and packages with matched
+  runtimes, documented dependency baselines, and public checksums.
+
 ## Desktop foundation · Phases 1–5
 
 | Phase | Work | Acceptance |

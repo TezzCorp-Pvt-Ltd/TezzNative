@@ -69,6 +69,17 @@ def test_workspace(strict=False):
     closed = named(delivery, "Completed")
     act(closed, "select")
     until(lambda: closed.getState().contains(pyatspi.STATE_SELECTED), "selected tree row")
+
+    divider = named(root, "Resize Folders and Bookmarks", pyatspi.ROLE_SLIDER).queryValue()
+    before = folders.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+    start = divider.currentValue
+    target = min(start + 150, divider.maximumValue)
+    assert target > start
+    divider.currentValue = target
+    until(lambda: abs(divider.currentValue - target) <= 2, "split pane value change")
+    until(lambda: folders.queryComponent().getExtents(pyatspi.DESKTOP_COORDS) != before, "resized folders pane")
+    assert closed.getState().contains(pyatspi.STATE_SELECTED)
+
     act(delivery, "collapse")
     until(lambda: not delivery.getState().contains(pyatspi.STATE_EXPANDED), "collapsed branch")
 
@@ -107,7 +118,7 @@ def test_workspace(strict=False):
     until(lambda: ("Name accepted.", 1) in announcements or (not strict and any(
         message == "Name accepted." for message, _ in announcements)), "live success announcement")
     pyatspi.Registry.deregisterEventListener(on_announcement, "object:announcement", "object:visible-data-changed")
-    print("PASS external AT-SPI table, tree, range, native editor, form and live status")
+    print("PASS external AT-SPI table, tree, split pane, range, native editor, form and live status")
 
 
 def main():
