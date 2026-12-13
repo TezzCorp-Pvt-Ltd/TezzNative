@@ -10,6 +10,11 @@ support notes.
 
 ### TCSS Designer and Nova desktop
 
+- The Designer palette includes toggles, checkboxes, radio options,
+  sliders, and progress indicators. Preview components export the
+  configured values, groups, ranges, and steps as TezzNative source.
+- Nova supports minimizing, maximizing, and restoring windows using
+  the title bar, keyboard, and taskbar.
 - Added structural editing and TezzNative source export for preview
   components. Add, move, or remove widgets and edit captions with their
   own undo history.

@@ -137,12 +137,20 @@ leaves the last working grid visible.
 
 `--layout-output` opens a copy of a project specimen for structural
 editing. The designer captures its first layout at the initial viewport.
-Select a parent panel to add a panel, label, or button. **Move widget**
+Select a parent panel to add a panel, label, button, toggle, checkbox, radio
+option, slider, or progress indicator. **Move widget**
 lets you click a destination, or navigate to it and choose **Place widget**.
 Click the canvas background to move a widget to the root. Press Esc to
 cancel. **Remove widget** removes the selected subtree. Enter a caption
 in **Value** and choose **Set widget text** to change the visible text.
 **Undo layout** and **Redo layout** apply to structure and captions.
+
+For stateful controls, choose **Read control** to load the current settings
+into **Value**. Toggle and checkbox values are `0` or `1`. Radio settings
+use `group, selected`. Slider settings use `minimum, maximum, value, step`,
+and progress indicators use `minimum, maximum, value`. **Apply control**
+validates the complete entry and records one undo step. Selecting a radio
+option clears the other selected option in the same group.
 
 **Save layout** exports a new `.tn` component with a `describe_layout`
 function and a runnable preview. The file contains the captured structure,

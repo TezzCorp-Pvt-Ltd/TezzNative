@@ -18,6 +18,10 @@ Drag the lower-right handle to resize a Nova window. The compositor shows
 the proposed bounds during the drag and reflows the controls on release.
 Escape cancels the resize.
 
+Use the title-bar buttons or Alt+F9 and Alt+F10 to minimize and maximize.
+Select the taskbar entry to bring a minimized window back. Restoring a
+maximized view returns it to its previous size and position.
+
 The [reference desktop](../TEZZ/examples/tezzos/desktop.tn) uses the same
 TezzNative widgets, layout, focus, and editing API as hosted apps. It runs
 without a C runtime, desktop libraries, or an installed operating system.

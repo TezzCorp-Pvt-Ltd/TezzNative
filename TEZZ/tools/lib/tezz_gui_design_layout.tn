@@ -4,6 +4,16 @@ import "str"
 import "tzgui.preview"
 import "tzgui.state"
 
+enum TzLayoutWidget:
+    LAYOUT_PANEL = 1
+    LAYOUT_LABEL = 2
+    LAYOUT_BUTTON = 3
+    LAYOUT_TOGGLE = 4
+    LAYOUT_CHECKBOX = 5
+    LAYOUT_RADIO = 6
+    LAYOUT_SLIDER = 7
+    LAYOUT_PROGRESS = 8
+
 struct TzDesignLayout:
     path:str
     saved:str
@@ -89,7 +99,7 @@ fn _append_y(view:*TzPreviewFrame, parent:int) -> int:
     ret y
 
 fn layout_add(view:*TzPreviewFrame, selected:int, kind:int, width:int, height:int) -> int:
-    if view == 0 || kind < 1 || kind > 3: ret -1
+    if view == 0 || kind < LAYOUT_PANEL || kind > LAYOUT_PROGRESS: ret -1
     unsafe:
         parent:int = layout_container(view, selected)
         key:int = 1
@@ -100,35 +110,37 @@ fn layout_add(view:*TzPreviewFrame, selected:int, kind:int, width:int, height:in
             width = view[0].nodes[container].bounds.w
             height = view[0].nodes[container].bounds.h
             managed = view[0].nodes[container].layout != 0
-        name:str = "panel"
-        caption:str = ""
-        node_width:int = 200
-        node_height:int = 104
-        if kind == 2:
-            name = "label"
-            caption = "Label"
-            node_width = 132
-            node_height = 28
-        if kind == 3:
-            name = "button"
-            caption = "Button"
-            node_width = 132
-            node_height = 36
+        names:[str;8] = ["panel","label","button","toggle","checkbox","radio","slider","progress"]
+        captions:[str;8] = ["","Label","Button","Toggle","Checkbox","Radio option","Slider","Progress"]
+        heights:[int;8] = [104,28,36,36,36,36,52,48]
+        node_width:int = 132
+        if kind == LAYOUT_PANEL: node_width = 200
+        if kind >= LAYOUT_SLIDER: node_width = 220
+        node_height:int = heights[kind - 1]
         y:int = _append_y(view, parent)
         node_width = frame._tz_min(node_width, width - 16)
         if node_width < 32 || y > 8192 || (!managed && parent != 0 && y + node_height > height - 8): ret -2
         bounds:TzRect = TzRect{x:8,y:y,w:node_width,h:node_height}
-        index:int = tzgui.preview.preview_add(view, key, parent, kind, bounds, caption)
+        index:int
+        if kind < LAYOUT_BUTTON:
+            index = tzgui.preview.preview_add(view, key, parent, kind, bounds, captions[kind - 1])
+        else:
+            control:TzPreviewControlSpec = TzPreviewControlSpec{kind:kind - LAYOUT_BUTTON + TZ_CONTROL_BUTTON}
+            if kind == LAYOUT_RADIO: control.group = 1
+            if kind >= LAYOUT_SLIDER:
+                control.maximum = 100
+                control.value = 40
+                if kind == LAYOUT_SLIDER: control.step = 1
+            index = tzgui.preview.preview_add_control(view, key, parent, bounds, captions[kind - 1], control)
         if index < 0: ret -1
-        if kind == 1:
+        if kind == LAYOUT_PANEL:
             view[0].nodes[index].layout = tzgui.state._get_TZ_LAYOUT_COLUMN()
             view[0].nodes[index].gap = 8
             view[0].nodes[index].padding = 8
-        if kind == 3: view[0].nodes[index].control.kind = TZ_CONTROL_BUTTON
         suffix:str = str.int_to_str(key)
         if suffix == 0: ret -1
         defer free(suffix)
-        classes:str = str.str_cat3(name, "-", suffix)
+        classes:str = str.str_cat3(names[kind - 1], "-", suffix)
         if classes == 0: ret -1
         defer free(classes)
         if tzgui.preview.preview_classes(view, index, classes) != 0: ret -1
@@ -199,6 +211,98 @@ fn layout_caption(view:*TzPreviewFrame, key:int, caption:str) -> int:
         if str.str_eq(text as str, caption): ret 0
         memcpy(text, caption as *char, len(caption) + 1)
     ret 1
+
+fn layout_control_fields(kind:int) -> str:
+    if kind == TZ_CONTROL_TOGGLE || kind == TZ_CONTROL_CHECK: ret "Value (0 or 1)"
+    if kind == TZ_CONTROL_RADIO: ret "Group, selected (0 or 1)"
+    if kind == TZ_CONTROL_SLIDER: ret "Minimum, maximum, value, step"
+    if kind == TZ_CONTROL_PROGRESS: ret "Minimum, maximum, value"
+    ret ""
+
+struct LayoutNumbers:
+    values:[int;4]
+    count:int
+
+fn _numbers(text:str, out:*LayoutNumbers) -> bool:
+    if text == 0: ret false
+    i:int = 0
+    unsafe:
+        out[0].count = 0
+        while out[0].count < len(out[0].values):
+            while text[i] == ' ' || text[i] == '\t': i += 1
+            negative:bool = text[i] == '-'
+            if negative: i += 1
+            start:int = i
+            value:int = 0
+            while text[i] >= '0' && text[i] <= '9':
+                value = value * 10 + (text[i] as int - 48)
+                if value > 2000000000: ret false
+                i += 1
+            if start == i: ret false
+            if negative: value = -value
+            out[0].values[out[0].count] = value
+            out[0].count += 1
+            while text[i] == ' ' || text[i] == '\t': i += 1
+            if text[i] == 0: ret true
+            if text[i] != ',': ret false
+            i += 1
+    ret false
+
+fn layout_set_control(view:*TzPreviewFrame, key:int, input:str) -> int:
+    index:int = layout_index(view, key)
+    if index < 0: ret -1
+    unsafe:
+        previous:TzPreviewControlSpec = view[0].nodes[index].control
+        if len(layout_control_fields(previous.kind)) == 0: ret -1
+        values:LayoutNumbers = LayoutNumbers{}
+        if !_numbers(input, &values): ret -1
+        next:TzPreviewControlSpec = previous
+        expected:int = 1
+        next.value = values.values[0]
+        if previous.kind == TZ_CONTROL_RADIO:
+            expected = 2
+            next.group = values.values[0]
+            next.value = values.values[1]
+        else if previous.kind >= TZ_CONTROL_SLIDER:
+            expected = 3
+            next.minimum = values.values[0]
+            next.maximum = values.values[1]
+            next.value = values.values[2]
+            if previous.kind == TZ_CONTROL_SLIDER:
+                expected = 4
+                next.step = values.values[3]
+        if values.count != expected || !tzgui.preview._control_valid(next): ret -1
+        if previous.value == next.value && previous.group == next.group && previous.minimum == next.minimum && previous.maximum == next.maximum && previous.step == next.step: ret 0
+        if next.kind == TZ_CONTROL_RADIO && next.value != 0:
+            i:int = 0
+            while i < view[0].count:
+                if view[0].nodes[i].control.kind == TZ_CONTROL_RADIO && view[0].nodes[i].control.group == next.group:
+                    view[0].nodes[i].control.value = 0
+                i += 1
+        view[0].nodes[index].control = next
+    ret 1
+
+fn layout_control_text(control:TzPreviewControlSpec) -> str:
+    unsafe:
+        bytes:*char = malloc(64)
+        if bytes == 0: ret 0 as str
+        output:LayoutSource = LayoutSource{bytes:bytes,capacity:64}
+        if control.kind >= TZ_CONTROL_SLIDER:
+            _integer(&output,control.minimum)
+            _write(&output,", ")
+            _integer(&output,control.maximum)
+            _write(&output,", ")
+        if control.kind == TZ_CONTROL_RADIO:
+            _integer(&output,control.group)
+            _write(&output,", ")
+        _integer(&output,control.value)
+        if control.kind == TZ_CONTROL_SLIDER:
+            _write(&output,", ")
+            _integer(&output,control.step)
+        if output.failed:
+            free(bytes)
+            ret 0 as str
+        ret bytes as str
 
 struct LayoutSource:
     bytes:*char
