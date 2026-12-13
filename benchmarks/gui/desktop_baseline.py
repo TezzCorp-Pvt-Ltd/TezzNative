@@ -87,7 +87,7 @@ def notification_settings(source):
         ev.buttons = 0
         if tzgui.app.app_send_event(&window, &ev) != 0 || view.enabled != 0: ret 23
 
-        editor:int = gui_win.fb_edit_add(20, 360, 180, 30, 0, 100)
+        editor:int = gui_win.fb_edit_add(20, window.tree.height - 40, 180, 30, 0, 100)
         if editor <= 0 || gui_win.fb_edit_set_text(editor, "Draft notification") < 0: ret 24
         if gui_win.fb_edit_focus(editor) < 0 || gui_win.fb_edit_select(editor, 2, 5) < 0: ret 25
         if notification_action(&window, view.theme_button) != 0 || tzgui.app.app_step(&app) != 1: ret 26
@@ -413,7 +413,8 @@ def main():
                        encoding="utf-8")
     for source in (TESTS / "desktop_framework.tn", TESTS / "desktop_work.tn",
                    regression / "tzgui_data_index.tn",
-                   regression / "tzcss_responsive.tn", TESTS / "overflow.tn", settings, workspace_source, compact):
+                   regression / "tzcss_responsive.tn", TESTS / "overflow.tn",
+                   TESTS / "compact_toolbar.tn", settings, workspace_source, compact):
         for command in ([args.compiler, "run", source, "--bc"], [build(source)]):
             print(run(command).strip(), flush=True)
 

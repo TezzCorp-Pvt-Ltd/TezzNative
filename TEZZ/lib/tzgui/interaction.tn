@@ -118,62 +118,78 @@ fn tree_pressed_get(tree:*TzWidgetTree) -> int:
     ret 0
   ret tree[0].pressed_id
 
+fn _focus_offset(start:int, length:int, offset:int, extent:int, viewport:int, before:int, after:int) -> int:
+  if extent <= viewport: ret 0
+  // Respect the viewport's insets when there is enough space for the ring.
+  before = frame._tz_max(before, 2)
+  after = frame._tz_max(after, 2)
+  if length + before + after > viewport:
+    before = frame._tz_min(2, frame._tz_max(0, (viewport - length) / 2))
+    after = before
+  if start - before < offset || length > viewport: offset = start - before
+  else if start + length + after > offset + viewport: offset = start + length + after - viewport
+  ret tzgui.geometry._tree_scroll_clamp(offset, extent, viewport)
+
+// Project from the innermost viewport outwards. Check the whole chain
+// before changing any offsets so a clipped candidate never moves the view.
+fn _focus_path(tree:*TzWidgetTree, slot:int, apply:bool) -> bool:
+  if slot < 0 || tree[0].widgets[slot].focusable == 0: ret false
+  if tzgui.geometry._tree_effective_visible(tree, slot) == 0 || tzgui.geometry._tree_effective_enabled(tree, slot) == 0: ret false
+  if !tzgui.geometry._tree_is_within(tree, slot, tree[0].focus_scope): ret false
+  item:*TzWidget = &tree[0].widgets[slot]
+  bounds:TzRect = TzRect{x:item[0].x, y:item[0].y, w:item[0].w, h:item[0].h}
+  current:int = item[0].parent_slot
+  while current >= 0:
+    parent:*TzWidget = &tree[0].widgets[current]
+    ancestor:int = parent[0].parent_slot
+    if tzgui.geometry._tree_clips_children(parent):
+      view:TzRect = TzRect{x:parent[0].x, y:parent[0].y}
+      tzgui.geometry._tree_viewport_size(parent, &view)
+      x:int = _focus_offset(bounds.x - view.x, bounds.w, parent[0].scroll_x, parent[0].scroll_width, view.w, parent[0].pad_left, parent[0].pad_right)
+      y:int = _focus_offset(bounds.y - view.y, bounds.h, parent[0].scroll_y, parent[0].scroll_height, view.h, parent[0].pad_top, parent[0].pad_bottom)
+      bounds.x -= x
+      bounds.y -= y
+      if frame.tz_rect_intersect(&bounds, &bounds, &view) == 0: ret false
+      if apply && (x != parent[0].scroll_x || y != parent[0].scroll_y):
+        _scroll_set(tree, current, x, y)
+    current = ancestor
+  window:TzRect = TzRect{w:tree[0].width, h:tree[0].height}
+  ret frame.tz_rect_intersect(&bounds, &bounds, &window) != 0
+
+fn tree_focus_reveal(tree:*TzWidgetTree, widget_id:int) -> int:
+  if tree == 0: ret -1
+  slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, widget_id)
+  if !_focus_path(tree, slot, false) || !_focus_path(tree, slot, true): ret -2
+  ret tree_focus_set(tree, widget_id)
+
+fn _focus_before(tree:*TzWidgetTree, a:int, b:int, reverse:int) -> bool:
+  left:*TzWidget = &tree[0].widgets[a]
+  right:*TzWidget = &tree[0].widgets[b]
+  if left[0].tab_index != right[0].tab_index:
+    if reverse != 0: ret left[0].tab_index > right[0].tab_index
+    ret left[0].tab_index < right[0].tab_index
+  if reverse != 0: ret left[0].order > right[0].order
+  ret left[0].order < right[0].order
+
 fn tree_focus_next(tree:*TzWidgetTree, reverse:int) -> int:
-  if tree == 0:
-    ret 0 - 1
-  slots:*int = tree[0].scratch
-  n:int = 0
+  if tree == 0: ret -1
+  current:int = tzgui.geometry._tree_widget_slot_by_id(tree, tree[0].focus_id)
+  first:int = -1
+  next_slot:int = -1
   i:int = 0
   while i < tree[0].capacity:
-    if tree[0].widgets[i].alive != 0 && _tree_can_focus(tree, i) != 0:
-      slots[n] = i
-      n = n + 1
-    i = i + 1
-  if n <= 0:
+    if tree[0].widgets[i].alive != 0 && _focus_path(tree, i, false):
+      if first < 0 || _focus_before(tree, i, first, reverse): first = i
+      if current >= 0 && _focus_before(tree, current, i, reverse):
+        if next_slot < 0 || _focus_before(tree, i, next_slot, reverse): next_slot = i
+    i += 1
+  if next_slot < 0: next_slot = first
+  if next_slot < 0:
     tree_focus_set(tree, 0)
     ret 0
-  i = 1
-  while i < n:
-    key_slot:int = slots[i]
-    j:int = i - 1
-    while j >= 0:
-      prev_slot:int = slots[j]
-      prev_tab:int = tree[0].widgets[prev_slot].tab_index
-      key_tab:int = tree[0].widgets[key_slot].tab_index
-      if prev_tab < key_tab || (prev_tab == key_tab && tree[0].widgets[prev_slot].order < tree[0].widgets[key_slot].order):
-        break
-      slots[j + 1] = slots[j]
-      j = j - 1
-    slots[j + 1] = key_slot
-    i = i + 1
-  current_idx:int = 0 - 1
-  i = 0
-  while i < n:
-    if tree[0].widgets[slots[i]].id == tree[0].focus_id:
-      current_idx = i
-      break
-    i = i + 1
-  step:int = 1
-  while step <= n:
-    next_idx:int = 0
-    if reverse != 0:
-      if current_idx < 0:
-        next_idx = n - step
-      else:
-        next_idx = current_idx - step
-        if next_idx < 0:
-          next_idx = next_idx + n
-    else:
-      if current_idx < 0:
-        next_idx = step - 1
-      else:
-        next_idx = current_idx + step
-        if next_idx >= n:
-          next_idx = next_idx - n
-    if tree_focus_set(tree, tree[0].widgets[slots[next_idx]].id) == 0:
-      ret tree[0].widgets[slots[next_idx]].id
-    step = step + 1
-  ret 0
+  id:int = tree[0].widgets[next_slot].id
+  if !_focus_path(tree, next_slot, true) || tree_focus_set(tree, id) != 0: ret 0
+  ret id
 
 fn widget_set_focusable(tree:*TzWidgetTree, widget_id:int, focusable:int) -> int:
   if tree == 0:

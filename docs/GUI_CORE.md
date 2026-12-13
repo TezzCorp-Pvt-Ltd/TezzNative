@@ -1209,7 +1209,12 @@ content rectangle is clipped. Logical inline edges take precedence over the
 corresponding physical edge.
 
 Flex wrapping makes a new line when the next item, its margins, and the gap
-exceed the available main axis. Grow and shrink respect min/max sizes and
+exceed the available main axis. A row with `height: auto` at the root,
+in an absolute container, or in a Flex column measures its visible children
+at the available width. Its height includes the tallest child on each line,
+child margins, gaps between lines, and the row's top and bottom padding.
+Use intrinsic or fixed child heights to avoid a percentage depending on
+the height being measured. Grow and shrink respect min/max sizes and
 redistribute an unused share. Grid accepts 16 explicit tracks per axis using
 fixed lengths, `auto`, positive whole `fr` weights, and `minmax(min, max)`.
 The lower limit is a length or automatic intrinsic size, and the upper limit
@@ -1244,7 +1249,22 @@ size to a rich editor's current selection when the app explicitly requests it.
 Resize [Notification Settings](../TEZZ/examples/dx/native_theme.tn) or switch
 between English, German and Arabic, light, dark and high contrast, and normal
 and reduced motion. Its [TCSS source](../TEZZ/examples/dx/native_theme.tcss)
-shows a responsive Grid nested in Flex. Run the example from the repository
+uses `tz-toolbar` on a panel and `tz-button tz-compact` on each control.
+The toolbar wraps with an 8 dp gap and 12 dp padding by default. The compact
+variant has a 32 dp minimum height and grows for wrapped text. Regular
+`tz-button` controls retain their 46 dp minimum. For a toolbar that adapts
+to translated labels, bind the buttons with the panel's class in their scope.
+
+```css
+@design;
+.preferences .tz-button {
+    inline-size: max-content;
+    max-inline-size: 100%;
+    flex-grow: 1;
+}
+```
+
+Run the example from the repository
 or SDK root so it can load its stylesheet.
 
 ```powershell
@@ -2111,6 +2131,13 @@ Touch dragging pans the viewport and cancels the initial button press when
 the gesture crosses its movement threshold. A tap still activates a button.
 Painting, pointer hit testing and keyboard focus all respect ancestor clips.
 Update the content dimensions if the application scales them on window resize.
+
+Tab and Shift+Tab scroll nested viewports to reveal the next enabled
+control, allowing room for the focus outline and panel padding. To restore
+keyboard focus after a layout change, use
+`tzgui.tree_focus_reveal(&tree, widget_id)`. It checks that the control
+is reachable before scrolling. Use `tree_focus_set` when the control must
+already be visible and scrolling would be disruptive.
 
 Call `widget_set_scrollbars(&tree, panel_id, 12)` to enable scrollbars with a
 12-pixel gutter on each overflowing axis. Pass zero to hide the bars. The

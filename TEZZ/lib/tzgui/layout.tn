@@ -436,6 +436,20 @@ struct TzFlexLine:
   count:int
   wrap:bool
 
+fn _flex_cross_size(panel:*TzWidget, item:*TzWidget, row:bool, room:int, align:int) -> int:
+  size:int = item[0].layout_w
+  minimum:int = item[0].limit_w_min
+  maximum:int = item[0].limit_w_max
+  length:int = item[0].responsive.width
+  if row:
+    size = item[0].layout_h
+    minimum = item[0].limit_h_min
+    maximum = item[0].limit_h_max
+    length = item[0].responsive.height
+  if align == 3 || length == tzgui.state._get_TZ_LENGTH_FILL(): ret _layout_bound(room, minimum, maximum)
+  if size > room && panel[0].responsive.dpi > 0 && panel[0].responsive.clip != 0: ret _layout_bound(room, minimum, 0)
+  ret size
+
 fn _layout_flex_line(tree:*TzWidgetTree, panel:*TzWidget, children:*int, sizes:*int, line:*TzFlexLine, changed:*int) -> int:
   row:bool = panel[0].layout_mode == 1
   rtl:bool = panel[0].resolved_direction == 2
@@ -448,7 +462,7 @@ fn _layout_flex_line(tree:*TzWidgetTree, panel:*TzWidget, children:*int, sizes:*
     cross = line[0].h
   _flex_sizes(tree, children, sizes, count, main - gap * (count - 1), row)
   free_space:int = main - gap * (count - 1)
-  if line[0].wrap: cross = 1
+  if line[0].wrap || changed == 0: cross = 1
   i:int = 0
   while i < count:
     item:*TzWidget = &tree[0].widgets[children[i]]
@@ -458,8 +472,9 @@ fn _layout_flex_line(tree:*TzWidgetTree, panel:*TzWidget, children:*int, sizes:*
       item[0].layout_h = _layout_bound(_layout_height(tree, children[i], sizes[i], line[0].h, item[0].responsive.height, item[0].layout_h), item[0].limit_h_min, item[0].limit_h_max)
     natural:int = item[0].layout_w + _flex_margin(item, true)
     if row: natural = item[0].layout_h + _flex_margin(item, false)
-    if line[0].wrap && cross < natural: cross = natural
+    if (line[0].wrap || changed == 0) && cross < natural: cross = natural
     i = i + 1
+  if changed == 0: ret cross
   if line[0].wrap && rtl && !row: line[0].x = line[0].x - cross
   if free_space < 0: free_space = 0
   cursor:int = 0
@@ -478,21 +493,10 @@ fn _layout_flex_line(tree:*TzWidgetTree, panel:*TzWidget, children:*int, sizes:*
       if row: before = item[0].margin_right
       else: cross_before = item[0].margin_right
     main_offset:int = cursor + before
-    cross_size:int = item[0].layout_w
-    fill_cross:bool = item[0].responsive.width == tzgui.state._get_TZ_LENGTH_FILL()
-    if row:
-      cross_size = item[0].layout_h
-      fill_cross = item[0].responsive.height == tzgui.state._get_TZ_LENGTH_FILL()
     cross_room:int = cross - _flex_margin(item, !row)
     align:int = item[0].align_self
     if align < 0: align = panel[0].layout_align
-    if align == 3 || fill_cross:
-      cross_size = _layout_bound(cross_room, item[0].limit_w_min, item[0].limit_w_max)
-      if row: cross_size = _layout_bound(cross_room, item[0].limit_h_min, item[0].limit_h_max)
-    else if cross_size > cross_room && panel[0].responsive.dpi > 0 && panel[0].responsive.clip != 0:
-      minimum:int = item[0].limit_w_min
-      if row: minimum = item[0].limit_h_min
-      cross_size = _layout_bound(cross_room, minimum, 0)
+    cross_size:int = _flex_cross_size(panel, item, row, cross_room, align)
     cross_offset:int = cross_before
     if cross_room >= cross_size || panel[0].responsive.clip == 0:
       if align == 1: cross_offset = cross_offset + (cross_room - cross_size) / 2
@@ -540,6 +544,28 @@ fn _layout_flex(tree:*TzWidgetTree, panel:*TzWidget, children:*int, sized:*int, 
     cross:int = _layout_flex_line(tree, panel, children + first, sized, &line, changed)
     cross_offset = cross_offset + cross + panel[0].layout_gap
     first = last
+  if first > 0: ret cross_offset - panel[0].layout_gap
+  ret 0
+
+// A row in a column or absolute container has a known width before its
+// parent distributes height. Measure the same flex lines used by arrange,
+// without moving widgets or reporting damage during the measurement pass.
+fn _measure_row(tree:*TzWidgetTree, slot:int, width:int, heads:*int, siblings:*int, children:*int, sizes:*int) -> int:
+  row:*TzWidget = &tree[0].widgets[slot]
+  if row[0].layout_mode != 1 || row[0].responsive.height != 17179869184 || row[0].component_arrange != 0: ret 0
+  width = _layout_bound(width, row[0].limit_w_min, row[0].limit_w_max)
+  area:TzRect = TzRect{w:_layout_bound(width - row[0].pad_left - row[0].pad_right, 1, 0), h:1}
+  child:int = heads[slot]
+  count:int = 0
+  while child >= 0:
+    if tree[0].widgets[child].visible != 0:
+      _resolve_item(tree, child, row[0].resolved_direction, area.w, area.h)
+      children[count] = child
+      count += 1
+    child = siblings[child]
+  tzgui.geometry._tree_sort_slots_by_order(tree, children, count)
+  height:int = _layout_flex(tree, row, children, sizes, count, &area, 0 as *int)
+  row[0].layout_h = _layout_bound(height + row[0].pad_top + row[0].pad_bottom, row[0].limit_h_min, row[0].limit_h_max)
   ret 0
 
 fn _absolute_item(tree:*TzWidgetTree, slot:int, area:*TzRect, origin_x:int, origin_y:int) -> int:
@@ -579,6 +605,10 @@ fn tree_layout(tree:*TzWidgetTree) -> int:
       parent_count = parent_count + 1
       _resolve_item(tree, i, 1, tree[0].width, tree[0].height)
       if item[0].responsive.dpi > 0:
+        width:int = item[0].layout_w
+        if item[0].responsive.width == tzgui.state._get_TZ_LENGTH_FILL():
+          width = window.w - item[0].requested_x - _flex_margin(item, true)
+        _measure_row(tree, i, width, heads, siblings, children, sized)
         changed = changed + _absolute_item(tree, i, &window, 0, 0)
     i = i + 1
 
@@ -597,6 +627,18 @@ fn tree_layout(tree:*TzWidgetTree) -> int:
       parent_count = parent_count + 1
       _resolve_item(tree, child, panel[0].resolved_direction, area.w, area.h)
       if tree[0].widgets[child].visible != 0:
+        item:*TzWidget = &tree[0].widgets[child]
+        if item[0].layout_mode == 1 && (panel[0].layout_mode == 0 || panel[0].layout_mode == 2) && panel[0].component_arrange == 0:
+          width:int = item[0].layout_w
+          room:int = area.w - _flex_margin(item, true)
+          if panel[0].layout_mode == 0:
+            if item[0].responsive.width == tzgui.state._get_TZ_LENGTH_FILL(): width = room - item[0].requested_x
+          else:
+            align:int = item[0].align_self
+            if align < 0: align = panel[0].layout_align
+            width = _flex_cross_size(panel, item, false, room, align)
+          // Siblings already collected and grandchildren occupy disjoint slots.
+          _measure_row(tree, child, width, heads, siblings, children + child_count, sized)
         children[child_count] = child
         child_count = child_count + 1
       child = siblings[child]
