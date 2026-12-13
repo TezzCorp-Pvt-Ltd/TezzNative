@@ -1,20 +1,21 @@
 # TEZZOS GUI boot and driver integration
 
-TEZZ KERNAL, the x64 kernel in [TEZZ-OS Nova](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS),
-mounts TezzNative widgets in the framebuffer supplied by Limine. Its `desktop` command
-uses Nova's kernel allocator, timer, i8042 and USB HID input, and RAM-backed
-filesystem. See the [Nova integration guide](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/blob/main/docs/nova_desktop.md).
+TEZZ KERNAL, the x64 kernel in [TEZZOS](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS),
+mounts TezzNative widgets in the framebuffer supplied by the TEZZOS UEFI loader
+or Limine on BIOS. Its `desktop` command uses the kernel allocator, timer,
+i8042 and USB HID input, and RAM-backed filesystem.
+[TEZZOS integration guide](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/blob/main/docs/nova_desktop.md).
 
-Nova's framebuffer compositor opens Notes and System in separate surfaces.
+The TEZZOS framebuffer compositor opens Notes and System in separate surfaces.
 Use F2 or the taskbar to open System, Alt+Tab to switch windows, and drag a
 title bar to move a window. Esc closes System or returns from Notes to the
-shell. [Download the x64 Nova ISO](https://tezznative.org/download/tezzos/0.1.0/tezzos-nova-x64.iso).
+shell. [Download the TEZZOS x64 ISO](https://tezznative.org/download/tezzos/0.1.0/tezzos-x64.iso).
 
-USB 2 boot keyboards and mice can be unplugged and reconnected during a Nova
+USB 2 boot keyboards and mice can be unplugged and reconnected during a TEZZOS
 session. Disconnect clears held keys and pointer buttons, so text entry and
 window dragging resume when devices reconnect.
 
-Drag the lower-right handle to resize a Nova window. The compositor shows
+Drag the lower-right handle to resize a TEZZOS window. The compositor shows
 the proposed bounds during the drag and reflows the controls on release.
 Escape cancels the resize.
 
@@ -85,8 +86,8 @@ reference application. Call `app_open_surface` with a mapped XRGB drawing
 buffer, deliver normalized seat events on the GUI thread, and publish the
 damage rectangles to the scanout provider.
 
-Nova provides the x64 kernel integration. The firmware reference continues to
-exercise ARM64 and x64 in QEMU. Native ARM64 Nova boot, physical device
+TEZZOS provides the x64 kernel integration. The firmware reference continues to
+exercise ARM64 and x64 in QEMU. Native ARM64 TEZZOS boot, physical device
 verification, and vendor display drivers remain open. The Windows and Linux
 desktop suites exercise their respective GPU and host input drivers.
 
