@@ -265,6 +265,8 @@ fn widget_set_hit_testable(tree:*TzWidgetTree, widget_id:int, enabled:int) -> in
 
 fn widget_update_bounds(tree:*TzWidgetTree, widget_id:int, x:int, y:int, w:int, h:int) -> int:
   slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, widget_id)
+  if slot >= 0 && tree[0].arranging_id != 0:
+    ret tzgui.geometry._tree_apply_layout_bounds(tree, slot, x, y, w, h)
   if slot < 0:
     ret 0 - 1
   if w <= 0:
@@ -328,6 +330,7 @@ fn _layout_width(tree:*TzWidgetTree, slot:int, width:int, length:int, fallback:i
 
 fn _resolve_item(tree:*TzWidgetTree, slot:int, direction:int, width:int, height:int) -> int:
   item:*TzWidget = &tree[0].widgets[slot]
+  item[0].layout_collapsed = false
   style:*TzResponsiveStyle = &item[0].responsive
   if style[0].direction > 0: direction = style[0].direction
   item[0].resolved_direction = direction
@@ -690,11 +693,14 @@ fn _content_extent(tree:*TzWidgetTree, panel:*TzWidget, children:*int, count:int
   i:int = 0
   while i < count:
     item:*TzWidget = &tree[0].widgets[children[i]]
+    if item[0].layout_collapsed:
+      i += 1
+      continue
     right:int = item[0].layout_x + item[0].layout_w + item[0].margin_right
     bottom:int = item[0].layout_y + item[0].layout_h + item[0].margin_bottom
     extent.w = frame._tz_max(extent.w, right - panel[0].x + panel[0].pad_right)
     extent.h = frame._tz_max(extent.h, bottom - panel[0].y + panel[0].pad_bottom)
-    if panel[0].resolved_direction == 2 && panel[0].layout_mode != 0:
+    if panel[0].resolved_direction == 2 && (panel[0].layout_mode != 0 || panel[0].component_arrange != 0):
       extent.x = frame._tz_max(extent.x, panel[0].x + panel[0].pad_left + item[0].margin_left - item[0].layout_x)
     i += 1
   // Mirrored tracks can overflow to the left. Translate them to a
@@ -718,13 +724,62 @@ fn _set_extent(tree:*TzWidgetTree, slot:int, automatic:bool, width:int, height:i
   tzgui.geometry._tree_widget_mark_rect(tree, slot)
   ret 1
 
+// Cell dimensions are strides including any spacing. Zero columns wraps
+// to the available width. A zero width describes a single fluid column.
+fn widget_set_virtual_grid(tree:*TzWidgetTree, id:int, count:int, columns:int, width:int, height:int) -> int:
+  slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+  if slot < 0 || tree[0].arranging_id != 0 || count < 0 || count > 1000000: ret -1
+  if columns < 0 || columns > 1000000 || width < 0 || height < 0: ret -1
+  if count > 0 && (height == 0 || (width == 0 && columns != 1)): ret -1
+  if width > 1073741824 || height > 1073741824: ret -1
+  item:*TzWidget = &tree[0].widgets[slot]
+  if item[0].component_scroll != 0: ret -1
+  if count > 0:
+    fixed:int = frame._tz_max(1, columns)
+    if height > 1073741824 / (1 + (count - 1) / fixed): ret -1
+    if width > 1073741824 / frame._tz_min(count, fixed): ret -1
+  if item[0].virtual_count == count && item[0].virtual_columns == columns && item[0].virtual_cell_w == width && item[0].virtual_cell_h == height: ret 0
+  item[0].virtual_count = count
+  item[0].virtual_columns = columns
+  item[0].virtual_cell_w = width
+  item[0].virtual_cell_h = height
+  tree[0].measure_pending = true
+  tzgui.geometry._tree_widget_mark_rect(tree, slot)
+  ret 0
+
+fn _virtual_columns(panel:*TzWidget, width:int) -> int:
+  columns:int = panel[0].virtual_columns
+  if columns == 0: columns = frame._tz_max(1, width / panel[0].virtual_cell_w)
+  ret frame._tz_min(columns, panel[0].virtual_count)
+
+// Return a half-open span of items in the rows intersecting the viewport.
+fn widget_virtual_window(tree:*TzWidgetTree, id:int, first:*int, end:*int, columns:*int) -> int:
+  slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+  if slot < 0 || first == 0 || end == 0 || columns == 0: ret -1
+  item:*TzWidget = &tree[0].widgets[slot]
+  first[0] = 0
+  end[0] = 0
+  columns[0] = 0
+  if item[0].virtual_count == 0: ret 0
+  view:TzRect
+  tzgui.geometry._tree_viewport_size(item, &view)
+  cols:int = _virtual_columns(item, view.w - item[0].pad_left - item[0].pad_right)
+  top:int = frame._tz_max(0, item[0].scroll_y - item[0].pad_top)
+  bottom:int = item[0].scroll_y + view.h - item[0].pad_top
+  columns[0] = cols
+  if bottom <= 0: ret 0
+  first[0] = frame._tz_min(item[0].virtual_count, (top / item[0].virtual_cell_h) * cols)
+  end[0] = frame._tz_min(item[0].virtual_count, (1 + (bottom - 1) / item[0].virtual_cell_h) * cols)
+  ret 0
+
 fn _arrange_panel(tree:*TzWidgetTree, slot:int, slots:*TzLayoutSlots) -> int:
   panel:*TzWidget = &tree[0].widgets[slot]
-  automatic:bool = panel[0].responsive.clip == 2 && panel[0].component_arrange == 0
+  automatic:bool = panel[0].responsive.clip == 2
+  virtual_grid:bool = automatic && panel[0].virtual_count > 0
   changed:int = 0
   if !automatic && panel[0].auto_viewport:
     changed = _set_extent(tree, slot, false, panel[0].manual_width, panel[0].manual_height)
-  if slots[0].heads[slot] < 0:
+  if slots[0].heads[slot] < 0 && !virtual_grid:
     if automatic: ret _set_extent(tree, slot, true, 0, 0)
     ret changed
   view:TzRect = TzRect{w:panel[0].w, h:panel[0].h}
@@ -737,17 +792,30 @@ fn _arrange_panel(tree:*TzWidgetTree, slot:int, slots:*TzLayoutSlots) -> int:
     area.w = _layout_bound(view.w - panel[0].pad_left - panel[0].pad_right, 1, 0)
     area.h = _layout_bound(view.h - panel[0].pad_top - panel[0].pad_bottom, 1, 0)
     count = _resolve_children(tree, slot, &area, slots)
-    if count == 0:
+    if count == 0 && !virtual_grid:
       if automatic: ret _set_extent(tree, slot, true, 0, 0)
       ret changed
     arrange:fn(*TzWidgetTree,int,*TzRect,*int,int,*char)->int = panel[0].component_arrange
-    if arrange != 0:
+    if count > 0 && arrange != 0:
+      // Reuse the last committed position if a callback only sizes a subset.
+      k:int = 0
+      while k < count:
+        child:*TzWidget = &tree[0].widgets[slots[0].children[k]]
+        child[0].layout_x = child[0].x
+        child[0].layout_y = child[0].y
+        k += 1
+      tree[0].arranging_id = panel[0].id
       result:int = arrange(tree, slot, &area, slots[0].children, count, panel[0].component_state)
+      tree[0].arranging_id = 0
       if result < 0: ret result
-      ret changed + result
-    if _plan_children(tree, slot, &area, slots, count) < 0: ret -2
+    else if count > 0 && _plan_children(tree, slot, &area, slots, count) < 0: ret -2
     if !automatic: break
     extent:TzRect = _content_extent(tree, panel, slots[0].children, count)
+    if virtual_grid:
+      cols:int = _virtual_columns(panel, area.w)
+      rows:int = 1 + (panel[0].virtual_count - 1) / cols
+      extent.w = frame._tz_max(extent.w, cols * panel[0].virtual_cell_w + panel[0].pad_left + panel[0].pad_right)
+      extent.h = frame._tz_max(extent.h, rows * panel[0].virtual_cell_h + panel[0].pad_top + panel[0].pad_bottom)
     gutter:int = panel[0].scrollbar_size
     if gutter > 0 && gutter < panel[0].w - 1 && gutter < panel[0].h - 1:
       if extent.h > view.h && view.w == panel[0].w:
@@ -767,7 +835,7 @@ fn _arrange_panel(tree:*TzWidgetTree, slot:int, slots:*TzLayoutSlots) -> int:
   ret changed
 
 fn tree_layout(tree:*TzWidgetTree) -> int:
-  if tree == 0 || tree[0].widgets == 0: ret -1
+  if tree == 0 || tree[0].widgets == 0 || tree[0].arranging_id != 0: ret -1
   tree[0].measure_pending = false
   parents:*int = tree[0].scratch
   capacity:int = tree[0].capacity

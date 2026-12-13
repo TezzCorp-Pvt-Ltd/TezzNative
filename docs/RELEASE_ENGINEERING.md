@@ -77,6 +77,32 @@ and run `python TEZZ/tests/conformance/check_sdk_install.py --package FILE --arc
 image by default. Use `--install-msi` on a disposable Windows machine to
 exercise installation and uninstall.
 
+### Test a same-version SDK replacement
+
+Each Windows SDK rebuild has a new product code and retains the SDK upgrade
+code. We deliberately accept equal three-part versions, which triggers the
+WiX ICE61 warning. A previous build with the same version can also replace
+a later build. Check the published SHA-256 digest to identify the build.
+Give releases that must be ordered different three-part versions.
+
+From an elevated Windows PowerShell with WiX 3.14.1 installed, run
+
+```powershell
+.\tools\installer\test_msi_upgrade.ps1 -Previous .\previous\tezznative-x64.msi -Candidate .\build\dist\tezznative-x64.msi
+```
+
+Use trusted packages of the same architecture with distinct GUI manifests.
+The test runs Windows Installer against temporary copies with isolated
+product, component and upgrade identifiers, destination, registry entries,
+shortcut and environment variable. It checks the upgrade predicates and
+action order, installs the previous build, forces a cabinet failure after
+removal, and checks the restored SDK. It then replaces, repairs and removes
+the SDK and checks for duplicate registrations and leftover resources.
+The original MSIs and the system PATH stay unchanged. Logs are under the
+printed temporary directory. Use `-PerUser` for a non-elevated replacement,
+repair and removal check. That mode changes the installation scope and
+skips the machine-wide rollback test.
+
 ### Bundle the HTTP/3 client
 
 The optional client bundle adds a matching libcurl with HTTP/2, HTTP/3, and

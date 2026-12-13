@@ -487,6 +487,34 @@ fn data_view_invalidate(view:*TzDataView) -> int:
         tree[0].access_dirty = 1
         ret tzgui.component.component_invalidate(tree, view[0].widget)
 
+// Bridge pixel-based widget APIs to the grid's row-aligned viewport. Reuse
+// the paint geometry without materializing rows or requesting pages on reads.
+fn _widget_scroll(context:*char, operation:int, x:*int, y:*int) -> int:
+    view:*TzDataView = context as *TzDataView
+    bounds:TzRect
+    if view == 0 || _panel(view, &bounds) < 0: ret -1
+    edges:[int;65]
+    _column_edges(view, &bounds, &edges[0])
+    _limit_offset(view, &bounds)
+    height:int = view[0].style.row_height
+    max_x:int = frame._tz_max(0, view[0].content_width - _track_width(&bounds))
+    max_row:int = _max_offset(view, &bounds)
+    if operation == 2:
+        left:int = frame._tz_min(max_x, frame._tz_max(0, x[0]))
+        row:int = frame._tz_min(max_row, frame._tz_max(0, y[0]) / height)
+        if left == view[0].horizontal && row == view[0].offset: ret 0
+        view[0].horizontal = left
+        view[0].offset = row
+        if data_view_invalidate(view) < 0: ret -1
+        ret 1
+    if operation == 0:
+        x[0] = max_x
+        y[0] = max_row * height
+    else:
+        x[0] = view[0].horizontal
+        y[0] = view[0].offset * height
+    ret 0
+
 fn data_view_scroll(view:*TzDataView, offset:int) -> int:
     if view == 0 || view[0].widget <= 0: ret -1
     view[0].offset = offset
@@ -839,12 +867,18 @@ fn _input(tree:*TzWidgetTree, id:int, event:*GuiEvent, context:*char) -> int:
     _column_edges(view, &bounds, &edges[0])
     if event[0].kind == TZ_EVENT_KEY: ret _key(view, &bounds, event[0].key, event[0].mods)
     if event[0].kind == TZ_EVENT_SCROLL:
+        _limit_offset(view, &bounds)
         delta:int = event[0].data / 120
         if delta == 0 && event[0].data > 0: delta = 1
         if delta == 0 && event[0].data < 0: delta = -1
         if (event[0].mods & 1) != 0:
-            if data_view_scroll_columns(view, view[0].horizontal - delta * 80) < 0: ret -1
-        else if data_view_scroll(view, view[0].offset - delta * 3) < 0: ret -1
+            left:int = view[0].horizontal
+            if data_view_scroll_columns(view, left - delta * 80) < 0: ret -1
+            if left == view[0].horizontal: ret 0
+        else:
+            row:int = view[0].offset
+            if data_view_scroll(view, row - delta * 3) < 0: ret -1
+            if row == view[0].offset: ret 0
         ret 1
     if event[0].kind == TZ_EVENT_WINDOW && event[0].key == TZ_WINDOW_INPUT_CANCEL:
         view[0].touching = false
@@ -1159,6 +1193,7 @@ fn data_view_mount(view:*TzDataView, window:*TzAppWindow, key:int, spec:*TzWidge
         view[0].index = index
         view[0].style = style[0]
         view[0].widget = id
+        tree[0].widgets[tzgui.geometry._tree_widget_slot_by_id(tree, id)].component_scroll = _widget_scroll
         tzgui.interaction.widget_set_focusable(tree, id, 1)
         tzgui.layout.widget_set_hit_testable(tree, id, 1)
         tzgui.component.component_on_gpu_paint(tree, id, _paint)

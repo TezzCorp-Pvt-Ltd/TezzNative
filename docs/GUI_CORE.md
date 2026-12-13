@@ -2140,12 +2140,11 @@ Give each section `flex-shrink: 0` to preserve its height in a short window.
 .page .section { width: fill; height: auto; flex-shrink: 0; }
 ```
 
-`overflow: auto` measures visible direct children of ordinary absolute,
-Flex and Grid containers. It includes trailing margins and panel padding.
+`overflow: auto` measures visible direct children of absolute, Flex, Grid
+and custom layouts. It includes trailing margins and panel padding.
 If a scrollbar takes up space, the panel lays out its children again with
 the narrower or shorter viewport. Both gutters disappear when the content
 fits. RTL Flex and Grid layouts can scroll to the leftmost controls.
-Custom arrange callbacks and virtual collections manage their own extents.
 
 After layout, `tzgui.widget_scroll_range(&tree, panel_id, &max_x, &max_y)`
 returns the maximum offsets in pixels. Zero means the content fits on that
@@ -2153,6 +2152,48 @@ axis. The managed app loop remeasures labels with intrinsic sizes after
 text changes. In a standalone tree, call `tree_layout` before querying
 the new geometry. See [Desktop Starter](../TEZZ/examples/dx/desktop_starter.tn)
 and [Notification Settings](../TEZZ/examples/dx/native_theme.tn).
+
+#### Custom layouts and virtual collections
+
+Use `tzgui.component.component_on_arrange(tree, id, arrange)` on a keyed
+panel with `overflow: auto`. The callback receives the tree, parent slot,
+padded area, visible child slots, count and component state. Place each
+child in unscrolled tree coordinates using `component_place`. The engine
+may call the callback up to three times as scrollbars take space. Keep
+the callback deterministic and leave the tree structure unchanged.
+Only the final positions are committed. A negative return cancels this
+panel's placements.
+
+```tn
+fn arrange(tree:*TzWidgetTree, parent:int, area:*TzRect, children:*int, count:int, context:*char) -> int:
+    unsafe:
+        i:int = 0
+        while i < count:
+            if tzgui.component.component_place(tree, children[i], area[0].x, area[0].y + 40 * i, area[0].w, 36) < 0: ret -1
+            i += 1
+    ret 0
+```
+
+For a panel that paints its own fixed-size items, call
+`tzgui.widget_set_virtual_grid(tree, id, count, columns, width, height)`.
+Supply the number of items and cell strides in pixels including spacing.
+Use zero columns for automatic wrapping, or one column and zero width
+for a full-width list. Update the count when the model changes. Zero items
+clears the virtual content. The limit is one million items. The engine
+reserves space even when no child widgets are mounted.
+
+After layout, `tzgui.widget_virtual_window(tree, id, &first, &end, &columns)`
+returns a zero-based, half-open item range covering all intersecting rows,
+including partial rows. Use `widget_scroll_get` to translate custom drawing.
+The [collection test](../TEZZ/tests/gui/collection_viewport.tn) covers
+wrapping, scrolling to the last item, shrinking and clearing.
+
+Mounted `TzDataView` lists, trees and tables already know their model size.
+Use `widget_scroll_range`, `widget_scroll_get` and `widget_scroll_to` directly
+on `view.widget`. The data view accounts for its header and tracks. Vertical
+pixel offsets round down to whole rows. The existing `data_view_scroll`
+continues to take a row index. Range queries do not load any rows.
+Call `data_view_invalidate` after changing a data index to refresh the display.
 
 For explicitly sized content, omit `overflow: auto`. The most recent
 manual extent is restored when a stylesheet turns automatic sizing off.

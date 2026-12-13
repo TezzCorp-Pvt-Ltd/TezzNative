@@ -415,6 +415,7 @@ def main():
                    regression / "tzgui_data_index.tn",
                    regression / "tzcss_responsive.tn", TESTS / "overflow.tn",
                    TESTS / "compact_toolbar.tn", TESTS / "automatic_viewport.tn",
+                   TESTS / "collection_viewport.tn",
                    settings, workspace_source, compact):
         for command in ([args.compiler, "run", source, "--bc"], [build(source)]):
             print(run(command).strip(), flush=True)
