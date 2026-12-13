@@ -267,6 +267,15 @@ try {
     Add-Fail -Name 'run-hello-example' -Reason "exit=$($helloRun.ExitCode)" -Output $helloRun.Output
   }
 
+  foreach ($mode in @('bc', 'native')) {
+    $stream = Invoke-Tezz -TezzArgs @('run', 'TEZZ/tests/conformance/dx/bootstrap_stream.tn', "--$mode")
+    if ($stream.ExitCode -eq 0) {
+      Add-Pass -Name "bootstrap-stream-$mode"
+    } else {
+      Add-Fail -Name "bootstrap-stream-$mode" -Reason "exit=$($stream.ExitCode)" -Output $stream.Output
+    }
+  }
+
   $lspPath = Join-Path $repoRoot 'TEZZ/tools/tezz_lsp.tn'
   if (Test-Path -LiteralPath $lspPath) {
     $lsp = Invoke-Tezz -TezzArgs @('check', $lspPath)

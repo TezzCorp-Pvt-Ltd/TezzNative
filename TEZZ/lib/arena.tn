@@ -14,9 +14,12 @@ struct Arena:
   cap:int
   owns_buf:int
 
+fn _arena_capacity_valid(cap:int) -> bool:
+  ret cap > 0 && (sizeof(*char) != 4 || cap <= 2147483647)
+
 // Create a new arena with given capacity in bytes
 fn arena_new(cap:int) -> *Arena:
-  if cap <= 0:
+  if !_arena_capacity_valid(cap):
     ret 0 as *Arena
   a:*Arena = (*Arena)malloc(sizeof(Arena))
   if a == 0:
@@ -32,7 +35,7 @@ fn arena_new(cap:int) -> *Arena:
 
 // Create an arena wrapping an existing buffer (no ownership)
 fn arena_from_buf(buf:*char, cap:int) -> *Arena:
-  if buf == 0 || cap <= 0:
+  if buf == 0 || !_arena_capacity_valid(cap):
     ret 0 as *Arena
   a:*Arena = (*Arena)malloc(sizeof(Arena))
   if a == 0:
@@ -43,33 +46,26 @@ fn arena_from_buf(buf:*char, cap:int) -> *Arena:
   (*a).owns_buf = 0
   ret a
 
-// Allocate n bytes from the arena (8-byte aligned)
-fn arena_alloc(a:*Arena, n:int) -> *char:
-  if a == 0 || n <= 0:
-    ret 0 as *char
-  // Align pos to 8 bytes
-  pos:int = (*a).pos
-  aligned:int = (pos + 7) & (0 - 8)
-  if aligned + n > (*a).cap:
-    ret 0 as *char    // out of space
-  (*a).pos = aligned + n
-  unsafe:
-    ret (*a).buf + aligned
-
-// Allocate n bytes aligned to align_to bytes (must be power of 2)
+// Align the actual address, including when the arena borrows a buffer slice.
+// Charge padding to the arena. Failed requests never advance its mark.
 fn arena_alloc_aligned(a:*Arena, n:int, align_to:int) -> *char:
   if a == 0 || n <= 0 || align_to <= 0:
     ret 0 as *char
-  if (align_to & (align_to - 1)) != 0:
+  mask:int = align_to - 1
+  if (align_to & mask) != 0:
     ret 0 as *char
   pos:int = (*a).pos
-  mask:int = align_to - 1
-  aligned:int = (pos + mask) & (0 - align_to)
-  if aligned + n > (*a).cap:
-    ret 0 as *char
-  (*a).pos = aligned + n
+  remaining:int = (*a).cap - pos
+  if n > remaining: ret 0 as *char
   unsafe:
-    ret (*a).buf + aligned
+    cursor:*char = (*a).buf + pos
+    padding:int = (0 - ((cursor as int) & mask)) & mask
+    if padding > remaining - n: ret 0 as *char
+    (*a).pos = pos + padding + n
+    ret cursor + padding
+
+fn arena_alloc(a:*Arena, n:int) -> *char:
+  ret arena_alloc_aligned(a, n, 8)
 
 // Reset arena: reclaim all space (O(1), no individual frees)
 fn arena_reset(a:*Arena) -> int:

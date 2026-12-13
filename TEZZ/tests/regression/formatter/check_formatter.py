@@ -1,4 +1,4 @@
-"""Formatter control-flow preservation, non-mutating checks, and rejected options."""
+"""Formatter preservation and compiler diagnostics across CLI and editor edits."""
 import argparse
 import json
 import os
@@ -117,6 +117,83 @@ def main():
             run("fmt", path, "--indent-size", "4")
             run("fmt", path, "--check")
         verify("four_space_default_for_preserved_declarations_and_two_space_override", indentation_widths)
+
+        def layout_round_trip():
+            path = directory / "mixed layout.tn"
+            path.write_bytes(
+                b"fn main() -> int:\r\n"
+                b"\t// Keep a blank line and a literal containing punctuation.\r\n\r\n"
+                b"    if text_equals(\"a: //\\tb\", \"a: //\\tb\"):\r\n"
+                b"\t  if 0xff_ff == 65535:\r\n"
+                b"\t    ret 0\r\n"
+                b"    ret 1"
+            )
+            for size in ("4", "2", "4"):
+                run("check", path)
+                run("run", path, "--bc")
+                run("fmt", path, "--indent-size", size)
+                formatted = path.read_bytes()
+                run("fmt", path, "--indent-size", size)
+                assert path.read_bytes() == formatted, size
+                run("fmt", path, "--check", "--indent-size", size)
+                run("run", path, "--bc")
+        verify("mixed_tabs_comments_escapes_and_crlf_round_trip", layout_round_trip)
+
+        def editor_diagnostics():
+            path = directory / "editor changes.tn"
+            broken = "fn main() -> int:\n    ret unknown_result\n"
+            fixed = broken.replace("unknown_result", "0")
+            path.write_bytes(broken.encode())
+            lint = run("lint", path, status=1)
+            message = "unknown name 'unknown_result'"
+            assert ":2:9: tezzc error: " + message in lint.stderr, lint.stderr
+            path.write_bytes(fixed.encode())
+            run("lint", path)
+
+            # The editor overlay is allowed to differ from the on-disk file.
+            uri = path.as_uri()
+            packets = []
+
+            def send(method, params, request_id=None):
+                body = {"jsonrpc": "2.0", "method": method, "params": params}
+                if request_id is not None:
+                    body["id"] = request_id
+                data = json.dumps(body).encode()
+                packets.append(b"Content-Length: %d\r\n\r\n" % len(data) + data)
+
+            send("initialize", {"capabilities": {}}, 1)
+            send("initialized", {})
+            send("textDocument/didOpen", {"textDocument": {
+                "uri": uri, "version": 1, "languageId": "tezznative", "text": broken}})
+            for version, text in ((2, fixed), (3, broken)):
+                send("textDocument/didChange", {"textDocument": {"uri": uri, "version": version},
+                                                "contentChanges": [{"text": text}]})
+            send("textDocument/didClose", {"textDocument": {"uri": uri}})
+            send("shutdown", None, 2)
+            send("exit", None)
+            process = subprocess.run([args.compiler.resolve(), "lsp", "--stdio"], env=env, cwd=ROOT,
+                                     input=b"".join(packets), capture_output=True, timeout=60, check=True)
+            stream = process.stdout
+            replies = []
+            while stream:
+                headers, stream = stream.split(b"\r\n\r\n", 1)
+                size = int(next(line.split(b":", 1)[1] for line in headers.splitlines()
+                                if line.lower().startswith(b"content-length:")))
+                assert 0 < size <= len(stream)
+                replies.append(json.loads(stream[:size]))
+                stream = stream[size:]
+            assert replies[0]["id"] == 1 and replies[0]["result"]["capabilities"]["textDocumentSync"]["change"] == 1
+            assert replies[-1]["id"] == 2 and replies[-1]["result"] is None
+            updates = [r["params"] for r in replies if r.get("method") == "textDocument/publishDiagnostics"]
+            assert [u.get("version") for u in updates] == [1, 2, 3, None], updates
+            assert all(u["uri"] == uri for u in updates)
+            for update in updates[::2]:
+                error, = update["diagnostics"]
+                assert error["severity"] == 1 and error["message"] == message, error
+                assert error["range"]["start"] == {"line": 1, "character": 8}
+            assert all(not u["diagnostics"] for u in updates[1::2])
+            assert path.read_bytes() == fixed.encode()
+        verify("lint_and_lsp_agree_and_clear_diagnostics_on_fix_and_close", editor_diagnostics)
 
         def speech_module():
             path = directory / "speech_text.tn"

@@ -1,5 +1,8 @@
 # TezzNative v1.0.0 stability checklist
 
+The [implementation plan](LANGUAGE_STABILITY_IMPLEMENTATION_PLAN.md) groups
+the remaining work into six phases across 15 areas.
+
 A passing test is evidence for its input, backend and target. Keep the feature
 ratings in the [README](../README.md#language-and-library-status) until the
 corresponding compatibility and recovery checks pass. A skip is never a pass.
@@ -8,14 +11,33 @@ corresponding compatibility and recovery checks pass. A skip is never a pass.
 
 The [stable API list](STABILITY.md#stable-library-operations) defines the exact
 contracts for module identity, signed casts, numeric formatting and parsing,
-Unicode 17 grapheme boundaries, local mailbox ordering, HTTP status parsing
-and offline library installation and repair.
+Unicode 17 grapheme boundaries, local mailbox ordering, HTTP status parsing,
+offline library installation and repair, arena alignment, vector growth,
+formatter settings, editor diagnostics and bootstrap token spans.
 
 The compiler now recognizes the same normalized file through a named import
 and a relative path in either order. This fixes a duplicate `vector` error
 when checking `TEZZ/tests/regression/sdk_ai/nn_model_inference.tn` from the
 repository root. Two different libraries with the same module name still
 produce an ambiguity error.
+
+## Collection and editor changes
+
+- **Arena alignment.** A borrowed buffer may start at an odd address. Allocation
+  now pads the actual cursor. Tests cover all 32 starting offsets, exact fits,
+  invalid alignment, oversized requests, rollback and reset.
+- **Vector growth.** Appending, inserting or filling from a live element preserves
+  its original value through reallocation and shifting. Bulk fill reserves once
+  and copies initialized runs. Typed vectors preserve both scalars and records.
+  Callers that passed negative capacity to `vec_reserve` should pass zero for
+  a no-op. Rebuild 32-bit code that depends on the old eight-byte string slot.
+- **Editor checks.** The formatter suite covers mixed indentation, CRLF, escaped
+  literals, control flow and idempotence. It compares an unknown-name diagnostic
+  with the compiler language server and verifies that corrections and document
+  close clear the diagnostic without changing the file.
+- **Bootstrap.** The developer tooling suite runs the same token stream in
+  bytecode and native modes, including comment lines and final dedents without
+  a trailing newline. Parsing and code generation remain open.
 
 ## Behavior and compatibility
 
@@ -62,15 +84,17 @@ produce an ambiguity error.
 
 | Scope | Result |
 | --- | --- |
-| Windows ARM64 | 927 passed, 8 skipped, 0 failed in the general runner with the rebuilt compiler. Eight additional IR conversion checks passed. |
-| Linux ARM64 under WSL | 929 passed, 6 skipped, 0 failed in the general runner. This used a rebuilt Linux compiler and the updated library sources. |
-| Windows ARM64 conformance | 39 core checks, 3 ABI fixtures, 8 Python bridge checks, 46 developer tooling checks and 12 package trust checks passed. The developer tooling suite includes an LSP source check. |
+| Windows ARM64 | 931 passed, 8 skipped, 0 failed in the general runner with the rebuilt compiler. 18 additional IR iteration checks passed. |
+| Linux ARM64 under WSL | 933 passed, 6 skipped, 0 failed in the general runner. This used a rebuilt Linux compiler and the updated library sources. |
+| Windows ARM64 conformance | 39 core checks, 3 ABI fixtures, 8 Python bridge checks, 48 developer tooling checks and 12 package trust checks passed. The developer tooling suite includes an LSP source check. |
 | Library installation | 124 public imports passed. Three legacy imports produced the expected unsupported diagnostics. Eight offline package cases and 18 archive, install and integrity checks passed. The separate source-size rule still fails. |
-| Windows x86 and x64 | Both architectures passed native numeric library, wide cast, actor mailbox and HTTP status fixtures on the Intel PC. |
+| Windows x86 and x64 | The Intel PC passed arena, vector growth, checked slice and generic vector tests in native and bytecode modes on both architectures. |
+| Formatter and editor | 12 checks passed on Windows ARM64, x64 and x86 and Linux ARM64. Both ARM64 platforms also passed 48 developer tooling checks. |
+| Bootstrap lexer comparison | Windows and Linux ARM64 each matched 41 token streams and rejected nine bad inputs in both modes. Intel x86 and x64 each matched the earlier 40-stream corpus and nine rejections in native mode. |
 | Windows SDKs | Each of the ARM64, x64 and x86 installers contained all 298 matching library sources, built both desktop examples, and ran the new regressions after extraction. |
 | Same-version MSI transactions | Private test installations passed replacement, missing-file repair and removal on all three architectures. Intel x86 and x64 also passed forced rollback. ARM64 ran per-user. Machine-wide ARM64 rollback remains unverified. |
-| Desktop and freestanding GUI | Windows passed 60 checks across native and bytecode. Linux passed the X11 and freestanding surface, managed GUI and editor checks. The desktop test passed 21 runs under Xvfb. The previous intermittent menu failure did not recur. Each menu assertion now reports a distinct exit code for diagnosis. |
-| CUDA on RTX 3060 | 86 device checks passed with a freshly compiled SM 8.6 library. The test scanned included headers and called 185 exports. Ten had validation-only coverage, including decoder graph entry points. Numerical checks include packed weights, sparse gradients, graph replay, sampling and paged attention. The CUDA API remains experimental. |
+| Desktop and freestanding GUI | Windows passed 60 checks across native and bytecode. Linux passed the X11 and freestanding surface, managed GUI and editor checks. Default Xvfb failed once at overlay creation (exit 32) on the twentieth repetition. With the repository X11 launcher and its persistent display, 30 native and 30 bytecode runs passed. Neither this result nor the earlier menu retries establish the cause. |
+| CUDA on RTX 3060, previous compiler verification | 86 device checks passed with a freshly compiled SM 8.6 library. The test scanned included headers and called 185 exports. Ten had validation-only coverage, including decoder graph entry points. Numerical checks include packed weights, sparse gradients, graph replay, sampling and paged attention. The CUDA API remains experimental. |
 
 ## Verification order
 
@@ -88,6 +112,7 @@ produce an ambiguity error.
 | Local inference | Tokenization, quantization, cache limits and decoder fixtures | Verify real model and tokenizer combinations against a pinned llama.cpp build with matching prompts and output IDs. |
 | Desktop GUI | Retained controls, layouts, input, virtualization and X11 | Repeat long-running resize, editor and accessibility sessions on each supported display backend. |
 | TEZZOS GUI | Freestanding surfaces, managed widgets and text editing | Run the desktop after firmware handoff with the actual display and input drivers. |
+| Self-hosting | Bootstrap token streams, errors and source spans | Add a parser, semantic checks, code generation and a reproducible compiler rebuild. |
 | TEZZOS | QEMU boot, storage persistence and restart recovery | Physical boot is pending access. The hosted regression suite does not establish firmware or disk compatibility. |
 | NPU and speech | Speech fixtures and on-device inference fixtures | Verify device-specific inference, speech latency, intelligibility and recognition quality on representative samples. |
 
@@ -102,6 +127,8 @@ narrow interfaces while retaining those access checks. The package report
 records installation and source size separately. The combined command still
 exits unsuccessfully until the last file meets the limit.
 
+## Deferred hardware checks
+
 Deferred by request are macOS tests, physical touchscreen and mixed-DPI
 monitor moves, same-host multi-CUDA verification and NPU training.
 
@@ -114,6 +141,9 @@ Use separate output directories for each platform and backend.
 $compiler = "TEZZC/tezzc.exe"
 python TEZZ/tests/run.py --compiler $compiler --suite all --out build/verification/all
 python TEZZ/tests/run.py --compiler $compiler --backend ir --filter conversions --out build/verification/conversions-ir
+python TEZZ/tests/run.py --compiler $compiler --backend ir --filter iteration --out build/verification/iteration-ir
+python TEZZ/tests/regression/formatter/check_formatter.py --compiler $compiler
+./TEZZ/tests/conformance/run-dx.ps1 -Tezzc $compiler
 python TEZZ/tests/regression/package/check_sources.py --compiler $compiler
 python TEZZ/tests/regression/package/check_install.py --compiler $compiler
 python TEZZ/tests/regression/package/check_libraries.py --compiler $compiler

@@ -1,20 +1,11 @@
 # TezzNative Stability Map
 
-This document defines the public stability labels used by TezzNative. The goal
-is to make the language easier to trust: users should know which surfaces are
-ready for real projects and which surfaces are still experimental.
-
-The [v1.0.0 verification checklist](LANGUAGE_STABILITY.md) records the current
-regression coverage and open work by subsystem.
-
-## Stability Labels
-
-| Label | Meaning |
-| --- | --- |
-| Stable | Intended for normal use. Breaking changes require a clear migration path. |
-| Beta | Usable, but behavior or diagnostics may still change between releases. |
-| Experimental | Available for testing and design feedback. APIs may change or be removed. |
-| Internal | Implementation detail. Not part of the public compatibility contract. |
+**Stable** is the only status used in the public language and library table.
+It commits TezzNative to preserving the documented behavior within a major
+version and providing a migration path for breaking changes. Other capabilities
+remain in the [implementation plan](LANGUAGE_STABILITY_IMPLEMENTATION_PLAN.md).
+The [verification checklist](LANGUAGE_STABILITY.md) records platforms,
+regression coverage and outstanding work.
 
 ## Stable Core
 
@@ -43,8 +34,8 @@ matmul with per-output-column dequant scales.
 
 ## Stable library operations
 
-The following v1.0.0 operations have a compatibility commitment. The rest
-of each module retains its own rating. See the [test record](LANGUAGE_STABILITY.md)
+The following v1.0.0 operations have a compatibility commitment. The scope
+is limited to the operations listed. See the [test record](LANGUAGE_STABILITY.md)
 for the platforms exercised.
 
 | Area | Stable behavior | Limits |
@@ -53,11 +44,16 @@ for the platforms exercised.
 | Casts | Signed 64-bit integers convert to binary64. Finite, in-range conversions back to integers truncate toward zero. | Binary64 can round large integers. Out-of-range inputs are outside this guarantee. |
 | Numbers | `str.int_to_str`, `str.str_pad_int`, `str.str_to_int` and `str.float_to_fixed` follow the documented decimal rules. | Free owned strings. Prefix parsing accepts trailing characters. Fixed formatting supports 0 through 18 decimal places. |
 | Text | `str.grapheme.next` returns the next extended grapheme boundary for valid UTF-8 under Unicode 17.0.0. | This covers segmentation only. |
+| Arenas | `arena_alloc` uses 8-byte alignment. `arena_alloc_aligned` accepts a positive power of two. Padding counts against capacity. Failed allocations return null and preserve the mark. | The caller owns the buffer supplied to `arena_from_buf`. Release and reset invalidate reclaimed allocations. |
+| Vectors | `vec_push`, `vec_insert`, `vec_fill` and `vector_push<T>` can copy a live element of their own vector. An unrepresentable request leaves the vector unchanged. | Obtain a fresh pointer after any structural change. `vec_reserve` now returns -1 for negative capacity. Use zero for a no-op. String slots use `sizeof(str)`. |
+| Formatter | Default indentation is four spaces. `--indent-size 2` and `--indent-size 4` select the width. `--check` leaves the file unchanged. | For the covered control-flow and declaration cases, formatting twice produces the same bytes. |
+| Editor diagnostics | Lint and the language server agree on unknown names. A corrected full-document change or close clears the diagnostic. | This covers full-document synchronization, including unsaved text. |
+| Bootstrap lexer | Token kinds, byte widths, line and column values, final dedents and malformed-literal rejection follow the conformance fixtures. | The caller owns the source bytes. The lexer is one step toward a self-hosted compiler. |
 | Actors | Local bounded FIFO send, receive, first matching receive, overflow reporting and clearing on restart preserve message order. | Serialize access to a system and keep borrowed payloads alive. |
 | HTTP | `net.http_status_code` and `net.http_reason_phrase` read the first response line. | Invalid lines return zero and null respectively. Free owned reasons, including an empty reason. |
 | Local packages | First-party installation resolves component dependencies and restores missing files with matching checksums. It rejects modified components during normal sync. | This covers offline library operations. Registry publishing and SDK installer transactions have separate tests. |
 
-## Beta Surfaces
+## Further compatibility work
 
 These surfaces are useful today but need more conformance tests:
 
@@ -74,8 +70,8 @@ These surfaces are useful today but need more conformance tests:
   contract.
 - Borrow/mutability diagnostics
 - `fmt`, `lint`, LSP source, VS Code snippets, and curated examples are
-  checked by the public developer-experience gate; formatter/linter semantics
-  remain beta while the ruleset grows.
+  checked by the public developer-experience suite. Broader formatting and
+  diagnostics coverage remains open.
 - `io`, `str`, `math`, `vec`, `arena`, `time`; imports plus selected native
   executable smoke for raw/wrapped/line/stream file IO, directory lifecycle,
   direct `dir_list`, raw/public recursive listing and glob, portable paths,
@@ -111,7 +107,7 @@ These surfaces are useful today but need more conformance tests:
   claimed as primary-target native complete.
 - GUI modules on supported host platforms
 
-## Experimental Surfaces
+## Capabilities requiring additional evidence
 
 These are intentionally not part of the stable compatibility contract yet:
 
@@ -128,8 +124,8 @@ risk. They should not be treated as guaranteed production APIs.
 ## Compatibility Rules
 
 - Stable APIs should preserve source compatibility within the same major API.
-- Beta APIs may change, but changes should be documented.
-- Experimental APIs may change without migration guarantees.
+- Document changes to APIs still under verification. These APIs do not yet
+  carry a migration guarantee.
 - Runtime-backed modules must document whether they use a real backend, a CPU
   fallback, or a stub on each platform.
 - Benchmark claims must include source-visible fixtures plus CSV/metadata output
@@ -149,6 +145,6 @@ risk. They should not be treated as guaranteed production APIs.
   arena, process, time smoke, and deterministic-output reliability fixtures.
 - Add DNS-backed socket and public-network HTTP smoke tests before promoting
   networking.
-- Add module-level stdlib checks for stable and beta modules.
+- Add module-level stdlib checks for each public module.
 - Add docs for every stable public function.
 - Publish benchmark and platform support matrices.

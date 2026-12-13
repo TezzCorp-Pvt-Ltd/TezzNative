@@ -208,6 +208,16 @@ else
   dx_fail "run-hello-example" "exit=${rc}" "$hello_output"
 fi
 
+for mode in bc native; do
+  stream="$(run_tezz run TEZZ/tests/conformance/dx/bootstrap_stream.tn "--$mode")"
+  rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    dx_pass "bootstrap-stream-$mode"
+  else
+    dx_fail "bootstrap-stream-$mode" "exit=$rc" "$stream"
+  fi
+done
+
 lsp_output="$(run_tezz check TEZZ/tools/tezz_lsp.tn)"
 rc=$?
 if [[ "$rc" -eq 0 ]]; then

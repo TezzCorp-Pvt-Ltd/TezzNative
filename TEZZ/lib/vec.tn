@@ -18,26 +18,15 @@ struct Vec:
 
 let VEC_INITIAL_CAP:int = 16
 
-// Create a new empty vector with given element size
-fn vec_new(elem_size:int) -> *Vec:
-  if elem_size <= 0:
-    ret 0 as *Vec
-  v:*Vec = (*Vec)malloc(sizeof(Vec))
-  if v == 0:
-    ret 0 as *Vec
-  (*v).data = malloc(elem_size * VEC_INITIAL_CAP)
-  if (*v).data == 0:
-    free(v)
-    ret 0 as *Vec
-  (*v).len = 0
-  (*v).cap = VEC_INITIAL_CAP
-  (*v).elem_size = elem_size
-  ret v
+fn _vec_limit(elem_size:int) -> int:
+  if elem_size <= 0: ret 0
+  if sizeof(*char) == 4: ret 2147483647 / elem_size
+  ret 9223372036854775807 / elem_size
 
-// Create vector pre-allocated with cap elements (len=0)
+// Keep the original default for nonpositive capacity.
 fn vec_new_cap(elem_size:int, cap:int) -> *Vec:
-  if elem_size <= 0 || cap <= 0:
-    ret vec_new(elem_size)
+  if cap <= 0: cap = VEC_INITIAL_CAP
+  if cap > _vec_limit(elem_size): ret 0 as *Vec
   v:*Vec = (*Vec)malloc(sizeof(Vec))
   if v == 0:
     ret 0 as *Vec
@@ -50,14 +39,20 @@ fn vec_new_cap(elem_size:int, cap:int) -> *Vec:
   (*v).elem_size = elem_size
   ret v
 
+fn vec_new(elem_size:int) -> *Vec:
+  ret vec_new_cap(elem_size, VEC_INITIAL_CAP)
+
 // Internal: grow capacity to at least min_cap
 fn _vec_grow(v:*Vec, min_cap:int) -> int:
-  if v == 0:
+  if v == 0 || min_cap < 0:
     ret 0 - 1
-  new_cap:int = (*v).cap * 2
-  if new_cap < min_cap:
-    new_cap = min_cap
+  if min_cap <= (*v).cap: ret 0
   elem:int = (*v).elem_size
+  limit:int = _vec_limit(elem)
+  if min_cap > limit: ret -1
+  new_cap:int = min_cap
+  if (*v).cap <= limit / 2 && (*v).cap * 2 > min_cap:
+    new_cap = (*v).cap * 2
   new_data:*char = malloc(elem * new_cap)
   if new_data == 0:
     ret 0 - 1
@@ -69,17 +64,29 @@ fn _vec_grow(v:*Vec, min_cap:int) -> int:
   (*v).cap = new_cap
   ret 0
 
-// Push element (copy elem_size bytes from src)
-fn vec_push(v:*Vec, src:*char) -> int:
-  if v == 0 || src == 0:
-    ret 0 - 1
-  if (*v).len >= (*v).cap:
-    if _vec_grow(v, (*v).cap + 1) != 0:
-      ret 0 - 1
+// A borrowed element can move when either the allocation or the suffix moves.
+// Remember its byte offset before growing and adjust for a subsequent insert.
+fn _vec_prepare(v:*Vec, src:*char, count:int, idx:int) -> *char:
   elem:int = (*v).elem_size
-  offset:int = (*v).len * elem
+  used:int = (*v).len
+  if count > _vec_limit(elem) - used: ret 0 as *char
   unsafe:
-    memcpy((*v).data + offset, src, elem)
+    offset:int = (src as int) - ((*v).data as int)
+    if used + count > (*v).cap:
+      if _vec_grow(v, used + count) != 0: ret 0 as *char
+    if offset >= 0 && offset < used * elem:
+      if offset >= idx * elem: offset = offset + elem
+      ret (*v).data + offset
+  ret src
+
+fn vec_push(v:*Vec, src:*char) -> int:
+  if v == 0 || src == 0: ret -1
+  if (*v).len >= (*v).cap:
+    src = _vec_prepare(v, src, 1, (*v).len)
+    if src == 0: ret -1
+  elem:int = (*v).elem_size
+  unsafe:
+    memcpy((*v).data + (*v).len * elem, src, elem)
   (*v).len = (*v).len + 1
   ret 0
 
@@ -95,7 +102,7 @@ fn vec_pop(v:*Vec, dst:*char) -> int:
       memcpy(dst, (*v).data + offset, elem)
   ret 0
 
-// Get pointer to element at index (no bounds check in release)
+// Borrow an element until the next structural change.
 fn vec_at(v:*Vec, idx:int) -> *char:
   if v == 0 || idx < 0 || idx >= (*v).len:
     ret 0 as *char
@@ -124,9 +131,8 @@ fn vec_set(v:*Vec, idx:int, src:*char) -> int:
 fn vec_insert(v:*Vec, idx:int, src:*char) -> int:
   if v == 0 || src == 0 || idx < 0 || idx > (*v).len:
     ret 0 - 1
-  if (*v).len >= (*v).cap:
-    if _vec_grow(v, (*v).cap + 1) != 0:
-      ret 0 - 1
+  src = _vec_prepare(v, src, 1, idx)
+  if src == 0: ret -1
   elem:int = (*v).elem_size
   // Shift elements [idx, len) right by one
   if idx < (*v).len:
@@ -191,10 +197,6 @@ fn vec_clear(v:*Vec) -> int:
 
 // Reserve at least min_cap elements
 fn vec_reserve(v:*Vec, min_cap:int) -> int:
-  if v == 0:
-    ret 0 - 1
-  if min_cap <= (*v).cap:
-    ret 0
   ret _vec_grow(v, min_cap)
 
 // Shrink internal buffer to exactly len elements
@@ -226,11 +228,19 @@ fn vec_fill(v:*Vec, src:*char, n:int) -> int:
     ret 0 - 1
   if n <= 0:
     ret 0
-  i:int = 0
-  while i < n:
-    if vec_push(v, src) != 0:
-      ret 0 - 1
-    i = i + 1
+  src = _vec_prepare(v, src, n, (*v).len)
+  if src == 0: ret -1
+  elem:int = (*v).elem_size
+  unsafe:
+    dest:*char = (*v).data + (*v).len * elem
+    memcpy(dest, src, elem)
+    copied:int = 1
+    while copied < n:
+      batch:int = n - copied
+      if batch > copied: batch = copied
+      memcpy(dest + copied * elem, dest, batch * elem)
+      copied = copied + batch
+  (*v).len = (*v).len + n
   ret 0
 
 // Linear search: find first element equal to key (memcmp comparison)
@@ -267,7 +277,7 @@ fn vec_foreach(v:*Vec, cb:fn(*char, *char)->int, user:*char) -> int:
 // ---------------------------------------------------------------------------
 
 fn ivec_new() -> *Vec:
-  ret vec_new(8)
+  ret vec_new(sizeof(int))
 
 fn ivec_push(v:*Vec, val:int) -> int:
   local_val:int = val
@@ -291,7 +301,7 @@ fn ivec_set(v:*Vec, idx:int, val:int) -> int:
 // ---------------------------------------------------------------------------
 
 fn fvec_new() -> *Vec:
-  ret vec_new(8)
+  ret vec_new(sizeof(float))
 
 fn fvec_push(v:*Vec, val:float) -> int:
   local_val:float = val
@@ -312,7 +322,7 @@ fn fvec_set(v:*Vec, idx:int, val:float) -> int:
 // ---------------------------------------------------------------------------
 
 fn svec_new() -> *Vec:
-  ret vec_new(8)    // str is a pointer (8 bytes on 64-bit)
+  ret vec_new(sizeof(str))
 
 fn svec_push(v:*Vec, s:str) -> int:
   local_s:str = s

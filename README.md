@@ -76,27 +76,40 @@ Keep indentation consistent within each block. The formatter accepts
 
 ## Language and library status
 
-The [stability checklist](https://github.com/TezzCorp-Pvt-Ltd/TezzNative/blob/main/docs/LANGUAGE_STABILITY.md)
-tracks the checks behind these ratings, the platforms exercised, and the work
-remaining for each area. See the [stable API list](docs/STABILITY.md#stable-library-operations) for exact functions, ownership rules and limits.
+The [implementation plan](docs/LANGUAGE_STABILITY_IMPLEMENTATION_PLAN.md)
+tracks all 15 areas in six phases. **Stable** applies to the operations in
+each row. See the [API contracts](docs/STABILITY.md#stable-library-operations)
+for ownership and limits and the [test record](docs/LANGUAGE_STABILITY.md)
+for verified platforms.
 
-| Area | Status | Coverage |
+| Area | Status | Stable coverage |
 | --- | --- | --- |
-| Core language | Stable, conformance-gated | Functions, scalar types including `bool`, arrays, structs, enums, imports, loops, explicit casts, and scoped `unsafe` operations. |
-| Type system | Stable core, beta extensions | Static type and call checking, class inheritance and virtual dispatch, generics, traits, and scoped ownership. Check extensions against your target. |
-| Execution | Stable bytecode and in-range signed integer casts, beta native backend | Hosted native output covers Windows and Linux x64 and ARM64. Windows x86 supports GUI and selected runtime imports through the x86 SDK. macOS has a narrower verification scope. |
-| Concurrency | Stable local mailbox operations, beta async runtime | Typed futures, `async fn`, `await`, cooperative cancellation, and supervised local actors with bounded FIFO mailboxes and selective receive. Distributed actors and hot code replacement remain open. |
-| Standard library | Stable numeric helpers and Unicode 17 grapheme boundaries, other modules vary | Strings and UTF-8, collections, files and directories, paths, JSON, subprocesses, clocks, math, and networking. |
-| Networking | Stable HTTP status parsing, beta transports | TCP, UDP, TLS, HTTP/1.1–3, and WebSocket clients and listeners on tested targets. HTTP/2 and HTTP/3 require compatible bundled providers. |
-| C and Python interop | Beta | C externs, header emission, ABI manifests, and a CPython wrapper generator for supported primitive and buffer signatures. |
-| Packages and tooling | Stable local first-party imports and repair, beta tooling | Project initialization, lockfiles, package checksums, formatter, lint, doctor, build tooling, and VS Code LSP support. |
-| Tensors and neural networks | Experimental | Typed tensors, runtime shapes, views, autograd, optimizers, dense and convolutional layers, recurrent layers, and attention. CPU, CUDA, and selected Direct3D 12 and DirectML fixtures have device coverage. |
-| Local model inference | Experimental | Selected GGUF model families, packed quantization, bounded caches, and CPU or CUDA generation. Model compatibility and token agreement vary by backend. |
-| Desktop GUI | Beta | Build retained interfaces on Win32, X11, and Wayland with responsive Flex and Grid, scoped TCSS themes, localized controls, and virtual grids. The SDK includes live inspection, component previews, headless tests, and paginated print preview with PDF export and native print dialogs. Retained layers support Direct3D 11, EGL, and software composition. [GUI guide](docs/GUI_CORE.md#desktop-starter-and-tooling) |
-| TEZZOS GUI reference | QEMU verified | A freestanding TezzNative desktop runs on x64 and ARM64 in UEFI and after hardware handoff on the tested boards. [Build and driver guide](docs/TEZZOS_GUI.md) |
-| TEZZOS | x64 QEMU verified | TEZZ KERNAL boots through UEFI, including an owner-enrolled Secure Boot image, or Limine on legacy BIOS. The desktop uses the retained widget stack and can persist notes on a TEZZFS SATA/AHCI volume. [Kernel and download guide](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS) |
-| NPU and speech | Experimental, device-dependent | Snapdragon HTP passed an ONNX inference fixture. TTS and STT are prototype workflows. |
-| Self-hosting | In development | The TezzNative bootstrap lexer runs from `TEZZ/compiler/`. Full self-hosted compilation remains open. |
+| Core language | Stable | Functions, scalar types including `bool`, arrays, structs, enums, imports, control flow, explicit casts and scoped `unsafe` blocks. |
+| Type system | Stable | Basic assignment and function call checking, arity and unknown-name diagnostics. |
+| Execution | Stable | Bytecode development workflow and in-range conversions between signed 64-bit integers and binary64. |
+| Concurrency | Stable | Bounded local FIFO mailboxes, selective receive, overflow reporting and clearing on restart. |
+| Standard library | Stable | Decimal helpers, Unicode 17 grapheme boundaries, aligned arenas and the documented vector growth operations. |
+| Networking | Stable | HTTP response status code and reason phrase parsing. |
+| Packages and tooling | Stable | Local first-party imports, checksum verification, missing-file repair, formatter indentation and check mode, and unknown-name diagnostics across lint and full-document editor changes. |
+| Self-hosting | Stable | The bootstrap lexer's token spans and rejection cases in the conformance suite. Full self-hosted compilation remains open. |
+
+### Additional capabilities under verification
+
+The following features are available with narrower coverage. The implementation
+plan lists the tests and fixes needed before each can join the table above.
+
+| Area | Available today and remaining limits |
+| --- | --- |
+| Type system and native execution | Class inheritance, virtual dispatch, generics, traits and scoped ownership. Hosted native output covers Windows and Linux x64 and ARM64. Windows x86 supports selected runtime imports and GUI workflows. |
+| Concurrency and networking | Typed futures, `async fn`, `await`, cancellation, actor supervision, TCP, UDP, TLS, HTTP/1.1 through HTTP/3 and WebSockets. HTTP/2 and HTTP/3 need compatible providers. Distributed actors and hot code replacement remain open. |
+| Standard library and tooling | UTF-8 strings, files, paths, JSON, subprocesses, clocks, math, project commands, publishing, doctor, build tools and VS Code language support. |
+| C and Python interop | C externs, header emission, ABI manifests and generated CPython wrappers for supported primitive and buffer signatures. |
+| Tensors and neural networks | Typed tensors, runtime shapes, views, autograd, optimizers, dense and convolutional layers, recurrent layers and attention. Device tests cover CPU, CUDA and selected Direct3D 12 and DirectML operations. |
+| Local model inference | Selected GGUF families, quantization, bounded caches and CPU or CUDA decoding. Compatibility and token agreement vary by model and backend. |
+| Desktop GUI | Retained Win32, X11 and Wayland interfaces, Flex and Grid, TCSS, localization, virtual grids, previews, inspection, PDF and native printing, and Direct3D 11, EGL or software composition. [GUI guide](docs/GUI_CORE.md#desktop-starter-and-tooling) |
+| TEZZOS GUI reference | QEMU tests cover freestanding x64 and ARM64 desktops in UEFI and after handoff on the tested boards. [Driver guide](docs/TEZZOS_GUI.md) |
+| TEZZOS | TEZZ KERNAL boots under x64 QEMU with UEFI, owner-enrolled Secure Boot or legacy BIOS via Limine. TEZZFS can persist desktop notes on SATA/AHCI. Physical boot remains unverified. [Kernel guide](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS) |
+| NPU and speech | A Snapdragon HTP ONNX inference fixture passed. Speech synthesis and recognition still need quality and device tests. |
 
 See [stability](docs/STABILITY.md), [target support](docs/PLATFORM_SUPPORT.md),
 [stdlib inventory](docs/STDLIB_INVENTORY.md), and [the public feature guide](https://tezznative.org/docs/features).

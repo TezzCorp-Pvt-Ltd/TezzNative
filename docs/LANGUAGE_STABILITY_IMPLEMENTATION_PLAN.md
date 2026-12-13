@@ -1,0 +1,177 @@
+# TezzNative v1.0.0 stability implementation plan
+
+This plan covers all 15 areas in the [README](../README.md#language-and-library-status).
+Work from the smallest reproducible fixes to cross-platform and hardware work.
+The [compatibility map](STABILITY.md#stable-library-operations) defines each
+promise. The [verification record](LANGUAGE_STABILITY.md) holds the evidence.
+
+## How to read this plan
+
+**Stable** is the only release status. Each stable row in the README names exactly
+what that label covers. A checked box records a completed task. An unchecked
+box is work to do, including features that work on one target but still need
+compatibility or recovery testing. An area earns a whole-area commitment only
+when its applicable boxes are checked. A skip is never a pass.
+
+For each change, reproduce the gap, add a regression with an expected result,
+fix it, and run the relevant backends. Record tool versions, targets, failures
+and skips. Verify a clean SDK or project when packaging or imports change.
+Document ownership, errors, limits and migration before expanding the stable
+API list. Preserve the old behavior or provide a migration for breaking changes.
+
+## Current work
+
+Phase 1 covers core behavior, collections and editor workflows. The latest
+pass fixed arena alignment and same-vector copying. Next are isolated JSON,
+file and process error cases, followed by the neural-network source split.
+The bootstrap lexer tests from Phase 6 run early because both compilers
+already expose a lexer. Later phases retain their own acceptance checks.
+
+## Phase 1 · Small library and tooling fixes
+
+### 1. Core language
+
+- [x] Check functions, data types, control flow, imports, diagnostics and scoped
+  unsafe operations with the 39-case conformance suite.
+- [x] Load a shared module once through relative and named imports, reject two
+  different modules with the same name and test both import orders.
+- [x] Compare parser and formatter handling of mixed indentation, comments,
+  escapes and integer literals on the Windows and Linux targets in the test record.
+
+### 2. Standard library
+
+- [x] Cover signed decimal boundaries, fixed precision and the 766 Unicode 17
+  grapheme cases.
+- [x] Align arena allocations to their actual addresses, including borrowed
+  buffers. Verify failure leaves the mark and existing data intact.
+- [x] Preserve element values during vector growth and insertion from the same
+  vector. Check size limits, rejected growth and target-sized string slots.
+- [ ] Simulate allocator exhaustion during each growth operation and verify
+  recovery without relying on a real out-of-memory condition.
+- [ ] Exercise JSON nesting, invalid UTF-8, filesystem errors, partial file
+  operations, process exits and time arithmetic in isolated projects.
+
+### 3. Packages and tooling
+
+- [x] Check offline dependency closure, checksum drift, repair, manifest
+  rejection and the 124 supported public imports.
+- [x] Build x86, x64 and ARM64 Windows SDKs and verify local replacement,
+  missing-file repair and removal. Exercise forced rollback on x86 and x64.
+- [ ] Split the remaining oversized neural-network module while keeping its
+  private fields private. Require the combined packaging check to pass.
+- [x] Check formatting twice for idempotence. Compare unknown-name diagnostics
+  from lint and the LSP and clear them on correction and close.
+- [ ] Check incomplete edits, project creation and builds outside the SDK.
+- [ ] Verify machine-wide ARM64 rollback with an elevated test installation.
+
+## Phase 2 · Type system, execution and interop
+
+### 4. Type system
+
+- [x] Gate basic assignment, function calls, arity and unknown symbols.
+- [ ] Combine constrained generics, virtual overrides, trait dispatch and scoped
+  lifetimes. Check valid calls and reject invalid borrows and escaping values.
+- [ ] Exercise cleanup on early return, cancellation and failed construction
+  with counters for every acquired and released value.
+
+### 5. Execution
+
+- [x] Compare signed integer conversions in bytecode, IR and native fixtures.
+- [ ] Differentially test arrays, struct returns, pointer widths, floating-point
+  edges and error exits in bytecode, optimized native output and IR.
+- [ ] Publish a runtime import matrix for Windows x86, x64 and ARM64 and Linux
+  x64 and ARM64. Reject unsupported target combinations before linking.
+
+### 6. C and Python interop
+
+- [x] Run layout fixtures, ABI manifest checks and Python wrapper generation.
+- [ ] Compile and call C fixtures in both directions, including callbacks,
+  by-value aggregates and returned buffers on each supported architecture.
+- [ ] Build and import generated extensions in clean supported Python versions.
+  Verify errors, reference counts, borrowed buffers and repeated teardown.
+
+## Phase 3 · Concurrency and networking
+
+### 7. Concurrency
+
+- [x] Test bounded local FIFO ordering, selective removal, overflow and restart.
+- [ ] Verify typed futures, suspended async methods, cancellation and shutdown
+  under contention. Count completions and ensure work drains exactly once.
+- [ ] Define ordering, reconnection, failure and version compatibility before
+  adding distributed actors and live code replacement.
+
+### 8. Networking
+
+- [x] Test valid and malformed status lines, including empty reasons.
+- [ ] Run loopback TCP and UDP boundary tests. Exercise connection reuse,
+  timeouts, cancellation, partial reads and listener shutdown.
+- [ ] Test TLS, HTTP/1.1, HTTP/2, HTTP/3 and WebSocket clients and listeners
+  against independent peers. Record provider versions and unsupported cases.
+
+## Phase 4 · Desktop and device workflows
+
+### 9. Desktop GUI
+
+- [x] Run desktop layout, input and virtualization fixtures in both Windows
+  backends. Repeat the X11 menu test and record which assertion fails.
+- [ ] Investigate intermittent overlay creation and menu failures on Xvfb. Test
+  with both resetting and persistent displays. Stress resize,
+  focus, IME, accessibility, live preview, rendering fallback and print/PDF
+  workflows on Win32, X11 and Wayland. Check frame times and memory growth.
+
+### 10. NPU and speech
+
+- [ ] Repeat Snapdragon inference with known inputs and compare results to a
+  CPU reference. Distinguish provider execution from CPU fallback.
+- [ ] Check audio output, rate, pronunciation, recognition and missing devices
+  with recorded samples and listening tests. Report latency and accuracy.
+
+## Phase 5 · Numerical correctness and local inference
+
+### 11. Tensors and neural networks
+
+- [x] Exercise CPU fixtures and the RTX 3060 CUDA device suite. Keep
+  validation-only exports separate from numerical coverage.
+- [ ] Split model construction, placement, kernels and serialization behind
+  narrow interfaces. Verify old checkpoints and compare forward results,
+  gradients and optimizer state with independent references.
+- [ ] Cover aliasing, shape rejection, non-contiguous views, memory pressure
+  and recovery on CPU, CUDA, Direct3D 12 and DirectML. Check device residency.
+
+### 12. Local model inference
+
+- [ ] Validate tokenizers and model metadata with pinned GGUF files and
+  expected IDs. Check decoder graph replay with real models and bounded caches.
+- [ ] Compare against a pinned llama.cpp build with identical prompts, models,
+  output lengths and sampling. Publish token agreement, time to first token,
+  decode rate, peak memory and fallback behavior.
+
+## Phase 6 · Freestanding systems and self-hosting
+
+### 13. TEZZOS GUI reference
+
+- [ ] Rebuild x64 and ARM64 images. Run UEFI and post-handoff input, display,
+  drawing and event-loop tests. Record the exact board and driver per run.
+
+### 14. TEZZOS
+
+- [ ] Repeat x64 QEMU UEFI and legacy BIOS boot, owner-enrolled Secure Boot,
+  TEZZFS persistence and interrupted-write recovery with disposable volumes.
+- [ ] Verify hardware boot, input, display, storage and restart on a spare
+  machine when physical access is available.
+
+### 15. Self-hosting
+
+- [x] Compare bootstrap lexer tokens and diagnostics to the C compiler for
+  normal sources, malformed literals, nested blocks and end-of-file cases.
+- [ ] Build the parser, resolver, type checker, lowering and code generator in
+  TezzNative. Run each stage against a shared conformance corpus.
+- [ ] Rebuild the compiler with itself twice, compare reproducible artifacts
+  and run the full suite and clean SDK builds with the resulting compiler.
+
+## Deferred hardware work
+
+Keep macOS testing, physical touchscreen input, mixed-DPI monitor moves,
+same-host multi-CUDA verification and NPU training deferred by request.
+Physical boot needs access to a spare machine. Do not infer those results
+from the hosted or virtual-machine tests.
