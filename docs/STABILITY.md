@@ -50,8 +50,8 @@ for the platforms exercised.
 | Buffered writes | `io.write_all`, `write_all_bytes` and `append_all` return a byte count or -1. A failed stream flush stays failed through close. | Always close the stream, including on error. Failed writes can leave partial output. |
 | UTC formatting | `time.format_utc` maps Unix seconds from -62135596800 through 253402300799 to YYYY-MM-DD HH:MM:SS in UTC. | Free the returned string. Out-of-range input and allocation failure return null. |
 | Scoped ownership | A live `TraitRef` prevents moving its scoped owner and cannot escape through a return. Scoped cleanup releases acquired resources once in reverse order on the tested early returns, failed aggregates and task cancellation. | Keep the owner alive through the final view use. Await cancelled tasks before reading their cleanup state. |
-| C record calls | [Generated adapters](C_ABI.md#passing-records-by-value) copy plain record arguments and results field by field. The C compiler chooses native offsets and pointer width. | Use the matching generated header and C source together. Scalar pointers borrow their storage and require a valid lifetime. Direct native linking and pointer-to-record parameters are outside this contract. |
-| CPython calls | [Generated wrappers](PYTHON_BRIDGE.md) enforce scalar ranges and paired contiguous byte counts. Mutable input is borrowed and immutable input is copied. | Never retain buffer pointers. The tested interpreter and platform combinations are listed in the verification record. |
+| C record calls | [Generated adapters](C_ABI.md#calling-c-from-a-generated-library) copy plain records field by field for both exports and root-module C imports. Named scalar callbacks remain callable while the library is loaded. | Pair the generated header with its implementation. Pointees remain borrowed. Release callbacks before unloading. Direct executable linking and pointer-to-record parameters are outside this contract. |
+| CPython calls | [Generated wrappers](PYTHON_BRIDGE.md) enforce scalar ranges and paired contiguous byte counts. Mutable input is borrowed and immutable input is copied. Wheels can carry explicit DLLs or Linux shared objects. | Never retain buffer pointers. Optional `cp311-abi3` targets GIL-enabled CPython 3.11 or later. The verification record lists tested combinations. Wheels remain OS and architecture specific. |
 | Formatter | Default indentation is four spaces. `--indent-size 2` and `--indent-size 4` select the width. `--check` leaves the file unchanged. | For the covered control-flow and declaration cases, formatting twice produces the same bytes. |
 | Editor diagnostics | Lint and the language server agree on unknown names and an unfinished parenthesized expression. A corrected full-document change or close clears the diagnostic. | This covers full-document synchronization, including unsaved text. |
 | Bootstrap lexer | Token kinds, byte widths, line and column values, final dedents and malformed-literal rejection follow the conformance fixtures. | The caller owns the source bytes. The lexer is one step toward a self-hosted compiler. |
@@ -70,8 +70,8 @@ These surfaces are useful today but need more conformance tests:
   with starter layout coverage for field offsets, scalar mixes, arrays,
   pointers, by-value structs, nested structs, fixed-width integer C mappings,
   and extern signatures
-- Python wheel distribution for additional interpreters and architectures,
-  external runtime linking and aggregate callback signatures
+- Linux distribution wheel tags, additional interpreters and architectures,
+  direct executable linking of user libraries and aggregate callback signatures
 - Borrow/mutability diagnostics
 - `fmt`, `lint`, LSP source, VS Code snippets, and curated examples are
   checked by the public developer-experience suite. Broader formatting and

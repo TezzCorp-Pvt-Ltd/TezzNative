@@ -45,13 +45,41 @@ transformed return value and the unchanged original. The C packet occupies
   only. Keep the pointee alive while either side uses it. Supply valid lengths
   and check null pointers before dereferencing. Never return pointers into
   a temporary argument or keep pointers to the generated scratch storage.
-- This adapter handles calls from C into the hosted C implementation.
-  The ordinary header and ABI manifest describe TezzNative storage.
-  They do not add conversion code to direct native `extern` calls.
+- The ordinary header and ABI manifest describe TezzNative storage.
+  Generate the implementation too when crossing the host C ABI.
 
 Use `python benchmarks/interop/records.py --compiler TEZZC/tezzc.exe --cc clang --out build/verification/records`
 to test both optimization levels and rejected signatures. Use `--cc cl` in a
 Visual Studio developer shell or `--cc gcc` with a Linux compiler.
+
+## Calling C from a generated library
+
+Declare each external function in the root module with `@abi("c")` and
+`extern fn`. Call it inside `unsafe`. The generated header declares the
+imports alongside the exports. Compile the provider against that header
+and link the two translation units together.
+
+```sh
+tezzc cheader TEZZ/tests/conformance/abi/support/external.tn link.h --emit-native link.c --freestanding
+clang -std=c11 -O2 -I. link.c TEZZ/tests/conformance/abi/support/external.c -o link-test.exe
+./link-test.exe
+```
+
+In the [library](../TEZZ/tests/conformance/abi/support/external.tn),
+`link_roundtrip` calls the [C provider](../TEZZ/tests/conformance/abi/support/external.c)
+twice. The record is copied in each direction. Both copies still point to
+the same caller-owned bytes. The host compiler chooses how to pass and
+return the C record, including on Windows x86.
+
+Pass a named exported function directly for a callback. Its parameters must
+be scalar and its result scalar or `void`. C can retain this function address
+after the call returns. Unregister it and wait for all calls to finish before
+unloading the library. Captured state, pointers to temporary storage and
+record-valued callbacks are outside this contract.
+
+This path uses the host C linker for `cheader --emit-native` and
+`pyext --emit-native`. The direct PE and ELF executable writers still
+have their own supported import lists.
 
 ## Current Contract
 

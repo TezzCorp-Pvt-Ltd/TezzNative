@@ -133,6 +133,20 @@ produce an ambiguity error.
   bytearray resizing after failed argument conversion. The eight wheel
   builds exercised 24,000 buffer lifetime iterations. A separate direct
   Clang build passed on MSYS2 ARM64 CPython 3.13.11.
+- **External dependencies.** On the same eight interpreter and platform
+  combinations, the [external wheel test](../benchmarks/interop/external_wheel.py)
+  built a separate DLL or versioned Linux shared object. It verified the
+  packaged bytes, deleted the provider build directory, installed offline
+  and checked that hiding the installed provider caused an import error.
+  Restoring it allowed three isolated processes per build to run 24,000
+  buffer checks in total. Duplicate and missing build inputs were rejected.
+- **Limited API.** The external wheel test also passed in `cp311-abi3` mode
+  on all five targets. The Windows x64 wheel built with CPython 3.11.2 on
+  the ARM64 host ran unchanged on 3.12.10, 3.13.17 and 3.14.6 there, and
+  on 3.15.2 on the Intel PC. Its imports included `python3.dll`. A
+  self-contained limited-API wheel passed the 3.11.2 scalar and buffer
+  tests. The Linux tests used local platform tags under WSL. They do not
+  establish compatibility across Linux distributions.
 - **C interop.** Clang on Windows ARM64 and GCC on Linux ARM64 compiled
   the hosted C program and C helper with optimization. C called a TezzNative
   function pointer and typed exports. TezzNative consumed and returned
@@ -148,6 +162,14 @@ produce an ambiguity error.
   pointer identity and dereference, nested arrays, floating-point data and
   boolean fields. Pointer-to-record parameters and reserved C identifiers
   were rejected before output.
+- **Calls back into C.** The [linked library](../TEZZ/tests/conformance/abi/support/external.tn)
+  and [provider](../TEZZ/tests/conformance/abi/support/external.c) passed with
+  and without optimization on the same five targets. The provider modified
+  two record copies, wrote through a borrowed pointer and called a saved
+  TezzNative function after the original call returned. Checks covered a
+  null pointer, f32 and f64, unsigned high bits and a void return. Windows
+  ARM64 Clang also passed, including rejection of callbacks taking or
+  returning records. This tests the generated library with a host C linker.
 - **Native precision.** The Windows x86 native backend used double-precision
   arithmetic for single-precision registers and omitted width conversions.
   The first addition in `f32_arithmetic.tn` failed. After the fix, x86 and
@@ -233,7 +255,7 @@ inventory and unsupported-target rejection checks remain open.
 | Concurrency | Futures, await, cancellation, contended shutdown, restart limits and ordered mailbox delivery | Isolate the earlier intermittent HTTP server failure. Remote actors and live code replacement remain open. |
 | Standard library | Import every module, check error paths and isolated installs | Expand error cases to concurrent file changes and hard-link aliases. Legacy `arduino`, `kernel` and `raspi` entry points report unsupported diagnostics. |
 | Networking | HTTP status parsing, loopback, timeouts, framing and connection reuse | Repeat provider-specific TLS, HTTP/2, HTTP/3 and WebSocket interoperability and soak tests for each shipped platform. |
-| C and Python interop | ABI manifests, generated C record adapters and locally installed CPython wheels | Verify direct native aggregate calls, external runtime dependencies and portable wheel distribution. |
+| C and Python interop | Two-way record adapters, retained scalar callbacks and CPython wheels with bundled providers | Verify direct PE and ELF aggregate calls, record-valued callbacks and cross-distribution Linux wheels. |
 | Packages and tooling | Lock parity, package repair, offline installation, CLI, formatter and LSP | Verify machine-wide rollback on Windows ARM64. Keep versioned artifacts separate from older package pins. |
 | Tensors and neural networks | CPU shape checks, gradients, optimizers, layer fixtures and isolated imports | Compare device results and memory use on representative training runs. A passing fallback path does not verify a GPU kernel. |
 | Local inference | Tokenization, quantization, cache limits and decoder fixtures | Verify real model and tokenizer combinations against a pinned llama.cpp build with matching prompts and output IDs. |
@@ -288,6 +310,8 @@ python TEZZ/tests/regression/formatter/check_formatter.py --compiler $compiler
 python TEZZ/tests/run.py --compiler $compiler --suite runtime-matrix --out build/verification/matrix
 python benchmarks/interop/records.py --compiler $compiler --out build/verification/records --cc clang
 python benchmarks/interop/pyext.py --compiler $compiler --out build/verification/pyext --cc clang --wheel
+python benchmarks/interop/external_wheel.py --compiler $compiler --out build/verification/external
+python benchmarks/interop/external_wheel.py --compiler $compiler --out build/verification/limited --abi3 --keep-wheel
 ./TEZZ/tests/conformance/run-dx.ps1 -Tezzc $compiler
 python TEZZ/tests/regression/package/check_sources.py --compiler $compiler
 python TEZZ/tests/regression/package/check_install.py --compiler $compiler

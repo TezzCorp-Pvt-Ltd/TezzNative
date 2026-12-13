@@ -28,12 +28,14 @@ tracks the separate results.
 
 Phase 2 covers scoped trait dispatch, invalid borrows and cleanup on return,
 construction failure and cancellation. The 21 runtime checks passed on
-five targets. C callers passed and received plain records by value on all
-five. Eight CPython interpreter and platform combinations passed wheel tests.
+five targets. Generated libraries exchanged plain records with C in both
+directions on all five. Eight interpreter and platform combinations passed
+both standalone and externally linked CPython wheel tests. One Windows x64
+wheel ran unchanged on CPython 3.11 through 3.15.
 The [runtime inventory](NETWORK_RUNTIME_CHECKS.md) checks 525 fixed mappings
-and 245 standard-library externs that use prefix-based resolution. Direct native
-C calls, provider availability and Python extensions with external runtime
-dependencies still need coverage.
+and 245 standard-library externs that use prefix-based resolution. Direct
+executable linking, provider availability and Linux distribution compatibility
+still need coverage.
 
 Phase 3 now covers contention, shutdown and bounded HTTP request reads.
 All 3,000 native stress launches passed. An earlier Windows server failure
@@ -126,16 +128,23 @@ already expose a lexer. Later phases retain their own acceptance checks.
   Linux ARM64 using the hosted C backend.
 - [x] Pass and return plain records through generated C adapters. Test x86
   pointer widening and narrowing, nested arrays, nulls and copy isolation.
-- [ ] Exercise direct native linking in both directions, including aggregate
-  returns, callback lifetimes and calls from TezzNative to external C functions.
+- [x] Link a generated native library to a separate C translation unit.
+  Exercise aggregate returns in both directions and call a retained scalar
+  callback after the exporting function returns on all five targets.
+- [ ] Extend the direct PE and ELF writers to arbitrary external libraries.
+  Test record arguments and results independently of the host C linker.
 - [x] Generate native CPython implementations without an external object.
   Build and import on Windows x64 Python 3.11 and 3.14 and Linux ARM64
   Python 3.14. Check conversion errors, references, buffer release and teardown.
 - [x] Build, install and import local wheels on Windows x64 CPython 3.11
   through 3.14, Windows x86 and ARM64 CPython 3.14 and Linux x64 and ARM64
   CPython 3.14. Check a direct MinGW ARM64 build on CPython 3.13.
-- [ ] Test portable distribution wheels and extensions with external
-  runtime dependencies.
+- [x] Bundle external DLLs and Linux shared objects. Remove the build inputs,
+  install offline and check relocation, missing dependencies and buffer bounds.
+- [x] Build limited-API wheels on five targets. Install one Windows x64
+  wheel unchanged across CPython 3.11 through 3.15 and two physical PCs.
+- [ ] Validate Linux distribution tags and shared-library compatibility
+  on clean systems outside the build distribution.
 
 ## Phase 3 · Concurrency and networking
 

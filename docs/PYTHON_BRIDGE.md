@@ -55,6 +55,52 @@ For an existing implementation, omit `--emit-native` and set
 to library names. Separate entries with the platform's path separator.
 Avoid linking two definitions of the same function.
 
+## Ship an extension with a native dependency
+
+Declare the provider's [C imports](C_ABI.md#calling-c-from-a-generated-library)
+in the root module. Use absolute paths for build inputs. Separate multiple
+entries with `;` on Windows or `:` on Linux.
+
+| Setting | What to supply |
+| --- | --- |
+| `TEZZ_NATIVE_LIBRARIES` | Linker names such as `tezz_external_fixture` |
+| `TEZZ_NATIVE_LIBRARY_DIRS` | Directories holding the import library or linker symlink |
+| `TEZZ_NATIVE_RUNTIME_FILES` | Redistributable DLLs or Linux shared objects to copy beside the extension |
+| `TEZZ_PY_ABI3` | Set to `1` for the CPython 3.11 limited API. The default `0` builds for the current interpreter. |
+
+For example, from the repository root on Linux with pip, setuptools and
+wheel installed, build the [sample provider](../TEZZ/tests/conformance/python_bridge/support/external.c)
+and a wheel that calls it.
+
+```sh
+(
+    dir="$PWD/build/provider"
+    mkdir -p "$dir"
+    export TEZZ_NATIVE_LIBRARY_DIRS="$dir"
+    export TEZZ_NATIVE_LIBRARIES=tezz_external_fixture
+    export TEZZ_NATIVE_RUNTIME_FILES="$dir/libtezz_external_fixture.so.1"
+    cc -shared -fPIC -Wl,-soname,libtezz_external_fixture.so.1 \
+        TEZZ/tests/conformance/python_bridge/support/external.c -o "$TEZZ_NATIVE_RUNTIME_FILES"
+    ln -sf libtezz_external_fixture.so.1 "$dir/libtezz_external_fixture.so"
+    tezzc pyext TEZZ/tests/conformance/python_bridge/support/external.tn "$dir/extension" \
+        --module tn_external --emit-native --freestanding
+    cd "$dir/extension" || exit 1
+    TEZZ_PY_ABI3=1 python -m pip wheel --no-deps --no-build-isolation .
+)
+```
+
+On Windows, link against the matching `.lib` and list the `.dll` as the
+runtime file. On Linux, the extension looks beside itself using `$ORIGIN`.
+Match each file name to its SONAME. Include transitive libraries explicitly
+and set their own search paths as needed. Give the libraries project-specific
+names to avoid collisions with other installed wheels. Missing files and
+duplicate runtime names stop the build.
+
+Use a GIL-enabled CPython 3.11 or newer to build `cp311-abi3` wheels.
+Each wheel still targets one operating system and CPU architecture.
+Check the ABI of any additional native objects separately. A local Linux
+build does not certify a manylinux tag.
+
 ## Supported values and ownership
 
 | TezzNative signature | Python contract |
@@ -80,7 +126,8 @@ Check the manifest for skipped functions before upgrading callers.
 The bridge excludes pointer returns, by-value structs, function parameters
 of callback type, narrow floating formats, asynchronous functions, generic
 templates, methods, unsafe functions, external declarations and kernels.
-Build wheels separately for each interpreter and architecture.
+These exclusions apply to Python-visible signatures. A wrapped function
+can call a C provider internally.
 
 ## Reproduce the integration checks
 
@@ -104,6 +151,16 @@ extension. Install pip, setuptools and wheel in the build environment first.
 The test disables network package lookup, dependency installation and the
 pip cache. It verifies the imported module's path in each isolated process.
 The JSON report records the wheel filename and interpreter version.
+
+Test an external provider on Windows or Linux with the matching compiler path.
+
+```sh
+python benchmarks/interop/external_wheel.py --compiler TEZZC/tezzc.exe --abi3 --keep-wheel --out build/verification/external
+```
+
+The test deletes the build inputs, installs the wheel offline, checks that
+removing the provider breaks import, then restores it for three isolated
+processes. Omit `--abi3` to exercise the interpreter-specific build.
 
 The [verification record](LANGUAGE_STABILITY.md#phase-2-verification) covers
 Windows x64 CPython 3.11 through 3.14, Windows x86 and ARM64 CPython 3.14,
