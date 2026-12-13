@@ -22,8 +22,20 @@ function Read-MsiIdentity([string]$Path) {
         $remove = $db.ExecuteScalar("SELECT Sequence FROM InstallExecuteSequence WHERE Action='RemoveExistingProducts'")
         $start = $db.ExecuteScalar("SELECT Sequence FROM InstallExecuteSequence WHERE Action='InstallInitialize'")
         $components = $db.ExecuteScalar("SELECT Sequence FROM InstallExecuteSequence WHERE Action='ProcessComponents'")
+        $files = $db.ExecuteQuery('SELECT `File`,`FileName` FROM `File`')
+        $manifestId = $null
+        for ($i=1; $i -lt $files.Count; $i+=2) {
+            if (($files[$i] -split '\|')[-1] -eq 'sdk-manifest.json') {
+                if ($manifestId) { throw 'Ambiguous SDK manifest.' }
+                $manifestId = $files[$i-1]
+            }
+        }
+        if (!$manifestId) { throw 'Missing SDK manifest.' }
+        $digest = $db.ExecuteQuery("SELECT HashPart1,HashPart2,HashPart3,HashPart4 FROM MsiFileHash WHERE File_='$manifestId'")
+        if ($digest.Count -ne 4) { throw 'Missing MSI file hash for the SDK manifest.' }
         [pscustomobject]@{
             Version=$version; Product=$db.ExecutePropertyQuery('ProductCode'); Package=$db.SummaryInfo.RevisionNumber
+            ManifestHash=($digest -join ','); FileCount=$db.CountRows('File')
             Platform=$db.SummaryInfo.Template; Transactional=($start -lt $remove -and $remove -lt $components)
         }
     } finally { $db.Dispose() }
@@ -120,34 +132,52 @@ function Invoke-TestMsi([string]$Name, [string]$Arguments, [int]$Expected=0) {
     $process = Start-Process -WindowStyle Hidden -Wait -PassThru -FilePath msiexec.exe -ArgumentList "$Arguments /qn /norestart /L*v `"$log`""
     if ($process.ExitCode -ne $Expected) { throw "$Name returned $($process.ExitCode), expected $Expected. See $log" }
 }
-function Assert-Installed([string]$Code) {
+function Assert-Installed([string]$Code, $Expected) {
     $products = @([Microsoft.Deployment.WindowsInstaller.ProductInstallation]::GetRelatedProducts($family))
     if ($products.Count -ne 1 -or $products[0].ProductCode -ne $Code) { throw 'Unexpected related products.' }
     $state = Get-ItemProperty -LiteralPath $registry
     if ($state.ProductCode -ne $Code -or $state.InstallDir.TrimEnd('\') -ne $target) { throw 'Wrong installation registry values.' }
     if ([Environment]::GetEnvironmentVariable($tag,$scope) -ne "$target\bin") { throw 'Missing or duplicated environment entry.' }
     if (!(Test-Path -LiteralPath "$target\bin\tezzc.exe")) { throw 'Missing compiler.' }
-    (Get-FileHash -LiteralPath "$target\lib\tzgui.tn").Hash
+    # Verify the manifest against the input MSI before trusting its inventory.
+    $manifest = Join-Path $target 'sdk-manifest.json'
+    $digest = [int[]]::new(4)
+    [Microsoft.Deployment.WindowsInstaller.Installer]::GetFileHash($manifest,$digest)
+    if (($digest -join ',') -ne $Expected.ManifestHash) { throw 'Installed manifest differs from the expected SDK.' }
+    $sdk = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
+    $count = 0
+    foreach ($entry in $sdk.files.PSObject.Properties) {
+        $file = [IO.Path]::GetFullPath((Join-Path $target $entry.Name))
+        if (!$file.StartsWith("$target\", [StringComparison]::OrdinalIgnoreCase)) { throw 'Invalid manifest path.' }
+        if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $entry.Value) {
+            throw "SDK content mismatch for $($entry.Name)."
+        }
+        $count++
+    }
+    if ($sdk.version -ne $Expected.Version -or $count + 1 -ne $Expected.FileCount) { throw 'Unexpected SDK inventory.' }
+    Write-Host "PASS manifest and $count SDK file hashes"
 }
 New-PrivateMsi $Previous 'previous' $first
 if (!$PerUser) { New-PrivateMsi $Candidate 'broken' $broken }
 New-PrivateMsi $Candidate 'candidate' $second
 try {
     Invoke-TestMsi 'install' "/i `"$work\previous.msi`""
-    $before = Assert-Installed $first
+    Assert-Installed $first $old
     if (!$PerUser) {
         Invoke-TestMsi 'rollback' "/i `"$work\broken.msi`"" 1603
         if (!(Select-String -LiteralPath "$work\rollback.log" -Pattern 'RemoveExistingProducts.*Return value 1' -Quiet) -or
-            !(Select-String -LiteralPath "$work\rollback.log" -Pattern 'Missing.cab' -Quiet) -or (Assert-Installed $first) -ne $before) {
+            !(Select-String -LiteralPath "$work\rollback.log" -Pattern 'Missing\.cab' -Quiet)) {
             throw 'Rollback did not restore the original SDK after removal.'
         }
+        Assert-Installed $first $old
         Write-Host 'PASS forced rollback after removal'
     }
     Invoke-TestMsi 'upgrade' "/i `"$work\candidate.msi`""
-    $after = Assert-Installed $second
-    if ($before -eq $after) { throw 'Use two builds with distinct GUI manifests.' }
+    Assert-Installed $second $new
+    # Only the private test product's file is moved. Keep it with the logs.
+    Move-Item -LiteralPath "$target\lib\tzgui.tn" -Destination "$work\before-repair.tn"
     Invoke-TestMsi 'repair' "/fa $second"
-    if ((Assert-Installed $second) -ne $after) { throw 'Repair changed the payload.' }
+    Assert-Installed $second $new
 } finally {
     foreach ($product in [Microsoft.Deployment.WindowsInstaller.ProductInstallation]::GetRelatedProducts($family)) {
         if ($product.ProductCode -in @($first,$second,$broken)) {
@@ -159,4 +189,8 @@ if ((Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath $registry) -or 
     @([Microsoft.Deployment.WindowsInstaller.ProductInstallation]::GetRelatedProducts($family)).Count -ne 0) {
     throw 'Uninstall left test resources behind.'
 }
-Write-Host "PASS $($new.Platform) install, replacement, repair and removal."
+foreach ($name in 'previous.msi','broken.msi','candidate.msi','before-repair.tn') {
+    $copy = Join-Path $work $name
+    if (Test-Path -LiteralPath $copy) { Remove-Item -LiteralPath $copy }
+}
+Write-Host "PASS $($new.Platform) install, replacement, missing-file repair and removal."

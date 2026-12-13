@@ -1,0 +1,77 @@
+import "event"
+import "frame"
+import "gui"
+import "tzgui"
+import "tzgui.app"
+
+struct Metrics:
+    changes:int
+    paints:int
+    dpi:int
+    invalidate:bool
+
+fn prepare(window:*TzAppWindow, resized:bool) -> int:
+    unsafe:
+        if resized:
+            state:*Metrics = window[0].context as *Metrics
+            state[0].changes += 1
+            state[0].dpi = window[0].dpi
+    ret 0
+
+fn paint(window:*TzAppWindow, surface:*GuiSurface) -> int:
+    unsafe:
+        state:*Metrics = window[0].context as *Metrics
+        state[0].paints += 1
+        if state[0].invalidate:
+            state[0].invalidate = false
+            tzgui.app.app_invalidate_canvas(window)
+        ret gui.gui_clear(surface, 0x225588)
+
+fn scale(window:*TzAppWindow, dpi:int) -> int:
+    unsafe:
+        ev:GuiEvent = GuiEvent{kind:TZ_EVENT_WINDOW, key:TZ_WINDOW_DPI_CHANGED, x:dpi, y:dpi}
+        ret tzgui.app.app_send_event(window, &ev)
+
+fn main() -> int:
+    unsafe:
+        app:TzApp = TzApp{}
+        a:TzAppWindow = TzAppWindow{}
+        b:TzAppWindow = TzAppWindow{}
+        state:Metrics = Metrics{}
+        canvas:Metrics = Metrics{}
+        pixels:[u32;4096]
+        surface:GuiSurface = GuiSurface{addr:(&pixels[0]) as *char, width:64, height:64, pitch:256, bpp:32}
+        if tzgui.app.app_open_memory(&app, &a, 100, 60) != 0: ret 1
+        defer tzgui.app.app_deinit(&app)
+        if tzgui.app.app_open_surface(&app, &b, &surface, sizeof(pixels), 96) != 0: ret 2
+        a.context = (&state) as *char
+        b.context = (&canvas) as *char
+        a.handlers.prepare = prepare
+        b.handlers.prepare = prepare
+        b.handlers.paint = paint
+        if tzgui.app.app_trace_enable(&a) < 0: ret 3
+        if tzgui.app.app_step(&app) != 1 || a.present_count != 1 || b.present_count != 1: ret 4
+        if scale(&a, 120) != 0 || scale(&a, 144) != 0 || scale(&a, 144) != 0: ret 5
+        if tzgui.app.app_step(&app) != 1 || state.changes != 1 || state.dpi != 144: ret 6
+        if a.present_count != 2 || b.present_count != 1 || canvas.changes != 0: ret 7
+        sample:TzFrameSample
+        if tzgui.app.app_frame_sample(&a, 0, &sample) != 1 || sample.regions != 1 || sample.damage.w != 100 || sample.damage.h != 60: ret 8
+        if scale(&a, 144) != 0 || scale(&a, 0) != 0 || tzgui.app.app_wait_timeout_ms(&app) != -1: ret 9
+        if tzgui.app.app_step(&app) != 1 || a.present_count != 2 || state.changes != 1: ret 10
+        if tzgui.app.app_update_surface(&b, &surface, sizeof(pixels), 168) < 0: ret 11
+        if tzgui.app.app_step(&app) != 1 || canvas.changes != 1 || canvas.dpi != 168 || b.present_count != 2: ret 12
+        if frame.tz_damage_count(b.tree.damage) != 0 || b.last_dirty_regions != 1: ret 13
+        canvas.invalidate = true
+        if scale(&b, 192) != 0 || tzgui.app.app_step(&app) != 1 || tzgui.app.app_wait_timeout_ms(&app) != 0: ret 14
+        if tzgui.app.app_step(&app) != 1 || canvas.paints != 4 || canvas.changes != 2 || tzgui.app.app_wait_timeout_ms(&app) != -1: ret 15
+        if tzgui.app.app_resize_memory(&a, 150, 90) < 0 || tzgui.app.app_resize_memory(&a, 100, 60) < 0: ret 16
+        if tzgui.app.app_step(&app) != 1 || a.present_count != 3 || state.changes != 1: ret 17
+        i:int = 0
+        while i < 1000:
+            dpi:int = 96 + (i % 3) * 24
+            if scale(&a, dpi) != 0 || scale(&a, dpi) != 0 || tzgui.app.app_step(&app) != 1: ret 18
+            if a.present_count != 4 + i || state.changes != 2 + i || state.dpi != dpi || b.present_count != 4: ret 19
+            if tzgui.app.app_wait_timeout_ms(&app) != -1: ret 20
+            i += 1
+    say("PASS 1000 scale changes, window isolation, idle frames and canvas invalidation")
+    ret 0

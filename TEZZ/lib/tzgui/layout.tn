@@ -738,11 +738,91 @@ fn widget_set_virtual_grid(tree:*TzWidgetTree, id:int, count:int, columns:int, w
     fixed:int = frame._tz_max(1, columns)
     if height > 1073741824 / (1 + (count - 1) / fixed): ret -1
     if width > 1073741824 / frame._tz_min(count, fixed): ret -1
-  if item[0].virtual_count == count && item[0].virtual_columns == columns && item[0].virtual_cell_w == width && item[0].virtual_cell_h == height: ret 0
+  if item[0].virtual_sums != 0:
+    free(item[0].virtual_sums)
+    item[0].virtual_sums = 0 as *int
+  else if item[0].virtual_count == count && item[0].virtual_columns == columns && item[0].virtual_cell_w == width && item[0].virtual_cell_h == height: ret 0
   item[0].virtual_count = count
   item[0].virtual_columns = columns
   item[0].virtual_cell_w = width
   item[0].virtual_cell_h = height
+  tree[0].measure_pending = true
+  tzgui.geometry._tree_widget_mark_rect(tree, slot)
+  ret 0
+
+// Variable height lists use a one-based Fenwick tree. Fixed grids allocate
+// nothing. The caller's height buffer is only borrowed during construction.
+fn widget_set_virtual_rows(tree:*TzWidgetTree, id:int, heights:*int, count:int) -> int:
+  if count == 0: ret widget_set_virtual_grid(tree, id, 0, 0, 0, 0)
+  slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+  if slot < 0 || tree[0].arranging_id != 0 || heights == 0 || count < 1 || count > 1000000: ret -1
+  item:*TzWidget = &tree[0].widgets[slot]
+  if item[0].component_scroll != 0: ret -1
+  sums:*int = malloc((count + 1) * sizeof(int)) as *int
+  if sums == 0: ret -2
+  total:int = 0
+  i:int = 1
+  while i <= count:
+    h:int = heights[i - 1]
+    if h < 1 || h > 1073741824 - total:
+      free(sums)
+      ret -1
+    total += h
+    sums[i] = h
+    i += 1
+  i = 1
+  while i <= count:
+    parent:int = i + (i & (0 - i))
+    if parent <= count: sums[parent] += sums[i]
+    i += 1
+  if item[0].virtual_sums != 0: free(item[0].virtual_sums)
+  item[0].virtual_sums = sums
+  item[0].virtual_count = count
+  item[0].virtual_columns = 1
+  item[0].virtual_cell_w = 0
+  item[0].virtual_cell_h = 0
+  tree[0].measure_pending = true
+  tzgui.geometry._tree_widget_mark_rect(tree, slot)
+  ret 0
+
+fn _row_top(panel:*TzWidget, row:int) -> int:
+  if panel[0].virtual_sums == 0: ret row * panel[0].virtual_cell_h
+  top:int = 0
+  while row > 0:
+    top += panel[0].virtual_sums[row]
+    row = row & (row - 1)
+  ret top
+
+// The index of the row containing the pixel, or count beyond the end.
+fn _row_at(panel:*TzWidget, pixel:int) -> int:
+  if panel[0].virtual_sums == 0: ret pixel / panel[0].virtual_cell_h
+  stride:int = 1
+  while stride <= panel[0].virtual_count / 2: stride *= 2
+  row:int = 0
+  while stride > 0:
+    candidate:int = row + stride
+    if candidate <= panel[0].virtual_count && panel[0].virtual_sums[candidate] <= pixel:
+      pixel -= panel[0].virtual_sums[candidate]
+      row = candidate
+    stride = stride / 2
+  ret row
+
+fn widget_set_virtual_row_height(tree:*TzWidgetTree, id:int, row:int, height:int) -> int:
+  slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+  if slot < 0 || tree[0].arranging_id != 0 || row < 0 || height < 1 || height > 1073741824: ret -1
+  item:*TzWidget = &tree[0].widgets[slot]
+  if item[0].virtual_sums == 0 || row >= item[0].virtual_count: ret -1
+  bottom:int = _row_top(item, row + 1)
+  delta:int = height - (bottom - _row_top(item, row))
+  if delta == 0: ret 0
+  if _row_top(item, item[0].virtual_count) + delta > 1073741824: ret -1
+  // Keep the same leading row in view as earlier measurements arrive.
+  if item[0].auto_viewport && bottom + item[0].pad_top <= item[0].scroll_y:
+    item[0].scroll_y += delta
+  i:int = row + 1
+  while i <= item[0].virtual_count:
+    item[0].virtual_sums[i] += delta
+    i += i & (0 - i)
   tree[0].measure_pending = true
   tzgui.geometry._tree_widget_mark_rect(tree, slot)
   ret 0
@@ -768,8 +848,28 @@ fn widget_virtual_window(tree:*TzWidgetTree, id:int, first:*int, end:*int, colum
   bottom:int = item[0].scroll_y + view.h - item[0].pad_top
   columns[0] = cols
   if bottom <= 0: ret 0
-  first[0] = frame._tz_min(item[0].virtual_count, (top / item[0].virtual_cell_h) * cols)
-  end[0] = frame._tz_min(item[0].virtual_count, (1 + (bottom - 1) / item[0].virtual_cell_h) * cols)
+  first[0] = frame._tz_min(item[0].virtual_count, _row_at(item, top) * cols)
+  end[0] = frame._tz_min(item[0].virtual_count, (1 + _row_at(item, bottom - 1)) * cols)
+  ret 0
+
+// Local content coordinates include padding and exclude scroll translation.
+fn widget_virtual_item_bounds(tree:*TzWidgetTree, id:int, index:int, out:*TzRect) -> int:
+  slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, id)
+  if slot < 0 || out == 0 || index < 0: ret -1
+  item:*TzWidget = &tree[0].widgets[slot]
+  if index >= item[0].virtual_count: ret -1
+  view:TzRect
+  tzgui.geometry._tree_viewport_size(item, &view)
+  width:int = frame._tz_max(1, view.w - item[0].pad_left - item[0].pad_right)
+  cols:int = _virtual_columns(item, width)
+  row:int = index / cols
+  column:int = index % cols
+  top:int = _row_top(item, row)
+  cell:int = item[0].virtual_cell_w
+  if cell == 0: cell = width
+  x:int = column * cell
+  if item[0].resolved_direction == 2: x = frame._tz_max(width, cols * cell) - x - cell
+  out[0] = TzRect{x:item[0].pad_left + x, y:item[0].pad_top + top, w:cell, h:_row_top(item, row + 1) - top}
   ret 0
 
 fn _arrange_panel(tree:*TzWidgetTree, slot:int, slots:*TzLayoutSlots) -> int:
@@ -815,7 +915,7 @@ fn _arrange_panel(tree:*TzWidgetTree, slot:int, slots:*TzLayoutSlots) -> int:
       cols:int = _virtual_columns(panel, area.w)
       rows:int = 1 + (panel[0].virtual_count - 1) / cols
       extent.w = frame._tz_max(extent.w, cols * panel[0].virtual_cell_w + panel[0].pad_left + panel[0].pad_right)
-      extent.h = frame._tz_max(extent.h, rows * panel[0].virtual_cell_h + panel[0].pad_top + panel[0].pad_bottom)
+      extent.h = frame._tz_max(extent.h, _row_top(panel, rows) + panel[0].pad_top + panel[0].pad_bottom)
     gutter:int = panel[0].scrollbar_size
     if gutter > 0 && gutter < panel[0].w - 1 && gutter < panel[0].h - 1:
       if extent.h > view.h && view.w == panel[0].w:

@@ -362,6 +362,14 @@ loop pumps native input once, drains each window, runs due work, and then
 updates the framebuffer and retained layout. Idle windows wait for native
 input or the earliest timer.
 
+The `prepare(window, resized)` callback receives `true` for a change in
+pixel size or display scale. Use `window[0].dpi` to recompute logical sizes
+even when the framebuffer dimensions are unchanged. Several scale changes
+before one frame use the last DPI. Repeating the current DPI alone does
+not schedule another frame. Initialize the layout at mount time.
+The [display metrics test](../TEZZ/tests/gui/display_metrics.tn) covers
+independent windows, replacement buffers and canvas invalidation.
+
 - `component_mount(tree, key, spec)` mounts a widget under its parent and
   copies its initial UTF-8 text. Keys are positive integers scoped to a parent.
   Mounting the same key and kind returns the existing ID. Apply later changes
@@ -2187,6 +2195,33 @@ returns a zero-based, half-open item range covering all intersecting rows,
 including partial rows. Use `widget_scroll_get` to translate custom drawing.
 The [collection test](../TEZZ/tests/gui/collection_viewport.tn) covers
 wrapping, scrolling to the last item, shrinking and clearing.
+
+For a list of different row heights, give the panel `overflow: auto` and
+pass the heights in pixels. The panel copies the measurements and owns
+the index until you replace it or remove the panel.
+
+```tn
+fn show_last(tree:*TzWidgetTree, panel:int) -> int:
+    unsafe:
+        heights:[int;4] = [32, 80, 48, 64]
+        if tzgui.widget_set_virtual_rows(tree, panel, &heights[0], 4) < 0: ret -1
+        if tzgui.tree_layout(tree) < 0: ret -1
+        ret tzgui.widget_virtual_reveal(tree, panel, 3)
+```
+
+`widget_set_virtual_row_height(tree, id, row, height)` updates one row.
+Changing a row entirely above the visible area keeps the leading row in
+place. Construction takes linear time. Each update and visible range
+query takes logarithmic time. The index stores one integer per row plus
+one sentinel. Fixed-size grids skip this allocation. Rows must have a
+positive height and the sum must fit within 1,073,741,824 pixels.
+
+After layout, `widget_virtual_item_bounds(tree, id, index, &box)` returns
+the item's rectangle in panel coordinates including padding. Subtract
+the scroll offsets for drawing. `widget_virtual_reveal(tree, id, index)`
+scrolls the panel to show the requested item. Both work for fixed grids
+and variable lists. See [variable row tests](../TEZZ/tests/gui/virtual_rows.tn)
+for updates and right-to-left placement.
 
 Mounted `TzDataView` lists, trees and tables already know their model size.
 Use `widget_scroll_range`, `widget_scroll_get` and `widget_scroll_to` directly

@@ -91,13 +91,18 @@ From an elevated Windows PowerShell with WiX 3.14.1 installed, run
 .\tools\installer\test_msi_upgrade.ps1 -Previous .\previous\tezznative-x64.msi -Candidate .\build\dist\tezznative-x64.msi
 ```
 
-Use trusted packages of the same architecture with distinct GUI manifests.
+Use trusted packages of the same architecture with distinct product codes.
 The test runs Windows Installer against temporary copies with isolated
 product, component and upgrade identifiers, destination, registry entries,
 shortcut and environment variable. It checks the upgrade predicates and
 action order, installs the previous build, forces a cabinet failure after
 removal, and checks the restored SDK. It then replaces, repairs and removes
 the SDK and checks for duplicate registrations and leftover resources.
+At each stage the test matches the installed manifest to the input MSI's
+file hash and checks every listed file against its SHA-256 digest. Before
+repair it moves the private installation's `lib/tzgui.tn` aside so that a
+successful repair has to restore the missing file. Successful runs discard
+the temporary MSI copies and retain the diagnostic logs.
 The original MSIs and the system PATH stay unchanged. Logs are under the
 printed temporary directory. Use `-PerUser` for a non-elevated replacement,
 repair and removal check. That mode changes the installation scope and

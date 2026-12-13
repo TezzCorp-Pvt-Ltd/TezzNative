@@ -60,6 +60,7 @@ struct TzAppWindow:
     canvas_dirty:int
     closing:int
     dpi:int
+    priv prepared_dpi:int
     present_count:int
     last_dirty_regions:int
     accessibility_status:int
@@ -129,6 +130,7 @@ fn _app_link_window(app:*TzApp, window:*TzAppWindow, native:TzWindow, dpi:int) -
     window[0].next = app[0].windows
     window[0].native = native
     window[0].dpi = dpi
+    window[0].prepared_dpi = dpi
     window[0].layout_dirty = 1
     window[0].canvas_dirty = 1
     window[0].closing = 0
@@ -145,6 +147,9 @@ fn app_resize_memory(window:*TzAppWindow, width:int, height:int) -> int:
     window[0].native = TzWindow{width:width, height:height, ready:1, surf:GuiSurface{addr:pixels, width:width, height:height, pitch:width * 4, bpp:32}}
     unsafe:
         gui.gui_clear(&window[0].native.surf, 0)
+        // Several replacements can return to the original size before a
+        // frame runs. The new pixels still need a complete retained paint.
+        tzgui.geometry.tree_request_full_redraw(&window[0].tree, tzgui.state._get_TZ_FULL_REDRAW_LAYOUT_RESET())
     window[0].canvas_dirty = 1
     ret 0
 
@@ -504,11 +509,11 @@ fn _dispatch(window:*TzAppWindow, ev:*GuiEvent) -> int:
         result:int = _dispatch_gesture(window, ev)
         if result < 0: ret result
         if result > 0 || window[0].closing != 0: ret 0
-        if ev[0].kind == TZ_EVENT_WINDOW && ev[0].key == TZ_WINDOW_DPI_CHANGED:
-            if ev[0].x > 0: window[0].dpi = ev[0].x
+        if ev[0].kind == TZ_EVENT_WINDOW && ev[0].key == TZ_WINDOW_DPI_CHANGED && ev[0].x > 0 && ev[0].x != window[0].dpi:
+            window[0].dpi = ev[0].x
             window[0].layout_dirty = 1
             window[0].canvas_dirty = 1
-            frame.tz_damage_add(window[0].tree.damage, 0, 0, window[0].tree.width, window[0].tree.height)
+            tzgui.geometry.tree_request_full_redraw(&window[0].tree, tzgui.state._get_TZ_FULL_REDRAW_LAYOUT_RESET())
         callback:fn(*TzAppWindow,*GuiEvent)->int = window[0].handlers.event
         if callback != 0:
             result:int = callback(window, ev)
@@ -711,7 +716,11 @@ fn _render_frame(window:*TzAppWindow, measure:bool) -> int:
             window[0].frame_timing.layout_us = now - started
             started = now
         prepare:fn(*TzAppWindow,bool)->int = window[0].handlers.prepare
-        if prepare != 0 && prepare(window, resized) < 0: ret -1
+        // Treat a scale change as a new layout even when the framebuffer
+        // has the same size. A change during prepare belongs to the next frame.
+        dpi:int = window[0].dpi
+        if prepare != 0 && prepare(window, resized || dpi != window[0].prepared_dpi) < 0: ret -1
+        window[0].prepared_dpi = dpi
         if window[0].closing != 0: ret 0
         if tree[0].measure_pending && tzgui.layout.tree_layout(tree) < 0: ret -1
         if _select_window(window) != 0: ret -1
@@ -729,6 +738,9 @@ fn _render_frame(window:*TzAppWindow, measure:bool) -> int:
         paint:fn(*TzAppWindow,*GuiSurface)->int = window[0].handlers.paint
         if paint != 0 && window[0].canvas_dirty != 0:
             window[0].canvas_dirty = 0
+            // A full canvas paint consumes the old damage. Leave anything
+            // invalidated by the callback queued for the following frame.
+            if frame.tz_damage_reset(tree[0].damage) < 0: ret -1
             if !__tezz_freestanding_c() && window[0].gpu_drawing: gui_win.fb_draw_end(0)
             gui.gui_clip_reset()
             painted:int = paint(window, surface)
@@ -740,9 +752,8 @@ fn _render_frame(window:*TzAppWindow, measure:bool) -> int:
                 window[0].frame_timing.paint_us = now - started
                 started = now
             if !__tezz_freestanding_c() && !window[0].memory && tzgui_native.window_present(&window[0].native) < 0: ret -1
-            if window[0].borrowed_surface:
-                window[0].surface_full_frame = true
-                window[0].last_dirty_regions = 1
+            if window[0].borrowed_surface: window[0].surface_full_frame = true
+            window[0].last_dirty_regions = 1
             if window[0].trace != 0:
                 window[0].trace[0].damage[0] = TzRect{w:surface[0].width, h:surface[0].height}
                 window[0].trace[0].regions = 1
