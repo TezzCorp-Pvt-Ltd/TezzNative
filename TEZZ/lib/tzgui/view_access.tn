@@ -1,0 +1,191 @@
+// Sparse accessibility nodes for visible rows and headers.
+import "frame"
+import "tzgui.accessibility"
+import "tzgui.data"
+import "tzgui.data_identity"
+import "tzgui.geometry"
+import "tzgui.state"
+import "tzgui.view_columns"
+
+fn _semantic_text(out:*char, used:int, value:str) -> int:
+    if value == 0: ret used
+    length:int = len(value)
+    if used + length > 1024: ret used
+    memcpy(out + used, value as *char, length)
+    out[used + length] = 0 as char
+    ret used + length
+
+fn _semantic_number(out:*char, used:int, number:int) -> int:
+    digits:[char;16]
+    cursor:int = 15
+    digits[cursor] = 0 as char
+    while number > 0:
+        cursor = cursor - 1
+        digits[cursor] = ('0' + number % 10) as char
+        number = number / 10
+    ret _semantic_text(out, used, &digits[cursor])
+
+fn _semantic_header(tree:*TzWidgetTree, view:*TzDataView, bounds:*TzRect, clip:*TzRect, edges:*int, col:int, disabled:int) -> int:
+    logical:int = view[0].display[col]
+    header:TzRect = TzRect{x:edges[col], y:bounds[0].y, w:edges[col + 1] - edges[col], h:view[0].style.header_height}
+    if frame.tz_rect_intersect(&header, &header, clip) == 0: header = TzRect{}
+    name:str = view[0].headers[logical]
+    if name == 0 || len(name) == 0 || len(name) > 1024: name = "Column"
+    summary:[char;1025]
+    summary[0] = 0 as char
+    used:int = _semantic_text(&summary[0], 0, "Column ")
+    used = _semantic_number(&summary[0], used, col + 1)
+    if view[0].index[0].sort_column == logical:
+        direction:str = ", sorted ascending"
+        if view[0].index[0].descending: direction = ", sorted descending"
+        _semantic_text(&summary[0], used, direction)
+    info:TzSemantics = TzSemantics{role:TZ_ROLE_COLUMN_HEADER, state:TZ_ACCESS_FOCUSABLE | disabled, actions:tzgui.accessibility.access_action_mask(TZ_ACCESS_PRESS), step:col, description:&summary[0]}
+    ret tzgui.accessibility.access_publish_node(tree, view[0].header_base + logical, view[0].widget, name, &info, &header)
+
+fn _semantic_cell(tree:*TzWidgetTree, view:*TzDataView, base:int, position:int, col:int, value:str, bounds:*TzRect, flags:int) -> int:
+    logical:int = view[0].display[col]
+    column:str = view[0].headers[logical]
+    summary:[char;1025]
+    summary[0] = 0 as char
+    used:int = _semantic_text(&summary[0], 0, "Row ")
+    used = _semantic_number(&summary[0], used, position + 1)
+    used = _semantic_text(&summary[0], used, ", column ")
+    used = _semantic_number(&summary[0], used, col + 1)
+    if column != 0:
+        used = _semantic_text(&summary[0], used, ", ")
+        _semantic_text(&summary[0], used, column)
+    actions:int = tzgui.accessibility.access_action_mask(TZ_ACCESS_SELECT)
+    if view[0].index[0].source.write != 0 && !view[0].columns[logical].readonly:
+        actions = actions | tzgui.accessibility.access_action_mask(TZ_ACCESS_PRESS)
+    else:
+        flags = flags | TZ_ACCESS_READONLY
+    info:TzSemantics = TzSemantics{role:TZ_ROLE_CELL, state:flags, actions:actions, maximum:position, step:col, description:&summary[0], value_text:value}
+    name:str = value
+    if value[0] == 0 as char: name = "Empty cell"
+    ret tzgui.accessibility.access_publish_node(tree, base + logical + 1, base, name, &info, bounds)
+
+fn _semantic_child(tree:*TzWidgetTree, id:int, view:*TzDataView, position:int, first:int, bounds:*TzRect, edges:*int, texts:*char, disabled:int) -> int:
+    index:*TzDataIndex = view[0].index
+    row:int = tzgui.data.data_row(index, position)
+    key:int = tzgui.data.data_key(index, row)
+    if key <= 0: ret 0
+    base:int = tzgui.data_identity.data_identity_get(&view[0].identities, tree, key)
+    if base < 0: ret base
+    role:int = TZ_ROLE_ITEM
+    parent:int = id
+    if index[0].source.columns > 1: role = TZ_ROLE_ROW
+    if index[0].parent != 0:
+        role = TZ_ROLE_BRANCH
+        above:int = index[0].parent[row]
+        if above >= 0 && index[0].positions[above] >= first && index[0].positions[above] < position:
+            parent = tzgui.data_identity.data_identity_find(&view[0].identities, tzgui.data.data_key(index, above))
+            if parent == 0: parent = id
+    info:TzSemantics = TzSemantics{role:role, state:TZ_ACCESS_FOCUSABLE | disabled, actions:tzgui.accessibility.access_action_mask(TZ_ACCESS_SELECT), maximum:position}
+    selected:bool = index[0].selected == key
+    focused:bool = selected && tree[0].focus_id == id && view[0].editor == 0
+    if selected:
+        info.state = info.state | TZ_ACCESS_SELECTED
+    if tzgui.view_columns._branch(view,row):
+        info.state = info.state | TZ_ACCESS_EXPANDABLE
+        if index[0].expanded[row] == 0 && index[0].query[0] == 0:
+            info.actions = info.actions | tzgui.accessibility.access_action_mask(TZ_ACCESS_EXPAND)
+        else:
+            info.state = info.state | TZ_ACCESS_EXPANDED
+            if index[0].query[0] == 0: info.actions = info.actions | tzgui.accessibility.access_action_mask(TZ_ACCESS_COLLAPSE)
+    name_col:int = view[0].name_column
+    if name_col < 0 || name_col >= index[0].source.columns: name_col = 0
+    primary:*char = texts + name_col * 512
+    tzgui.data.data_read(index, row, name_col, primary, 512)
+    detail:[char;1025]
+    detail[0] = 0 as char
+    c:int = 0
+    used:int = 0
+    if role == TZ_ROLE_ROW:
+        while c < index[0].source.columns:
+            logical:int = view[0].display[c]
+            value:*char = texts + logical * 512
+            visible:bool = edges[c + 1] > bounds[0].x && edges[c] < bounds[0].x + bounds[0].w
+            if logical != name_col && visible && tzgui.data.data_read(index, row, logical, value, 512) > 0:
+                if used > 0: used = _semantic_text(&detail[0],used,". ")
+                if view[0].headers[logical] != 0:
+                    used = _semantic_text(&detail[0],used,view[0].headers[logical])
+                    used = _semantic_text(&detail[0],used,": ")
+                used = _semantic_text(&detail[0],used,value)
+            c = c + 1
+    if used > 0: info.description = &detail[0]
+    result:int = tzgui.accessibility.access_publish_node(tree, base, parent, primary, &info, bounds)
+    if result != 0: ret result
+    if focused: tree[0].access_focus = base
+    if role != TZ_ROLE_ROW: ret 0
+    c = 0
+    while c < index[0].source.columns:
+        col:int = view[0].display[c]
+        area:TzRect = TzRect{x:edges[c], y:bounds[0].y, w:edges[c + 1] - edges[c], h:bounds[0].h}
+        if frame.tz_rect_intersect(&area, &area, bounds) != 0:
+            flags:int = TZ_ACCESS_FOCUSABLE | disabled
+            if selected && col == view[0].column: flags = flags | TZ_ACCESS_SELECTED
+            result = _semantic_cell(tree, view, base, position, c, (texts + col * 512) as str, &area, flags)
+            if result != 0: ret result
+            if focused && col == view[0].column: tree[0].access_focus = base + col + 1
+        c = c + 1
+    ret 0
+
+fn _semantic_rows(tree:*TzWidgetTree, id:int, viewport:*TzRect, context:*char) -> int:
+    view:*TzDataView = context as *TzDataView
+    bounds:TzRect
+    if tzgui.view_columns._panel(view,&bounds) < 0: ret -1
+    edges:[int;65]
+    cols:int = tzgui.view_columns._column_edges(view, &bounds, &edges[0])
+    tzgui.view_columns._limit_offset(view,&bounds)
+    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree,id)
+    disabled:int = 0
+    if tzgui.geometry._tree_effective_enabled(tree, slot) == 0 || !tzgui.geometry._tree_is_within(tree, slot, tree[0].focus_scope): disabled = TZ_ACCESS_DISABLED
+    panel:TzRect = bounds
+    panel.w = tzgui.view_columns._track_width(&bounds)
+    panel.h = tzgui.view_columns._body_bottom(view, &bounds) - bounds.y
+    if tzgui.geometry._tree_clip_ancestors(tree,slot,&panel) == 0 || frame.tz_rect_intersect(&panel,&panel,viewport) == 0: ret 0
+    header_count:int = 0
+    if cols > 1 && view[0].index[0].parent == 0 && view[0].style.header_height > 0: header_count = cols
+    body:TzRect = bounds
+    body.y = body.y + view[0].style.header_height
+    body.h = tzgui.view_columns._body_bottom(view, &bounds) - body.y
+    clip:TzRect = body
+    if view[0].index[0].count > 0 && clip.h > 0 && frame.tz_rect_intersect(&clip,&clip,&panel) != 0:
+        values:*char = malloc(cols * 512)
+        if values == 0: ret -2
+        defer free(values)
+        row_height:int = view[0].style.row_height
+        first:int = view[0].offset + (clip.y - body.y) / row_height
+        visible_cols:int = 0
+        col:int = 0
+        while col < cols:
+            if edges[col + 1] > clip.x && edges[col] < clip.x + clip.w: visible_cols = visible_cols + 1
+            col = col + 1
+        cost:int = 1
+        if cols > 1 && view[0].index[0].parent == 0: cost = cost + visible_cols
+        room:int = (1024 - tree[0].access_nodes - header_count) / cost
+        last:int = view[0].offset + (clip.y + clip.h - 1 - body.y) / row_height
+        if tree[0].focus_id == id && room > 0:
+            focus:int = tzgui.data.data_position(view[0].index, view[0].index[0].selected)
+            if focus >= first + room && focus <= last: first = focus - room + 1
+        position:int = first
+        y:int = body.y + (position - view[0].offset) * row_height
+        while room > 0 && y < clip.y + clip.h && position < view[0].index[0].count:
+            area:TzRect = TzRect{x:body.x, y:y, w:body.w, h:row_height}
+            if frame.tz_rect_intersect(&area,&area,&clip) != 0:
+                status:int = _semantic_child(tree,id,view,position,first,&area,&edges[0],values,disabled)
+                if status < 0: ret status
+                if status > 0: break
+            room = room - 1
+            position = position + 1
+            y = y + row_height
+    if header_count > 0:
+        if view[0].header_base == 0:
+            view[0].header_base = tzgui.accessibility._access_allocate(tree, 64)
+            if view[0].header_base < 0: ret -1
+        c:int = 0
+        while c < header_count:
+            status:int = _semantic_header(tree, view, &bounds, &panel, &edges[0], c, disabled)
+            if status != 0: ret status
+            c = c + 1
+    ret 0

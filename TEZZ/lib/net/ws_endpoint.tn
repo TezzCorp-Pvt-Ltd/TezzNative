@@ -1,0 +1,38 @@
+// Shared endpoint validation for WebSocket clients and listeners.
+import "net.transport"
+import "net.urls"
+
+struct WebSocketOptions:
+  origin:str
+  subprotocol:str
+
+extern fn tn_ws_connect(host:str, port:int, authority:str, path:str, secure:int, timeout_ms:int, options:*WebSocketOptions) -> int
+extern fn tn_ws_connect_deflate(host:str, port:int, authority:str, path:str, secure:int, timeout_ms:int, options:*WebSocketOptions) -> int
+
+fn ws_listen(host:str, port:int, backlog:int) -> int:
+  listener:int = net.transport.tcp_listen(host, port, backlog)
+  if listener < 0: ret listener
+  if net.transport.set_blocking(listener, 0) != 0:
+    net.transport.close(listener)
+    ret -1
+  ret listener
+
+fn _ws_connect_url(url:str, timeout_ms:int, options:*WebSocketOptions, deflate:bool) -> int:
+  scheme:str = net.urls.url_scheme(url)
+  if scheme == 0: ret -1
+  defer free(scheme)
+  secure:int = net.transport._streq_nocase(scheme, "wss")
+  if secure == 0 && net.transport._streq_nocase(scheme, "ws") == 0: ret -1
+  if net.urls._find_char_from(url, 35, 0) >= 0: ret -1
+  authority:str = net.urls.url_authority(url)
+  if authority == 0: ret -1
+  defer free(authority)
+  host:str = net.urls.dns_endpoint_host(authority)
+  if host == 0: ret -1
+  defer free(host)
+  path:str = net.urls.url_path_query(url)
+  if path == 0: ret -1
+  defer free(path)
+  port:int = net.urls.dns_endpoint_port(authority, net.urls.url_default_port(url))
+  if deflate: ret tn_ws_connect_deflate(host, port, authority, path, secure, timeout_ms, options)
+  ret tn_ws_connect(host, port, authority, path, secure, timeout_ms, options)

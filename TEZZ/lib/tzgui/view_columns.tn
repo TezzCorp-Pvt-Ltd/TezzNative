@@ -1,0 +1,206 @@
+// Shared view state and viewport calculations for painting, input and accessibility.
+import "tzgui.app"
+import "tzgui.data"
+import "tzgui.data_identity"
+import "tzgui.component"
+import "tzgui.geometry"
+import "tzgui.state"
+import "frame"
+
+struct TzDataViewStyle:
+    row_height:int
+    header_height:int
+    font_size:int
+    header:int
+    background:int
+    stripe:int
+    border:int
+    selection:int
+    selection_text:int
+    text:int
+
+struct TzDataCell:
+    key:int
+    row:int
+    column:int
+    position:int
+    bounds:TzRect
+    clip:TzRect
+    text:str
+    foreground:int
+    selected:bool
+
+struct TzDataColumn:
+    width:int
+    minimum:int
+    maximum:int
+    readonly:bool
+    paint:fn(*GuiSurface,*TzDataCell,*char)->int
+    edit:fn(int,int,int,*char)->int
+    validate:fn(int,int,str,*char)->int
+    context:*char
+
+struct TzDataView:
+    window:*TzAppWindow
+    index:*TzDataIndex
+    widget:int
+    style:TzDataViewStyle
+    headers:[str;64]
+    weights:[int;64]
+    columns:[TzDataColumn;64]
+    display:[int;64]
+    display_count:int
+    content_width:int
+    horizontal:int
+    header_column:int
+    header_origin:int
+    header_width:int
+    header_mode:int
+    header_moved:bool
+    horizontal_dragging:bool
+    offset:int
+    column:int
+    last_painted:int
+    name_column:int
+    header_base:int
+    identities:TzDataIdentities
+    editor:int
+    editor_link:TzWidgetAttachment
+    edit_key:int
+    edit_column:int
+    rejected:bool
+    touch_y:int
+    touch_offset:int
+    touching:bool
+    touch_id:int
+    thumb_dragging:bool
+    touch_moved:bool
+    projection:TzDataProjection
+    projection_timer:int
+    query_status:int
+    pending_position:int
+    paged_context:*char
+    paged_visible:fn(*char,int,int)->int
+    paged_query:fn(*char,int,bool,str)->int
+    paged_release:fn(*char)->int
+    paged_row_status:fn(*char,int)->int
+
+fn _panel(view:*TzDataView, out:*TzRect) -> int:
+    unsafe:
+        tree:*TzWidgetTree = &view[0].window[0].tree
+        slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, view[0].widget)
+        if slot < 0: ret -1
+        ret tzgui.geometry._tree_screen_rect(tree, slot, out)
+
+fn _column_minimum(view:*TzDataView, column:int) -> int:
+    minimum:int = view[0].columns[column].minimum
+    if minimum > 0: ret minimum
+    if view[0].index[0].source.columns == 1: ret 1
+    ret 56
+
+fn _column_maximum(view:*TzDataView, column:int) -> int:
+    maximum:int = view[0].columns[column].maximum
+    if maximum > 0: ret maximum
+    ret 4096
+
+fn _track_width(bounds:*TzRect) -> int:
+    if bounds[0].w < 24: ret bounds[0].w
+    ret bounds[0].w - 12
+
+fn _has_horizontal(view:*TzDataView, bounds:*TzRect) -> bool:
+    ret view[0].content_width > _track_width(bounds) && bounds[0].h > view[0].style.header_height + 12
+
+fn _body_bottom(view:*TzDataView, bounds:*TzRect) -> int:
+    bottom:int = bounds[0].y + bounds[0].h
+    if _has_horizontal(view, bounds): bottom = bottom - 12
+    ret bottom
+
+fn _page_size(view:*TzDataView, bounds:*TzRect) -> int:
+    rows:int = (_body_bottom(view, bounds) - bounds[0].y - view[0].style.header_height) / view[0].style.row_height
+    if rows < 1: ret 1
+    ret rows
+
+fn _max_offset(view:*TzDataView, bounds:*TzRect) -> int:
+    value:int = view[0].index[0].count - _page_size(view, bounds)
+    if value < 0: ret 0
+    ret value
+
+fn _limit_offset(view:*TzDataView, bounds:*TzRect) -> int:
+    max_offset:int = _max_offset(view, bounds)
+    if view[0].offset > max_offset: view[0].offset = max_offset
+    if view[0].offset < 0: view[0].offset = 0
+    ret 0
+
+fn _column_order(view:*TzDataView) -> int:
+    cols:int = view[0].index[0].source.columns
+    if cols == view[0].display_count: ret cols
+    kept:int = 0
+    seen:[bool;64]
+    i:int = 0
+    while i < cols:
+        seen[i] = false
+        i = i + 1
+    i = 0
+    while i < view[0].display_count:
+        column:int = view[0].display[i]
+        if column < cols:
+            seen[column] = true
+            view[0].display[kept] = column
+            kept = kept + 1
+        i = i + 1
+    i = 0
+    while i < cols:
+        if !seen[i]:
+            view[0].display[kept] = i
+            kept = kept + 1
+        i = i + 1
+    view[0].display_count = cols
+    ret cols
+
+fn _weight(view:*TzDataView, column:int) -> int:
+    weight:int = view[0].weights[column]
+    if weight < 1 || weight > 1000: ret 1
+    ret weight
+
+fn _column_edges(view:*TzDataView, bounds:*TzRect, edges:*int) -> int:
+    cols:int = _column_order(view)
+    available:int = _track_width(bounds)
+    basis:int = 0
+    weight:int = 0
+    col:int = 0
+    while col < cols:
+        width:int = view[0].columns[col].width
+        if width <= 0:
+            width = _column_minimum(view, col)
+            weight = weight + _weight(view, col)
+        basis = basis + width
+        col = col + 1
+    extra:int = available - basis
+    if extra < 0 || weight == 0: extra = 0
+    col = 0
+    used:int = 0
+    edges[0] = bounds[0].x
+    while col < cols:
+        logical:int = view[0].display[col]
+        width:int = view[0].columns[logical].width
+        if width <= 0:
+            part:int = _weight(view, logical)
+            width = _column_minimum(view, logical) + (used + part) * extra / weight - used * extra / weight
+            ceiling:int = _column_maximum(view, logical)
+            if width > ceiling: width = ceiling
+            used = used + part
+        edges[col + 1] = edges[col] + width
+        col = col + 1
+    view[0].content_width = edges[cols] - edges[0]
+    max_offset:int = view[0].content_width - available
+    if max_offset < 0: max_offset = 0
+    if view[0].horizontal < 0: view[0].horizontal = 0
+    if view[0].horizontal > max_offset: view[0].horizontal = max_offset
+    col = 0
+    while col <= cols:
+        edges[col] = edges[col] - view[0].horizontal
+        col = col + 1
+    ret cols
+
+fn _branch(view:*TzDataView, row:int) -> bool:
+    ret row >= 0 && view[0].index[0].child != 0 && view[0].index[0].child[row + 1] >= 0

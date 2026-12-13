@@ -1,5 +1,6 @@
 // Bounded, single-stream generation from a frozen causal decoder.
 import "nn.model"
+import "nn.decode_replay"
 import "nn.sampling"
 import "nn.tensor_ops"
 import "tzcpu"
@@ -14,8 +15,6 @@ extern fn tn_dyn_tensor_slice(value:*char, axis:int, from:int, to:int, step:int)
 extern fn tn_dyn_tensor_retain(value:*char) -> *char
 extern fn tn_dyn_tensor_free(value:*char) -> int
 extern fn tn_dyn_tensor_tape_values(value:*char) -> *char
-extern fn tn_dyn_tensor_tape_storage(value:*char, adjoint:int) -> *char
-extern fn tn_dyn_tensor_f32_storage(value:*char, adjoint:int) -> *char
 extern fn tn_dyn_tensor_cuda_scratch_f32(count:int, ordinal:int) -> *char
 extern fn tn_dyn_tensor_workspace_new(ordinal:int, max_bytes:int) -> *char
 extern fn tn_dyn_tensor_workspace_begin(workspace:*char) -> int
@@ -28,7 +27,6 @@ extern fn tn_dyn_tensor_kv8_attention(query:*char, keys:*char, values:*char, off
 extern fn tn_dyn_tensor_paged_attention(query:*char, pages:*char, count:int, stride:int, offset:int, format:int) -> *char
 extern fn tn_tensor_storage_data(storage:*char) -> *char
 extern fn tn_tensor_storage_alloc_f32(count:int) -> *char
-extern fn tn_tensor_storage_device(storage:*char) -> int
 extern fn tn_tensor_storage_release(storage:*char) -> int
 extern fn tn_tensor_budget_begin_profile(host_bytes:int, cuda_bytes:int, cpu_threads:int) -> int
 extern fn tn_tensor_budget_end(peaks:*int) -> int
@@ -52,18 +50,6 @@ let _LOOKUP_MIN:int = 3
 let _KV_FP32:int = 0
 let _KV_FP16:int = 1
 let _KV_INT8:int = 2
-
-struct DecoderLayout:
-  vocabulary:int
-  indexed:bool
-  width:int
-  layers:int
-  cache_row_bytes:int
-  int8_row_bytes:int
-
-struct CacheLayer:
-  key:*char
-  value:*char
 
 struct CachePool:
   layers:*Vector<CacheLayer>
@@ -151,69 +137,6 @@ fn _end_workspace(workspace:*char) -> int:
   let released = tn_dyn_tensor_workspace_free(workspace)
   if status != 0 || released != 0: ret -1
   ret 0
-
-// The following fixed-width records match the CUDA decoder graph provider.
-struct DecodeAffine:
-  weights:int
-  bias:int
-  format:int
-  relu:int
-
-struct CudaSampling:
-  temperature:float
-  top_p:float
-  top_k:int
-  seed:int
-
-struct DecodeGraphModel:
-  width:int
-  vocabulary:int
-  capacity:int
-  cache_format:int
-  indexed:int
-  embedding:int
-  embedding_q8:int
-  norm:int
-  epsilon:float
-  embedding_projection:DecodeAffine
-  logits:DecodeAffine
-
-struct DecodeGraphLayer:
-  heads:int
-  kv_heads:int
-  head_width:int
-  hidden:int
-  keys:int
-  values:int
-  attention_norm:int
-  feedforward_norm:int
-  rope:float
-  attention_epsilon:float
-  feedforward_epsilon:float
-  query:DecodeAffine
-  key:DecodeAffine
-  value:DecodeAffine
-  projection:DecodeAffine
-  gate:DecodeAffine
-  up:DecodeAffine
-  down:DecodeAffine
-
-struct DecodeGraphLayerV2:
-  base:DecodeGraphLayer
-  query_norm:int
-  key_norm:int
-  query_epsilon:float
-  key_epsilon:float
-
-struct DecodeReplay:
-  handle:int
-  scratch:*char
-  bytes:int
-  weights:*Vector<ReplayWeight>
-
-struct ReplayWeight:
-  value:*char
-  bytes:int
 
 fn layout(model:*Module) -> DecoderLayout:
   let invalid:DecoderLayout
@@ -519,165 +442,17 @@ fn _advance_profiled(model:*Module, spec:DecoderLayout, cache:*DecoderCache, tok
 fn _advance(model:*Module, spec:DecoderLayout, cache:*DecoderCache, tokens:*i32, offset:int, count:int, logits:bool) -> int:
   ret _advance_profiled(model,spec,cache,tokens,offset,count,logits,0 as *PrefillProfile)
 
-fn _replay_address(value:*char, ordinal:int, opaque:bool) -> int:
-  let storage = tn_dyn_tensor_f32_storage(value,0)
-  if opaque: storage = tn_dyn_tensor_tape_storage(value,0)
-  if storage == 0 || tn_tensor_storage_device(storage) != ordinal: ret 0
-  unsafe:
-    ret tn_tensor_storage_data(storage) as int
-
-fn _replay_affine(module:*Module, ordinal:int, inner:int, columns:int, weights:*Vector<ReplayWeight>) -> DecodeAffine:
-  if module == 0: ret DecodeAffine{}
-  let layout = nn.model._inference_layout(module)
-  if layout.dtype != nn.model.fp32() || layout.compute_dtype != 0: ret DecodeAffine{}
-  let format = nn.model._inference_affine_format(module,inner,columns)
-  if format < 0: ret DecodeAffine{}
-  let weight = nn.model._slot_value(module,0)
-  let bias = nn.model._slot_value(module,1)
-  let dims:[int;8]
-  unsafe:
-    if format == 0:
-      if tn_dyn_tensor_read_shape(weight,&dims[0]) != 2 || dims[0] != inner || dims[1] != columns: ret DecodeAffine{}
-    if tn_dyn_tensor_read_shape(bias,&dims[0]) != 1 || dims[0] != columns: ret DecodeAffine{}
-    if format == 3 && tn_tensor_storage_device(tn_dyn_tensor_tape_storage(weight,0)) != ordinal:
-      let resident = nn.model._device(weight,ordinal)
-      if resident == 0: ret DecodeAffine{}
-      let entry = ReplayWeight{value:resident,bytes:nn.model._size(resident)*4}
-      if vector.vector_push<ReplayWeight>(weights,&entry) != 0:
-        tn_dyn_tensor_free(resident)
-        ret DecodeAffine{}
-      weight = resident
-  ret DecodeAffine{weights:_replay_address(weight,ordinal,format != 0),bias:_replay_address(bias,ordinal,false),format:format,relu:layout.p2}
-
-fn _replay_norm(module:*Module, ordinal:int, width:int) -> int:
-  let layout = nn.model._inference_layout(module)
-  if layout.dtype != nn.model.fp32() || layout.compute_dtype != 0: ret 0
-  let strength = nn.model._slot_value(module,0)
-  let dims:[int;8]
-  unsafe:
-    if tn_dyn_tensor_read_shape(strength,&dims[0]) != 1 || dims[0] != width: ret 0
-  ret _replay_address(strength,ordinal,false)
-
-fn _replay_layer(block:*Module, cache:*CacheLayer, width:int, ordinal:int, weights:*Vector<ReplayWeight>) -> DecodeGraphLayer:
-  let layout = nn.model._inference_layout(block)
-  let attention_norm = nn.model._child(block,"attention_norm")
-  let feedforward_norm = nn.model._child(block,"feedforward_norm")
-  let gate = nn.model._child(block,"gate")
-  let dims:[int;8]
-  unsafe:
-    if layout.dtype != nn.model.fp32() || !nn.model._decoder_projection_shape(gate,&dims[0]) || dims[0] != width: ret DecodeGraphLayer{}
-  let hidden = dims[1]
-  let kv = layout.p1*layout.p2
-  let projected = layout.p0*layout.p2
-  let result = DecodeGraphLayer{heads:layout.p0,kv_heads:layout.p1,head_width:layout.p2,hidden:hidden,rope:layout.epsilon}
-  result.keys = _replay_address(cache.key,ordinal,true)
-  result.values = _replay_address(cache.value,ordinal,true)
-  result.attention_norm = _replay_norm(attention_norm,ordinal,width)
-  result.attention_epsilon = nn.model._inference_layout(attention_norm).epsilon
-  result.feedforward_norm = _replay_norm(feedforward_norm,ordinal,width)
-  result.feedforward_epsilon = nn.model._inference_layout(feedforward_norm).epsilon
-  result.query = _replay_affine(nn.model._child(block,"query"),ordinal,width,projected,weights)
-  result.key = _replay_affine(nn.model._child(block,"key"),ordinal,width,kv,weights)
-  result.value = _replay_affine(nn.model._child(block,"value"),ordinal,width,kv,weights)
-  result.projection = _replay_affine(nn.model._child(block,"projection"),ordinal,projected,width,weights)
-  result.gate = _replay_affine(gate,ordinal,width,hidden,weights)
-  result.up = _replay_affine(nn.model._child(block,"up"),ordinal,width,hidden,weights)
-  result.down = _replay_affine(nn.model._child(block,"down"),ordinal,hidden,width,weights)
-  ret result
-
-fn _capture_replay(model:*Module, spec:DecoderLayout, cache:*Vector<CacheLayer>, capacity:int, format:int, position:int, token:int, weights:*Vector<ReplayWeight>, options:SamplingOptions) -> DecodeReplay:
-  if nn.model.uses_routed_experts(model): ret DecodeReplay{}
-  let ordinal = nn.model.device(model)
-  let previous = tzgpu.tz_cuda_current_device()
-  if previous < 0 || (previous != ordinal && tzgpu.tz_cuda_set_device(ordinal) != 0): ret DecodeReplay{}
-  defer tzgpu.tz_cuda_set_device(previous)
-  let norm = nn.model.sequential_child(model,spec.layers+1)
-  let embedding = nn.model.sequential_child(model,0)
-  let settings = DecodeGraphModel{width:spec.width,vocabulary:spec.vocabulary,capacity:capacity,cache_format:format,indexed:spec.indexed as int}
-  if spec.indexed:
-    let encoding = nn.model._inference_embedding_format(embedding)
-    if encoding < 0: ret DecodeReplay{}
-    settings.embedding_q8 = encoding
-    settings.embedding = _replay_address(nn.model._slot_value(embedding,0),ordinal,encoding != 0)
-  else:
-    settings.embedding_projection = _replay_affine(embedding,ordinal,spec.vocabulary,spec.width,weights)
-  settings.norm = _replay_norm(norm,ordinal,spec.width)
-  settings.epsilon = nn.model._inference_layout(norm).epsilon
-  settings.logits = _replay_affine(nn.model.sequential_child(model,spec.layers+2),ordinal,spec.width,spec.vocabulary,weights)
-  let extended = false
-  for i = 0; i < spec.layers; i++:
-    let block = nn.model.sequential_child(model,i+1)
-    let layer = nn.model._inference_layout(block)
-    if layer.p0*layer.p2 != spec.width || nn.model._child(block,"query_norm") != 0: extended = true
-  let layer_bytes = sizeof(DecodeGraphLayer)
-  if extended: layer_bytes = sizeof(DecodeGraphLayerV2)
-  let layers = malloc(spec.layers*layer_bytes)
-  if layers == 0: ret DecodeReplay{}
-  defer free(layers)
-  unsafe:
-    for i = 0; i < spec.layers; i++:
-      let child = nn.model.sequential_child(model,i+1)
-      let layer = _replay_layer(child,vector.vector_get<CacheLayer>(cache,i),spec.width,ordinal,weights)
-      if extended:
-        let extended_layer = DecodeGraphLayerV2{base:layer}
-        let query = nn.model._child(child,"query_norm")
-        let key = nn.model._child(child,"key_norm")
-        if query != 0:
-          extended_layer.query_norm = _replay_norm(query,ordinal,layer.head_width)
-          extended_layer.key_norm = _replay_norm(key,ordinal,layer.head_width)
-          if extended_layer.query_norm == 0 || extended_layer.key_norm == 0: ret DecodeReplay{}
-          extended_layer.query_epsilon = nn.model._inference_layout(query).epsilon
-          extended_layer.key_epsilon = nn.model._inference_layout(key).epsilon
-        (layers as *DecodeGraphLayerV2)[i] = extended_layer
-      else: (layers as *DecodeGraphLayer)[i] = layer
-    let sampling = CudaSampling{temperature:options.temperature,top_p:options.top_p,top_k:options.top_k,seed:options.seed}
-    let sample_address = 0
-    if options.temperature > 0.0: sample_address = (&sampling) as int
-    let words = 0
-    if extended: words = tzgpu.tz_gpu_decoder_graph_words_v2((&settings) as int,layers as int,spec.layers,sample_address)
-    else if sample_address != 0: words = tzgpu.tz_gpu_decoder_sample_words((&settings) as int,layers as int,spec.layers,sample_address)
-    else: words = tzgpu.tz_gpu_decoder_graph_words((&settings) as int,layers as int,spec.layers)
-    if words < 1: ret DecodeReplay{}
-    let scratch = tn_dyn_tensor_cuda_scratch_f32(words,ordinal)
-    if scratch == 0: ret DecodeReplay{}
-    let address = tn_tensor_storage_data(scratch) as int
-    let graph = 0
-    if extended: graph = tzgpu.tz_gpu_decoder_graph_create_v2((&settings) as int,layers as int,spec.layers,address,words,position,token,sample_address)
-    else if sample_address != 0: graph = tzgpu.tz_gpu_decoder_sample_graph_create((&settings) as int,layers as int,spec.layers,address,words,position,token,sample_address)
-    else: graph = tzgpu.tz_gpu_decoder_graph_create((&settings) as int,layers as int,spec.layers,address,words,position,token)
-    if graph <= 0:
-      tztensor._storage_release(scratch)
-      ret DecodeReplay{}
-    ret DecodeReplay{handle:graph,scratch:scratch,bytes:words*4,weights:weights}
-
-fn _free_replay_weights(weights:*Vector<ReplayWeight>):
-  if weights == 0: ret
-  for i = 0; i < weights.len; i++:
-    tn_dyn_tensor_free(vector.vector_get<ReplayWeight>(weights,i).value)
-  vector.vector_free<ReplayWeight>(weights)
-
 fn _create_replay(model:*Module, spec:DecoderLayout, cache:*Vector<CacheLayer>, capacity:int, format:int, position:int, token:int, options:SamplingOptions) -> DecodeReplay:
-  let weights = vector.vector_new<ReplayWeight>()
-  if weights == 0: ret DecodeReplay{}
-  let replay = _capture_replay(model,spec,cache,capacity,format,position,token,weights,options)
-  if replay.handle == 0: _free_replay_weights(weights)
-  ret replay
+  ret nn.decode_replay._create_replay(model, spec, cache, capacity, format, position, token, options)
 
 fn _destroy_replay(replay:DecodeReplay):
-  if replay.handle > 0: tzgpu.tz_gpu_decoder_graph_free(replay.handle)
-  tztensor._storage_release(replay.scratch)
-  _free_replay_weights(replay.weights)
+  nn.decode_replay._destroy_replay(replay)
 
 fn _clear_replay(replay:*DecodeReplay):
-  unsafe:
-    _destroy_replay(*replay)
-    *replay = DecodeReplay{}
+  nn.decode_replay._clear_replay(replay)
 
 fn _replay_next(replay:DecodeReplay, ordinal:int) -> int:
-  let previous = tzgpu.tz_cuda_current_device()
-  if previous < 0 || (previous != ordinal && tzgpu.tz_cuda_set_device(ordinal) != 0): ret -1
-  defer tzgpu.tz_cuda_set_device(previous)
-  ret tzgpu.tz_gpu_decoder_graph_next(replay.handle)
+  ret nn.decode_replay._replay_next(replay, ordinal)
 
 fn _valid_prefill_rows(rows:int) -> bool:
   ret rows >= 0 && rows <= _MAX_PREFILL_ROWS

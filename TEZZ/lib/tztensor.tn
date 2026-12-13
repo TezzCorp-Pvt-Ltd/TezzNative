@@ -1,7 +1,9 @@
+// package-file tztensor/forward.tn 522DE8F7
 // lib/tztensor.tn -- TezzNative First-Class Tensor System v2.2
 // High-performance, unified-device tensor operations wrapping native SIMD & CUDA kernels.
 
 import "tzcpu"
+import "tztensor.forward"
 import "tzgpu"
 import "tzautodiff"
 
@@ -572,216 +574,31 @@ fn _tensor_result(source:int, rank:int, d0:int, d1:int, d2:int, d3:int, requires
   ret _tensor_new_on(rank, d0, d1, d2, d3, requires_grad, ordinal)
 
 fn tensor_linear(x: int, w: int, b: int, out: int) -> int:
-  if _tensor_view(x) != 0:
-    packed:int = _tensor_view_argument(x, out)
-    if packed == 0: ret -1
-    defer tensor_free(packed)
-    ret tensor_linear(packed, w, b, out)
-  if _tensor_view(w) != 0:
-    packed:int = _tensor_view_argument(w, out)
-    if packed == 0: ret -1
-    defer tensor_free(packed)
-    ret tensor_linear(x, packed, b, out)
-  if _tensor_view(b) != 0:
-    packed:int = _tensor_view_argument(b, out)
-    if packed == 0: ret -1
-    defer tensor_free(packed)
-    ret tensor_linear(x, w, packed, out)
-  if _tensor_valid(x) == 0 || _tensor_valid(w) == 0 || _tensor_valid(out) == 0: ret 0 - 1
-  if tensor_ndim(x) != 2 || tensor_ndim(w) != 2 || tensor_ndim(out) != 2: ret 0 - 1
-  batch: int = tensor_d0(x)
-  in_dim: int = tensor_d1(x)
-  out_dim: int = tensor_d0(w)
-  if tensor_d1(w) != in_dim || tensor_d0(out) != batch || tensor_d1(out) != out_dim: ret 0 - 1
-  if tensor_device(x) != tensor_device(w) || tensor_device(x) != tensor_device(out): ret 0 - 1
-  if tensor_data(out) == tensor_data(x) || tensor_data(out) == tensor_data(w) || tensor_data(out) == tensor_data(b): ret 0 - 1
-  if b != 0:
-    if _tensor_valid(b) == 0 || tensor_numel(b) != out_dim || tensor_device(b) != tensor_device(x): ret 0 - 1
-
-  status:int = 0
-  if tensor_device(x) == DEVICE_GPU:
-    status = tzgpu.tz_gpu_gemm_nt_f32(tensor_data(x), tensor_data(w), tensor_data(out), batch, in_dim, out_dim, 1.0, 0.0)
-    if status != 0: ret status
-    if b != 0:
-      status = tzgpu.tz_gpu_add_bias_f32(tensor_data(out), tensor_data(b), batch, out_dim)
-  else:
-    status = tzcpu.tz_cpu_gemm_nt_f32(tensor_data(x), tensor_data(w), tensor_data(out), batch, in_dim, out_dim, 1.0, 0.0)
-    if status != 0: ret status
-    if b != 0:
-      status = tzcpu.tz_cpu_add_bias_f32(tensor_data(out), tensor_data(b), batch, out_dim)
-
-  if status != 0: ret status
-  ret tzautodiff.autodiff_record(1, out, x, w, b, 0, 0, 0)
+  ret tztensor.forward.tensor_linear(x, w, b, out)
 
 fn tensor_relu(x: int, out: int) -> int:
-  if _tensor_view(x) != 0:
-    packed:int = _tensor_view_argument(x, out)
-    if packed == 0: ret -1
-    defer tensor_free(packed)
-    ret tensor_relu(packed, out)
-  if _tensor_output_ready(x, out) == 0: ret 0 - 1
-  numel: int = tensor_numel(x)
-  status:int = 0
-  if tensor_device(x) == DEVICE_GPU:
-    status = tzgpu.tz_gpu_relu_f32(tensor_data(x), tensor_data(out), numel)
-  else:
-    status = tzcpu.tz_cpu_relu_f32(tensor_data(x), tensor_data(out), numel)
-
-  if status != 0: ret status
-  ret tzautodiff.autodiff_record(2, out, x, 0, 0, 0, 0, 0)
+  ret tztensor.forward.tensor_relu(x, out)
 
 fn tensor_gelu(x: int, out: int) -> int:
-  if _tensor_view(x) != 0:
-    packed:int = _tensor_view_argument(x, out)
-    if packed == 0: ret -1
-    defer tensor_free(packed)
-    ret tensor_gelu(packed, out)
-  if _tensor_output_ready(x, out) == 0: ret 0 - 1
-  numel: int = tensor_numel(x)
-  status:int = 0
-  if tensor_device(x) == DEVICE_GPU:
-    status = tzgpu.tz_gpu_gelu_f32(tensor_data(x), tensor_data(out), numel)
-  else:
-    status = tzcpu.tz_cpu_gelu_f32(tensor_data(x), tensor_data(out), numel)
-
-  if status != 0: ret status
-  ret tzautodiff.autodiff_record(3, out, x, 0, 0, 0, 0, 0)
+  ret tztensor.forward.tensor_gelu(x, out)
 
 fn _tensor_last_dim(t:int) -> int:
-  rank:int = tensor_ndim(t)
-  if rank == 4: ret tensor_d3(t)
-  if rank == 3: ret tensor_d2(t)
-  if rank == 2: ret tensor_d1(t)
-  ret tensor_d0(t)
+  ret tztensor.forward._tensor_last_dim(t)
 
 fn tensor_softmax(x:int, out:int) -> int:
-  if _tensor_view(x) != 0:
-    packed:int = _tensor_view_argument(x, out)
-    if packed == 0: ret -1
-    defer tensor_free(packed)
-    ret tensor_softmax(packed, out)
-  if _tensor_output_ready(x, out) == 0: ret 0 - 1
-  cols:int = _tensor_last_dim(x)
-  if cols <= 0: ret 0 - 1
-  rows:int = tensor_numel(x) / cols
-  if tensor_device(x) == DEVICE_GPU:
-    if tzgpu.tz_gpu_copy_f32(tensor_data(x), tensor_data(out), tensor_numel(x)) != 0: ret 0 - 1
-    if tzgpu.tz_gpu_softmax_f32(tensor_data(out), rows, cols) != 0: ret 0 - 1
-  else:
-    tzcpu.tz_cpu_copy_f32(tensor_data(x), tensor_data(out), tensor_numel(x))
-    tzcpu.tz_cpu_softmax_f32(tensor_data(out), rows, cols)
-  ret tzautodiff.autodiff_record(13, out, x, 0, 0, 0, 0, 0)
+  ret tztensor.forward.tensor_softmax(x, out)
 
 fn tensor_cross_entropy(logits:int, labels:int, loss_buf:int) -> int:
-  if _tensor_view(logits) != 0:
-    packed:int = _tensor_view_argument(logits, loss_buf)
-    if packed == 0: ret -1
-    defer tensor_free(packed)
-    ret tensor_cross_entropy(packed, labels, loss_buf)
-  if _tensor_view(labels) != 0:
-    packed:int = _tensor_view_argument(labels, loss_buf)
-    if packed == 0: ret -1
-    defer tensor_free(packed)
-    ret tensor_cross_entropy(logits, packed, loss_buf)
-  if _tensor_valid(logits) == 0 || _tensor_valid(labels) == 0 || _tensor_valid(loss_buf) == 0: ret 0 - 1
-  if tensor_data(loss_buf) == tensor_data(logits) || tensor_data(loss_buf) == tensor_data(labels): ret 0 - 1
-  if tensor_ndim(logits) != 2: ret 0 - 1
-  batch:int = tensor_d0(logits)
-  classes:int = tensor_d1(logits)
-  if batch <= 0 || classes <= 0 || tensor_numel(labels) != batch || tensor_numel(loss_buf) != batch: ret 0 - 1
-  if tensor_device(labels) != tensor_device(logits) || tensor_device(loss_buf) != tensor_device(logits): ret 0 - 1
-  tracked:int = 0
-  if tensor_requires_grad(logits) != 0 && tzautodiff.autodiff_is_grad_enabled() != 0: tracked = 1
-  cache:int = 0
-  status:int = 0
-  if tensor_device(logits) == DEVICE_GPU:
-    if tracked != 0:
-      cache = tzgpu.tz_cuda_malloc(tensor_numel(logits) * 4)
-      if cache == 0: ret 0 - 1
-    status = tzgpu.tz_gpu_cross_entropy_cached_f32(tensor_data(logits), tensor_data(labels), tensor_data(loss_buf), cache, batch, classes)
-  else:
-    // The low-level CPU kernel intentionally writes probabilities in-place.
-    // Keep that cache separate from the user's logits and own it on the tape.
-    cache = tzcpu.tz_cpu_malloc(tensor_numel(logits) * 4)
-    if cache == 0: ret 0 - 1
-    tzcpu.tz_cpu_copy_f32(tensor_data(logits), cache, tensor_numel(logits))
-    status = tzcpu.tz_cpu_cross_entropy_f32(cache, tensor_data(labels), tensor_data(loss_buf), batch, classes)
-  if status == 0 && tracked != 0:
-    status = tzautodiff.autodiff_record(4, loss_buf, logits, labels, 0, 0, cache, 1)
-  if cache != 0 && (status != 0 || tracked == 0):
-    if tensor_device(logits) == DEVICE_GPU: tzgpu.tz_cuda_free(cache)
-    else: tzcpu.tz_cpu_free(cache)
-  ret status
+  ret tztensor.forward.tensor_cross_entropy(logits, labels, loss_buf)
 
 fn tensor_conv2d(x: int, w: int, b: int, out: int, pad: int, stride: int) -> int:
-  if _tensor_view(x) != 0:
-    packed:int = _tensor_view_argument(x, out)
-    if packed == 0: ret -1
-    defer tensor_free(packed)
-    ret tensor_conv2d(packed, w, b, out, pad, stride)
-  if _tensor_view(w) != 0:
-    packed:int = _tensor_view_argument(w, out)
-    if packed == 0: ret -1
-    defer tensor_free(packed)
-    ret tensor_conv2d(x, packed, b, out, pad, stride)
-  if _tensor_view(b) != 0:
-    packed:int = _tensor_view_argument(b, out)
-    if packed == 0: ret -1
-    defer tensor_free(packed)
-    ret tensor_conv2d(x, w, packed, out, pad, stride)
-  if _tensor_valid(x) == 0 || _tensor_valid(w) == 0 || _tensor_valid(out) == 0: ret 0 - 1
-  if _tensor_same_device(x, w) == 0 || _tensor_same_device(x, out) == 0: ret 0 - 1
-  if tensor_ndim(x) != 4 || tensor_ndim(w) != 4 || tensor_ndim(out) != 4: ret 0 - 1
-  if tensor_data(out) == tensor_data(x) || tensor_data(out) == tensor_data(w) || tensor_data(out) == tensor_data(b): ret 0 - 1
-  if tensor_d1(x) != tensor_d1(w) || pad < 0 || stride <= 0: ret 0 - 1
-  h:int = _tensor_window_extent(tensor_d2(x), tensor_d2(w), pad, stride)
-  width:int = _tensor_window_extent(tensor_d3(x), tensor_d3(w), pad, stride)
-  if h == 0 || width == 0: ret 0 - 1
-  if tensor_d0(out) != tensor_d0(x) || tensor_d1(out) != tensor_d0(w) || tensor_d2(out) != h || tensor_d3(out) != width: ret 0 - 1
-  b_ptr: int = 0
-  if b != 0:
-    if _tensor_valid(b) == 0 || _tensor_same_device(x, b) == 0 || tensor_numel(b) != tensor_d0(w): ret 0 - 1
-    b_ptr = tensor_data(b)
-  status:int = 0
-  if _tensor_is_cuda(x) != 0:
-    status = tzgpu.tz_gpu_conv2d_f32(tensor_data(x), tensor_data(w), b_ptr, tensor_data(out), tensor_d0(x), tensor_d1(x), tensor_d2(x), tensor_d3(x), tensor_d0(w), tensor_d2(w), tensor_d3(w), pad, stride)
-  else:
-    status = tzcpu.tz_cpu_conv2d_f32(tensor_data(x), tensor_data(w), b_ptr, tensor_data(out), tensor_d0(x), tensor_d1(x), tensor_d2(x), tensor_d3(x), tensor_d0(w), tensor_d2(w), tensor_d3(w), pad, stride)
-  if status != 0: ret status
-  ret tzautodiff.autodiff_record(9, out, x, w, b, 0, pad, stride)
+  ret tztensor.forward.tensor_conv2d(x, w, b, out, pad, stride)
 
 fn _tensor_window_extent(size:int, window:int, pad:int, stride:int) -> int:
-  if size <= 0 || window <= 0 || pad < 0 || stride <= 0: ret 0
-  if pad > (9223372036854775807 - size) / 2: ret 0
-  padded:int = size + 2 * pad
-  if window > padded: ret 0
-  ret (padded - window) / stride + 1
+  ret tztensor.forward._tensor_window_extent(size, window, pad, stride)
 
 fn tensor_maxpool2d(x: int, out: int, mask: int, kH: int, kW: int, stride: int) -> int:
-  if _tensor_valid(out) == 0 || _tensor_valid(mask) == 0: ret -1
-  if _tensor_view(x) != 0:
-    unsafe:
-      if (x as *int)[10] == (mask as *int)[10]: ret -1
-    packed:int = _tensor_view_argument(x, out)
-    if packed == 0: ret -1
-    defer tensor_free(packed)
-    ret tensor_maxpool2d(packed, out, mask, kH, kW, stride)
-  if _tensor_valid(x) == 0 || _tensor_same_shape(out, mask) == 0: ret 0 - 1
-  if _tensor_same_device(x, out) == 0 || _tensor_same_device(x, mask) == 0: ret 0 - 1
-  if tensor_ndim(x) != 4 || tensor_ndim(out) != 4: ret 0 - 1
-  if tensor_data(x) == tensor_data(out) || tensor_data(x) == tensor_data(mask) || tensor_data(out) == tensor_data(mask): ret 0 - 1
-  if tensor_d2(x) > 2147483647 / tensor_d3(x): ret 0 - 1
-  h:int = _tensor_window_extent(tensor_d2(x), kH, 0, stride)
-  width:int = _tensor_window_extent(tensor_d3(x), kW, 0, stride)
-  if h == 0 || width == 0: ret 0 - 1
-  if tensor_d0(out) != tensor_d0(x) || tensor_d1(out) != tensor_d1(x) || tensor_d2(out) != h || tensor_d3(out) != width: ret 0 - 1
-  status:int = 0
-  if _tensor_is_cuda(x) != 0:
-    status = tzgpu.tz_gpu_maxpool2d_f32(tensor_data(x), tensor_data(out), tensor_data(mask), tensor_d0(x), tensor_d1(x), tensor_d2(x), tensor_d3(x), kH, kW, stride)
-  else:
-    status = tzcpu.tz_cpu_maxpool2d_f32(tensor_data(x), tensor_data(out), tensor_data(mask), tensor_d0(x), tensor_d1(x), tensor_d2(x), tensor_d3(x), kH, kW, stride)
-  if status != 0: ret status
-  ret tzautodiff.autodiff_record_pool(out, x, mask)
+  ret tztensor.forward.tensor_maxpool2d(x, out, mask, kH, kW, stride)
 
 fn _tensor_snapshot_data(t:int) -> int:
   view:*char = _tensor_view(t)
@@ -1018,135 +835,28 @@ fn tensor_slice_dim(t: int, dim: int, start: int, end: int) -> int:
 // ── Infix Operator Overloading Runtime Functions ─────────────────────────────
 
 fn tensor_matmul(a:int, b:int, out:int) -> int:
-  if _tensor_view(a) != 0:
-    packed:int = _tensor_view_argument(a, out)
-    if packed == 0: ret -1
-    defer tensor_free(packed)
-    ret tensor_matmul(packed, b, out)
-  if _tensor_view(b) != 0:
-    packed:int = _tensor_view_argument(b, out)
-    if packed == 0: ret -1
-    defer tensor_free(packed)
-    ret tensor_matmul(a, packed, out)
-  if _tensor_valid(out) == 0: ret -1
-  if a == 0 || b == 0 || out == 0: ret 0 - 1
-  if tensor_ndim(a) != 2 || tensor_ndim(b) != 2 || tensor_ndim(out) != 2: ret 0 - 1
-  m:int = tensor_d0(a)
-  k:int = tensor_d1(a)
-  n:int = tensor_d1(b)
-  if k != tensor_d0(b) || tensor_d0(out) != m || tensor_d1(out) != n: ret 0 - 1
-  if tensor_device(a) != tensor_device(b) || tensor_device(a) != tensor_device(out): ret 0 - 1
-  if tensor_data(out) == tensor_data(a) || tensor_data(out) == tensor_data(b): ret 0 - 1
-  if tensor_device(a) == DEVICE_GPU:
-    if tzgpu.tz_gpu_gemm_f32(tensor_data(a), tensor_data(b), tensor_data(out), m, k, n, 1.0, 0.0) != 0: ret 0 - 1
-  else:
-    tzcpu.tz_cpu_gemm_f32(tensor_data(a), tensor_data(b), tensor_data(out), m, k, n, 1.0, 0.0)
-  ret tzautodiff.autodiff_record(7, out, a, b, 0, 0, 0, 0)
+  ret tztensor.forward.tensor_matmul(a, b, out)
 
 fn tensor_add(a:int, b:int, out:int) -> int:
-  if _tensor_view(a) != 0:
-    packed:int = _tensor_view_argument(a, out)
-    if packed == 0: ret -1
-    defer tensor_free(packed)
-    ret tensor_add(packed, b, out)
-  if _tensor_view(b) != 0:
-    packed:int = _tensor_view_argument(b, out)
-    if packed == 0: ret -1
-    defer tensor_free(packed)
-    ret tensor_add(a, packed, out)
-  if _tensor_same_shape(a, b) == 0 || _tensor_output_ready(a, out) == 0 || _tensor_output_ready(b, out) == 0: ret 0 - 1
-  numel:int = tensor_numel(a)
-  if tensor_device(a) == DEVICE_GPU:
-    if tzgpu.tz_gpu_add_f32(tensor_data(a), tensor_data(b), tensor_data(out), numel) != 0: ret 0 - 1
-  else:
-    tzcpu.tz_cpu_add_f32(tensor_data(a), tensor_data(b), tensor_data(out), numel)
-  ret tzautodiff.autodiff_record(5, out, a, b, 0, 0, 0, 0)
+  ret tztensor.forward.tensor_add(a, b, out)
 
 fn tensor_sub(a:int, b:int, out:int) -> int:
-  if _tensor_view(a) != 0:
-    packed:int = _tensor_view_argument(a, out)
-    if packed == 0: ret -1
-    defer tensor_free(packed)
-    ret tensor_sub(packed, b, out)
-  if _tensor_view(b) != 0:
-    packed:int = _tensor_view_argument(b, out)
-    if packed == 0: ret -1
-    defer tensor_free(packed)
-    ret tensor_sub(a, packed, out)
-  if _tensor_same_shape(a, b) == 0 || _tensor_output_ready(a, out) == 0 || _tensor_output_ready(b, out) == 0: ret 0 - 1
-  numel:int = tensor_numel(a)
-  if tensor_device(a) == DEVICE_GPU:
-    if tzgpu.tz_gpu_sub_f32(tensor_data(a), tensor_data(b), tensor_data(out), numel) != 0: ret 0 - 1
-  else:
-    tzcpu.tz_cpu_sub_f32(tensor_data(a), tensor_data(b), tensor_data(out), numel)
-  ret tzautodiff.autodiff_record(12, out, a, b, 0, 0, 0, 0)
+  ret tztensor.forward.tensor_sub(a, b, out)
 
 fn tensor_mul(a:int, b:int, out:int) -> int:
-  if _tensor_view(a) != 0:
-    packed:int = _tensor_view_argument(a, out)
-    if packed == 0: ret -1
-    defer tensor_free(packed)
-    ret tensor_mul(packed, b, out)
-  if _tensor_view(b) != 0:
-    packed:int = _tensor_view_argument(b, out)
-    if packed == 0: ret -1
-    defer tensor_free(packed)
-    ret tensor_mul(a, packed, out)
-  if _tensor_same_shape(a, b) == 0 || _tensor_output_ready(a, out) == 0 || _tensor_output_ready(b, out) == 0: ret 0 - 1
-  numel:int = tensor_numel(a)
-  if tensor_device(a) == DEVICE_GPU:
-    if tzgpu.tz_gpu_mul_f32(tensor_data(a), tensor_data(b), tensor_data(out), numel) != 0: ret 0 - 1
-  else:
-    tzcpu.tz_cpu_mul_f32(tensor_data(a), tensor_data(b), tensor_data(out), numel)
-  ret tzautodiff.autodiff_record(6, out, a, b, 0, 0, 0, 0)
+  ret tztensor.forward.tensor_mul(a, b, out)
 
 fn tensor_matmul_infix(a:int, b:int) -> int:
-  if a == 0 || b == 0: ret 0
-  if tensor_ndim(a) != 2 || tensor_ndim(b) != 2 || tensor_d1(a) != tensor_d0(b): ret 0
-  if tensor_device(a) != tensor_device(b): ret 0
-  req:int = 0
-  if tensor_requires_grad(a) != 0 || tensor_requires_grad(b) != 0: req = 1
-  out:int = _tensor_result(a, 2, tensor_d0(a), tensor_d1(b), 1, 1, req)
-  if out == 0: ret 0
-  if tensor_matmul(a, b, out) != 0:
-    tensor_free(out)
-    ret 0
-  ret out
+  ret tztensor.forward.tensor_matmul_infix(a, b)
 
 fn tensor_add_infix(a:int, b:int) -> int:
-  if _tensor_same_shape(a, b) == 0: ret 0
-  req:int = 0
-  if tensor_requires_grad(a) != 0 || tensor_requires_grad(b) != 0: req = 1
-  out:int = _tensor_new_like(a, req)
-  if out == 0: ret 0
-  if tensor_add(a, b, out) != 0:
-    tensor_free(out)
-    ret 0
-  ret out
+  ret tztensor.forward.tensor_add_infix(a, b)
 
 fn tensor_sub_infix(a:int, b:int) -> int:
-  if _tensor_same_shape(a, b) == 0: ret 0
-  req:int = 0
-  if tensor_requires_grad(a) != 0 || tensor_requires_grad(b) != 0: req = 1
-  out:int = _tensor_new_like(a, req)
-  if out == 0: ret 0
-  if tensor_sub(a, b, out) != 0:
-    tensor_free(out)
-    ret 0
-  ret out
+  ret tztensor.forward.tensor_sub_infix(a, b)
 
 fn tensor_mul_infix(a:int, b:int) -> int:
-  if _tensor_same_shape(a, b) == 0: ret 0
-  req:int = 0
-  if tensor_requires_grad(a) != 0 || tensor_requires_grad(b) != 0: req = 1
-  out:int = _tensor_new_like(a, req)
-  if out == 0: ret 0
-  if tensor_mul(a, b, out) != 0:
-    tensor_free(out)
-    ret 0
-  ret out
-
-// ── N-D Tensor Reshape & Permute ──────────────────────────────────────────────
+  ret tztensor.forward.tensor_mul_infix(a, b)
 
 fn tensor_reshape(t:int, n0:int, n1:int, n2:int, n3:int) -> int:
   if _tensor_view(t) != 0:
@@ -1192,5 +902,3 @@ fn tensor_desc_valid_p(d:*TzTensorDesc) -> int:
   if d == 0: ret 0
   if (*d).rows <= 0 || (*d).cols <= 0: ret 0
   ret 1
-
-

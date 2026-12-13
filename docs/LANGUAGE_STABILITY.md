@@ -4,7 +4,20 @@ A passing test is evidence for its input, backend and target. Keep the feature
 ratings in the [README](../README.md#language-and-library-status) until the
 corresponding compatibility and recovery checks pass. A skip is never a pass.
 
-## First pass
+## Stable in v1.0.0
+
+The [stable API list](STABILITY.md#stable-library-operations) defines the exact
+contracts for module identity, signed casts, numeric formatting and parsing,
+Unicode 17 grapheme boundaries, local mailbox ordering, HTTP status parsing
+and offline library installation and repair.
+
+The compiler now recognizes the same normalized file through a named import
+and a relative path in either order. This fixes a duplicate `vector` error
+when checking `TEZZ/tests/regression/sdk_ai/nn_model_inference.tn` from the
+repository root. Two different libraries with the same module name still
+produce an ambiguity error.
+
+## Behavior and compatibility
 
 - **Execution.** The Win32 emitter now loads and stores all 64 bits of a
   signed integer when converting to and from floating point. Conversion to
@@ -50,13 +63,14 @@ corresponding compatibility and recovery checks pass. A skip is never a pass.
 | Scope | Result |
 | --- | --- |
 | Windows ARM64 | 927 passed, 8 skipped, 0 failed in the general runner with the rebuilt compiler. Eight additional IR conversion checks passed. |
-| Linux ARM64 under WSL | 929 passed, 6 skipped, 0 failed in the general runner. This used the existing Linux compiler with the updated library sources. |
-| Windows ARM64 conformance | 39 core checks, 3 ABI fixtures, 8 Python bridge checks, 46 developer tooling checks, 12 package trust checks and 10 backend checks passed. LSP initialization passed. |
-| Library installation | 124 public imports passed. Three legacy imports produced the expected unsupported diagnostics. Eight offline package cases and 17 archive, install and integrity checks passed. The separate source-size rule still fails. |
+| Linux ARM64 under WSL | 929 passed, 6 skipped, 0 failed in the general runner. This used a rebuilt Linux compiler and the updated library sources. |
+| Windows ARM64 conformance | 39 core checks, 3 ABI fixtures, 8 Python bridge checks, 46 developer tooling checks and 12 package trust checks passed. The developer tooling suite includes an LSP source check. |
+| Library installation | 124 public imports passed. Three legacy imports produced the expected unsupported diagnostics. Eight offline package cases and 18 archive, install and integrity checks passed. The separate source-size rule still fails. |
 | Windows x86 and x64 | Both architectures passed native numeric library, wide cast, actor mailbox and HTTP status fixtures on the Intel PC. |
-| Windows SDKs | Each of the ARM64, x64 and x86 installers contained all 290 matching library sources, built both desktop examples, and ran the new regressions after extraction. |
+| Windows SDKs | Each of the ARM64, x64 and x86 installers contained all 298 matching library sources, built both desktop examples, and ran the new regressions after extraction. |
 | Same-version MSI transactions | Private test installations passed replacement, missing-file repair and removal on all three architectures. Intel x86 and x64 also passed forced rollback. ARM64 ran per-user. Machine-wide ARM64 rollback remains unverified. |
-| Desktop and freestanding GUI | Windows passed 60 checks in native and bytecode modes combined. On Linux the desktop framework menu test returned 40 once under Xvfb, then passed five consecutive retries and the full rerun. X11 and freestanding surface, managed GUI and editor checks passed. The intermittent menu failure is unresolved. |
+| Desktop and freestanding GUI | Windows passed 60 checks across native and bytecode. Linux passed the X11 and freestanding surface, managed GUI and editor checks. The desktop test passed 21 runs under Xvfb. The previous intermittent menu failure did not recur. Each menu assertion now reports a distinct exit code for diagnosis. |
+| CUDA on RTX 3060 | 86 device checks passed with a freshly compiled SM 8.6 library. The test scanned included headers and called 185 exports. Ten had validation-only coverage, including decoder graph entry points. Numerical checks include packed weights, sparse gradients, graph replay, sampling and paged attention. The CUDA API remains experimental. |
 
 ## Verification order
 
@@ -66,7 +80,7 @@ corresponding compatibility and recovery checks pass. A skip is never a pass.
 | Type system | Generic constraints, inheritance, dispatch, lifetimes and expected rejections | Expand combinations of generic methods, ownership and async cleanup across targets. |
 | Execution | Bytecode, IR and native output with identical results | Expand x86 beyond selected imports and casts. Check reduced-precision arithmetic and native ABI combinations separately. |
 | Concurrency | Futures, await, cancellation, restart limits and ordered mailbox delivery | Exercise shutdown under contention. Remote actors and live code replacement remain open. |
-| Standard library | Import every module, check error paths and isolated installs | Resolve the source-size failures below. Legacy `arduino`, `kernel` and `raspi` entry points report unsupported diagnostics. |
+| Standard library | Import every module, check error paths and isolated installs | Complete the model source split below. Legacy `arduino`, `kernel` and `raspi` entry points report unsupported diagnostics. |
 | Networking | HTTP status parsing, loopback, timeouts, framing and connection reuse | Repeat provider-specific TLS, HTTP/2, HTTP/3 and WebSocket interoperability and soak tests for each shipped platform. |
 | C and Python interop | ABI manifests and generated wrapper fixtures | Test extension builds against supported interpreter versions, ownership and error propagation. |
 | Packages and tooling | Lock parity, package repair, offline installation, CLI, formatter and LSP | Check clean installs and same-version repair per architecture. Keep versioned artifacts separate from older package pins. |
@@ -77,12 +91,16 @@ corresponding compatibility and recovery checks pass. A skip is never a pass.
 | TEZZOS | QEMU boot, storage persistence and restart recovery | Physical boot is pending access. The hosted regression suite does not establish firmware or disk compatibility. |
 | NPU and speech | Speech fixtures and on-device inference fixtures | Verify device-specific inference, speech latency, intelligibility and recognition quality on representative samples. |
 
-The source-size check still reports `gui.tn`, `net.tn`, `tztensor.tn`,
-`nn/generation.tn`, `nn/model.tn`, `tzcss/stylesheet.tn`, `tzgui/data_view.tn`,
-`tzgui/retained_input.tn` and `TEZZC/lib/tzgpu_kernels.cu`. Split these at
-module boundaries while preserving public imports and the generated binary
-interfaces. The check reports all offenders and exits unsuccessfully after
-running the archive and isolated installation checks.
+## Remaining source-size failure
+
+Eight of the nine oversized files now meet the 1,000-line limit. GUI clipping,
+WebSocket connections, tensor operations, decoder replay, TCSS declarations,
+data views, input history and CUDA entry points have dedicated source files.
+`TEZZ/lib/nn/model.tn` remains at 3,187 lines. Its parameter, module and
+inference-plan fields are private to that module. Extract computations behind
+narrow interfaces while retaining those access checks. The package report
+records installation and source size separately. The combined command still
+exits unsuccessfully until the last file meets the limit.
 
 Deferred by request are macOS tests, physical touchscreen and mixed-DPI
 monitor moves, same-host multi-CUDA verification and NPU training.

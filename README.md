@@ -76,20 +76,20 @@ Keep indentation consistent within each block. The formatter accepts
 
 ## Language and library status
 
-The [stability checklist](https://github.com/TezzCorp-Pvt-Ltd/TezzNative/blob/main/docs/STABILITY.md)
+The [stability checklist](https://github.com/TezzCorp-Pvt-Ltd/TezzNative/blob/main/docs/LANGUAGE_STABILITY.md)
 tracks the checks behind these ratings, the platforms exercised, and the work
-remaining for each area. A passing fixture covers only the behavior it tests.
+remaining for each area. See the [stable API list](docs/STABILITY.md#stable-library-operations) for exact functions, ownership rules and limits.
 
 | Area | Status | Coverage |
 | --- | --- | --- |
 | Core language | Stable, conformance-gated | Functions, scalar types including `bool`, arrays, structs, enums, imports, loops, explicit casts, and scoped `unsafe` operations. |
 | Type system | Stable core, beta extensions | Static type and call checking, class inheritance and virtual dispatch, generics, traits, and scoped ownership. Check extensions against your target. |
-| Execution | Stable bytecode, beta native | Hosted native output covers Windows and Linux x64 and ARM64. Windows x86 supports GUI and selected runtime imports through the x86 SDK. macOS has a narrower verification scope. |
-| Concurrency | Beta | Typed futures, `async fn`, `await`, cooperative cancellation, and supervised local actors with bounded FIFO mailboxes and selective receive. Distributed actors and hot code replacement remain open. |
-| Standard library | Module-specific | Strings and UTF-8, collections, files and directories, paths, JSON, subprocesses, clocks, math, and networking. |
-| Networking | Beta, provider-dependent | TCP, UDP, TLS, HTTP/1.1–3, and WebSocket clients and listeners on tested targets. HTTP/2 and HTTP/3 require compatible bundled providers. |
+| Execution | Stable bytecode and in-range signed integer casts, beta native backend | Hosted native output covers Windows and Linux x64 and ARM64. Windows x86 supports GUI and selected runtime imports through the x86 SDK. macOS has a narrower verification scope. |
+| Concurrency | Stable local mailbox operations, beta async runtime | Typed futures, `async fn`, `await`, cooperative cancellation, and supervised local actors with bounded FIFO mailboxes and selective receive. Distributed actors and hot code replacement remain open. |
+| Standard library | Stable numeric helpers and Unicode 17 grapheme boundaries, other modules vary | Strings and UTF-8, collections, files and directories, paths, JSON, subprocesses, clocks, math, and networking. |
+| Networking | Stable HTTP status parsing, beta transports | TCP, UDP, TLS, HTTP/1.1–3, and WebSocket clients and listeners on tested targets. HTTP/2 and HTTP/3 require compatible bundled providers. |
 | C and Python interop | Beta | C externs, header emission, ABI manifests, and a CPython wrapper generator for supported primitive and buffer signatures. |
-| Packages and tooling | Gated first-party workflows | Project initialization, lockfiles, package checksums, formatter, lint, doctor, build tooling, and VS Code LSP support. |
+| Packages and tooling | Stable local first-party imports and repair, beta tooling | Project initialization, lockfiles, package checksums, formatter, lint, doctor, build tooling, and VS Code LSP support. |
 | Tensors and neural networks | Experimental | Typed tensors, runtime shapes, views, autograd, optimizers, dense and convolutional layers, recurrent layers, and attention. CPU, CUDA, and selected Direct3D 12 and DirectML fixtures have device coverage. |
 | Local model inference | Experimental | Selected GGUF model families, packed quantization, bounded caches, and CPU or CUDA generation. Model compatibility and token agreement vary by backend. |
 | Desktop GUI | Beta | Build retained interfaces on Win32, X11, and Wayland with responsive Flex and Grid, scoped TCSS themes, localized controls, and virtual grids. The SDK includes live inspection, component previews, headless tests, and paginated print preview with PDF export and native print dialogs. Retained layers support Direct3D 11, EGL, and software composition. [GUI guide](docs/GUI_CORE.md#desktop-starter-and-tooling) |

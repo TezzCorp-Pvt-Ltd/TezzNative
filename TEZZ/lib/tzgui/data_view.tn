@@ -1,3 +1,6 @@
+import "tzgui.view_columns"
+import "tzgui.view_access"
+
 import "event"
 import "frame"
 import "gui"
@@ -15,207 +18,12 @@ import "tzgui.state"
 import "tzgui.widgets"
 import "tzgui_native"
 
-struct TzDataViewStyle:
-    row_height:int
-    header_height:int
-    font_size:int
-    header:int
-    background:int
-    stripe:int
-    border:int
-    selection:int
-    selection_text:int
-    text:int
-
-struct TzDataCell:
-    key:int
-    row:int
-    column:int
-    position:int
-    bounds:TzRect
-    clip:TzRect
-    text:str
-    foreground:int
-    selected:bool
-
-struct TzDataColumn:
-    width:int
-    minimum:int
-    maximum:int
-    readonly:bool
-    paint:fn(*GuiSurface,*TzDataCell,*char)->int
-    edit:fn(int,int,int,*char)->int
-    validate:fn(int,int,str,*char)->int
-    context:*char
-
-struct TzDataView:
-    window:*TzAppWindow
-    index:*TzDataIndex
-    widget:int
-    style:TzDataViewStyle
-    headers:[str;64]
-    weights:[int;64]
-    columns:[TzDataColumn;64]
-    display:[int;64]
-    display_count:int
-    content_width:int
-    horizontal:int
-    header_column:int
-    header_origin:int
-    header_width:int
-    header_mode:int
-    header_moved:bool
-    horizontal_dragging:bool
-    offset:int
-    column:int
-    last_painted:int
-    name_column:int
-    header_base:int
-    identities:TzDataIdentities
-    editor:int
-    editor_link:TzWidgetAttachment
-    edit_key:int
-    edit_column:int
-    rejected:bool
-    touch_y:int
-    touch_offset:int
-    touching:bool
-    touch_id:int
-    thumb_dragging:bool
-    touch_moved:bool
-    projection:TzDataProjection
-    projection_timer:int
-    query_status:int
-    pending_position:int
-    paged_context:*char
-    paged_visible:fn(*char,int,int)->int
-    paged_query:fn(*char,int,bool,str)->int
-    paged_release:fn(*char)->int
-    paged_row_status:fn(*char,int)->int
-
 fn data_view_style() -> TzDataViewStyle:
     ret TzDataViewStyle{row_height:32, header_height:38, font_size:15, header:0x20334B, background:0x121F30, stripe:0x17263A, border:0x516780, selection:0x96DAC9, selection_text:0x102C26, text:0xF4F7FB}
 
-fn _panel(view:*TzDataView, out:*TzRect) -> int:
-    unsafe:
-        tree:*TzWidgetTree = &view[0].window[0].tree
-        slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, view[0].widget)
-        if slot < 0: ret -1
-        ret tzgui.geometry._tree_screen_rect(tree, slot, out)
-
-fn _column_minimum(view:*TzDataView, column:int) -> int:
-    minimum:int = view[0].columns[column].minimum
-    if minimum > 0: ret minimum
-    if view[0].index[0].source.columns == 1: ret 1
-    ret 56
-
-fn _column_maximum(view:*TzDataView, column:int) -> int:
-    maximum:int = view[0].columns[column].maximum
-    if maximum > 0: ret maximum
-    ret 4096
-
-fn _track_width(bounds:*TzRect) -> int:
-    if bounds[0].w < 24: ret bounds[0].w
-    ret bounds[0].w - 12
-
-fn _has_horizontal(view:*TzDataView, bounds:*TzRect) -> bool:
-    ret view[0].content_width > _track_width(bounds) && bounds[0].h > view[0].style.header_height + 12
-
-fn _body_bottom(view:*TzDataView, bounds:*TzRect) -> int:
-    bottom:int = bounds[0].y + bounds[0].h
-    if _has_horizontal(view, bounds): bottom = bottom - 12
-    ret bottom
-
-fn _page_size(view:*TzDataView, bounds:*TzRect) -> int:
-    rows:int = (_body_bottom(view, bounds) - bounds[0].y - view[0].style.header_height) / view[0].style.row_height
-    if rows < 1: ret 1
-    ret rows
-
-fn _max_offset(view:*TzDataView, bounds:*TzRect) -> int:
-    value:int = view[0].index[0].count - _page_size(view, bounds)
-    if value < 0: ret 0
-    ret value
-
-fn _limit_offset(view:*TzDataView, bounds:*TzRect) -> int:
-    max_offset:int = _max_offset(view, bounds)
-    if view[0].offset > max_offset: view[0].offset = max_offset
-    if view[0].offset < 0: view[0].offset = 0
-    ret 0
-
-fn _column_order(view:*TzDataView) -> int:
-    cols:int = view[0].index[0].source.columns
-    if cols == view[0].display_count: ret cols
-    kept:int = 0
-    seen:[bool;64]
-    i:int = 0
-    while i < cols:
-        seen[i] = false
-        i = i + 1
-    i = 0
-    while i < view[0].display_count:
-        column:int = view[0].display[i]
-        if column < cols:
-            seen[column] = true
-            view[0].display[kept] = column
-            kept = kept + 1
-        i = i + 1
-    i = 0
-    while i < cols:
-        if !seen[i]:
-            view[0].display[kept] = i
-            kept = kept + 1
-        i = i + 1
-    view[0].display_count = cols
-    ret cols
-
-fn _weight(view:*TzDataView, column:int) -> int:
-    weight:int = view[0].weights[column]
-    if weight < 1 || weight > 1000: ret 1
-    ret weight
-
-fn _column_edges(view:*TzDataView, bounds:*TzRect, edges:*int) -> int:
-    cols:int = _column_order(view)
-    available:int = _track_width(bounds)
-    basis:int = 0
-    weight:int = 0
-    col:int = 0
-    while col < cols:
-        width:int = view[0].columns[col].width
-        if width <= 0:
-            width = _column_minimum(view, col)
-            weight = weight + _weight(view, col)
-        basis = basis + width
-        col = col + 1
-    extra:int = available - basis
-    if extra < 0 || weight == 0: extra = 0
-    col = 0
-    used:int = 0
-    edges[0] = bounds[0].x
-    while col < cols:
-        logical:int = view[0].display[col]
-        width:int = view[0].columns[logical].width
-        if width <= 0:
-            part:int = _weight(view, logical)
-            width = _column_minimum(view, logical) + (used + part) * extra / weight - used * extra / weight
-            ceiling:int = _column_maximum(view, logical)
-            if width > ceiling: width = ceiling
-            used = used + part
-        edges[col + 1] = edges[col] + width
-        col = col + 1
-    view[0].content_width = edges[cols] - edges[0]
-    max_offset:int = view[0].content_width - available
-    if max_offset < 0: max_offset = 0
-    if view[0].horizontal < 0: view[0].horizontal = 0
-    if view[0].horizontal > max_offset: view[0].horizontal = max_offset
-    col = 0
-    while col <= cols:
-        edges[col] = edges[col] - view[0].horizontal
-        col = col + 1
-    ret cols
-
 fn data_view_column_position(view:*TzDataView, column:int) -> int:
     if view == 0 || view[0].widget <= 0: ret -1
-    cols:int = _column_order(view)
+    cols:int = tzgui.view_columns._column_order(view)
     i:int = 0
     while i < cols:
         if view[0].display[i] == column: ret i
@@ -223,7 +31,7 @@ fn data_view_column_position(view:*TzDataView, column:int) -> int:
     ret -1
 
 fn _column_at(view:*TzDataView, bounds:*TzRect, edges:*int, cols:int, x:int) -> int:
-    if x < bounds[0].x || x >= bounds[0].x + _track_width(bounds): ret -1
+    if x < bounds[0].x || x >= bounds[0].x + tzgui.view_columns._track_width(bounds): ret -1
     i:int = 0
     while i < cols:
         if x < edges[i + 1]: ret i
@@ -232,15 +40,15 @@ fn _column_at(view:*TzDataView, bounds:*TzRect, edges:*int, cols:int, x:int) -> 
 
 fn _expose_column(view:*TzDataView, bounds:*TzRect, logical:int) -> int:
     edges:[int;65]
-    _column_edges(view, bounds, &edges[0])
+    tzgui.view_columns._column_edges(view, bounds, &edges[0])
     column:int = data_view_column_position(view, logical)
     if column < 0: ret -1
-    right:int = bounds[0].x + _track_width(bounds)
+    right:int = bounds[0].x + tzgui.view_columns._track_width(bounds)
     if edges[column] < bounds[0].x:
         view[0].horizontal = view[0].horizontal + edges[column] - bounds[0].x
     else if edges[column + 1] > right:
         delta:int = edges[column + 1] - right
-        if edges[column + 1] - edges[column] > _track_width(bounds): delta = edges[column] - bounds[0].x
+        if edges[column + 1] - edges[column] > tzgui.view_columns._track_width(bounds): delta = edges[column] - bounds[0].x
         view[0].horizontal = view[0].horizontal + delta
     ret 0
 
@@ -260,8 +68,8 @@ fn data_view_column_configure(view:*TzDataView, column:int, config:*TzDataColumn
 
 fn data_view_column_resize(view:*TzDataView, column:int, width:int) -> int:
     if view == 0 || view[0].widget <= 0 || column < 0 || column >= view[0].index[0].source.columns || width < 0: ret -1
-    if width > 0 && width < _column_minimum(view, column): width = _column_minimum(view, column)
-    if width > _column_maximum(view, column): width = _column_maximum(view, column)
+    if width > 0 && width < tzgui.view_columns._column_minimum(view, column): width = tzgui.view_columns._column_minimum(view, column)
+    if width > tzgui.view_columns._column_maximum(view, column): width = tzgui.view_columns._column_maximum(view, column)
     view[0].columns[column].width = width
     ret data_view_invalidate(view)
 
@@ -274,7 +82,7 @@ fn data_view_column_move(view:*TzDataView, column:int, destination:int) -> int:
         memmove((&view[0].display[destination + 1]) as *char, (&view[0].display[destination]) as *char, (from - destination) * sizeof(int))
     view[0].display[destination] = column
     bounds:TzRect
-    if view[0].index[0].selected > 0 && _panel(view, &bounds) == 0: _expose_column(view, &bounds, view[0].column)
+    if view[0].index[0].selected > 0 && tzgui.view_columns._panel(view, &bounds) == 0: _expose_column(view, &bounds, view[0].column)
     ret data_view_invalidate(view)
 
 fn _cell_text(surface:*GuiSurface, region:*TzRect, damage:*TzRect, indent:int, text:str, color:int, font:int, weight:int) -> int:
@@ -289,9 +97,6 @@ fn _cell_text(surface:*GuiSurface, region:*TzRect, damage:*TzRect, indent:int, t
     gui.gui_clip_set(surface, damage[0].x, damage[0].y, damage[0].w, damage[0].h)
     ret 0
 
-fn _branch(view:*TzDataView, row:int) -> bool:
-    ret row >= 0 && view[0].index[0].child != 0 && view[0].index[0].child[row + 1] >= 0
-
 fn _tree_indent(view:*TzDataView, row:int, width:int) -> int:
     if view[0].index[0].depth == 0: ret 10
     inset:int = 10 + view[0].index[0].depth[row] * 14
@@ -301,7 +106,7 @@ fn _tree_indent(view:*TzDataView, row:int, width:int) -> int:
 fn _visible_request(view:*TzDataView, bounds:*TzRect) -> int:
     visible:fn(*char,int,int)->int = view[0].paged_visible
     if visible == 0: ret 0
-    ret visible(view[0].paged_context, view[0].offset, _page_size(view, bounds) + 1)
+    ret visible(view[0].paged_context, view[0].offset, tzgui.view_columns._page_size(view, bounds) + 1)
 
 fn _paint(tree:*TzWidgetTree, id:int, surface:*GuiSurface, bounds:*TzRect, clip:*TzRect, context:*char) -> int:
     view:*TzDataView = context as *TzDataView
@@ -310,10 +115,10 @@ fn _paint(tree:*TzWidgetTree, id:int, surface:*GuiSurface, bounds:*TzRect, clip:
     view[0].last_painted = 0
     gui.gui_rect(surface, bounds[0].x, bounds[0].y, bounds[0].w, bounds[0].h, style[0].background)
     edges:[int;65]
-    cols:int = _column_edges(view, bounds, &edges[0])
-    _limit_offset(view, bounds)
+    cols:int = tzgui.view_columns._column_edges(view, bounds, &edges[0])
+    tzgui.view_columns._limit_offset(view, bounds)
     if _visible_request(view, bounds) < 0: ret -1
-    area_clip:TzRect = TzRect{x:bounds[0].x, y:bounds[0].y, w:_track_width(bounds), h:_body_bottom(view, bounds) - bounds[0].y}
+    area_clip:TzRect = TzRect{x:bounds[0].x, y:bounds[0].y, w:tzgui.view_columns._track_width(bounds), h:tzgui.view_columns._body_bottom(view, bounds) - bounds[0].y}
     visible:TzRect
     if frame.tz_rect_intersect(&visible, &area_clip, clip) == 0: ret 0
     gui.gui_clip_set(surface, visible.x, visible.y, visible.w, visible.h)
@@ -369,7 +174,7 @@ fn _paint(tree:*TzWidgetTree, id:int, surface:*GuiSurface, bounds:*TzRect, clip:
             indent:int = 10
             if index[0].depth != 0 && logical == 0:
                 indent = _tree_indent(view, row, area.w)
-                if _branch(view, row):
+                if tzgui.view_columns._branch(view, row):
                     glyph:str = "+"
                     if index[0].expanded[row] != 0 || index[0].query[0] != 0: glyph = "-"
                     _cell_text(surface, &area, &visible, indent, glyph, fg, style[0].font_size, 700)
@@ -395,21 +200,21 @@ fn _paint(tree:*TzWidgetTree, id:int, surface:*GuiSurface, bounds:*TzRect, clip:
         position = position + 1
         y = y + style[0].row_height
     gui.gui_clip_set(surface, clip[0].x, clip[0].y, clip[0].w, clip[0].h)
-    track:int = _body_bottom(view, bounds) - body - 4
-    max_offset:int = _max_offset(view, bounds)
+    track:int = tzgui.view_columns._body_bottom(view, bounds) - body - 4
+    max_offset:int = tzgui.view_columns._max_offset(view, bounds)
     if max_offset > 0 && track > 8 && bounds[0].w >= 24:
-        length:int = _page_size(view, bounds) * track / index[0].count
+        length:int = tzgui.view_columns._page_size(view, bounds) * track / index[0].count
         if length < 12: length = 12
         if length > track: length = track
         thumb:int = body + 2 + view[0].offset * (track - length) / max_offset
-        gui.gui_round_rect(surface, bounds[0].x + _track_width(bounds) + 3, thumb, 6, length, style[0].border, 3)
-    if _has_horizontal(view, bounds):
-        span:int = _track_width(bounds)
+        gui.gui_round_rect(surface, bounds[0].x + tzgui.view_columns._track_width(bounds) + 3, thumb, 6, length, style[0].border, 3)
+    if tzgui.view_columns._has_horizontal(view, bounds):
+        span:int = tzgui.view_columns._track_width(bounds)
         length:int = span * span / view[0].content_width
         if length < 12: length = 12
         if length > span: length = span
         left:int = bounds[0].x + view[0].horizontal * (span - length) / (view[0].content_width - span)
-        gui.gui_round_rect(surface, left, _body_bottom(view, bounds) + 3, length, 6, style[0].border, 3)
+        gui.gui_round_rect(surface, left, tzgui.view_columns._body_bottom(view, bounds) + 3, length, 6, style[0].border, 3)
     ret 0
 
 fn _close_editor(view:*TzDataView) -> int:
@@ -445,16 +250,16 @@ fn data_view_sync(view:*TzDataView) -> int:
             ret _close_editor(view)
         position:int = tzgui.data.data_position(view[0].index, view[0].edit_key) - view[0].offset
         bounds:TzRect
-        if _panel(view, &bounds) < 0: ret -1
+        if tzgui.view_columns._panel(view, &bounds) < 0: ret -1
         edges:[int;65]
-        _column_edges(view, &bounds, &edges[0])
+        tzgui.view_columns._column_edges(view, &bounds, &edges[0])
         slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, view[0].widget)
         clip:TzRect = bounds
         clip.y = clip.y + view[0].style.header_height
-        clip.h = _body_bottom(view, &bounds) - clip.y
-        clip.w = _track_width(&bounds)
+        clip.h = tzgui.view_columns._body_bottom(view, &bounds) - clip.y
+        clip.w = tzgui.view_columns._track_width(&bounds)
         enabled:int = tzgui.geometry._tree_effective_enabled(tree, slot)
-        if position < 0 || position >= _page_size(view, &bounds) + 1 || tzgui.geometry._tree_effective_visible(tree, slot) == 0 || tzgui.geometry._tree_clip_ancestors(tree, slot, &clip) == 0:
+        if position < 0 || position >= tzgui.view_columns._page_size(view, &bounds) + 1 || tzgui.geometry._tree_effective_visible(tree, slot) == 0 || tzgui.geometry._tree_clip_ancestors(tree, slot, &clip) == 0:
             ret gui_win.fb_edit_state(view[0].editor, 0, enabled, 0)
         column:int = data_view_column_position(view, view[0].edit_column)
         if column < 0: ret -1
@@ -467,10 +272,10 @@ fn data_view_sync(view:*TzDataView) -> int:
 fn data_view_invalidate(view:*TzDataView) -> int:
     if view == 0 || view[0].widget <= 0: ret -1
     bounds:TzRect
-    if _panel(view, &bounds) < 0: ret -1
+    if tzgui.view_columns._panel(view, &bounds) < 0: ret -1
     edges:[int;65]
-    _column_edges(view, &bounds, &edges[0])
-    _limit_offset(view, &bounds)
+    tzgui.view_columns._column_edges(view, &bounds, &edges[0])
+    tzgui.view_columns._limit_offset(view, &bounds)
     if view[0].column >= view[0].index[0].source.columns: view[0].column = 0
     if _visible_request(view, &bounds) < 0: ret -1
     if data_view_sync(view) < 0: ret -1
@@ -492,13 +297,13 @@ fn data_view_invalidate(view:*TzDataView) -> int:
 fn _widget_scroll(context:*char, operation:int, x:*int, y:*int) -> int:
     view:*TzDataView = context as *TzDataView
     bounds:TzRect
-    if view == 0 || _panel(view, &bounds) < 0: ret -1
+    if view == 0 || tzgui.view_columns._panel(view, &bounds) < 0: ret -1
     edges:[int;65]
-    _column_edges(view, &bounds, &edges[0])
-    _limit_offset(view, &bounds)
+    tzgui.view_columns._column_edges(view, &bounds, &edges[0])
+    tzgui.view_columns._limit_offset(view, &bounds)
     height:int = view[0].style.row_height
-    max_x:int = frame._tz_max(0, view[0].content_width - _track_width(&bounds))
-    max_row:int = _max_offset(view, &bounds)
+    max_x:int = frame._tz_max(0, view[0].content_width - tzgui.view_columns._track_width(&bounds))
+    max_row:int = tzgui.view_columns._max_offset(view, &bounds)
     if operation == 2:
         left:int = frame._tz_min(max_x, frame._tz_max(0, x[0]))
         row:int = frame._tz_min(max_row, frame._tz_max(0, y[0]) / height)
@@ -531,10 +336,10 @@ fn data_view_select(view:*TzDataView, key:int, column:int) -> int:
     view[0].column = column
     view[0].pending_position = 0
     bounds:TzRect
-    if _panel(view, &bounds) < 0: ret -1
+    if tzgui.view_columns._panel(view, &bounds) < 0: ret -1
     _expose_column(view, &bounds, column)
     position:int = tzgui.data.data_position(view[0].index, key)
-    page:int = _page_size(view, &bounds)
+    page:int = tzgui.view_columns._page_size(view, &bounds)
     if position >= 0 && position < view[0].offset: view[0].offset = position
     if position >= view[0].offset + page: view[0].offset = position - page + 1
     ret data_view_invalidate(view)
@@ -711,7 +516,7 @@ fn _select_position(view:*TzDataView, bounds:*TzRect, position:int, column:int) 
     view[0].pending_position = position + 1
     view[0].column = column
     _expose_column(view, bounds, column)
-    page:int = _page_size(view, bounds)
+    page:int = tzgui.view_columns._page_size(view, bounds)
     if position < view[0].offset: view[0].offset = position
     if position >= view[0].offset + page: view[0].offset = position - page + 1
     ret data_view_invalidate(view)
@@ -727,22 +532,22 @@ fn data_view_page_arrived(view:*TzDataView) -> int:
     ret data_view_invalidate(view)
 
 fn _pan_columns(view:*TzDataView, bounds:*TzRect, x:int) -> int:
-    span:int = _track_width(bounds)
+    span:int = tzgui.view_columns._track_width(bounds)
     if span <= 0: ret 0
     ret data_view_scroll_columns(view, (x - bounds[0].x) * (view[0].content_width - span) / span)
 
 fn _pointer(view:*TzDataView, bounds:*TzRect, x:int, y:int) -> int:
     index:*TzDataIndex = view[0].index
     edges:[int;65]
-    cols:int = _column_edges(view, bounds, &edges[0])
+    cols:int = tzgui.view_columns._column_edges(view, bounds, &edges[0])
     if x < bounds[0].x || y < bounds[0].y || y >= bounds[0].y + bounds[0].h: ret 0
     header:int = view[0].style.header_height
-    span:int = _body_bottom(view, bounds) - bounds[0].y - header
-    if y >= _body_bottom(view, bounds):
-        if _has_horizontal(view, bounds): ret _pan_columns(view, bounds, x)
+    span:int = tzgui.view_columns._body_bottom(view, bounds) - bounds[0].y - header
+    if y >= tzgui.view_columns._body_bottom(view, bounds):
+        if tzgui.view_columns._has_horizontal(view, bounds): ret _pan_columns(view, bounds, x)
         ret 0
-    if x >= bounds[0].x + _track_width(bounds) && x < bounds[0].x + bounds[0].w && y >= bounds[0].y + header && span > 0:
-        ret data_view_scroll(view, (y - bounds[0].y - header) * _max_offset(view, bounds) / span)
+    if x >= bounds[0].x + tzgui.view_columns._track_width(bounds) && x < bounds[0].x + bounds[0].w && y >= bounds[0].y + header && span > 0:
+        ret data_view_scroll(view, (y - bounds[0].y - header) * tzgui.view_columns._max_offset(view, bounds) / span)
     visual:int = _column_at(view, bounds, &edges[0], cols, x)
     if visual < 0: ret 0
     column:int = view[0].display[visual]
@@ -756,7 +561,7 @@ fn _pointer(view:*TzDataView, bounds:*TzRect, x:int, y:int) -> int:
     row:int = tzgui.data.data_row(index, position)
     if row < 0: ret 0
     key:int = tzgui.data.data_key(index, row)
-    if column == 0 && _branch(view, row) && x < edges[visual] + _tree_indent(view, row, edges[visual + 1] - edges[visual]) + 16:
+    if column == 0 && tzgui.view_columns._branch(view, row) && x < edges[visual] + _tree_indent(view, row, edges[visual + 1] - edges[visual]) + 16:
         if tzgui.data.data_expand(index, key, index[0].expanded[row] == 0) < 0: ret -1
     ret _select_position(view, bounds, position, column)
 
@@ -778,11 +583,11 @@ fn _key(view:*TzDataView, bounds:*TzRect, key:int, mods:int) -> int:
     if key == 37 || key == 39:
         if column == 0 && row >= 0 && index[0].parent != 0:
             if key == 37:
-                if _branch(view, row) && index[0].expanded[row] != 0 && index[0].query[0] == 0:
+                if tzgui.view_columns._branch(view, row) && index[0].expanded[row] != 0 && index[0].query[0] == 0:
                     if tzgui.data.data_expand(index, index[0].selected, false) < 0 || data_view_invalidate(view) < 0: ret -1
                 else if index[0].parent[row] >= 0:
                     if data_view_select(view, tzgui.data.data_key(index, index[0].parent[row]), 0) < 0: ret -1
-            else if _branch(view, row):
+            else if tzgui.view_columns._branch(view, row):
                 if index[0].expanded[row] == 0 && index[0].query[0] == 0:
                     if tzgui.data.data_expand(index, index[0].selected, true) < 0 || data_view_invalidate(view) < 0: ret -1
                 else if position + 1 < index[0].count && index[0].parent[index[0].order[position + 1]] == row:
@@ -798,14 +603,14 @@ fn _key(view:*TzDataView, bounds:*TzRect, key:int, mods:int) -> int:
             ret 1
         if (mods & 3) == 3:
             edges:[int;65]
-            _column_edges(view, bounds, &edges[0])
+            tzgui.view_columns._column_edges(view, bounds, &edges[0])
             if data_view_column_resize(view, column, edges[visual + 1] - edges[visual] + direction * 12) < 0: ret -1
             ret 1
         if visual + direction >= 0 && visual + direction < view[0].display_count: column = view[0].display[visual + direction]
     else if key == 38: position = position - 1
     else if key == 40: position = position + 1
-    else if key == 33: position = position - _page_size(view, bounds)
-    else if key == 34: position = position + _page_size(view, bounds)
+    else if key == 33: position = position - tzgui.view_columns._page_size(view, bounds)
+    else if key == 34: position = position + tzgui.view_columns._page_size(view, bounds)
     else if key == 36: position = 0
     else if key == 35: position = index[0].count - 1
     else: ret 0
@@ -824,7 +629,7 @@ fn _capture(tree:*TzWidgetTree, id:int, grab:bool) -> int:
 
 fn _header_start(view:*TzDataView, bounds:*TzRect, x:int) -> int:
     edges:[int;65]
-    cols:int = _column_edges(view, bounds, &edges[0])
+    cols:int = tzgui.view_columns._column_edges(view, bounds, &edges[0])
     visual:int = _column_at(view, bounds, &edges[0], cols, x)
     if visual < 0: ret 0
     mode:int = 1
@@ -852,9 +657,9 @@ fn _header_move(view:*TzDataView, bounds:*TzRect, x:int, released:bool) -> int:
     if !released: ret 0
     if !view[0].header_moved: ret _toggle_sort(view, view[0].header_column)
     edges:[int;65]
-    cols:int = _column_edges(view, bounds, &edges[0])
+    cols:int = tzgui.view_columns._column_edges(view, bounds, &edges[0])
     if x < bounds[0].x: x = bounds[0].x
-    if x >= bounds[0].x + _track_width(bounds): x = bounds[0].x + _track_width(bounds) - 1
+    if x >= bounds[0].x + tzgui.view_columns._track_width(bounds): x = bounds[0].x + tzgui.view_columns._track_width(bounds) - 1
     target:int = _column_at(view, bounds, &edges[0], cols, x)
     if target < 0: target = cols - 1
     ret data_view_column_move(view, view[0].header_column, target)
@@ -862,12 +667,12 @@ fn _header_move(view:*TzDataView, bounds:*TzRect, x:int, released:bool) -> int:
 fn _input(tree:*TzWidgetTree, id:int, event:*GuiEvent, context:*char) -> int:
     view:*TzDataView = context as *TzDataView
     bounds:TzRect
-    if _panel(view, &bounds) < 0: ret -1
+    if tzgui.view_columns._panel(view, &bounds) < 0: ret -1
     edges:[int;65]
-    _column_edges(view, &bounds, &edges[0])
+    tzgui.view_columns._column_edges(view, &bounds, &edges[0])
     if event[0].kind == TZ_EVENT_KEY: ret _key(view, &bounds, event[0].key, event[0].mods)
     if event[0].kind == TZ_EVENT_SCROLL:
-        _limit_offset(view, &bounds)
+        tzgui.view_columns._limit_offset(view, &bounds)
         delta:int = event[0].data / 120
         if delta == 0 && event[0].data > 0: delta = 1
         if delta == 0 && event[0].data < 0: delta = -1
@@ -925,8 +730,8 @@ fn _input(tree:*TzWidgetTree, id:int, event:*GuiEvent, context:*char) -> int:
             tree[0].pointer_buttons = 0
             tzgui.interaction.tree_capture_pointer(tree, 0)
         body:int = bounds.y + view[0].style.header_height
-        span:int = _body_bottom(view, &bounds) - body
-        if span > 0 && data_view_scroll(view, (event[0].y - body) * _max_offset(view, &bounds) / span) < 0: ret -1
+        span:int = tzgui.view_columns._body_bottom(view, &bounds) - body
+        if span > 0 && data_view_scroll(view, (event[0].y - body) * tzgui.view_columns._max_offset(view, &bounds) / span) < 0: ret -1
         ret 1
     if event[0].kind == TZ_EVENT_BUTTON && primary:
         tzgui.interaction.tree_focus_set(tree, id)
@@ -934,7 +739,7 @@ fn _input(tree:*TzWidgetTree, id:int, event:*GuiEvent, context:*char) -> int:
         if event[0].y < bounds.y + view[0].style.header_height && _header_start(view, &bounds, event[0].x) > 0:
             _capture(tree, id, true)
             ret 1
-        if _has_horizontal(view, &bounds) && event[0].y >= _body_bottom(view, &bounds):
+        if tzgui.view_columns._has_horizontal(view, &bounds) && event[0].y >= tzgui.view_columns._body_bottom(view, &bounds):
             view[0].horizontal_dragging = true
             _capture(tree, id, true)
             if _pan_columns(view, &bounds, event[0].x) < 0: ret -1
@@ -947,188 +752,8 @@ fn _input(tree:*TzWidgetTree, id:int, event:*GuiEvent, context:*char) -> int:
         ret 1
     ret 0
 
-fn _semantic_text(out:*char, used:int, value:str) -> int:
-    if value == 0: ret used
-    length:int = len(value)
-    if used + length > 1024: ret used
-    memcpy(out + used, value as *char, length)
-    out[used + length] = 0 as char
-    ret used + length
-
-fn _semantic_number(out:*char, used:int, number:int) -> int:
-    digits:[char;16]
-    cursor:int = 15
-    digits[cursor] = 0 as char
-    while number > 0:
-        cursor = cursor - 1
-        digits[cursor] = ('0' + number % 10) as char
-        number = number / 10
-    ret _semantic_text(out, used, &digits[cursor])
-
-fn _semantic_header(tree:*TzWidgetTree, view:*TzDataView, bounds:*TzRect, clip:*TzRect, edges:*int, col:int, disabled:int) -> int:
-    logical:int = view[0].display[col]
-    header:TzRect = TzRect{x:edges[col], y:bounds[0].y, w:edges[col + 1] - edges[col], h:view[0].style.header_height}
-    if frame.tz_rect_intersect(&header, &header, clip) == 0: header = TzRect{}
-    name:str = view[0].headers[logical]
-    if name == 0 || len(name) == 0 || len(name) > 1024: name = "Column"
-    summary:[char;1025]
-    summary[0] = 0 as char
-    used:int = _semantic_text(&summary[0], 0, "Column ")
-    used = _semantic_number(&summary[0], used, col + 1)
-    if view[0].index[0].sort_column == logical:
-        direction:str = ", sorted ascending"
-        if view[0].index[0].descending: direction = ", sorted descending"
-        _semantic_text(&summary[0], used, direction)
-    info:TzSemantics = TzSemantics{role:TZ_ROLE_COLUMN_HEADER, state:TZ_ACCESS_FOCUSABLE | disabled, actions:tzgui.accessibility.access_action_mask(TZ_ACCESS_PRESS), step:col, description:&summary[0]}
-    ret tzgui.accessibility.access_publish_node(tree, view[0].header_base + logical, view[0].widget, name, &info, &header)
-
-fn _semantic_cell(tree:*TzWidgetTree, view:*TzDataView, base:int, position:int, col:int, value:str, bounds:*TzRect, flags:int) -> int:
-    logical:int = view[0].display[col]
-    column:str = view[0].headers[logical]
-    summary:[char;1025]
-    summary[0] = 0 as char
-    used:int = _semantic_text(&summary[0], 0, "Row ")
-    used = _semantic_number(&summary[0], used, position + 1)
-    used = _semantic_text(&summary[0], used, ", column ")
-    used = _semantic_number(&summary[0], used, col + 1)
-    if column != 0:
-        used = _semantic_text(&summary[0], used, ", ")
-        _semantic_text(&summary[0], used, column)
-    actions:int = tzgui.accessibility.access_action_mask(TZ_ACCESS_SELECT)
-    if view[0].index[0].source.write != 0 && !view[0].columns[logical].readonly:
-        actions = actions | tzgui.accessibility.access_action_mask(TZ_ACCESS_PRESS)
-    else:
-        flags = flags | TZ_ACCESS_READONLY
-    info:TzSemantics = TzSemantics{role:TZ_ROLE_CELL, state:flags, actions:actions, maximum:position, step:col, description:&summary[0], value_text:value}
-    name:str = value
-    if value[0] == 0 as char: name = "Empty cell"
-    ret tzgui.accessibility.access_publish_node(tree, base + logical + 1, base, name, &info, bounds)
-
-fn _semantic_child(tree:*TzWidgetTree, id:int, view:*TzDataView, position:int, first:int, bounds:*TzRect, edges:*int, texts:*char, disabled:int) -> int:
-    index:*TzDataIndex = view[0].index
-    row:int = tzgui.data.data_row(index, position)
-    key:int = tzgui.data.data_key(index, row)
-    if key <= 0: ret 0
-    base:int = tzgui.data_identity.data_identity_get(&view[0].identities, tree, key)
-    if base < 0: ret base
-    role:int = TZ_ROLE_ITEM
-    parent:int = id
-    if index[0].source.columns > 1: role = TZ_ROLE_ROW
-    if index[0].parent != 0:
-        role = TZ_ROLE_BRANCH
-        above:int = index[0].parent[row]
-        if above >= 0 && index[0].positions[above] >= first && index[0].positions[above] < position:
-            parent = tzgui.data_identity.data_identity_find(&view[0].identities, tzgui.data.data_key(index, above))
-            if parent == 0: parent = id
-    info:TzSemantics = TzSemantics{role:role, state:TZ_ACCESS_FOCUSABLE | disabled, actions:tzgui.accessibility.access_action_mask(TZ_ACCESS_SELECT), maximum:position}
-    selected:bool = index[0].selected == key
-    focused:bool = selected && tree[0].focus_id == id && view[0].editor == 0
-    if selected:
-        info.state = info.state | TZ_ACCESS_SELECTED
-    if _branch(view,row):
-        info.state = info.state | TZ_ACCESS_EXPANDABLE
-        if index[0].expanded[row] == 0 && index[0].query[0] == 0:
-            info.actions = info.actions | tzgui.accessibility.access_action_mask(TZ_ACCESS_EXPAND)
-        else:
-            info.state = info.state | TZ_ACCESS_EXPANDED
-            if index[0].query[0] == 0: info.actions = info.actions | tzgui.accessibility.access_action_mask(TZ_ACCESS_COLLAPSE)
-    name_col:int = view[0].name_column
-    if name_col < 0 || name_col >= index[0].source.columns: name_col = 0
-    primary:*char = texts + name_col * 512
-    tzgui.data.data_read(index, row, name_col, primary, 512)
-    detail:[char;1025]
-    detail[0] = 0 as char
-    c:int = 0
-    used:int = 0
-    if role == TZ_ROLE_ROW:
-        while c < index[0].source.columns:
-            logical:int = view[0].display[c]
-            value:*char = texts + logical * 512
-            visible:bool = edges[c + 1] > bounds[0].x && edges[c] < bounds[0].x + bounds[0].w
-            if logical != name_col && visible && tzgui.data.data_read(index, row, logical, value, 512) > 0:
-                if used > 0: used = _semantic_text(&detail[0],used,". ")
-                if view[0].headers[logical] != 0:
-                    used = _semantic_text(&detail[0],used,view[0].headers[logical])
-                    used = _semantic_text(&detail[0],used,": ")
-                used = _semantic_text(&detail[0],used,value)
-            c = c + 1
-    if used > 0: info.description = &detail[0]
-    result:int = tzgui.accessibility.access_publish_node(tree, base, parent, primary, &info, bounds)
-    if result != 0: ret result
-    if focused: tree[0].access_focus = base
-    if role != TZ_ROLE_ROW: ret 0
-    c = 0
-    while c < index[0].source.columns:
-        col:int = view[0].display[c]
-        area:TzRect = TzRect{x:edges[c], y:bounds[0].y, w:edges[c + 1] - edges[c], h:bounds[0].h}
-        if frame.tz_rect_intersect(&area, &area, bounds) != 0:
-            flags:int = TZ_ACCESS_FOCUSABLE | disabled
-            if selected && col == view[0].column: flags = flags | TZ_ACCESS_SELECTED
-            result = _semantic_cell(tree, view, base, position, c, (texts + col * 512) as str, &area, flags)
-            if result != 0: ret result
-            if focused && col == view[0].column: tree[0].access_focus = base + col + 1
-        c = c + 1
-    ret 0
-
 fn _semantic_rows(tree:*TzWidgetTree, id:int, viewport:*TzRect, context:*char) -> int:
-    view:*TzDataView = context as *TzDataView
-    bounds:TzRect
-    if _panel(view,&bounds) < 0: ret -1
-    edges:[int;65]
-    cols:int = _column_edges(view, &bounds, &edges[0])
-    _limit_offset(view,&bounds)
-    slot:int = tzgui.geometry._tree_widget_slot_by_id(tree,id)
-    disabled:int = 0
-    if tzgui.geometry._tree_effective_enabled(tree, slot) == 0 || !tzgui.geometry._tree_is_within(tree, slot, tree[0].focus_scope): disabled = TZ_ACCESS_DISABLED
-    panel:TzRect = bounds
-    panel.w = _track_width(&bounds)
-    panel.h = _body_bottom(view, &bounds) - bounds.y
-    if tzgui.geometry._tree_clip_ancestors(tree,slot,&panel) == 0 || frame.tz_rect_intersect(&panel,&panel,viewport) == 0: ret 0
-    header_count:int = 0
-    if cols > 1 && view[0].index[0].parent == 0 && view[0].style.header_height > 0: header_count = cols
-    body:TzRect = bounds
-    body.y = body.y + view[0].style.header_height
-    body.h = _body_bottom(view, &bounds) - body.y
-    clip:TzRect = body
-    if view[0].index[0].count > 0 && clip.h > 0 && frame.tz_rect_intersect(&clip,&clip,&panel) != 0:
-        values:*char = malloc(cols * 512)
-        if values == 0: ret -2
-        defer free(values)
-        row_height:int = view[0].style.row_height
-        first:int = view[0].offset + (clip.y - body.y) / row_height
-        visible_cols:int = 0
-        col:int = 0
-        while col < cols:
-            if edges[col + 1] > clip.x && edges[col] < clip.x + clip.w: visible_cols = visible_cols + 1
-            col = col + 1
-        cost:int = 1
-        if cols > 1 && view[0].index[0].parent == 0: cost = cost + visible_cols
-        room:int = (1024 - tree[0].access_nodes - header_count) / cost
-        last:int = view[0].offset + (clip.y + clip.h - 1 - body.y) / row_height
-        if tree[0].focus_id == id && room > 0:
-            focus:int = tzgui.data.data_position(view[0].index, view[0].index[0].selected)
-            if focus >= first + room && focus <= last: first = focus - room + 1
-        position:int = first
-        y:int = body.y + (position - view[0].offset) * row_height
-        while room > 0 && y < clip.y + clip.h && position < view[0].index[0].count:
-            area:TzRect = TzRect{x:body.x, y:y, w:body.w, h:row_height}
-            if frame.tz_rect_intersect(&area,&area,&clip) != 0:
-                status:int = _semantic_child(tree,id,view,position,first,&area,&edges[0],values,disabled)
-                if status < 0: ret status
-                if status > 0: break
-            room = room - 1
-            position = position + 1
-            y = y + row_height
-    if header_count > 0:
-        if view[0].header_base == 0:
-            view[0].header_base = tzgui.accessibility._access_allocate(tree, 64)
-            if view[0].header_base < 0: ret -1
-        c:int = 0
-        while c < header_count:
-            status:int = _semantic_header(tree, view, &bounds, &panel, &edges[0], c, disabled)
-            if status != 0: ret status
-            c = c + 1
-    ret 0
+    ret tzgui.view_access._semantic_rows(tree, id, viewport, context)
 
 fn _semantic_action(tree:*TzWidgetTree, id:int, event:*GuiEvent, context:*char) -> int:
     view:*TzDataView = context as *TzDataView
@@ -1142,9 +767,9 @@ fn _semantic_action(tree:*TzWidgetTree, id:int, event:*GuiEvent, context:*char) 
         if action == TZ_ACCESS_PRESS && _toggle_sort(view, column) < 0: ret -1
         ret 1
     bounds:TzRect
-    if _panel(view,&bounds) < 0: ret -1
+    if tzgui.view_columns._panel(view,&bounds) < 0: ret -1
     position:int = view[0].offset
-    end:int = position + _page_size(view, &bounds) + 1
+    end:int = position + tzgui.view_columns._page_size(view, &bounds) + 1
     while position < end && position < index[0].count:
         row:int = tzgui.data.data_row(index, position)
         key:int = tzgui.data.data_key(index,row)
@@ -1156,7 +781,7 @@ fn _semantic_action(tree:*TzWidgetTree, id:int, event:*GuiEvent, context:*char) 
             if action == TZ_ACCESS_FOCUS || action == TZ_ACCESS_SELECT || action == TZ_ACCESS_PRESS:
                 if tzgui.app.app_focus(view[0].window,id) < 0 || data_view_select(view,key,column) < 0: ret -1
                 if action == TZ_ACCESS_PRESS && target != base && data_view_edit_start(view) < 0: ret -1
-            if (action == TZ_ACCESS_EXPAND || action == TZ_ACCESS_COLLAPSE) && _branch(view,row):
+            if (action == TZ_ACCESS_EXPAND || action == TZ_ACCESS_COLLAPSE) && tzgui.view_columns._branch(view,row):
                 if tzgui.data.data_expand(index,key,action == TZ_ACCESS_EXPAND) < 0 || data_view_invalidate(view) < 0: ret -1
             ret 1
         position = position + 1
@@ -1213,3 +838,9 @@ fn data_view_remove(view:*TzDataView) -> int:
     unsafe:
         if tzgui.widgets.widget_remove(&view[0].window[0].tree, view[0].widget) < 0: ret -1
     ret 0
+
+fn _track_width(bounds:*TzRect) -> int:
+    ret tzgui.view_columns._track_width(bounds)
+
+fn _column_edges(view:*TzDataView, bounds:*TzRect, edges:*int) -> int:
+    ret tzgui.view_columns._column_edges(view, bounds, edges)

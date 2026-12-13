@@ -41,6 +41,22 @@ unsafe pointer/address-of coverage, and the dtype-explicit `llm_core`
 import/correctness fixtures for f64 primitives plus signed int8 quantized
 matmul with per-output-column dequant scales.
 
+## Stable library operations
+
+The following v1.0.0 operations have a compatibility commitment. The rest
+of each module retains its own rating. See the [test record](LANGUAGE_STABILITY.md)
+for the platforms exercised.
+
+| Area | Stable behavior | Limits |
+| --- | --- | --- |
+| Imports | A named import and a relative import resolving to the same normalized file share one module, in either order. Distinct files with the same module name produce a diagnostic. | Path comparison preserves case. Filesystem aliases such as symlinks are outside this guarantee. |
+| Casts | Signed 64-bit integers convert to binary64. Finite, in-range conversions back to integers truncate toward zero. | Binary64 can round large integers. Out-of-range inputs are outside this guarantee. |
+| Numbers | `str.int_to_str`, `str.str_pad_int`, `str.str_to_int` and `str.float_to_fixed` follow the documented decimal rules. | Free owned strings. Prefix parsing accepts trailing characters. Fixed formatting supports 0 through 18 decimal places. |
+| Text | `str.grapheme.next` returns the next extended grapheme boundary for valid UTF-8 under Unicode 17.0.0. | This covers segmentation only. |
+| Actors | Local bounded FIFO send, receive, first matching receive, overflow reporting and clearing on restart preserve message order. | Serialize access to a system and keep borrowed payloads alive. |
+| HTTP | `net.http_status_code` and `net.http_reason_phrase` read the first response line. | Invalid lines return zero and null respectively. Free owned reasons, including an empty reason. |
+| Local packages | First-party installation resolves component dependencies and restores missing files with matching checksums. It rejects modified components during normal sync. | This covers offline library operations. Registry publishing and SDK installer transactions have separate tests. |
+
 ## Beta Surfaces
 
 These surfaces are useful today but need more conformance tests:
@@ -77,11 +93,10 @@ These surfaces are useful today but need more conformance tests:
   VM/runtime gates also
   cover sorted recursive directory listing and raw glob filters.
 - `net`, `tls`, `tezzserve`, `tezzapi`
-- `actor`; local in-process spawn/send/receive, mailbox matching, restart
+- `actor` operations beyond the stable mailbox subset include restart
   supervision, fail-closed remote node metadata, hot version tags, and
-  OTP-style app helpers are native-smoke gated. Real distributed actor
-  transport, preemptive scheduling, and hot module replacement remain beta
-  runtime gates.
+  OTP-style app helpers. Distributed actor transport, preemptive scheduling
+  and hot module replacement remain open.
 - `tezzdb` and `tezzdbql`
 - `llm_core`; f64/f32 API-shape CPU transformer primitives, f16/bf16 storage
   lane matmul with f32-style accumulation, signed int8/uint8/q4 quantized

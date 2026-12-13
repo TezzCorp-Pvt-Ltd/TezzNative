@@ -85,6 +85,23 @@ def main():
         env = dict(os.environ)
         env["TEZZ_SDK_ROOT"] = str(project)
         env["TEZZ_SDK_DIR"] = str(project)
+        # A relative entry can reach lib/vector.tn via both an absolute
+        # manifest root and a source-relative import, in either order.
+        other = project / "other/lib/vector.tn"
+        other.parent.mkdir(parents=True)
+        other.write_text("fn distinct() -> int:\n  ret 1\n", encoding="utf-8")
+        entry = project / "mixed_paths.tn"
+        for relative in ("./lib/vector.tn", "./other/lib/vector.tn"):
+            imports = ['import "vector"', f'import "{relative}"']
+            for order in (imports, imports[::-1]):
+                entry.write_text("\n".join(order) + "\nfn main() -> int:\n  ret 0\n", encoding="utf-8")
+                result = subprocess.run([str(compiler), "check", entry.name], cwd=project,
+                                        env=env, capture_output=True, text=True, timeout=60)
+                if relative == "./lib/vector.tn":
+                    assert result.returncode == 0, result.stdout + result.stderr
+                else:
+                    assert result.returncode != 0 and "ambiguous module name 'vector'" in result.stderr, result.stderr
+        checks.append("relative and named imports share a source but reject distinct modules in either order")
         for module, target in (("hardware", "pc-x86_64"), ("arduino.uno", "arduino-uno"), ("raspi.pi3", "raspi3b")):
             source = project / "hardware_import.tn"
             source.write_text(f'import "{module}"\nfn main() -> int:\n  ret 0\n', encoding="utf-8")
@@ -128,12 +145,15 @@ def main():
         else:
             raise AssertionError("component traversal accepted")
         checks.append("component manifests reject traversal")
-    result = {"status": "fail" if oversized else "pass", "library_sources": len(sources),
+    size_status = "fail" if oversized else "pass"
+    result = {"status": size_status, "library_sources": len(sources),
+              "installation": {"status": "pass", "checks_passed": len(checks)},
+              "source_size": {"status": size_status, "limit": 1000},
               "checks": checks, "over_1000_lines": oversized}
     (out / "results.json").write_text(json.dumps(result, indent=2)+"\n", encoding="utf-8")
     print(json.dumps(result, indent=2))
     if oversized:
-        raise SystemExit(f"{len(oversized)} library sources exceed the 1,000-line limit")
+        raise SystemExit("Library sources over 1,000 lines: " + ", ".join(oversized))
 
 
 if __name__ == "__main__":

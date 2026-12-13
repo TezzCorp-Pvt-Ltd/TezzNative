@@ -11,15 +11,19 @@ import math
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[3]
 SDK = ROOT.parent / "TEZZC"
 SOURCE = SDK / "lib/tzgpu_kernels.cu"
+sys.path.insert(0, str(ROOT.parent / "tools"))
+from generate_vm_bindings import source_with_local_includes
 
 
 def signatures():
-    text = SOURCE.read_text(encoding="utf-8")
+    text = source_with_local_includes(SOURCE)
     return {name: ([] if args.strip() in ("", "void") else
                    [c.c_double if part.strip().startswith("double") else c.c_int64
                     for part in args.split(",")])
@@ -180,6 +184,118 @@ def main():
         checked("fill_f32", b, 3, 7.0)
         close(download(b, 3), [7.0, 7.0, 7.0])
     case("device_memory",memory)
+
+    def strided_rows():
+        src, dst = upload([1,2,3,4]), upload([-1]*6)
+        assert call("tz_cuda_copy_rows_on", dst, src, 8, 4, 2, 0) < 0
+        checked("tz_cuda_copy_rows_on", dst, src, 8, 12, 2, 0)
+        close(download(dst,6), [1,2,-1,3,4,-1])
+    case("strided_rows_preserve_padding", strided_rows)
+
+    def affine_replay():
+        x, w, b = upload([1,2,-1,3]), upload([2,-1,1,2]), upload([-2,1])
+        y, ids = upload([0]*4), upload([-1,-1], c.c_int32)
+        checked("affine_relu", x, w, b, y, 2, 2, 2)
+        close(download(y,4), [2,4,0,8])
+        checked("argmax_rows_f32", y, ids, 2, 2)
+        assert download(ids,2,c.c_int32) == [1,1]
+        # TzGraphCommand with TN_TENSOR_LINEAR and ReLU. Replay after a new input.
+        left, result = upload([0]*4), upload([0]*4)
+        command = (c.c_int64*10)(7,left,w,b,y,2,2,2,1,0)
+        graph = call("graph_create", c.addressof(command), 1)
+        assert graph
+        try:
+            for source, expected in [(x,[2,4,0,8]), (upload([4,0,2,1]),[6,0,3,1])]:
+                copy = (c.c_int64*3)(source,left,16)
+                checked("graph_run", graph,c.addressof(copy),1,y,result,16)
+                close(download(result,4),expected)
+        finally:
+            checked("graph_free",graph)
+    case("affine_relu_argmax_and_graph_replay", affine_replay)
+
+    def sparse_product():
+        topology = upload([0,2,3,0,2,1],c.c_int32)
+        values, rhs, y = upload([2,-1,3]), upload([1,2,3,4,5,6]), upload([0]*4)
+        checked("csr_floating",topology,values,rhs,y,0,0,0,2,3,2,3,3)
+        close(download(y,4),[-3,-2,9,12])
+        dy,dv,db = upload([1,2,3,4]),upload([0]*3),upload([0]*6)
+        checked("csr_floating",topology,values,rhs,0,dy,dv,db,2,3,2,3,3)
+        close(download(dv,3),[5,17,25])
+        close(download(db,6),[2,4,9,12,-1,-2])
+    case("csr_forward_backward", sparse_product)
+
+    def normalization_owned():
+        inv, grad = upload([0,0]), upload([1,1])
+        checked("inverse_std_f32",upload([3,8]),inv,upload([0]),2,1.0)
+        close(download(inv,2),[0.5,1/3])
+        checked("inverse_std_grad_f32",inv,upload([2,2]),grad,2)
+        close(download(grad,2),[0.875,1-1/27])
+        for kind, suffix in [(c.c_float,"f32"),(c.c_double,"f64")]:
+            y = upload([0,0],kind)
+            checked("typed_norm_owned_"+suffix,upload([1,3],kind),upload([2,1],kind),
+                    upload([1,-1],kind),y,1,2,3.0)
+            close(download(y,2,kind),[0,-0.5])
+    case("owned_norm_and_inverse_std", normalization_owned)
+
+    def top_one():
+        class Sampling(c.Structure):
+            _fields_ = [("temperature",c.c_double),("top_p",c.c_double),
+                        ("top_k",c.c_int64),("seed",c.c_int64)]
+        settings = Sampling(1.0,1.0,1,42)
+        words = call("sample_words",4,c.addressof(settings))
+        assert 0 < words < 1048576
+        out = upload([-1],c.c_int32)
+        checked("sample_f32",upload([0,-1,8,3]),out,4,upload([0]*words),words,c.addressof(settings),1)
+        assert download(out,1,c.c_int32) == [2]
+    case("top_one_sampling", top_one)
+
+    def packed_weights():
+        # Q8_0 stores a half scale per 32 signed bytes. The two APIs take
+        # different matrix layouts, so use different signs in each column.
+        x, bias, out = upload([1]*32), upload([1,-1]), upload([0,0])
+        def block(values):
+            return struct.pack("<e32b",0.5,*values)
+        cols = upload(block([2]*32)+block([-4]*32),c.c_uint8)
+        rows = upload(block([2,-4]*16)*2,c.c_uint8)
+        checked("q8_linear",x,rows,bias,out,1,32,2)
+        close(download(out,2),[33,-65])
+        checked("q8_output_rows",x,cols,bias,out,1,32,2)
+        close(download(out,2),[33,-65])
+        table = upload([0]*64)
+        checked("q8_embedding",cols,upload([1,0],c.c_int32),table,2,2,32)
+        close(download(table,64),[-2]*32+[1]*32)
+
+        # INT8 has a float scale. Check the final short block and fused ReLU.
+        packed = b"".join(struct.pack("<f32b",0.5,*([v]*3+[0]*29)) for v in (2,-4))
+        checked("int8_linear",upload([1]*3),upload(packed,c.c_uint8),bias,out,upload([0]*9),1,3,2,1)
+        close(download(out,2),[4,0])
+
+        # NF4 extremes (+1,-1) with a shared scale of 2, in row-major order.
+        nf4 = upload(struct.pack("<IIf",0x0f0f,255,2.0),c.c_uint8)
+        checked("nf4_linear",upload([1,2]),nf4,bias,out,1,2,2,0)
+        close(download(out,2),[7,-7])
+        # Backward accumulates into an existing gradient buffer.
+        gradient = upload([1,3])
+        checked("nf4_linear",upload([1,2]),nf4,0,gradient,1,2,2,1)
+        close(download(gradient,2),[-1,1])
+    case("packed_int8_q8_nf4", packed_weights)
+
+    def cache_attention():
+        # Zero scores give uniform probabilities across two pages.
+        query, out = upload([0,0]),upload([0,0])
+        keys, values = upload([0]*4),upload([0]*4)
+        checked("kv8_append",keys,upload([1,1,-1,1]),1,2,2,2,0)
+        checked("kv8_append",values,upload([2,-2,4,4]),1,2,2,2,0)
+        checked("kv8_attention",query,keys,values,out,upload([0]*2),1,1,1,2,2,1)
+        close(download(out,2),[3,1])
+        pages = [upload([1,1]),upload([2,-2]),upload([-1,1]),upload([4,4])]
+        checked("paged_attention",query,upload(pages,c.c_int64),out,upload([0]*2,c.c_double),
+                1,1,1,1,2,1,0,1)
+        close(download(out,2),[3,1])
+        host = (c.c_int64*4)(*pages)
+        checked("paged_attention_inline",query,c.addressof(host),out,1,1,1,1,2,1,0)
+        close(download(out,2),[3,1])
+    case("kv8_and_two_page_attention", cache_attention)
 
     for suffix,kind in [("_f32",c.c_float),("",c.c_double)]:
         for operation in ["add","mul"] + (["sub"] if suffix else []):
@@ -1665,6 +1781,24 @@ def main():
         assert call('typed_rope_f32', source, source, 1, 2, width, offset, base, 0) < 0
     case('typed_rotary_embedding', typed_rotary)
 
+    # Track validation-only calls separately from the functional cases.
+    functional = called.copy()
+    def invalid_accelerator_inputs():
+        assert call("tz_cuda_profiler",2) == -1
+        assert call("tz_cuda_memcpy_peer",0,0,0,0,0) == -1
+        for name in ("int8_linear","nf4_linear","q8_embedding","q8_linear","q8_output_rows",
+                     "kv8_append","kv8_attention","paged_attention","paged_attention_inline"):
+            status = call(name,*([0]*len(types["tz_gpu_"+name])))
+            expected = -2 if name == "paged_attention_inline" else -1
+            assert status == expected, (name,status)
+        for name in ("decoder_graph_create","decoder_graph_create_v2","decoder_graph_words",
+                     "decoder_graph_words_v2","decoder_sample_graph_create","decoder_sample_words"):
+            status = call(name,*([0]*len(types["tz_gpu_"+name])))
+            assert status == 0, (name,status)
+        assert call("decoder_graph_next",0) == -1
+        checked("decoder_graph_free",0)
+    case("invalid_accelerator_inputs", invalid_accelerator_inputs)
+    report['validation_only_exports']=sorted(called-functional)
     report['covered_exports']=sorted(called)
     report['uncovered_exports']=sorted(set(types)-called)
     report['summary']={status:sum(r['status']==status for r in records) for status in ('pass','fail')}
