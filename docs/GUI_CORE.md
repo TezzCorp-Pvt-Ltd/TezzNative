@@ -1151,7 +1151,7 @@ The host application supplies the theme and motion preference.
 | Box | `width`, `height`, their min/max variants, equivalent `inline-size` and `block-size` forms, `padding`, `margin`, physical edges and inline start/end edges |
 | Flex | `display: flex`, `flex-direction`, `flex-wrap`, `gap`, `justify-content`, `align-items`, `align-self`, `flex-grow`, and `flex-shrink` |
 | Grid | `display: grid`, `grid-template-columns`, `grid-template-rows`, `grid-column`, `grid-row`, `gap`, `align-items`, and `align-self` |
-| Flow | `direction: inherit\|ltr\|rtl`, `overflow: visible\|hidden`. `display: block` uses requested child positions. |
+| Flow | `direction: inherit\|ltr\|rtl`, `overflow: visible\|hidden\|auto`. `display: block` uses requested child positions. |
 | States | `:hover` sets background and border color, `:active` sets background, `:disabled` sets background and foreground, and `:focus` sets the outline color. |
 
 Zero-initialize `TzCssSheet` before first use and call `css_sheet_deinit` when
@@ -1209,10 +1209,15 @@ content rectangle is clipped. Logical inline edges take precedence over the
 corresponding physical edge.
 
 Flex wrapping makes a new line when the next item, its margins, and the gap
-exceed the available main axis. A row with `height: auto` at the root,
-in an absolute container, or in a Flex column measures its visible children
-at the available width. Its height includes the tallest child on each line,
-child margins, gaps between lines, and the row's top and bottom padding.
+exceed the available main axis. A Flex row with `height: auto` measures
+its visible children at the available width. Its height includes the
+tallest child on each line, child margins, gaps between lines, and the
+row's top and bottom padding. A Flex column with `height: auto` sums
+the children's base heights, margins, gaps, and padding. Grid places
+spans and resolves columns before measuring wrapped labels and nested
+panels for automatic rows. Use `grid-template-rows: auto` for content
+and `1fr` to share space in a container with a defined height.
+An intrinsic measurement chain is limited to 64 nested levels.
 Use intrinsic or fixed child heights to avoid a percentage depending on
 the height being measured. Grow and shrink respect min/max sizes and
 redistribute an unused share. Grid accepts 16 explicit tracks per axis using
@@ -1228,8 +1233,9 @@ Responsive Flex and Grid containers clip descendants by default.
 The window and scroll viewports bound painting, hit testing, focus, and
 native input geometry. Retained text stays within its own padded content
 box, including inside a container with `overflow: visible`. For oversized
-content that needs to remain reachable, set a content extent with
-`widget_set_viewport` and enable scrollbars with `widget_set_scrollbars`.
+content that needs to remain reachable, use `overflow: auto` on a
+bounded container or set a content extent with `widget_set_viewport`.
+Enable visible scrollbars with `widget_set_scrollbars`.
 Flex and Grid size their tracks using the area inside the scrollbar gutters.
 The Workspace and Notification Settings examples use vertical scrolling
 for short windows and reflow their controls at narrow widths.
@@ -2117,6 +2123,39 @@ the `tzcss.css_apply_*` helpers perform that layout pass for you.
 
 ### Scrollable viewports
 
+For a form or settings page, let the layout engine calculate the scroll range.
+Give each section `flex-shrink: 0` to preserve its height in a short window.
+
+```css
+@design;
+.page {
+    display: flex;
+    flex-direction: column;
+    width: fill;
+    height: fill;
+    overflow: auto;
+    padding: var(--inset);
+    gap: var(--space);
+}
+.page .section { width: fill; height: auto; flex-shrink: 0; }
+```
+
+`overflow: auto` measures visible direct children of ordinary absolute,
+Flex and Grid containers. It includes trailing margins and panel padding.
+If a scrollbar takes up space, the panel lays out its children again with
+the narrower or shorter viewport. Both gutters disappear when the content
+fits. RTL Flex and Grid layouts can scroll to the leftmost controls.
+Custom arrange callbacks and virtual collections manage their own extents.
+
+After layout, `tzgui.widget_scroll_range(&tree, panel_id, &max_x, &max_y)`
+returns the maximum offsets in pixels. Zero means the content fits on that
+axis. The managed app loop remeasures labels with intrinsic sizes after
+text changes. In a standalone tree, call `tree_layout` before querying
+the new geometry. See [Desktop Starter](../TEZZ/examples/dx/desktop_starter.tn)
+and [Notification Settings](../TEZZ/examples/dx/native_theme.tn).
+
+For explicitly sized content, omit `overflow: auto`. The most recent
+manual extent is restored when a stylesheet turns automatic sizing off.
 Call `tzgui.widget_set_viewport(&tree, panel_id, content_width, content_height)`
 to clip the panel's descendants to its bounds. Content dimensions and scroll
 offsets are framebuffer pixels. A zero dimension disables scrolling on that

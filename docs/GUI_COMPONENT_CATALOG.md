@@ -6,7 +6,7 @@ capabilities before using controls backed by desktop services.
 
 | Build this | Start with | Public modules |
 | --- | --- | --- |
-| Responsive panel, labels, and buttons | [Desktop starter](../TEZZ/examples/dx/desktop_starter.tn) | `tzgui`, `tzgui.app`, `tzcss` |
+| Responsive Grid, automatic scrolling, and live asset reload | [Desktop Starter](../TEZZ/examples/dx/desktop_starter.tn) and its [stylesheet](../TEZZ/examples/dx/desktop_starter_assets/theme.tcss) | `tzgui`, `tzgui.app`, `tzcss` |
 | Compact toolbars, wrapping Flex rows, theme tokens, and localized layouts | [Notification settings](../TEZZ/examples/dx/native_theme.tn) and its [stylesheet](../TEZZ/examples/dx/native_theme.tcss) | `tzcss`, `tzgui` |
 | Document editor, dialogs, and accessibility | [Retained Notes](../TEZZ/examples/dx/retained_notes.tn) | `tzgui.controls`, `tzgui.accessibility` |
 | Native overlays, menus, and interface counters | [Network Meter](../TEZZ/examples/dx/network_meter.tn) | `tzgui_native`, `gui_win`, `net` |
