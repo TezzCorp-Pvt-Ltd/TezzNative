@@ -30,14 +30,19 @@ Phase 2 covers scoped trait dispatch, invalid borrows and cleanup on return,
 construction failure and cancellation. The 21 runtime checks passed on
 five targets. C callers passed and received plain records by value on all
 five. Eight CPython interpreter and platform combinations passed wheel tests.
-The [runtime inventory](NETWORK_RUNTIME_CHECKS.md) checks 525 fixed import
-mappings. Dynamic imports, direct native C calls and Python extensions with
-external runtime dependencies still need coverage.
+The [runtime inventory](NETWORK_RUNTIME_CHECKS.md) checks 525 fixed mappings
+and 245 standard-library externs that use prefix-based resolution. Direct native
+C calls, provider availability and Python extensions with external runtime
+dependencies still need coverage.
 
 Phase 3 now covers contention, shutdown and bounded HTTP request reads.
 All 3,000 native stress launches passed. An earlier Windows server failure
 remains unexplained. The [network test record](NETWORK_RUNTIME_CHECKS.md)
 separates local loopback results from provider-specific interoperability.
+
+Phase 4 now includes [X11 reconnect and Snapdragon HTP checks](RUNTIME_DEVICE_CHECKS.md).
+The display tests passed after a bounded retry. HTP returned the adjacent
+quantized value for 63 raw inputs. Keep that numerical difference visible.
 
 The bootstrap lexer tests from Phase 6 run early because both compilers
 already expose a lexer. Later phases retain their own acceptance checks.
@@ -107,8 +112,11 @@ already expose a lexer. Later phases retain their own acceptance checks.
 - [x] Compare fixed imports, including generated NPU names, to runtime
   exports on all five targets. Check Windows x86 socket declarations
   and reject a missing HTTP ABI before emitting an executable.
-- [ ] Inventory dynamically mapped symbols and reject all unsupported
-  combinations of target, calling convention and provider before linking.
+- [x] Inventory prefix-mapped externs declared by the standard library on
+  five targets. Reject missing, hidden, undefined and data-only ELF imports
+  before writing an executable. Check both Linux targets with sectionless libraries.
+- [ ] Reject remaining unsupported combinations of target, calling convention
+  and provider. Cover user-declared extern signatures outside the library.
 
 ### 6. C and Python interop
 
@@ -161,15 +169,17 @@ already expose a lexer. Later phases retain their own acceptance checks.
 
 - [x] Run desktop layout, input and virtualization fixtures in both Windows
   backends. Repeat the X11 menu test and record which assertion fails.
-- [ ] Investigate intermittent overlay creation and menu failures on Xvfb. Test
-  with both resetting and persistent displays. Stress resize,
-  focus, IME, accessibility, live preview, rendering fallback and print/PDF
+- [x] Reproduce X11 connection resets on rapid reopen. Verify window, overlay
+  and menu lifecycles on both resetting and persistent Xvfb displays.
+- [ ] Stress resize, focus, IME, accessibility, live preview, rendering fallback and print/PDF
   workflows on Win32, X11 and Wayland. Check frame times and memory growth.
 
 ### 10. NPU and speech
 
-- [ ] Repeat Snapdragon inference with known inputs and compare results to a
+- [x] Repeat Snapdragon inference with known inputs and compare results to a
   CPU reference. Distinguish provider execution from CPU fallback.
+- [ ] Determine whether HTP can match the raw f32 CPU results near rounding
+  boundaries without preparing inputs on the CPU. Check additional model families.
 - [ ] Check audio output, rate, pronunciation, recognition and missing devices
   with recorded samples and listening tests. Report latency and accuracy.
 

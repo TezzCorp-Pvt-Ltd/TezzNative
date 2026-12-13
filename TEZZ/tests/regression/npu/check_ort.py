@@ -64,6 +64,52 @@ def relu_model(quantized=False):
     return number(1, 9)+message(7, graph)+message(8, number(2, 13))
 
 
+def compare_qnn(runtime, handle):
+    """Compare HTP output with an independent scalar reference for the QDQ graph."""
+    def reference(x):
+        # The model has f32 ports, a 0.25 scale and a uint8 zero point of 128.
+        value = ctypes.c_float(x).value
+        code = max(0, min(255, round(value * 4) + 128))
+        return max(0, code - 128) / 4
+
+    vector = ctypes.c_double * 4
+    sentinel = [41, 42, 43, 44]
+    inputs = [(-100, -32, 31.75, 100), (-0.25, 0, 0.25, 1.25)]
+    # Exercise every input code, on-grid and on both sides of a rounding boundary.
+    for offset in (0, -0.12, 0.12, -0.16, 0.16):
+        for base in range(-128, 128, 4):
+            inputs.append(tuple((base + i) / 4 + offset for i in range(4)))
+    run = runtime.tn_npu_model_run_f64_1d
+    invalid = [(3, 4, 0), (4, 3, 0), (4, 4, float("nan")), (4, 4, float("inf"))]
+    for n, m, x in invalid:
+        output = vector(*sentinel)
+        assert run(handle, vector(x, 0, 1, 2), n, output, m) == -1
+        assert list(output) == sentinel
+    differences = []
+    on_grid = 0
+    for values in inputs:
+        data, output = vector(*values), vector(*sentinel)
+        assert run(handle, data, 4, output, 4) == 0, values
+        expected = list(map(reference, values))
+        for x, y, actual in zip(values, expected, output):
+            if x * 4 == round(x * 4):
+                on_grid += 1
+            if actual != y:
+                differences.append((x, y, actual))
+        assert list(data) == list(values)
+        # A second run separates conversion of off-grid f32 ports from the
+        # quantized ReLU itself. Keep negative inputs negative through Q/DQ.
+        grid = [max(-128, min(127, round(ctypes.c_float(x).value * 4))) / 4 for x in values]
+        prepared = vector(*sentinel)
+        assert run(handle, vector(*grid), 4, prepared, 4) == 0
+        assert list(prepared) == expected, (grid, expected, list(prepared))
+    return {"vectors": len(inputs), "values": 4 * len(inputs),
+            "on_grid_values": on_grid, "prepared_exact_values": 4 * len(inputs),
+            "raw_exact_values": 4 * len(inputs) - len(differences),
+            "max_abs_error": max((abs(y-a) for x, y, a in differences), default=0),
+            "mismatches": differences, "rejected_inputs": len(invalid)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--provider", choices=["AMD", "QNN"], required=True)
@@ -179,8 +225,20 @@ def main():
             assert handle > 0, "NPU could not compile the owned ReLU fixture"
             assert runtime.tn_npu_model_run_f64_1d(handle, data, 4, result, 4) == 0
             assert list(result) == [0, 0, 1.25, 4]
+            if args.provider == "QNN" and args.plugin:
+                report["cpu_reference"] = compare_qnn(runtime, handle)
+                # Require exact results except next to a half-step, where HTP
+                # may round to the other adjacent code. Report every deviation.
+                for x, expected, actual in report["cpu_reference"]["mismatches"]:
+                    assert (0 <= actual <= 31.75 and abs(actual - expected) == 0.25 and
+                            abs(x - (expected + actual) / 2) <= 1 / 128), (x, expected, actual)
             assert runtime.tn_npu_model_free(handle) == 0
-            report["device_execution"] = "pass_qdq_relu_f32_ports" if args.provider == "QNN" and args.plugin else "pass_relu_f32_only"
+            assert runtime.tn_npu_model_run_f64_1d(handle, data, 4, result, 4) == -1
+            assert list(result) == [0, 0, 1.25, 4]
+            if report.get("cpu_reference", {}).get("mismatches"):
+                report["device_execution"] = "bounded_qdq_rounding_differences"
+            else:
+                report["device_execution"] = "pass_qdq_relu_f32_ports" if args.provider == "QNN" and args.plugin else "pass_relu_f32_only"
         assert runtime.tn_npu_shutdown() == 0
         report["adapter_sha256"] = hashlib.sha256(library.read_bytes()).hexdigest()
         report["vendor_runtime_sha256"] = hashlib.sha256(libraries[0].read_bytes()).hexdigest()

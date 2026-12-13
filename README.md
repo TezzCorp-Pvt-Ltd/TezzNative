@@ -111,7 +111,7 @@ plan lists the tests and fixes needed before each can join the table above.
 | Desktop GUI | Retained Win32, X11 and Wayland interfaces, Flex and Grid, TCSS, localization, virtual grids, previews, inspection, PDF and native printing, and Direct3D 11, EGL or software composition. [GUI guide](docs/GUI_CORE.md#desktop-starter-and-tooling) |
 | TEZZOS GUI reference | QEMU tests cover freestanding x64 and ARM64 desktops in UEFI and after handoff on the tested boards. [Driver guide](docs/TEZZOS_GUI.md) |
 | TEZZOS | TEZZ KERNAL boots under x64 QEMU with UEFI, owner-enrolled Secure Boot or legacy BIOS via Limine. TEZZFS can persist desktop notes on SATA/AHCI. Physical boot remains unverified. [Kernel guide](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS) |
-| NPU and speech | A Snapdragon HTP ONNX inference fixture passed. Speech synthesis and recognition still need quality and device tests. |
+| NPU and speech | [Snapdragon HTP inference](docs/RUNTIME_DEVICE_CHECKS.md#snapdragon-htp-inference) matched the CPU on all grid-aligned ReLU inputs. Near rounding boundaries, 63 of 1,288 raw values differed by one quantization step. Speech quality and device tests remain open. |
 
 See [stability](docs/STABILITY.md), [target support](docs/PLATFORM_SUPPORT.md),
 [stdlib inventory](docs/STDLIB_INVENTORY.md), and [the public feature guide](https://tezznative.org/docs/features).

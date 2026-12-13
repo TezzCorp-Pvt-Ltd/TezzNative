@@ -1,4 +1,4 @@
-"""Compare the fixed native import table with a built tnrt library."""
+"""Compare fixed imports and standard library extern families with SDK exports."""
 import argparse
 import json
 from pathlib import Path
@@ -8,6 +8,26 @@ from tempfile import TemporaryDirectory
 
 SOURCE = Path(__file__).resolve().parents[2] / "TEZZC/src"
 PAIR = re.compile(r'\{\s*"(\w+)"\s*,\s*"(\w+)"\s*\}')
+FAMILIES = {
+    "tezz_ai_": "", "tz_cpu_": "", "tz_gguf_": "", "tz_gpu_": "tn_native_",
+    "tz_cuda_": "tn_native_", "tn_speech_": "", "tn_security_": "",
+    "speech_": "tn_", "tls_": "tn_",
+}
+
+
+def dynamic_imports(lib):
+    mapping = {"runtime": {}, "cpu": {}}
+    for path in sorted(lib.rglob("*.tn")):
+        source = path.read_text(encoding="utf8")
+        for name in re.findall(r"^\s*extern\s+fn\s+(\w+)", source, re.MULTILINE):
+            for prefix, pad in FAMILIES.items():
+                if name.startswith(prefix) and len(name) > len(prefix):
+                    library = "cpu" if prefix in ("tz_cpu_", "tz_gguf_") else "runtime"
+                    mapping[library][name] = pad + name
+                    break
+    if not all(mapping.values()):
+        raise ValueError(f"no dynamic runtime or CPU extern declarations under {lib}")
+    return mapping
 
 
 def exports(library):
@@ -62,6 +82,8 @@ def check_x86_rejection(compiler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", required=True, type=Path)
+    parser.add_argument("--cpu-library", type=Path, help="include dynamic externs from --lib")
+    parser.add_argument("--lib", type=Path, default=SOURCE.parents[1] / "TEZZ/lib")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--x86-compiler", type=Path, help="also check unsupported PE imports")
     args = parser.parse_args()
@@ -89,11 +111,20 @@ def main():
     if args.library.suffix.lower() == ".dll":
         required.update(signatures)
     missing = sorted(required - available)
+    dynamic = None
+    if args.cpu_library:
+        dynamic = dynamic_imports(args.lib)
+        cpu_exports = exports(args.cpu_library)
+        for kind, found in (("runtime", available), ("cpu", cpu_exports)):
+            absent = set(dynamic[kind].values()) - found
+            missing.extend(f"{kind}:{entry}" for entry in sorted(absent))
+            print(f"{kind} dynamic imports: {len(dynamic[kind])}, missing: {len(absent)}")
     if args.x86_compiler:
         if "tn_http_versions" in signatures:
             raise ValueError("choose a new unsupported import for the x86 diagnostic test")
         check_x86_rejection(args.x86_compiler)
     report = {"library": args.library.name, "fixed_imports": mapping,
+              "dynamic_imports": dynamic,
               "imports_without_x86_signature": sorted(set(mapping.values()) - set(signatures)),
               "checked_x86_rejection": bool(args.x86_compiler),
               "windows_x86_signatures": signatures, "socket_signatures": sockets,

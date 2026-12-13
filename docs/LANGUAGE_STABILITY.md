@@ -188,7 +188,9 @@ Keep the original failure open until its cause is known.
 | Bootstrap lexer comparison | Windows and Linux ARM64 each matched 43 token streams and rejected nine bad inputs in both modes. Intel x86 and x64 each matched 43 token streams and nine rejections in native mode. |
 | Windows SDKs | Each of the ARM64, x64 and x86 installers contained all 308 matching library sources and built both desktop examples. Each extracted SDK created two external projects and passed import overrides, cache invalidation, runtime repair, standalone execution and package checksum tests. |
 | Same-version MSI transactions | Private test installations passed replacement, missing-file repair and removal on all three architectures. Intel x86 and x64 also passed forced rollback. ARM64 ran per-user. Machine-wide ARM64 rollback remains unverified. |
-| Desktop and freestanding GUI | Windows passed 60 checks across native and bytecode. Linux passed the X11 and freestanding surface, managed GUI and editor checks. Twenty repeated bytecode desktop runs passed with Xvfb reset disabled. In an earlier run, default Xvfb failed once at overlay creation (exit 32) on the twentieth repetition. With the repository X11 launcher and its persistent display, 30 native and 30 bytecode runs passed. Neither this result nor the earlier menu retries establish the cause. |
+| Desktop and freestanding GUI | Windows passed 60 checks across native and bytecode. Linux passed the X11 and freestanding surface, managed GUI and editor checks. [X11 reset testing](RUNTIME_DEVICE_CHECKS.md#x11-window-lifetime) reproduced failed connections on rapid reopen. After the fix, 1,200 direct opens and 800 TezzNative window lifecycles passed on Linux ARM64. |
+| ELF imports and deployment | Both Linux targets passed [18 export cases each](RUNTIME_DEVICE_CHECKS.md#native-imports). The inventory found 525 fixed mappings, 154 dynamically named runtime externs and 91 CPU externs on each of five targets. |
+| Snapdragon HTP | [CPU comparison](RUNTIME_DEVICE_CHECKS.md#snapdragon-htp-inference) found 63 one-step rounding differences in 1,288 raw values. HTP matched all 1,288 values prepared on the model grid. The optional QNN runtime disabled CPU fallback. |
 | CUDA on RTX 3060, previous compiler verification | 86 device checks passed with a freshly compiled SM 8.6 library. The test scanned included headers and called 185 exports. Ten had validation-only coverage, including decoder graph entry points. Numerical checks include packed weights, sparse gradients, graph replay, sampling and paged attention. The CUDA API remains experimental. |
 
 ## Native runtime checks
@@ -239,7 +241,7 @@ inventory and unsupported-target rejection checks remain open.
 | TEZZOS GUI | Freestanding surfaces, managed widgets and text editing | Run the desktop after firmware handoff with the actual display and input drivers. |
 | Self-hosting | Bootstrap token streams, errors and source spans | Add a parser, semantic checks, code generation and a reproducible compiler rebuild. |
 | TEZZOS | QEMU boot, storage persistence and restart recovery | Physical boot is pending access. The hosted regression suite does not establish firmware or disk compatibility. |
-| NPU and speech | Speech fixtures and on-device inference fixtures | Verify device-specific inference, speech latency, intelligibility and recognition quality on representative samples. |
+| NPU and speech | Speech fixtures and dedicated HTP inference | Investigate raw f32 rounding, test additional models and measure speech latency, intelligibility and recognition quality. |
 
 ## Package structure and fault tests
 

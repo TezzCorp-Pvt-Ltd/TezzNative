@@ -1,0 +1,130 @@
+# Native runtime and device checks
+
+Results for the 14 December 2026 stability build. See the
+[implementation plan](LANGUAGE_STABILITY_IMPLEMENTATION_PLAN.md) for open work.
+
+## Native imports
+
+A Linux ARM64 build of a program calling an absent runtime function used to
+pass `buildexe --verify`. The executable could then fail when the loader tried
+to resolve the call. The compiler now checks the required library's dynamic
+exports before opening the output file. This works when cross-compiling from
+Windows without running the target library.
+
+The [ELF fixture](../benchmarks/interop/elf_imports.py) builds shared libraries
+with GNU, System V and combined hash tables. For each table it checks six cases.
+
+- An absent name, hidden definition, undefined reference or exported data
+  object must produce a diagnostic. A fresh build must leave no executable.
+  An existing output must retain its original bytes.
+- Global and weak functions must link and run after removing the ELF section
+  directory. The runtime loader uses the program headers.
+
+All 18 combinations passed on Linux ARM64 and x64 under WSL. A Windows ARM64
+cross-build also rejected a missing Linux ARM64 function. A valid cross-built
+program bound a socket and printed its assigned port when run in WSL.
+
+| Import inventory | Windows x86 | Windows x64 | Windows ARM64 | Linux x64 | Linux ARM64 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fixed mappings | 525 | 525 | 525 | 525 | 525 |
+| Prefix-mapped runtime externs | 154 | 154 | 154 | 154 | 154 |
+| Prefix-mapped CPU externs | 91 | 91 | 91 | 91 | 91 |
+| Missing exports | 0 | 0 | 0 | 0 | 0 |
+
+These counts describe source mappings. Aliases can share a target. Supplying
+`--cpu-library` to the [inventory tool](../benchmarks/interop/runtime_exports.py)
+enables the two prefix checks. The tool reads the standard library under
+`--lib`, which defaults to the checkout's `TEZZ/lib`. It checks symbol names.
+Only the separately tested [socket signatures](NETWORK_RUNTIME_CHECKS.md)
+have a C declaration comparison. A device bridge can exist without an
+installed hardware provider.
+
+Run the following with the Linux SDK and a host C compiler. On Windows use
+`tnrt.dll` and `tzcpu.dll` for the inventory and run the ELF fixture in Linux.
+
+```sh
+python3 benchmarks/interop/runtime_exports.py --library "$sdk/bin/libtnrt-native.so" --cpu-library "$sdk/bin/libtzcpu-native.so" --lib "$sdk/lib" --out build/verification/imports.json
+python3 benchmarks/interop/elf_imports.py --compiler "$sdk/bin/tezzc"
+```
+
+## X11 window lifetime
+
+On Linux ARM64 the original backend failed 10 of 400 direct opens with a
+connection reset when Xvfb reset after the last client closed. The same test
+had zero failures with a persistent display. Retrying only resets and broken
+pipes exposed temporary resource errors as well. The final code handles
+those errors and interruptions during the initial connection handshake.
+It makes up to five retries, with 2, 4, 8, 16 and 32 ms delays. Successful
+first opens incur no delay. The retry never replays a window or an event.
+
+| Final Linux ARM64 check | Resetting Xvfb | Persistent Xvfb |
+| --- | ---: | ---: |
+| Direct native window opens and closes | 600 / 600 | 600 / 600 |
+| TezzNative native window and overlay lifecycles | 200 / 200 | 200 / 200 |
+| TezzNative bytecode window and overlay lifecycles | 200 / 200 | 200 / 200 |
+| Desktop framework, including menus and focus | Both modes passed | Both modes passed |
+
+Linux x64 under WSL on the Intel PC passed the same two 200-cycle programs
+on each display mode and all four desktop framework runs. Across both
+machines that gives 1,600 TezzNative window lifecycles. The direct open
+counts and memory samples apply only to ARM64.
+
+The direct test sampled seven open file descriptors throughout. Resident
+memory stabilized at 23,560 KiB at the 100-open sampling points after warmup
+in both runs. This sample cannot establish memory behavior for a long-lived
+desktop project. Earlier menu failures did not record a connection error,
+so their exact cause is unconfirmed.
+
+The [reopen fixture](../TEZZ/tests/gui/x11_reopen.tn) alternates ordinary
+windows and overlays. It checks presentation, close and application ownership.
+Run the following from a Linux checkout with Xvfb and `xvfb-run` installed.
+
+```sh
+sh TEZZ/tests/gui/x11_reopen.sh "$sdk/bin/tezzc"
+```
+
+## Snapdragon HTP inference
+
+The test used a separate ARM64 runtime built with `TN_NPU_ORT_QNN=ON`
+and a local Qualcomm provider. The standard Windows installers do not
+bundle this provider. The runtime requires an enumerated NPU, disables CPU
+fallback, selects HTP and checks the device assigned to the model's input.
+The CPU supplies a separate numerical reference. No NPU training was run.
+
+The ONNX fixture uses four f32 inputs, uint8 quantization with a scale of
+0.25 and a zero point of 128, ReLU and four f32 outputs. The CPU reference
+rounds to the nearest integer with ties to even and clamps the encoded value
+to the uint8 range before applying ReLU.
+
+| Comparison | Exact values | Largest absolute error |
+| --- | ---: | ---: |
+| Inputs already on the grid, including saturation tests | 264 / 264 | 0 |
+| All raw inputs | 1,225 / 1,288 | 0.25 |
+| Same inputs rounded to the model grid on the host first | 1,288 / 1,288 | 0 |
+
+The first row is a subset of the second. The last row is a separate run.
+For example, raw 16.12 yielded 16.25 on HTP and 16.0 on the CPU. The
+63 differences were on the positive side, from 16.12 through 31.62 in steps
+of 0.25. Each was close to a midpoint. The test records each mismatch and
+fails if the result is more than one step away, falls outside the model
+range or disagrees away from a midpoint. It also checks invalid counts,
+nonfinite inputs, unchanged output after rejection and a released handle.
+The production API does not round arbitrary model inputs to this grid.
+
+The [compiled TezzNative check](../TEZZ/tests/regression/npu/support/qnn_device.tn)
+independently compared 1,280 values in each of five runs. All five runs
+reported the same 63 differences. The extra eight inputs in the Python
+reference include the saturation probes. The result covers only this model.
+
+Run the [adapter check](../TEZZ/tests/regression/npu/check_ort.py) from a
+native ARM64 Python with the matching C compiler, ONNX Runtime library,
+pinned headers and QNN plugin. The report in `results.json` distinguishes
+a bounded rounding difference from exact agreement and from absent hardware.
+
+```powershell
+python TEZZ/tests/regression/npu/check_ort.py --provider QNN --headers $headers --runtime $runtime --plugin $plugin --cc $cc --require-device --out build/verification/qnn
+```
+
+For the TezzNative check, compile the fixture with the QNN-enabled SDK.
+Run it beside the generated `relu.onnx`, matching provider runtime and
+ONNX Runtime DLLs. Set `TN_NPU_EP_LIBRARY` to the plugin's full path.

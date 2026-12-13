@@ -111,8 +111,10 @@ conventions with C declarations and checks all 324 x86 ABI entries against
 Windows exports. Of the fixed import targets, 229 lack an x86 signature.
 For example, a native x86 build using `net.http_versions()` produced a
 diagnostic and no executable. An exported symbol alone does not establish
-device support, a matching ABI or working behavior. Dynamic import families
-and complete target rejection coverage remain open.
+device support, a matching ABI or working behavior. The
+[follow-up inventory](RUNTIME_DEVICE_CHECKS.md) covers 154 prefix-mapped
+runtime externs and 91 CPU externs from the standard library. Complete
+target and provider rejection coverage remains open.
 
 ## Reproduce
 
