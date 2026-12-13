@@ -200,8 +200,8 @@ Keep the original failure open until its cause is known.
 
 | Scope | Result |
 | --- | --- |
-| Windows ARM64 | 946 passed, 8 skipped, 0 failed in the general runner with the rebuilt compiler. 18 additional IR iteration checks passed. |
-| Linux ARM64 under WSL | 948 passed, 6 skipped, 0 failed in the general runner. This used a rebuilt Linux compiler and the updated library sources. |
+| Windows ARM64 | 950 passed, 8 skipped, 0 failed in the general runner with the rebuilt compiler. 18 additional IR iteration checks passed. |
+| Linux ARM64 under WSL | 952 passed, 6 skipped, 0 failed in the general runner. This used a rebuilt Linux compiler and the updated library sources. |
 | Native networking and async | [Five targets](NETWORK_RUNTIME_CHECKS.md) passed the import inventory and 3,000 total stress launches. All three Windows installers passed extraction and external-project checks. |
 | Windows ARM64 conformance, cumulative | 39 core checks, 3 ABI fixtures, 8 Python bridge checks, 48 developer tooling checks and 12 package trust checks passed. The developer tooling suite includes an LSP source check. |
 | Library installation | 124 public imports passed. Three legacy imports produced the expected unsupported diagnostics. Eight offline package cases passed. Windows ARM64 passed 26 package checks. Linux ARM64 passed the same 26 and a write-failure test using `/dev/full`. Both passed the 1,000-line audit. |
@@ -221,7 +221,7 @@ These rows cover the listed fixtures on the 14 December build. The three
 Windows columns use compilers from the extracted installers on the ARM64 PC.
 The Intel PC also ran both Windows targets for the last two rows. Linux
 x64 ran under WSL on the Intel PC and Linux ARM64 under WSL on the ARM64 PC.
-Each target passed 21 checks with no skips. The first five fixtures each
+Each target passed 30 checks with no skips. The first eight fixtures each
 run in bytecode, IR and native mode. The six remaining fixtures run natively.
 
 | Native fixture | Windows x86 | Windows x64 | Windows ARM64 | Linux ARM64 | Linux x64 |
@@ -229,6 +229,9 @@ run in bytecode, IR and native mode. The six remaining fixtures run natively.
 | Record alignment, offsets and array stride (`record_layout`) | Pass | Pass | Pass | Pass | Pass |
 | Arithmetic, comparisons and rounding (`f32_arithmetic`) | Pass | Pass | Pass | Pass | Pass |
 | Numeric conversion limits (`integer_conversion_boundaries`) | Pass | Pass | Pass | Pass | Pass |
+| Packed f32 and binary64 kernels (`native_kernel_widths`) | Pass | Pass | Pass | Pass | Pass |
+| Signed GGUF failure codes (`native_signed_status`) | Pass | Pass | Pass | Pass | Pass |
+| Mapped files and failure outputs (`mmap_imports`) | Pass | Pass | Pass | Pass | Pass |
 | Checked array access (`bounds_read` and `bounds_write`) | Pass | Pass | Pass | Pass | Pass |
 | Directory lifecycle and file rename (`io_dir_api`) | Pass | Pass | Pass | Pass | Pass |
 | Path helpers (`path_portable`) | Pass | Pass | Pass | Pass | Pass |
@@ -242,8 +245,26 @@ target. C callers use their platform's pointer width. The trap fixtures
 require matching interpreter diagnostics or the expected native trap code.
 Use `--sdk-root` for an extracted SDK. An initial Windows x86 and x64 run
 picked the checkout's ARM64 DLL and correctly failed architecture checks.
-All six runtime fixtures passed with each matching SDK. A complete symbol
-inventory and unsupported-target rejection checks remain open.
+The Intel PC also ran the three new fixtures in all three modes on x86 and x64.
+
+### Runtime declaration and data-width checks
+
+The previous compiler verified an executable that declared the local-port
+query as `f64 -> f64`. The C runtime takes and returns a 64-bit integer.
+The [declaration test](../benchmarks/interop/check_runtime_abi.py) now
+rejects 14 incorrect signatures in both `check` and `buildexe`, preserves
+existing output and accepts both C convention spellings. All five targets
+passed. The [inventory generator](../benchmarks/interop/native_signatures.py)
+compares 962 source declarations and checks the 353 Windows x86 entries.
+These counts include internal functions. Export availability is checked
+separately.
+
+The numerical fixture checks six packed f32 operations and two binary64
+`tznum` operations, including a sentinel after each destination buffer.
+The signed status fixture checks the negative result directly and after
+widening to `int`. The mapping fixture checks missing-file outputs, invalid
+close markers, mapped bytes and successful release. See the
+[migration notes](C_ABI.md#hosted-runtime-declarations) before rebuilding.
 
 ## Verification order
 
@@ -309,6 +330,8 @@ python TEZZ/tests/run.py --compiler $compiler --backend ir --filter iteration --
 python TEZZ/tests/regression/formatter/check_formatter.py --compiler $compiler
 python TEZZ/tests/run.py --compiler $compiler --suite runtime-matrix --out build/verification/matrix
 python benchmarks/interop/records.py --compiler $compiler --out build/verification/records --cc clang
+python benchmarks/interop/native_signatures.py
+python benchmarks/interop/check_runtime_abi.py --compiler $compiler
 python benchmarks/interop/pyext.py --compiler $compiler --out build/verification/pyext --cc clang --wheel
 python benchmarks/interop/external_wheel.py --compiler $compiler --out build/verification/external
 python benchmarks/interop/external_wheel.py --compiler $compiler --out build/verification/limited --abi3 --keep-wheel

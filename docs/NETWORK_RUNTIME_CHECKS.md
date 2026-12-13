@@ -107,8 +107,9 @@ when deploying. A successful listener test alone cannot verify client support.
 
 The export check found all 525 fixed import mappings on all five targets,
 including the 17 generated NPU names. It compares 51 socket and TLS calling
-conventions with C declarations and checks all 324 x86 ABI entries against
-Windows exports. Of the fixed import targets, 229 lack an x86 signature.
+conventions with C declarations and checks all 353 x86 ABI entries against
+the corresponding runtime and CPU exports. Of the fixed import targets,
+229 lack an x86 signature.
 For example, a native x86 build using `net.http_versions()` produced a
 diagnostic and no executable. An exported symbol alone does not establish
 device support, a matching ABI or working behavior. The

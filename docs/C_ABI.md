@@ -81,6 +81,43 @@ This path uses the host C linker for `cheader --emit-native` and
 `pyext --emit-native`. The direct PE and ELF executable writers still
 have their own supported import lists.
 
+## Hosted runtime declarations
+
+The compiler checks declarations of known hosted runtime functions against
+the [C signature inventory](https://github.com/TezzCorp-Pvt-Ltd/TEZZC/blob/main/src/native_signatures.h). Both
+`@abi("c")` and `@abi("C")` select the C convention. Repeated or unsupported
+conventions are errors. A conflicting declaration produces a diagnostic
+at the declaration before execution or output generation.
+
+For example, the correct local-port declaration is
+`extern fn tn_net_local_port(sock:int) -> int`. A floating-point parameter
+would pass the socket in the wrong register on ARM64.
+
+- Use `i32` for C functions returning a signed 32-bit status, including
+  the GGUF quantization functions. Widen it to `int` at the call site when
+  needed. The error value `-1` stays negative.
+- Pass `*f32` buffers to `ai_kernels` functions ending in `_f32`. Use
+  `as f32` for scalar alpha and epsilon arguments. TezzNative `float` is
+  binary64. Existing `tznum` matrix and normalization APIs keep their
+  `*float` parameters and use binary64 kernels with native acceleration.
+- Most pointers share one ABI class. The checks cannot prove that a pointer
+  refers to enough live storage. The GGUF bridge also accepts integer
+  addresses from the existing buffer API. Color arguments accept `int`
+  and use the low 32 bits.
+
+After changing exported runtime declarations, regenerate the table from
+the repository root and review the changes.
+
+```sh
+python benchmarks/interop/native_signatures.py --write
+python benchmarks/interop/native_signatures.py
+python benchmarks/interop/check_runtime_abi.py --compiler TEZZC/tezzc.exe
+```
+
+The inventory covers declarations in the runtime sources. It does not
+enable an import on a target without a matching provider. Freestanding
+modules and user-defined C providers have separate contracts.
+
 ## Current Contract
 
 - `int` lowers to signed 64-bit integer (`int64_t` in generated C headers).

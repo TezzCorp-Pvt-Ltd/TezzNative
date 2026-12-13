@@ -86,9 +86,9 @@ for verified platforms.
 | --- | --- | --- |
 | Core language | Stable | Functions, scalar types including `bool`, arrays, structs, enums, imports, control flow, explicit casts and scoped `unsafe` blocks. |
 | Type system | Stable | Assignment and call checking, arity, unknown-name diagnostics, and scoped trait borrows across generic and virtual calls. |
-| Execution | Stable | Bytecode development workflow and in-range conversions between signed 64-bit integers and binary64. |
+| Execution | Stable | Bytecode development, in-range conversions between signed 64-bit integers and binary64, and [tested runtime calls](docs/LANGUAGE_STABILITY.md#native-runtime-checks) including signed 32-bit status returns. |
 | Concurrency | Stable | Bounded local FIFO mailboxes, selective receive, overflow reporting and clearing on restart. |
-| Standard library | Stable | Decimal helpers, Unicode 17 grapheme boundaries, aligned arenas, vector growth and recovery, exact file reads, buffered write errors and UTC formatting. |
+| Standard library | Stable | Decimal helpers, Unicode 17 grapheme boundaries, aligned arenas, vector growth and recovery, exact file reads, read-only file mapping, buffered write errors and UTC formatting. |
 | C interop | Stable | [Generated C libraries](docs/C_ABI.md#calling-c-from-a-generated-library) support two-way calls with plain records, borrowed scalar pointers and named scalar callbacks on Windows x86, x64 and ARM64 and Linux x64 and ARM64. |
 | Python bridge | Stable | [Generated CPython extensions](docs/PYTHON_BRIDGE.md#ship-an-extension-with-a-native-dependency) support scalar and bounded buffer calls, bundled DLLs or Linux shared objects and optional `cp311-abi3` wheels. One Windows x64 wheel passed on CPython 3.11 through 3.15. |
 | Networking | Stable | HTTP response status code and reason phrase parsing, plus [local TCP and UDP port lookup](docs/NETWORK_RUNTIME_CHECKS.md) for bound IPv4 and IPv6 sockets. |

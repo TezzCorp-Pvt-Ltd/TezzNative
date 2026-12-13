@@ -109,12 +109,15 @@ def main():
     available = exports(args.library)
     required = set(mapping.values()) | set(sockets)
     if args.library.suffix.lower() == ".dll":
-        required.update(signatures)
+        required.update(name for name in signatures if not name.startswith(("tz_gguf_", "tz_cpu_")))
     missing = sorted(required - available)
     dynamic = None
     if args.cpu_library:
         dynamic = dynamic_imports(args.lib)
         cpu_exports = exports(args.cpu_library)
+        if args.library.suffix.lower() == ".dll":
+            missing.extend("cpu:" + name for name in signatures
+                           if name.startswith(("tz_gguf_", "tz_cpu_")) and name not in cpu_exports)
         for kind, found in (("runtime", available), ("cpu", cpu_exports)):
             absent = set(dynamic[kind].values()) - found
             missing.extend(f"{kind}:{entry}" for entry in sorted(absent))

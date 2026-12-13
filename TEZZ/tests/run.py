@@ -117,6 +117,9 @@ def discover(suite):
         # Run the same cases on each SDK, including x86 with limited imports.
         for name in ("conformance/abi/support/record_layout",
                      "regression/floats/f32_arithmetic",
+                     "regression/floats/native_kernel_widths",
+                     "regression/floats/native_signed_status",
+                     "regression/runtime/mmap_imports",
                      "regression/floats/integer_conversion_boundaries",
                      "regression/arrays/bounds_read", "regression/arrays/bounds_write"):
             cases.append((ROOT / "tests" / (name + ".tn"), "runtime", None))

@@ -27,7 +27,7 @@ covers machine-wide rollback for x86 and x64. The [verification record](LANGUAGE
 tracks the separate results.
 
 Phase 2 covers scoped trait dispatch, invalid borrows and cleanup on return,
-construction failure and cancellation. The 21 runtime checks passed on
+construction failure and cancellation. The 30 runtime checks passed on
 five targets. Generated libraries exchanged plain records with C in both
 directions on all five. Eight interpreter and platform combinations passed
 both standalone and externally linked CPython wheel tests. One Windows x64
@@ -117,8 +117,14 @@ already expose a lexer. Later phases retain their own acceptance checks.
 - [x] Inventory prefix-mapped externs declared by the standard library on
   five targets. Reject missing, hidden, undefined and data-only ELF imports
   before writing an executable. Check both Linux targets with sectionless libraries.
-- [ ] Reject remaining unsupported combinations of target, calling convention
-  and provider. Cover user-declared extern signatures outside the library.
+- [x] Validate user declarations of known hosted imports against C signatures.
+  Reject unknown conventions, incorrect scalar widths and incompatible task
+  callbacks without replacing existing output.
+- [x] Exercise packed f32 buffers, binary64 matrix multiplication and RMS
+  normalization, signed i32 returns and three-argument file mappings in all
+  three modes on five targets.
+- [ ] Cover remaining unsupported target and provider combinations, including
+  user-supplied libraries outside the built-in signature inventory.
 
 ### 6. C and Python interop
 
