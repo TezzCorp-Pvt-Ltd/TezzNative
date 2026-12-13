@@ -1,0 +1,238 @@
+// Batch normalization, running statistics and synchronized reductions.
+import "math"
+import "../vector.tn"
+import "nn.tensor_ops"
+import "nn.collective"
+import "nn.model_types"
+import "nn.model_chunks"
+import "nn.model_convolution"
+import "nn.model_forward"
+import "nn.model_layers"
+import "nn.model_replication"
+import "nn.model_state"
+
+extern fn tn_dyn_tensor_read_shape(t:*char, dims:*int) -> int
+extern fn tn_dyn_tensor_create(dtype:int, rank:int, dims:*int, values:*char) -> *char
+extern fn tn_dyn_tensor_norm(op:int, dtype:int, a:*char, b:*char, c:*char, epsilon:*float) -> *char
+extern fn tn_dyn_tensor_retain(t:*char) -> *char
+extern fn tn_dyn_tensor_free(t:*char) -> int
+extern fn tn_dyn_tensor_reduce(op:int, a:*char, b:*char, result:*float) -> int
+extern fn tn_dyn_tensor_tape_values(t:*char) -> *char
+extern fn tn_tensor_storage_data(t:*char) -> *char
+extern fn tn_tensor_storage_release(t:*char) -> int
+
+fn _scale(value:*char, factor:float, device:int) -> *char:
+  let scalar = factor as f32
+  let host = 0 as *char
+  unsafe:
+    host = tn_dyn_tensor_create(MODEL_FP32, 0, 0 as *int, (&scalar) as *char)
+  if host == 0: ret host
+  defer tn_dyn_tensor_free(host)
+  let placed = nn.model_layers._device(host, device)
+  defer tn_dyn_tensor_free(placed)
+  if placed == 0: ret placed
+  ret nn.model_convolution._math(false, MODEL_MUL, value, placed)
+
+fn _running(previous:*char, sample:*char, momentum:float, device:int, channels:int) -> *char:
+  let dims:[int;1] = [channels]
+  let flat = 0 as *char
+  unsafe:
+    flat = nn.model_forward._reshape(sample, 1, &dims[0], false)
+  defer tn_dyn_tensor_free(flat)
+  if flat == 0: ret flat
+  let old_part = _scale(previous, 1.0 - momentum, device)
+  let new_part = _scale(flat, momentum, device)
+  defer tn_dyn_tensor_free(old_part)
+  defer tn_dyn_tensor_free(new_part)
+  if old_part == 0 || new_part == 0: ret 0 as *char
+  ret nn.model_convolution._math(false, MODEL_ADD, old_part, new_part)
+
+fn _inverse_std(variance:*char, channels:int, epsilon:float, device:int) -> *char:
+  let host = nn.model_layers._device(variance, -1)
+  if host == 0: ret host
+  defer tn_dyn_tensor_free(host)
+  let storage = tn_dyn_tensor_tape_values(host)
+  if storage == 0: ret 0 as *char
+  defer tn_tensor_storage_release(storage)
+  let samples = tn_tensor_storage_data(storage) as *f32
+  let inverse = malloc(channels * 4) as *f32
+  if inverse == 0: ret 0 as *char
+  defer free(inverse as *char)
+  let shape:[int;1] = [channels]
+  unsafe:
+    for i = 0; i < channels; i++:
+      let value = samples[i] as float
+      if !(value >= 0.0 && value <= 3.4028234663852886e38): ret 0 as *char
+      let deviation = math.sqrt(value + epsilon)
+      inverse[i] = (1.0 / deviation) as f32
+    let tensor = tn_dyn_tensor_create(MODEL_FP32, 1, &shape[0], inverse as *char)
+    if tensor == 0: ret tensor
+    defer tn_dyn_tensor_free(tensor)
+    ret nn.model_layers._device(tensor, device)
+
+fn _batch_training(module:*Module, input:*char, rows:int, channels:int, mean:*Parameter, variance:*Parameter) -> *char:
+  let zeros = 0 as *char
+  let weights = nn.model_layers._flat_f32(rows, 1.0, nn.model_state._ordinal(module))
+  if weights == 0: ret weights
+  defer tn_dyn_tensor_free(weights)
+  let factors = nn.model_layers._flat_f32(rows, 1.0 / (rows as float), nn.model_state._ordinal(module))
+  if factors == 0: ret factors
+  defer tn_dyn_tensor_free(factors)
+  let row_shape:[int;2] = [1, rows]
+  let average = zeros
+  unsafe:
+    average = nn.model_forward._reshape(factors, 2, &row_shape[0], false)
+  if average == 0: ret average
+  defer tn_dyn_tensor_free(average)
+  let mean_value = nn.model_convolution._math(true, MODEL_MATMUL, average, input)
+  defer tn_dyn_tensor_free(mean_value)
+  let centered = nn.model_convolution._math(true, MODEL_SUB, input, mean_value)
+  if centered == 0: ret centered
+  defer tn_dyn_tensor_free(centered)
+  let rows_by_channel = nn.model_convolution._math(true, MODEL_TRANSPOSE, centered, zeros)
+  if rows_by_channel == 0: ret rows_by_channel
+  defer tn_dyn_tensor_free(rows_by_channel)
+  let epsilon = nn.model_state._epsilon(module)
+  let normalized = zeros
+  unsafe:
+    normalized = tn_dyn_tensor_norm(MODEL_RMS_NORM, MODEL_FP32, rows_by_channel, weights, zeros, &epsilon)
+  normalized = nn.model_forward._record(true, MODEL_RMS_NORM, normalized, rows_by_channel, weights, zeros)
+  if normalized == 0: ret normalized
+  defer tn_dyn_tensor_free(normalized)
+  let result = nn.model_convolution._math(true, MODEL_TRANSPOSE, normalized, zeros)
+  if result == 0 || nn.model_state._momentum(module) == 0.0: ret result
+  let squares = nn.model_convolution._math(false, MODEL_MUL, centered, centered)
+  defer tn_dyn_tensor_free(squares)
+  let var_value = nn.model_convolution._math(false, MODEL_MATMUL, average, squares)
+  defer tn_dyn_tensor_free(var_value)
+  if _update_running(module,mean,variance,mean_value,var_value,channels) != 0:
+    tn_dyn_tensor_free(result)
+    ret zeros
+  ret result
+
+fn _update_running(module:*Module, mean:*Parameter, variance:*Parameter, mean_value:*char, var_value:*char, channels:int) -> int:
+  if nn.model_state._momentum(module) == 0.0: ret 0
+  let zeros = 0 as *char
+  let next_mean = _running(nn.model_state.parameter_value(mean), mean_value, nn.model_state._momentum(module), nn.model_state._ordinal(module), channels)
+  let next_variance = _running(nn.model_state.parameter_value(variance), var_value, nn.model_state._momentum(module), nn.model_state._ordinal(module), channels)
+  let total:float = 0.0
+  let valid = false
+  unsafe:
+    valid = tn_dyn_tensor_reduce(MODEL_SUM, next_variance, zeros, &total) == 0 && total >= 0.0 && total <= 1.7976931348623157e308
+  if next_mean == 0 || !valid:
+    tn_dyn_tensor_free(next_mean)
+    tn_dyn_tensor_free(next_variance)
+    ret -1
+  nn.model_state.replace_parameter(mean, next_mean)
+  nn.model_state.replace_parameter(variance, next_variance)
+  ret 0
+
+fn _batch_eval(module:*Module, input:*char, channels:int, mean:*Parameter, variance:*Parameter) -> *char:
+  let centered = nn.model_convolution._math(false, MODEL_SUB, input, nn.model_state.parameter_value(mean))
+  if centered == 0: ret centered
+  defer tn_dyn_tensor_free(centered)
+  let inverse = _inverse_std(nn.model_state.parameter_value(variance), channels, nn.model_state._epsilon(module), nn.model_state._ordinal(module))
+  if inverse == 0: ret inverse
+  defer tn_dyn_tensor_free(inverse)
+  ret nn.model_convolution._math(false, MODEL_MUL, centered, inverse)
+
+fn _batch_matrix(input:*char, dims:*int, rank:int, spatial:int, training:bool) -> *char:
+  if rank == 2: ret tn_dyn_tensor_retain(input)
+  unsafe:
+    let before:[int;3] = [dims[0], dims[1], spatial]
+    let folded = nn.model_forward._reshape(input, 3, &before[0], training)
+    if folded == 0: ret folded
+    defer tn_dyn_tensor_free(folded)
+    let transposed = nn.model_convolution._math(training, MODEL_TRANSPOSE, folded, 0 as *char)
+    if transposed == 0: ret transposed
+    defer tn_dyn_tensor_free(transposed)
+    let shape:[int;2] = [dims[0] * spatial, dims[1]]
+    ret nn.model_forward._reshape(transposed, 2, &shape[0], training)
+
+fn _batch_result(matrix:*char, dims:*int, rank:int, spatial:int, training:bool) -> *char:
+  if rank == 2: ret tn_dyn_tensor_retain(matrix)
+  unsafe:
+    let before:[int;3] = [dims[0], spatial, dims[1]]
+    let expanded = nn.model_forward._reshape(matrix, 3, &before[0], training)
+    if expanded == 0: ret expanded
+    defer tn_dyn_tensor_free(expanded)
+    let transposed = nn.model_convolution._math(training, MODEL_TRANSPOSE, expanded, 0 as *char)
+    if transposed == 0: ret transposed
+    defer tn_dyn_tensor_free(transposed)
+    ret nn.model_forward._reshape(transposed, rank, dims, training)
+
+fn _prepare_batch_matrix(module:*Module, input:*char) -> BatchMatrix:
+  let matrix:BatchMatrix
+  unsafe:
+    matrix.rank = tn_dyn_tensor_read_shape(input, &matrix.shape[0])
+  if matrix.rank < 2 || matrix.shape[0] <= 0 || matrix.shape[1] <= 0: ret matrix
+  if nn.model_replication._size(nn.model_state._slot_value(module,0)) != matrix.shape[1]: ret matrix
+  matrix.spatial = 1
+  for i = 2; i < matrix.rank; i++:
+    matrix.spatial = matrix.spatial * matrix.shape[i]
+  if matrix.spatial == 0: ret matrix
+  let widened = nn.model_convolution._fp32(module, input)
+  defer tn_dyn_tensor_free(widened)
+  if widened == 0: ret matrix
+  unsafe:
+    matrix.data = _batch_matrix(widened, &matrix.shape[0], matrix.rank, matrix.spatial, nn.model_state.is_training(module))
+  ret matrix
+
+fn _finish_batch_norm(module:*Module, normalized:*char, matrix:BatchMatrix) -> *char:
+  if normalized == 0: ret normalized
+  let weight = nn.model_convolution._fp32(module,nn.model_state._slot_value(module,0))
+  let bias = nn.model_convolution._fp32(module,nn.model_state._slot_value(module,1))
+  defer tn_dyn_tensor_free(weight)
+  defer tn_dyn_tensor_free(bias)
+  if weight == 0 || bias == 0: ret 0 as *char
+  let scaled = nn.model_convolution._math(nn.model_state.is_training(module), MODEL_MUL, normalized, weight)
+  if scaled == 0: ret scaled
+  defer tn_dyn_tensor_free(scaled)
+  let shifted = nn.model_convolution._math(nn.model_state.is_training(module), MODEL_ADD, scaled, bias)
+  if shifted == 0: ret shifted
+  defer tn_dyn_tensor_free(shifted)
+  let result = 0 as *char
+  unsafe:
+    result = _batch_result(shifted, &matrix.shape[0], matrix.rank, matrix.spatial, nn.model_state.is_training(module))
+  ret nn.model_forward._addon_output(module,result)
+
+fn _synchronized_norm(module:*Module,matrix:BatchMatrix) -> *char:
+  let none = 0 as *char
+  let rows = matrix.shape[0]*matrix.spatial
+  let channels = matrix.shape[1]
+  let total:[float;1] = [rows as float]
+  unsafe:
+    if nn.collective.sum(nn.model_state._batch_reduction(module),DISTRIBUTED_NORM_ROWS,&total[0],1) != 0: ret none
+  if total[0] < (rows as float) || total[0] > 2147483647.0 || (total[0] as int as float) != total[0]: ret none
+  let ops = nn.tensor_ops.on(true,nn.model_state._ordinal(module))
+  let local_mean = nn.model_chunks._column_average(ops,matrix.data,rows,total[0] as int)
+  defer tn_dyn_tensor_free(local_mean)
+  let mean = nn.collective.tensor_sum(nn.model_state._batch_reduction(module),DISTRIBUTED_NORM_MEAN,DISTRIBUTED_NORM_MEAN_BACKWARD,local_mean)
+  defer tn_dyn_tensor_free(mean)
+  let centered = nn.tensor_ops.sub(ops,matrix.data,mean)
+  defer tn_dyn_tensor_free(centered)
+  let squares = nn.tensor_ops.mul(ops,centered,centered)
+  defer tn_dyn_tensor_free(squares)
+  let local_variance = nn.model_chunks._column_average(ops,squares,rows,total[0] as int)
+  defer tn_dyn_tensor_free(local_variance)
+  let variance = nn.collective.tensor_sum(nn.model_state._batch_reduction(module),DISTRIBUTED_NORM_VARIANCE,DISTRIBUTED_NORM_VARIANCE_BACKWARD,local_variance)
+  defer tn_dyn_tensor_free(variance)
+  let inverse = nn.tensor_ops.inverse_std(variance,nn.model_state._epsilon(module))
+  defer tn_dyn_tensor_free(inverse)
+  if inverse == 0 || nn.model_chunks._batch_running(module,mean,variance,channels) != 0: ret none
+  ret nn.tensor_ops.mul(ops,centered,inverse)
+
+fn _batch_norm(module:*Module, input:*char) -> *char:
+  let matrix = _prepare_batch_matrix(module,input)
+  defer tn_dyn_tensor_free(matrix.data)
+  if matrix.data == 0: ret matrix.data
+  let mean = vector.vector_get<Slot>(nn.model_state._inference_slots(module),2).parameter
+  let variance = vector.vector_get<Slot>(nn.model_state._inference_slots(module),3).parameter
+  let normalized = 0 as *char
+  if nn.model_state.is_training(module):
+    if nn.model_state._batch_reduction(module).sum != 0: normalized = _synchronized_norm(module,matrix)
+    else: normalized = _batch_training(module,matrix.data,matrix.shape[0]*matrix.spatial,matrix.shape[1],mean,variance)
+  else:
+    normalized = _batch_eval(module,matrix.data,matrix.shape[1],mean,variance)
+  defer tn_dyn_tensor_free(normalized)
+  ret _finish_batch_norm(module,normalized,matrix)

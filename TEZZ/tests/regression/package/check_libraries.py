@@ -69,7 +69,8 @@ def main():
         checks.append("recursive archive contains every library source")
         project = work / "project"
         project.mkdir()
-        for name in ("io", "nn", "tensor", "tensor_bridge", "net", "hardware", "arduino", "raspi", "runtime"):
+        for name in ("io", "nn", "tensor", "tensor_bridge", "net", "hardware", "arduino", "raspi", "runtime",
+                     "vec", "arena", "json", "time"):
             assert tezz_lib.add_library(name, project)
         checks.append("local installation includes complete import closures")
         assert (project / "lib/vector.tn").is_file()
@@ -109,23 +110,70 @@ def main():
                                     cwd=project, env=env, capture_output=True, text=True, timeout=60)
             assert result.returncode == 0, result.stdout + result.stderr
             checks.append("isolated hardware module installation: " + module)
-        cases = ["tests/conformance/native/io_stream_api.tn",
-                 "tests/regression/conversions/library_numbers.tn",
-                 "tests/conformance/native/net_http_url.tn",
-                 "tests/regression/nn/cross_entropy_extreme.tn",
-                  "tests/regression/tensor/gradient_finite_difference.tn",
-                  "tests/regression/tensor_bridge/roundtrip.tn"]
-        for index, case in enumerate(cases):
-            source = project / f"case_{index}.tn"
+        def exercise(case):
+            # Preserve the fixture's source-relative imports as well as package names.
+            source = project / case
+            source.parent.mkdir(parents=True, exist_ok=True)
             source.write_bytes((ROOT / case).read_bytes())
-            executable = project / (f"case_{index}.exe" if os.name == "nt" else f"case_{index}")
+            executable = project / ("fixture.exe" if os.name == "nt" else "fixture")
             for command in ([compiler, "run", source, "--bc"],
                             [compiler, "buildexe", source, executable, "--verify"],
                             [executable]):
                 result = subprocess.run([str(arg) for arg in command], cwd=project,
                                         env=env, capture_output=True, text=True, timeout=60)
-                assert result.returncode == 0, result.stdout + result.stderr
+                assert result.returncode == 0, (case, command, result.returncode, result.stdout, result.stderr)
             checks.append("isolated VM/native execution: " + case)
+
+        for case in ("tests/conformance/native/io_stream_api.tn",
+                     "tests/regression/conversions/library_numbers.tn",
+                     "tests/conformance/native/net_http_url.tn",
+                     "tests/regression/nn/cross_entropy_extreme.tn",
+                     "tests/regression/tensor/gradient_finite_difference.tn",
+                     "tests/regression/tensor_bridge/roundtrip.tn",
+                     "tests/regression/sdk_ai/nn_model_inference.tn",
+                     "tests/regression/io/copy_errors.tn",
+                     "tests/regression/json/limits.tn",
+                     "tests/regression/runtime/time_exit.tn"):
+            exercise(case)
+        if sys.platform.startswith("linux") and Path("/dev/full").is_char_device():
+            exercise("tests/regression/package/support/device_full.tn")
+
+        for owner, field in (("Module", "kind"), ("Parameter", "references"), ("InferencePlan", "rank")):
+            source = project / "private.tn"
+            source.write_text(f'import "nn.model"\nfn inspect(m:*{owner}) -> int:\n    ret m.{field}\n'
+                              'fn main() -> int:\n    ret 0\n', encoding="utf-8")
+            result = subprocess.run([str(compiler), "check", str(source)], cwd=project, env=env,
+                                    capture_output=True, text=True, timeout=60)
+            diagnostic = f"cannot access private field '{field}' of struct '{owner}' outside its module"
+            assert result.returncode == 1 and diagnostic in result.stderr, result.stderr
+            checks.append(f"isolated nn.model blocks access to {owner}.{field}")
+
+        # Inject faults only in disposable installed sources. Keep the release
+        # archive and the application's public allocator and IO APIs unchanged.
+        def inject(name, original, replacement, suffix=""):
+            path = project / "lib" / name
+            code = path.read_text(encoding="utf-8")
+            assert original in code, (name, original)
+            path.write_text(code.replace(original, replacement) + suffix, encoding="utf-8")
+
+        for module in ("vec", "vector"):
+            inject(module + ".tn", "malloc(", "_test_alloc(", """
+let _fail_next:int = 0
+fn fail_once():
+    _fail_next = 1
+
+fn _test_alloc(n:int) -> *char:
+    if _fail_next != 0:
+        _fail_next = 0
+        ret 0 as *char
+    unsafe:
+        ret malloc(n)
+""")
+        inject("io/filesystem.tn", "if rename(src, dst) == 0:", "if false:")
+        inject("io/streams.tn", "fwrite((*sw).buf, 1, (*sw).buf_len, (*sw).h)",
+               "fwrite((*sw).buf, 1, (*sw).buf_len - 1, (*sw).h)")
+        exercise("tests/regression/package/support/failures.tn")
+
         changed = project / "lib/nn/core.tn"
         changed.write_text("// locally modified\n", encoding="utf-8")
         with contextlib.redirect_stdout(io.StringIO()):

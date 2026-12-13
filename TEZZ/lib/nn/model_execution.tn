@@ -1,0 +1,199 @@
+// Public forward modes and activation estimates.
+import "../vector.tn"
+import "tztensor"
+import "nn.recurrent"
+import "nn.model_types"
+import "nn.model_attention"
+import "nn.model_forward"
+import "nn.model_layers"
+import "nn.model_replication"
+import "nn.model_state"
+
+extern fn tn_dyn_tensor_read_shape(t:*char, dims:*int) -> int
+extern fn tn_dyn_tensor_create(dtype:int, rank:int, dims:*int, values:*char) -> *char
+extern fn tn_dyn_tensor_apply(op:int, dtype:int, a:*char, b:*char, c:*char) -> *char
+extern fn tn_dyn_tensor_retain(t:*char) -> *char
+extern fn tn_dyn_tensor_free(t:*char) -> int
+extern fn tn_dyn_tensor_track_buffer(t:*char) -> int
+extern fn tn_dyn_tensor_adjoint_buffer(t:*char) -> *char
+extern fn tn_dyn_tensor_f32_fill_view(t:*char, value:float) -> int
+
+// A single profile mask must have the same layout at every attention layer.
+fn _mask_heads(module:*Module) -> int:
+  if module == 0: ret -1
+  if nn.model_state._kind(module) == MODEL_ATTENTION: ret 0
+  if nn.model_state._kind(module) == MODEL_TRANSFORMER_DECODER: ret nn.model_state._p0(module)
+  let heads = -1
+  for i = 0; i < nn.model_state._inference_children(module).len; i++:
+    let child = _mask_heads(vector.vector_get<Child>(nn.model_state._inference_children(module),i).module)
+    if child == -2 || (child >= 0 && heads >= 0 && child != heads): ret -2
+    if child >= 0: heads = child
+  ret heads
+
+fn _export_output(module:*Module, out:*char) -> int:
+  if out == 0: ret 0
+  defer tn_dyn_tensor_free(out)
+  if nn.model_state._dtype(module) == MODEL_FP32: ret tztensor._compiler_f32_export(out)
+  let result = tn_dyn_tensor_apply(MODEL_CAST, MODEL_FP32, out, 0 as *char, 0 as *char)
+  result = nn.model_forward._record(nn.model_state.is_training(module), MODEL_CAST, result, out, 0 as *char, 0 as *char)
+  defer tn_dyn_tensor_free(result)
+  ret tztensor._compiler_f32_export(result)
+
+// Public tensors use the existing MODEL_FP32 SDK bridge. Module compute precision is independent.
+fn _expects_token_ids(module:*Module) -> bool:
+  if nn.model_state._kind(module) == MODEL_EMBEDDING: ret nn.model_state._p0(module) != 0
+  if nn.model_state._kind(module) != MODEL_SEQUENTIAL || nn.model_state._inference_children(module).len == 0: ret false
+  ret _expects_token_ids(nn.model_layers.sequential_child(module,0))
+
+fn _compute_input(module:*Module, input:int) -> *char:
+  if module == 0 || tztensor.tensor_device_index(input) != nn.model_state._ordinal(module): ret 0 as *char
+  let raw = tztensor._compiler_f32_import(input, tztensor.tensor_ndim(input))
+  if raw == 0 || nn.model_state._dtype(module) == MODEL_FP32 || _expects_token_ids(module): ret raw
+  defer tn_dyn_tensor_free(raw)
+  let compute = tn_dyn_tensor_apply(MODEL_CAST, nn.model_state._dtype(module), raw, 0 as *char, 0 as *char)
+  ret nn.model_forward._record(nn.model_state.is_training(module), MODEL_CAST, compute, raw, 0 as *char, 0 as *char)
+
+fn forward(module:*Module, input:int) -> int:
+  let compute = _compute_input(module, input)
+  if compute == 0: ret 0
+  defer tn_dyn_tensor_free(compute)
+  ret _export_output(module, nn.model_forward._forward(module, compute))
+
+fn free_recurrent_output(result:RecurrentOutput):
+  tztensor.tensor_free(result.output)
+  tztensor.tensor_free(result.hidden)
+  tztensor.tensor_free(result.cell)
+
+// Initial states are optional MODEL_FP32 [batch, hidden] tensors on the model device.
+fn forward_recurrent(module:*Module, input:int, initial_hidden:int, initial_cell:int) -> RecurrentOutput:
+  if module == 0 || !nn.model_state._is_recurrent(nn.model_state._kind(module)): ret RecurrentOutput{}
+  if nn.model_state._kind(module) != nn.recurrent.lstm_kind() && initial_cell != 0: ret RecurrentOutput{}
+  if initial_hidden != 0 && tztensor.tensor_device_index(initial_hidden) != nn.model_state._ordinal(module): ret RecurrentOutput{}
+  if initial_cell != 0 && tztensor.tensor_device_index(initial_cell) != nn.model_state._ordinal(module): ret RecurrentOutput{}
+  let compute = _compute_input(module, input)
+  defer tn_dyn_tensor_free(compute)
+  if compute == 0: ret RecurrentOutput{}
+  let h = tztensor._compiler_f32_import(initial_hidden, 2)
+  let c = tztensor._compiler_f32_import(initial_cell, 2)
+  defer tn_dyn_tensor_free(h)
+  defer tn_dyn_tensor_free(c)
+  if (initial_hidden != 0 && h == 0) || (initial_cell != 0 && c == 0): ret RecurrentOutput{}
+  let result = nn.model_forward._recurrent_run(module, compute, nn.recurrent.initial_state(h, c))
+  defer nn.recurrent.free_result(result)
+  if result.output == 0: ret RecurrentOutput{}
+  let output = _export_output(module, nn.model_forward._addon_output(module, tn_dyn_tensor_retain(result.output)))
+  let hidden = tztensor._compiler_f32_export(result.hidden)
+  let cell = tztensor._compiler_f32_export(result.cell)
+  let exported = RecurrentOutput{output:output, hidden:hidden, cell:cell}
+  if output == 0 || hidden == 0 || (result.cell != 0 && cell == 0):
+    free_recurrent_output(exported)
+    ret RecurrentOutput{}
+  ret exported
+
+// The mask follows the score layout, including the head axis when present.
+fn forward_attention_mask(module:*Module, input:int, allowed:*u8, count:int) -> int:
+  if module == 0 || (nn.model_state._kind(module) != MODEL_ATTENTION && nn.model_state._kind(module) != MODEL_TRANSFORMER_DECODER) || allowed == 0: ret 0
+  let compute = _compute_input(module, input)
+  if compute == 0: ret 0
+  defer tn_dyn_tensor_free(compute)
+  let mask = AttentionMask{allowed:allowed,count:count}
+  if !nn.model_attention._attention_mask_valid(compute,mask,_mask_heads(module)): ret 0
+  if nn.model_state._kind(module) == MODEL_TRANSFORMER_DECODER: ret _export_output(module,nn.model_forward._decoder_block(module,compute,mask,0))
+  ret _export_output(module, nn.model_attention._attention(module, compute, allowed, count))
+
+fn forward_indices(module:*Module, indices:*i32, count:int) -> int:
+  if module == 0 || count < 0 || (count > 0 && indices == 0): ret 0
+  let shape:[int;1] = [count]
+  let host = 0 as *char
+  unsafe:
+    host = tn_dyn_tensor_create(MODEL_I32, 1, &shape[0], indices as *char)
+  if host == 0: ret 0
+  defer tn_dyn_tensor_free(host)
+  let input = nn.model_layers._device(host, nn.model_state._ordinal(module))
+  if input == 0: ret 0
+  defer tn_dyn_tensor_free(input)
+  ret _export_output(module, nn.model_forward._forward(module, input))
+
+fn _estimate_activation(shape:*ActivationEstimate, copies:int) -> bool:
+  let count = 1
+  for axis = 0; axis < shape.rank; axis++:
+    let extent = shape.dimensions[axis]
+    if extent < 1 || extent > 268435456 / count: ret false
+    count = count * extent
+  let elements = count * copies
+  if shape.elements > 1152921504606846975 - elements: ret false
+  shape.elements = shape.elements + elements
+  ret true
+
+fn _estimate_window(extent:int, size:int, pad:int, stride:int) -> int:
+  if size < 1 || pad < 0 || pad > 2147483647 || stride < 1: ret 0
+  let available = extent + 2 * pad - size
+  if available < 0: ret 0
+  ret available / stride + 1
+
+// Predict data and saved activation sizes for the dense classifier and CNN layers.
+fn _estimate_layer(module:*Module, shape:*ActivationEstimate) -> bool:
+  let kind = nn.model_state._kind(module)
+  if kind == MODEL_SEQUENTIAL:
+    for i = 0; i < nn.model_state._inference_children(module).len; i++:
+      if !_estimate_layer(vector.vector_get<Child>(nn.model_state._inference_children(module), i).module, shape): ret false
+    ret true
+  if kind == MODEL_LINEAR || kind == MODEL_LORA_LINEAR:
+    let weights:[int;8]
+    unsafe:
+      if !nn.model_replication._matrix_shape(vector.vector_get<Slot>(nn.model_state._inference_slots(module),0).parameter,&weights[0]): ret false
+    let axis = shape.rank - 1
+    if shape.dimensions[axis] != weights[0]: ret false
+    if kind == MODEL_LORA_LINEAR:
+      let adapter:[int;8]
+      unsafe:
+        if tn_dyn_tensor_read_shape(nn.model_state._slot_value(module, 2), &adapter[0]) != 2: ret false
+      shape.dimensions[axis] = adapter[1]
+      if !_estimate_activation(shape, 1): ret false
+    shape.dimensions[axis] = weights[1]
+    if kind == MODEL_LORA_LINEAR && !_estimate_activation(shape, 2): ret false
+  else if kind == MODEL_CONV2D:
+    let filter:[int;8]
+    unsafe:
+      if tn_dyn_tensor_read_shape(nn.model_state._slot_value(module, 0), &filter[0]) != 4: ret false
+    if shape.rank != 4 || shape.dimensions[1] != filter[1]: ret false
+    shape.dimensions[1] = filter[0]
+    shape.dimensions[2] = _estimate_window(shape.dimensions[2], filter[2], nn.model_state._p0(module), nn.model_state._p1(module))
+    shape.dimensions[3] = _estimate_window(shape.dimensions[3], filter[3], nn.model_state._p0(module), nn.model_state._p1(module))
+  else if kind == MODEL_MAXPOOL:
+    if shape.rank != 4: ret false
+    shape.dimensions[2] = _estimate_window(shape.dimensions[2], nn.model_state._p0(module), 0, nn.model_state._p2(module))
+    shape.dimensions[3] = _estimate_window(shape.dimensions[3], nn.model_state._p1(module), 0, nn.model_state._p2(module))
+    // The typed pooling operation retains the winning positions.
+    if !_estimate_activation(shape, 1): ret false
+  else if kind == MODEL_FLATTEN_BATCH:
+    for axis = 2; axis < shape.rank; axis++:
+      shape.dimensions[1] = shape.dimensions[1] * shape.dimensions[axis]
+    if shape.rank == 1: shape.dimensions[1] = 1
+    shape.rank = 2
+  else if kind == MODEL_DROPOUT:
+    if !_estimate_activation(shape, 1): ret false
+  else if kind != MODEL_RELU && kind != MODEL_GELU && kind != MODEL_SIGMOID && kind != MODEL_SOFTMAX:
+    ret false
+  ret _estimate_activation(shape, 1)
+
+fn estimate_activations(module:*Module, shape:*ActivationEstimate) -> bool:
+  if module == 0 || shape == 0 || shape.rank < 1 || shape.rank > 8: ret false
+  shape.elements = 0
+  ret _estimate_activation(shape, 1) && _estimate_layer(module, shape)
+
+fn zero_and_track(module:*Module) -> int:
+  let states = nn.model_layers.state(module)
+  if states == 0: ret -1
+  defer nn.model_layers.free_state(states)
+  for i = 0; i < states.len; i++:
+    let item = vector.vector_get<NamedState>(states, i)
+    if item.canonical != i || !nn.model_state.parameter_trainable(item.parameter): continue
+    let value = nn.model_state.parameter_value(item.parameter)
+    if tn_dyn_tensor_track_buffer(value) != 0: ret -1
+    let gradient = tn_dyn_tensor_adjoint_buffer(value)
+    if gradient == 0: ret -1
+    let status = tn_dyn_tensor_f32_fill_view(gradient, 0.0)
+    tn_dyn_tensor_free(gradient)
+    if status != 0: ret -1
+  ret 0

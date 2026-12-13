@@ -1,0 +1,464 @@
+// Layer dispatch, adapters, recurrent execution and transformer decoding.
+import "../vector.tn"
+import "nn.tensor_ops"
+import "nn.spatial"
+import "nn.recurrent"
+import "nn.nf4"
+import "nn.moe"
+import "nn.model_types"
+import "nn.model_attention"
+import "nn.model_convolution"
+import "nn.model_layers"
+import "nn.model_normalization"
+import "nn.model_replication"
+import "nn.model_state"
+
+extern fn tn_dyn_tensor_read_shape(t:*char, dims:*int) -> int
+extern fn tn_dyn_tensor_apply(op:int, dtype:int, a:*char, b:*char, c:*char) -> *char
+extern fn tn_dyn_tensor_nf4_linear(input:*char, packed:*char, bias:*char) -> *char
+extern fn tn_dyn_tensor_q8_linear(input:*char, packed:*char, bias:*char, inputs:int) -> *char
+extern fn tn_dyn_tensor_q8_output_rows(input:*char, packed:*char, bias:*char, inputs:int) -> *char
+extern fn tn_dyn_tensor_int8_linear(input:*char, packed:*char, bias:*char, inner:int, relu:int) -> *char
+extern fn tn_dyn_tensor_affine_relu(input:*char, weight:*char, bias:*char) -> *char
+extern fn tn_dyn_tensor_vision(op:int, a:*char, b:*char, c:*char, p0:int, p1:int, p2:int) -> *char
+extern fn tn_dyn_tensor_norm(op:int, dtype:int, a:*char, b:*char, c:*char, epsilon:*float) -> *char
+extern fn tn_dyn_tensor_sdpa(op:int, dtype:int, q:*char, k:*char, v:*char, seed:*char, causal:int) -> *char
+extern fn tn_dyn_tensor_rope(op:int, input:*char, offset:int, base:*float) -> *char
+extern fn tn_dyn_tensor_select(op:int, input:*char, axis:int, indices:*char, values:*char) -> *char
+extern fn tn_dyn_tensor_reshape(t:*char, rank:int, dims:*int) -> *char
+extern fn tn_dyn_tensor_swap_axes(t:*char, first:int, second:int) -> *char
+extern fn tn_dyn_tensor_retain(t:*char) -> *char
+extern fn tn_dyn_tensor_free(t:*char) -> int
+
+fn _record(enabled:bool, op:int, out:*char, a:*char, b:*char, c:*char) -> *char:
+  ret nn.tensor_ops.record(enabled, op, out, a, b, c)
+
+fn _reshape(t:*char, rank:int, dims:*int, training:bool) -> *char:
+  let out = tn_dyn_tensor_reshape(t, rank, dims)
+  ret _record(training, MODEL_RESHAPE, out, t, 0 as *char, 0 as *char)
+
+fn _addon_output(module:*Module, output:*char) -> *char:
+  if output == 0 || nn.model_state._dtype(module) == MODEL_FP32: ret output
+  defer tn_dyn_tensor_free(output)
+  let none = 0 as *char
+  let cast = tn_dyn_tensor_apply(MODEL_CAST, nn.model_state._dtype(module), output, none, none)
+  ret _record(nn.model_state.is_training(module), MODEL_CAST, cast, output, none, none)
+
+fn _spatial_forward(module:*Module, input:*char, weight:*char, bias:*char) -> *char:
+  let x = nn.model_convolution._fp32(module, input)
+  let w = nn.model_convolution._fp32(module, weight)
+  let b = nn.model_convolution._fp32(module, bias)
+  defer tn_dyn_tensor_free(x)
+  defer tn_dyn_tensor_free(w)
+  defer tn_dyn_tensor_free(b)
+  if x == 0 || w == 0 || b == 0: ret 0 as *char
+  let ops = nn.tensor_ops.on(nn.model_state.is_training(module), nn.model_state._ordinal(module))
+  let result = nn.spatial.forward(ops, nn.model_state._spatial(module), x, w, b, nn.model_state._p0(module), nn.model_state._kind(module) == MODEL_TRANSPOSED_CONV)
+  ret _addon_output(module, result)
+
+fn _nf4_weight(module:*Module) -> *char:
+  let host = nn.nf4.decode(nn.model_state._slot_value(module, 0), nn.model_state._p0(module), nn.model_state._p1(module))
+  if host == 0: ret host
+  defer tn_dyn_tensor_free(host)
+  ret nn.model_layers._device(host, nn.model_state._ordinal(module))
+
+fn _adapter_base(module:*Module, input:*char, bias:*char) -> *char:
+  let none = 0 as *char
+  if nn.model_state._kind(module) == MODEL_QLORA_LINEAR:
+    let result = tn_dyn_tensor_nf4_linear(input, nn.model_state._slot_value(module, 0), bias)
+    ret _record(nn.model_state.is_training(module), MODEL_NF4_LINEAR, result, input, bias, none)
+  let weight = nn.model_convolution._fp32(module, nn.model_state._slot_value(module, 0))
+  defer tn_dyn_tensor_free(weight)
+  if weight == 0: ret none
+  let result = tn_dyn_tensor_apply(MODEL_LINEAR, MODEL_FP32, input, weight, bias)
+  ret _record(nn.model_state.is_training(module), MODEL_LINEAR, result, input, weight, bias)
+
+fn _lora_forward(module:*Module, input:*char) -> *char:
+  let none = 0 as *char
+  if nn.model_replication._rank(input) == 1:
+    let row:[int;2] = [1, nn.model_replication._size(input)]
+    unsafe:
+      let matrix = _reshape(input, 2, &row[0], nn.model_state.is_training(module))
+      if matrix == 0: ret none
+      defer tn_dyn_tensor_free(matrix)
+      let output = _lora_forward(module, matrix)
+      if output == 0: ret none
+      defer tn_dyn_tensor_free(output)
+      let shape:[int;1] = [nn.model_replication._size(output)]
+      ret _reshape(output, 1, &shape[0], nn.model_state.is_training(module))
+  let x = nn.model_convolution._fp32(module, input)
+  let bias = nn.model_convolution._fp32(module, nn.model_state._slot_value(module, 1))
+  let down = nn.model_convolution._fp32(module, nn.model_state._slot_value(module, 2))
+  let up = nn.model_convolution._fp32(module, nn.model_state._slot_value(module, 3))
+  defer tn_dyn_tensor_free(x)
+  defer tn_dyn_tensor_free(bias)
+  defer tn_dyn_tensor_free(down)
+  defer tn_dyn_tensor_free(up)
+  if x == 0 || bias == 0 || down == 0 || up == 0: ret none
+  let ops = nn.tensor_ops.on(nn.model_state.is_training(module), nn.model_state._ordinal(module))
+  let base = _adapter_base(module, x, bias)
+  defer tn_dyn_tensor_free(base)
+  let narrow = nn.tensor_ops.matmul(ops, x, down)
+  defer tn_dyn_tensor_free(narrow)
+  let adapter = nn.tensor_ops.matmul(ops, narrow, up)
+  defer tn_dyn_tensor_free(adapter)
+  let scale = nn.tensor_ops.scalar(ops, nn.model_state._epsilon(module) as f32)
+  defer tn_dyn_tensor_free(scale)
+  let delta = nn.tensor_ops.mul(ops, adapter, scale)
+  defer tn_dyn_tensor_free(delta)
+  ret _addon_output(module, nn.tensor_ops.add(ops, base, delta))
+
+// Build a standalone MODEL_FP32 affine layer for inference and ordinary weight export.
+fn merge_lora(module:*Module) -> *Module:
+  let none = 0 as *char
+  let failed = 0 as *Module
+  if module == 0 || (nn.model_state._kind(module) != MODEL_LORA_LINEAR && nn.model_state._kind(module) != MODEL_QLORA_LINEAR): ret failed
+  let w = none
+  if nn.model_state._kind(module) == MODEL_QLORA_LINEAR: w = _nf4_weight(module)
+  else: w = tn_dyn_tensor_apply(MODEL_CAST, MODEL_FP32, nn.model_state._slot_value(module, 0), none, none)
+  let b = nn.model_state._own_parameter(tn_dyn_tensor_apply(MODEL_CAST, MODEL_FP32, nn.model_state._slot_value(module, 1), none, none), false, false)
+  let a = tn_dyn_tensor_apply(MODEL_CAST, MODEL_FP32, nn.model_state._slot_value(module, 2), none, none)
+  let c = tn_dyn_tensor_apply(MODEL_CAST, MODEL_FP32, nn.model_state._slot_value(module, 3), none, none)
+  defer tn_dyn_tensor_free(w)
+  defer nn.model_state.parameter_release(b)
+  defer tn_dyn_tensor_free(a)
+  defer tn_dyn_tensor_free(c)
+  if w == 0 || b == 0 || a == 0 || c == 0: ret failed
+  let ops = nn.tensor_ops.on(false, nn.model_state._ordinal(module))
+  let product = nn.tensor_ops.matmul(ops, a, c)
+  let scale = nn.tensor_ops.scalar(ops, nn.model_state._epsilon(module) as f32)
+  defer tn_dyn_tensor_free(product)
+  defer tn_dyn_tensor_free(scale)
+  let delta = nn.tensor_ops.mul(ops, product, scale)
+  defer tn_dyn_tensor_free(delta)
+  let merged = nn.model_state._own_parameter(nn.tensor_ops.add(ops, w, delta), false, false)
+  defer nn.model_state.parameter_release(merged)
+  let result = nn.model_layers.linear(merged, b)
+  nn.model_state.train(result, false)
+  ret result
+
+fn _recurrent_run(module:*Module, input:*char, initial:CellState) -> RecurrentResult:
+  let x = nn.model_convolution._fp32(module, input)
+  let wx = nn.model_convolution._fp32(module, nn.model_state._slot_value(module, 0))
+  let wh = nn.model_convolution._fp32(module, nn.model_state._slot_value(module, 1))
+  let bx = nn.model_convolution._fp32(module, nn.model_state._slot_value(module, 2))
+  let bh = nn.model_convolution._fp32(module, nn.model_state._slot_value(module, 3))
+  defer tn_dyn_tensor_free(x)
+  defer tn_dyn_tensor_free(wx)
+  defer tn_dyn_tensor_free(wh)
+  defer tn_dyn_tensor_free(bx)
+  defer tn_dyn_tensor_free(bh)
+  let failed:RecurrentResult
+  if x == 0 || wx == 0 || wh == 0 || bx == 0 || bh == 0: ret failed
+  let ops = nn.tensor_ops.on(nn.model_state.is_training(module), nn.model_state._ordinal(module))
+  let weights = nn.recurrent.parameters(wx, wh, bx, bh)
+  ret nn.recurrent.forward(ops, nn.model_state._kind(module), x, weights, initial, nn.model_state._p1(module) != 0, nn.model_state._p0(module) != 0)
+
+fn _bidirectional_forward(module:*Module, input:*char) -> *char:
+  let forward_layer = nn.model_attention._child(module, "forward")
+  let reverse_layer = nn.model_attention._child(module, "reverse")
+  let none = 0 as *char
+  if forward_layer == 0 || reverse_layer == 0 || nn.model_state._p0(forward_layer) != nn.model_state._p0(reverse_layer): ret none
+  let left = _recurrent_run(forward_layer, input, nn.recurrent.initial_state(0 as *char, 0 as *char))
+  let right = _recurrent_run(reverse_layer, input, nn.recurrent.initial_state(0 as *char, 0 as *char))
+  defer nn.recurrent.free_result(left)
+  defer nn.recurrent.free_result(right)
+  if left.output == 0 || right.output == 0: ret none
+  let a:[int;8]
+  let b:[int;8]
+  let ops = nn.tensor_ops.on(nn.model_state.is_training(module), nn.model_state._ordinal(module))
+  unsafe:
+    let rank = tn_dyn_tensor_read_shape(left.output, &a[0])
+    if rank < 2 || tn_dyn_tensor_read_shape(right.output, &b[0]) != rank: ret none
+    let axis = rank - 1
+    let left_width = a[axis]
+    a[axis] = left_width + b[axis]
+    let blank = nn.tensor_ops.zeros(ops, rank, &a[0])
+    defer tn_dyn_tensor_free(blank)
+    let front = nn.tensor_ops.scatter(ops, blank, left.output, axis, 0, 1, left_width)
+    defer tn_dyn_tensor_free(front)
+    let result = nn.tensor_ops.scatter(ops, front, right.output, axis, left_width, 1, b[axis])
+    ret _addon_output(module, result)
+
+fn _standard_kernel(module:*Module, input:*char, a:*char, b:*char, dtype:int) -> *char:
+  let kind = nn.model_state._kind(module)
+  let none = 0 as *char
+  let out = none
+  if kind == MODEL_LINEAR && nn.model_state._p2(module) == 1:
+    if !nn.model_state.is_training(module) && dtype == MODEL_FP32 && nn.model_replication._size(input) > 0:
+      ret tn_dyn_tensor_affine_relu(input,a,b)
+    let linear = _record(nn.model_state.is_training(module),MODEL_LINEAR,tn_dyn_tensor_apply(MODEL_LINEAR,dtype,input,a,b),input,a,b)
+    ret _relu_owned(module,linear,dtype)
+  if kind == MODEL_CONV2D:
+    out = tn_dyn_tensor_vision(MODEL_CONV2D, input, a, b, nn.model_state._p0(module), nn.model_state._p1(module), 0)
+  else if kind == MODEL_MAXPOOL:
+    out = tn_dyn_tensor_vision(MODEL_MAXPOOL, input, none, none, nn.model_state._p0(module), nn.model_state._p1(module), nn.model_state._p2(module))
+  else if kind == MODEL_LAYER_NORM || kind == MODEL_RMS_NORM:
+    let epsilon = nn.model_state._epsilon(module)
+    unsafe:
+      out = tn_dyn_tensor_norm(kind, dtype, input, a, b, &epsilon)
+  else:
+    out = tn_dyn_tensor_apply(kind, dtype, input, a, b)
+  ret _record(nn.model_state.is_training(module), kind, out, input, a, b)
+
+fn _relu_owned(module:*Module, value:*char, dtype:int) -> *char:
+  let none = 0 as *char
+  defer tn_dyn_tensor_free(value)
+  ret _record(nn.model_state.is_training(module),MODEL_RELU,tn_dyn_tensor_apply(MODEL_RELU,dtype,value,none,none),value,none,none)
+
+fn _cast_compute(module:*Module, input:*char, dtype:int) -> *char:
+  if input == 0: ret input
+  let none = 0 as *char
+  let out = tn_dyn_tensor_apply(MODEL_CAST, dtype, input, none, none)
+  ret _record(nn.model_state.is_training(module), MODEL_CAST, out, input, none, none)
+
+fn _overridden_kernel(module:*Module, input:*char, a:*char, b:*char) -> *char:
+  let dtype = nn.model_state._compute_dtype(module)
+  let x = _cast_compute(module, input, dtype)
+  let w = _cast_compute(module, a, dtype)
+  let bias = _cast_compute(module, b, dtype)
+  defer tn_dyn_tensor_free(x)
+  defer tn_dyn_tensor_free(w)
+  defer tn_dyn_tensor_free(bias)
+  if x == 0 || (a != 0 && w == 0) || (b != 0 && bias == 0): ret 0 as *char
+  let result = _standard_kernel(module, x, w, bias, dtype)
+  defer tn_dyn_tensor_free(result)
+  ret _cast_compute(module, result, nn.model_state._dtype(module))
+
+fn _decoder_op(module:*Module, op:int, a:*char, b:*char) -> *char:
+  let none = 0 as *char
+  let result = tn_dyn_tensor_apply(op,nn.model_state._dtype(module),a,b,none)
+  ret _record(nn.model_state.is_training(module),op,result,a,b,none)
+
+fn _decoder_child(module:*Module, name:str, input:*char) -> *char:
+  let child = nn.model_attention._child(module,name)
+  if child == 0 || input == 0: ret 0 as *char
+  ret _forward(child,input)
+
+fn _decoder_rotate(module:*Module, input:*char, position:int) -> *char:
+  let base = nn.model_state._epsilon(module)
+  unsafe:
+    let rotated = tn_dyn_tensor_rope(MODEL_ROPE,input,position,&base)
+    ret _record(nn.model_state.is_training(module),MODEL_ROPE,rotated,input,0 as *char,0 as *char)
+
+fn _decoder_heads(module:*Module, input:*char, heads:int, norm:*Module, rotate:bool, position:int) -> *char:
+  let none = 0 as *char
+  let dims:[int;8]
+  unsafe:
+    if tn_dyn_tensor_read_shape(input,&dims[0]) != 3 || dims[2] != heads * nn.model_state._p2(module): ret none
+    let arranged:*char
+    if nn.model_state.is_training(module):
+      let transposed = _decoder_op(module,MODEL_TRANSPOSE,input,none)
+      defer tn_dyn_tensor_free(transposed)
+      let head_shape:[int;4] = [dims[0],heads,nn.model_state._p2(module),dims[1]]
+      let expanded = _reshape(transposed,4,&head_shape[0],true)
+      defer tn_dyn_tensor_free(expanded)
+      arranged = _decoder_op(module,MODEL_TRANSPOSE,expanded,none)
+    else:
+      let head_shape:[int;4] = [dims[0],dims[1],heads,nn.model_state._p2(module)]
+      let expanded = tn_dyn_tensor_reshape(input,4,&head_shape[0])
+      defer tn_dyn_tensor_free(expanded)
+      arranged = tn_dyn_tensor_swap_axes(expanded,1,2)
+    if norm != 0:
+      let normalized = _forward(norm,arranged)
+      tn_dyn_tensor_free(arranged)
+      arranged = normalized
+    if arranged == 0 || !rotate: ret arranged
+    defer tn_dyn_tensor_free(arranged)
+    ret _decoder_rotate(module,arranged,position)
+
+fn _decoder_project(module:*Module, input:*char, position:int, rotate:bool) -> DecoderProjection:
+  let none = 0 as *char
+  let norm = _decoder_child(module,"attention_norm",input)
+  defer tn_dyn_tensor_free(norm)
+  if norm == 0: ret DecoderProjection{}
+  let q_projection = _decoder_child(module,"query",norm)
+  let k_projection = _decoder_child(module,"key",norm)
+  let v_projection = _decoder_child(module,"value",norm)
+  defer tn_dyn_tensor_free(q_projection)
+  defer tn_dyn_tensor_free(k_projection)
+  defer tn_dyn_tensor_free(v_projection)
+  let no_norm:*Module
+  ret DecoderProjection{query:_decoder_heads(module,q_projection,nn.model_state._p0(module),nn.model_attention._child(module,"query_norm"),rotate,position),key:_decoder_heads(module,k_projection,nn.model_state._p1(module),nn.model_attention._child(module,"key_norm"),rotate,position),value:_decoder_heads(module,v_projection,nn.model_state._p1(module),no_norm,false,position)}
+
+fn _free_decoder_projection(projected:DecoderProjection):
+  tn_dyn_tensor_free(projected.query)
+  tn_dyn_tensor_free(projected.key)
+  tn_dyn_tensor_free(projected.value)
+
+fn _decoder_cached_attention(projected:DecoderProjection, keys:*char, values:*char, position:int) -> *char:
+  ret tn_dyn_tensor_sdpa(MODEL_SDPA,MODEL_FP32,projected.query,keys,values,0 as *char,position+1)
+
+fn _decoder_input_mode(module:*Module) -> int:
+  if nn.model_state._kind(module) == MODEL_EMBEDDING && nn.model_state._p0(module) == 1: ret 1
+  if nn.model_state._kind(module) == MODEL_LINEAR || nn.model_state._kind(module) == MODEL_PACKED_AFFINE: ret 0
+  ret -1
+
+fn _decoder_output_valid(norm:*Module, logits:*Module) -> bool:
+  ret nn.model_state._kind(norm) == MODEL_RMS_NORM && (nn.model_state._kind(logits) == MODEL_LINEAR || nn.model_state._kind(logits) == MODEL_PACKED_AFFINE)
+
+fn _decoder_projection_shape(module:*Module, dims:*int) -> bool:
+  if nn.model_state._kind(module) == MODEL_PACKED_AFFINE:
+    dims[0] = nn.model_state._p0(module)
+    dims[1] = nn.model_state._p1(module)
+    ret true
+  ret nn.model_replication._matrix_shape(vector.vector_get<Slot>(nn.model_state._inference_slots(module),0).parameter,dims)
+
+fn _decoder_block_valid(module:*Module, width:int) -> bool:
+  if nn.model_state._kind(module) != MODEL_TRANSFORMER_DECODER || !nn.model_replication._inference_children_valid(module): ret false
+  if nn.model_state._experts(module) != 0 && nn.moe.width(nn.model_state._experts(module)) != width: ret false
+  let query = nn.model_attention._child(module,"query")
+  let projection = nn.model_attention._child(module,"projection")
+  if query == 0 || projection == 0: ret false
+  let dims:[int;8]
+  let attention_width = nn.model_state._p0(module)*nn.model_state._p2(module)
+  unsafe:
+    if !_decoder_projection_shape(query,&dims[0]) || dims[0] != width || dims[1] != attention_width: ret false
+    if !_decoder_projection_shape(projection,&dims[0]) || dims[0] != attention_width || dims[1] != width: ret false
+  let query_norm = nn.model_attention._child(module,"query_norm")
+  let key_norm = nn.model_attention._child(module,"key_norm")
+  if query_norm == 0: ret true
+  ret nn.model_replication._size(nn.model_state._slot_value(query_norm,0)) == nn.model_state._p2(module) && nn.model_replication._size(nn.model_state._slot_value(key_norm,0)) == nn.model_state._p2(module)
+
+fn _decoder_attention(module:*Module, input:*char, mask:AttentionMask, first:int) -> *char:
+  let none = 0 as *char
+  let projected = _decoder_project(module,input,0,true)
+  defer _free_decoder_projection(projected)
+  let q = projected.query
+  let k = projected.key
+  let v = projected.value
+  let attention = none
+  if mask.allowed != 0:
+    attention = nn.model_attention._masked_attention(module,q,k,v,mask,first)
+  else:
+    let scored = tn_dyn_tensor_sdpa(MODEL_SDPA,nn.model_state._dtype(module),q,k,v,none,1)
+    attention = _record(nn.model_state.is_training(module),MODEL_SDPA,scored,q,k,v)
+  defer tn_dyn_tensor_free(attention)
+  ret _decoder_attention_output(module,attention)
+
+fn _decoder_attention_output(module:*Module, attention:*char) -> *char:
+  let none = 0 as *char
+  let dims:[int;8]
+  unsafe:
+    if tn_dyn_tensor_read_shape(attention,&dims[0]) != 4: ret none
+    if !nn.model_state.is_training(module):
+      let ordered = tn_dyn_tensor_swap_axes(attention,1,2)
+      defer tn_dyn_tensor_free(ordered)
+      let shape:[int;3] = [dims[0],dims[2],dims[1]*dims[3]]
+      let combined = tn_dyn_tensor_reshape(ordered,3,&shape[0])
+      defer tn_dyn_tensor_free(combined)
+      ret _decoder_child(module,"projection",combined)
+    let transposed = _decoder_op(module,MODEL_TRANSPOSE,attention,none)
+    defer tn_dyn_tensor_free(transposed)
+    let flat_shape:[int;3] = [dims[0],dims[1]*dims[3],dims[2]]
+    let packed = _reshape(transposed,3,&flat_shape[0],nn.model_state.is_training(module))
+    defer tn_dyn_tensor_free(packed)
+    let combined = _decoder_op(module,MODEL_TRANSPOSE,packed,none)
+    defer tn_dyn_tensor_free(combined)
+    ret _decoder_child(module,"projection",combined)
+
+fn _decoder_block(module:*Module, input:*char, mask:AttentionMask, first:int) -> *char:
+  let attention = _decoder_attention(module,input,mask,first)
+  defer tn_dyn_tensor_free(attention)
+  ret _decoder_residual(module,input,attention)
+
+fn _decoder_residual(module:*Module, input:*char, attention:*char) -> *char:
+  let none = 0 as *char
+  if attention == 0 || (nn.model_state.is_training(module) && nn.model_state._experts(module) != 0): ret none
+  let residual = _decoder_op(module,MODEL_ADD,input,attention)
+  defer tn_dyn_tensor_free(residual)
+  let norm = _decoder_child(module,"feedforward_norm",residual)
+  defer tn_dyn_tensor_free(norm)
+  if nn.model_state._experts(module) != 0:
+    let mixed = nn.moe.forward(nn.model_state._experts(module),norm)
+    defer tn_dyn_tensor_free(mixed)
+    if mixed == 0: ret none
+    ret _decoder_op(module,MODEL_ADD,residual,mixed)
+  let gate = _decoder_child(module,"gate",norm)
+  let up = _decoder_child(module,"up",norm)
+  defer tn_dyn_tensor_free(gate)
+  defer tn_dyn_tensor_free(up)
+  if gate == 0 || up == 0: ret none
+  let sigmoid = _decoder_op(module,MODEL_SIGMOID,gate,none)
+  defer tn_dyn_tensor_free(sigmoid)
+  let silu = _decoder_op(module,MODEL_MUL,gate,sigmoid)
+  defer tn_dyn_tensor_free(silu)
+  let hidden = _decoder_op(module,MODEL_MUL,silu,up)
+  defer tn_dyn_tensor_free(hidden)
+  let output = _decoder_child(module,"down",hidden)
+  defer tn_dyn_tensor_free(output)
+  if output == 0: ret none
+  ret _decoder_op(module,MODEL_ADD,residual,output)
+
+fn _forward(module:*Module, input:*char) -> *char:
+  let none = 0 as *char
+  let kind = nn.model_state._kind(module)
+  if kind == MODEL_SEQUENTIAL:
+    let children = nn.model_state._inference_children(module)
+    let current = tn_dyn_tensor_retain(input)
+    for i = 0; i < children.len && current != 0; i++:
+      let next = _forward(vector.vector_get<Child>(children, i).module, current)
+      tn_dyn_tensor_free(current)
+      current = next
+    ret current
+  if kind == MODEL_DROPOUT: ret nn.model_state._dropout(module, input)
+  if kind == MODEL_ATTENTION: ret nn.model_attention._attention(module, input, 0 as *u8, 0)
+  if kind == MODEL_TRANSFORMER_DECODER: ret _decoder_block(module,input,AttentionMask{},0)
+  if kind == MODEL_BATCH_NORM: ret nn.model_normalization._batch_norm(module, input)
+  if kind == MODEL_LORA_LINEAR || kind == MODEL_QLORA_LINEAR: ret _lora_forward(module, input)
+  if kind == MODEL_PACKED_AFFINE:
+    ret tn_dyn_tensor_nf4_linear(input,nn.model_state._slot_value(module,0),nn.model_state._slot_value(module,1))
+  if kind == MODEL_BIDIRECTIONAL: ret _bidirectional_forward(module, input)
+  if nn.model_state._is_recurrent(kind):
+    let result = _recurrent_run(module, input, nn.recurrent.initial_state(0 as *char, 0 as *char))
+    defer nn.recurrent.free_result(result)
+    ret _addon_output(module, tn_dyn_tensor_retain(result.output))
+  let slots = nn.model_state._inference_slots(module)
+  if kind == MODEL_EMBEDDING:
+    let parameter = vector.vector_get<Slot>(slots, 0).parameter
+    if nn.model_state._p0(module) != 0: ret nn.model_layers._embed_tokens(module,parameter,input)
+    let table = nn.model_state.parameter_value(parameter)
+    let gathered = tn_dyn_tensor_select(MODEL_GATHER, table, 0, input, none)
+    ret _record(nn.model_state.is_training(module), MODEL_GATHER, gathered, table, none, none)
+  if kind == MODEL_FLATTEN_BATCH:
+    let dims:[int;8]
+    unsafe:
+      let rank = tn_dyn_tensor_read_shape(input, &dims[0])
+      if rank < 1: ret none
+      let shape:[int;2] = [dims[0], 1]
+      for axis = 1; axis < rank; axis++:
+        shape[1] = shape[1] * dims[axis]
+      ret _reshape(input, 2, &shape[0], nn.model_state.is_training(module))
+  let a = none
+  let b = none
+  if slots.len > 0: a = nn.model_state.parameter_value(vector.vector_get<Slot>(slots, 0).parameter)
+  if slots.len > 1: b = nn.model_state.parameter_value(vector.vector_get<Slot>(slots, 1).parameter)
+  if kind == MODEL_LINEAR:
+    let weight = vector.vector_get<Slot>(slots,0).parameter
+    if nn.model_state._q8_rows(weight) != 0: ret _q8_affine(module,weight,b,input)
+  if kind == MODEL_CONV1D: ret nn.model_convolution._conv1d(module, input, a, b)
+  if kind == MODEL_CONV_CONFIG: ret nn.model_convolution._conv_config(module, input, a, b)
+  if kind == MODEL_SPATIAL_CONV || kind == MODEL_TRANSPOSED_CONV: ret _spatial_forward(module, input, a, b)
+  let compute = nn.model_state._compute_dtype(module)
+  let dtype = nn.model_state._dtype(module)
+  if compute != 0 && compute != dtype:
+    ret _overridden_kernel(module, input, a, b)
+  ret _standard_kernel(module, input, a, b, dtype)
+
+fn _q8_affine(module:*Module, weight:*Parameter, bias:*char, input:*char) -> *char:
+  let none = 0 as *char
+  if !nn.model_state.is_training(module) && nn.model_state._dtype(module) == MODEL_FP32 && nn.model_state._compute_dtype(module) == 0:
+    if nn.model_state._int8_dot(weight): ret tn_dyn_tensor_int8_linear(input,nn.model_state.parameter_value(weight),bias,nn.model_state._q8_rows(weight),nn.model_state._p2(module))
+    let output:*char
+    if nn.model_state._q8_output_rows(weight): output = tn_dyn_tensor_q8_output_rows(input,nn.model_state.parameter_value(weight),bias,nn.model_state._q8_rows(weight))
+    else: output = tn_dyn_tensor_q8_linear(input,nn.model_state.parameter_value(weight),bias,nn.model_state._q8_rows(weight))
+    if nn.model_state._p2(module) == 1: ret _relu_owned(module,output,MODEL_FP32)
+    ret output
+  let dense = nn.model_replication._dense_parameter(weight,nn.model_state._ordinal(module))
+  defer tn_dyn_tensor_free(dense)
+  if dense == 0: ret none
+  if nn.model_state._compute_dtype(module) != 0 && nn.model_state._compute_dtype(module) != nn.model_state._dtype(module):
+    ret _overridden_kernel(module,input,dense,bias)
+  let cast = _cast_compute(module,dense,nn.model_state._dtype(module))
+  defer tn_dyn_tensor_free(cast)
+  ret _standard_kernel(module,input,cast,bias,nn.model_state._dtype(module))

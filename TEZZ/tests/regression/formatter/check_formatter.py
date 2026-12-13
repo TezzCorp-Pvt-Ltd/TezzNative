@@ -147,6 +147,9 @@ def main():
             lint = run("lint", path, status=1)
             message = "unknown name 'unknown_result'"
             assert ":2:9: tezzc error: " + message in lint.stderr, lint.stderr
+            incomplete = broken.replace("unknown_result", "(")
+            path.write_bytes(incomplete.encode())
+            assert ":2:10: tezzc error: expected expression" in run("lint", path, status=1).stderr
             path.write_bytes(fixed.encode())
             run("lint", path)
 
@@ -165,7 +168,7 @@ def main():
             send("initialized", {})
             send("textDocument/didOpen", {"textDocument": {
                 "uri": uri, "version": 1, "languageId": "tezznative", "text": broken}})
-            for version, text in ((2, fixed), (3, broken)):
+            for version, text in ((2, fixed), (3, incomplete), (4, fixed), (5, broken)):
                 send("textDocument/didChange", {"textDocument": {"uri": uri, "version": version},
                                                 "contentChanges": [{"text": text}]})
             send("textDocument/didClose", {"textDocument": {"uri": uri}})
@@ -185,9 +188,12 @@ def main():
             assert replies[0]["id"] == 1 and replies[0]["result"]["capabilities"]["textDocumentSync"]["change"] == 1
             assert replies[-1]["id"] == 2 and replies[-1]["result"] is None
             updates = [r["params"] for r in replies if r.get("method") == "textDocument/publishDiagnostics"]
-            assert [u.get("version") for u in updates] == [1, 2, 3, None], updates
+            assert [u.get("version") for u in updates] == [1, 2, 3, 4, 5, None], updates
             assert all(u["uri"] == uri for u in updates)
-            for update in updates[::2]:
+            syntax, = updates[2]["diagnostics"]
+            assert syntax["severity"] == 1 and syntax["message"] == "expected expression", syntax
+            assert syntax["range"]["start"] == {"line": 1, "character": 9}, syntax
+            for update in updates[::4]:
                 error, = update["diagnostics"]
                 assert error["severity"] == 1 and error["message"] == message, error
                 assert error["range"]["start"] == {"line": 1, "character": 8}

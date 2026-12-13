@@ -1,0 +1,244 @@
+// Split CPU and CUDA forward execution across microbatches.
+import "../vector.tn"
+import "nn.tensor_ops"
+import "nn.model_types"
+import "nn.model_attention"
+import "nn.model_convolution"
+import "nn.model_forward"
+import "nn.model_layers"
+import "nn.model_normalization"
+import "nn.model_replication"
+import "nn.model_state"
+
+extern fn tn_dyn_tensor_sdpa(op:int, dtype:int, q:*char, k:*char, v:*char, seed:*char, causal:int) -> *char
+extern fn tn_dyn_tensor_retain(t:*char) -> *char
+extern fn tn_dyn_tensor_free(t:*char) -> int
+
+fn _chunk_module(cpu:*Module, cuda:*Module, gpu:bool) -> *Module:
+  if gpu: ret cuda
+  ret cpu
+
+fn _free_chunks(chunks:*Vector<TensorChunk>):
+  if chunks == 0: ret
+  for i = 0; i < chunks.len; i++:
+    tn_dyn_tensor_free(vector.vector_get<TensorChunk>(chunks,i).value)
+  vector.vector_free<TensorChunk>(chunks)
+
+fn _replace_chunk(chunk:*TensorChunk, value:*char) -> int:
+  if value == 0: ret -1
+  tn_dyn_tensor_free(chunk.value)
+  chunk.value = value
+  ret 0
+
+fn _sum_owned(ops:TensorOps, total:*char, term:*char) -> *char:
+  if total == 0: ret term
+  let result = nn.tensor_ops.add(ops,total,term)
+  tn_dyn_tensor_free(total)
+  tn_dyn_tensor_free(term)
+  ret result
+
+fn _column_average(ops:TensorOps, values:*char, rows:int, total:int) -> *char:
+  let weights = nn.model_layers._flat_f32(rows,1.0 / (total as float),ops.ordinal)
+  defer tn_dyn_tensor_free(weights)
+  let shape:[int;2] = [1,rows]
+  unsafe:
+    let row = nn.tensor_ops.reshape(nn.tensor_ops.on(false,ops.ordinal),weights,2,&shape[0])
+    defer tn_dyn_tensor_free(row)
+    ret nn.tensor_ops.matmul(ops,row,values)
+
+fn _free_norm_chunks(chunks:*Vector<NormChunk>):
+  if chunks == 0: ret
+  for i = 0; i < chunks.len; i++:
+    let part = vector.vector_get<NormChunk>(chunks,i)
+    tn_dyn_tensor_free(part.matrix.data)
+    tn_dyn_tensor_free(part.centered)
+  vector.vector_free<NormChunk>(chunks)
+
+fn _free_split(values:TensorSplit):
+  tn_dyn_tensor_free(values.cpu)
+  tn_dyn_tensor_free(values.cuda)
+
+// Each partial reduction is divided by the effective row count, including spatial rows.
+fn _chunk_average(parts:*Vector<NormChunk>, total:int, ordinal:int, squares:bool) -> TensorSplit:
+  let sums:TensorSplit
+  for i = 0; i < parts.len; i++:
+    let part = vector.vector_get<NormChunk>(parts,i)
+    let device = -1
+    if part.gpu: device = ordinal
+    let ops = nn.tensor_ops.on(true,device)
+    let values = tn_dyn_tensor_retain(part.matrix.data)
+    if squares:
+      tn_dyn_tensor_free(values)
+      values = nn.tensor_ops.mul(ops,part.centered,part.centered)
+    let partial = _column_average(ops,values,part.matrix.shape[0]*part.matrix.spatial,total)
+    tn_dyn_tensor_free(values)
+    if partial == 0:
+      _free_split(sums)
+      ret TensorSplit{}
+    if part.gpu:
+      sums.cuda = _sum_owned(ops,sums.cuda,partial)
+      if sums.cuda != 0: continue
+    else:
+      sums.cpu = _sum_owned(ops,sums.cpu,partial)
+      if sums.cpu != 0: continue
+    _free_split(sums)
+    ret TensorSplit{}
+  let aggregate = sums.cpu
+  if ordinal >= 0:
+    let downloaded = nn.tensor_ops.copy_to(sums.cuda,-1)
+    tn_dyn_tensor_free(sums.cuda)
+    if downloaded == 0:
+      tn_dyn_tensor_free(aggregate)
+      ret TensorSplit{}
+    aggregate = _sum_owned(nn.tensor_ops.on(true,-1),aggregate,downloaded)
+  let result = TensorSplit{cpu:aggregate}
+  if ordinal >= 0: result.cuda = nn.tensor_ops.copy_to(aggregate,ordinal)
+  ret result
+
+fn _batch_running(module:*Module, mean:*char, variance:*char, channels:int) -> int:
+  let running_mean = vector.vector_get<Slot>(nn.model_state._inference_slots(module),2).parameter
+  let running_variance = vector.vector_get<Slot>(nn.model_state._inference_slots(module),3).parameter
+  ret nn.model_normalization._update_running(module,running_mean,running_variance,mean,variance,channels)
+
+fn _chunk_batch_norm(cpu:*Module, cuda:*Module, chunks:*Vector<TensorChunk>) -> int:
+  let parts = vector.vector_new<NormChunk>()
+  defer _free_norm_chunks(parts)
+  if parts == 0 || vector.vector_reserve<NormChunk>(parts,chunks.len) != 0: ret -1
+  let total = 0
+  let channels = 0
+  let ordinal = nn.model_state.device(cuda)
+  for i = 0; i < chunks.len; i++:
+    let chunk = vector.vector_get<TensorChunk>(chunks,i)
+    let module = _chunk_module(cpu,cuda,chunk.gpu)
+    let matrix = nn.model_normalization._prepare_batch_matrix(module,chunk.value)
+    if i == 0: channels = matrix.shape[1]
+    let part = NormChunk{matrix:matrix,gpu:chunk.gpu}
+    unsafe:
+      if matrix.data == 0 || matrix.shape[1] != channels || vector.vector_push<NormChunk>(parts,&part) != 0:
+        tn_dyn_tensor_free(matrix.data)
+        ret -1
+    total = total + matrix.shape[0] * matrix.spatial
+  if cuda == 0: ordinal = -1
+  let mean = _chunk_average(parts,total,ordinal,false)
+  defer _free_split(mean)
+  if mean.cpu == 0 || (cuda != 0 && mean.cuda == 0): ret -1
+  for i = 0; i < parts.len; i++:
+    let part = vector.vector_get<NormChunk>(parts,i)
+    let module = _chunk_module(cpu,cuda,part.gpu)
+    let average = mean.cpu
+    if part.gpu: average = mean.cuda
+    part.centered = nn.tensor_ops.sub(nn.tensor_ops.on(true,nn.model_state._ordinal(module)),part.matrix.data,average)
+    if part.centered == 0: ret -1
+  let variance = _chunk_average(parts,total,ordinal,true)
+  defer _free_split(variance)
+  if variance.cpu == 0 || (cuda != 0 && variance.cuda == 0): ret -1
+  let reference = _chunk_module(cpu,cuda,cpu == 0)
+  let inverse = nn.tensor_ops.inverse_std_cpu(variance.cpu,nn.model_state._epsilon(reference))
+  let device_inverse = 0 as *char
+  if cuda != 0: device_inverse = nn.tensor_ops.copy_to(inverse,ordinal)
+  defer tn_dyn_tensor_free(inverse)
+  defer tn_dyn_tensor_free(device_inverse)
+  if inverse == 0 || (cuda != 0 && device_inverse == 0): ret -1
+  if cpu != 0 && _batch_running(cpu,mean.cpu,variance.cpu,channels) != 0: ret -1
+  if cuda != 0 && _batch_running(cuda,mean.cuda,variance.cuda,channels) != 0: ret -1
+  for i = 0; i < chunks.len; i++:
+    let part = vector.vector_get<NormChunk>(parts,i)
+    let module = _chunk_module(cpu,cuda,part.gpu)
+    let divisor = inverse
+    if part.gpu: divisor = device_inverse
+    let normalized = nn.tensor_ops.mul(nn.tensor_ops.on(true,nn.model_state._ordinal(module)),part.centered,divisor)
+    let output = nn.model_normalization._finish_batch_norm(module,normalized,part.matrix)
+    tn_dyn_tensor_free(normalized)
+    if _replace_chunk(vector.vector_get<TensorChunk>(chunks,i),output) != 0: ret -1
+  ret 0
+
+fn _placed_child(module:*Module, name:str) -> *Module:
+  if module == 0: ret module
+  ret nn.model_attention._child(module,name)
+
+fn _project_chunks(cpu:*Module, cuda:*Module, chunks:*Vector<TensorChunk>, name:str, mask:AttentionMask) -> *Vector<TensorChunk>:
+  let values = vector.vector_new<TensorChunk>()
+  let failed:*Vector<TensorChunk>
+  if values == 0 || vector.vector_reserve<TensorChunk>(values,chunks.len) != 0:
+    _free_chunks(values)
+    ret failed
+  for i = 0; i < chunks.len; i++:
+    unsafe:
+      let part = *vector.vector_get<TensorChunk>(chunks,i)
+      part.value = tn_dyn_tensor_retain(part.value)
+      if part.value == 0 || vector.vector_push<TensorChunk>(values,&part) != 0:
+        tn_dyn_tensor_free(part.value)
+        _free_chunks(values)
+        ret failed
+  if nn.model_state._forward_chunks(_placed_child(cpu,name),_placed_child(cuda,name),values,mask) != 0:
+    _free_chunks(values)
+    ret failed
+  ret values
+
+fn _join_chunks(cpu:*Module, cuda:*Module, chunks:*Vector<TensorChunk>, first:int, end:int, ordinal:int) -> *char:
+  if end - first == 1:
+    let part = vector.vector_get<TensorChunk>(chunks,first)
+    let wide = nn.model_convolution._fp32(_chunk_module(cpu,cuda,part.gpu),part.value)
+    defer tn_dyn_tensor_free(wide)
+    ret nn.tensor_ops.copy_to(wide,ordinal)
+  let middle = first + (end - first) / 2
+  let left = _join_chunks(cpu,cuda,chunks,first,middle,ordinal)
+  defer tn_dyn_tensor_free(left)
+  if left == 0: ret left
+  let right = _join_chunks(cpu,cuda,chunks,middle,end,ordinal)
+  defer tn_dyn_tensor_free(right)
+  if right == 0: ret right
+  ret nn.tensor_ops.join_rows(nn.tensor_ops.on(true,ordinal),left,right)
+
+fn _sequence_chunks(cpu:*Module, cuda:*Module, chunks:*Vector<TensorChunk>) -> TensorSplit:
+  if cuda == 0: ret TensorSplit{cpu:_join_chunks(cpu,cuda,chunks,0,chunks.len,-1)}
+  let joined = _join_chunks(cpu,cuda,chunks,0,chunks.len,nn.model_state._ordinal(cuda))
+  let result = TensorSplit{cuda:joined}
+  if cpu != 0: result.cpu = nn.tensor_ops.copy_to(joined,-1)
+  ret result
+
+fn _chunk_attention(cpu:*Module, cuda:*Module, chunks:*Vector<TensorChunk>, mask:AttentionMask) -> int:
+  let query = _project_chunks(cpu,cuda,chunks,"query",mask)
+  let key = _project_chunks(cpu,cuda,chunks,"key",mask)
+  let value = _project_chunks(cpu,cuda,chunks,"value",mask)
+  defer _free_chunks(query)
+  defer _free_chunks(key)
+  defer _free_chunks(value)
+  if query == 0 || key == 0 || value == 0: ret -1
+  let sequence = nn.model_replication._rank(vector.vector_get<TensorChunk>(query,0).value) == 2
+  let shared_key:TensorSplit
+  let shared_value:TensorSplit
+  if sequence:
+    shared_key = _sequence_chunks(cpu,cuda,key)
+    shared_value = _sequence_chunks(cpu,cuda,value)
+  defer _free_split(shared_key)
+  defer _free_split(shared_value)
+  for i = 0; i < chunks.len; i++:
+    let part = vector.vector_get<TensorChunk>(chunks,i)
+    let module = _chunk_module(cpu,cuda,part.gpu)
+    let q = vector.vector_get<TensorChunk>(query,i).value
+    let k = vector.vector_get<TensorChunk>(key,i).value
+    let v = vector.vector_get<TensorChunk>(value,i).value
+    let causal = nn.model_state._p0(module)
+    if sequence:
+      k = shared_key.cpu
+      v = shared_value.cpu
+      if part.gpu:
+        k = shared_key.cuda
+        v = shared_value.cuda
+      if causal != 0: causal = 1 + part.first
+    let output = 0 as *char
+    if mask.allowed != 0:
+      output = nn.model_attention._masked_attention(module,q,k,v,mask,part.first)
+    else:
+      output = tn_dyn_tensor_sdpa(MODEL_SDPA,nn.model_state._dtype(module),q,k,v,0 as *char,causal)
+      output = nn.model_forward._record(true,MODEL_SDPA,output,q,k,v)
+    if _replace_chunk(part,output) != 0: ret -1
+  let host_out = _placed_child(cpu,"output")
+  let gpu_out = _placed_child(cuda,"output")
+  if host_out == 0 && gpu_out == 0: ret 0
+  ret nn.model_state._forward_chunks(host_out,gpu_out,chunks,mask)
+
+fn _placed_sequential_child(module:*Module, index:int) -> *Module:
+  if module == 0: ret module
+  ret nn.model_layers.sequential_child(module,index)

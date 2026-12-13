@@ -1,0 +1,224 @@
+// Grouped and dilated convolution.
+import "nn.model_types"
+import "nn.model_forward"
+import "nn.model_layers"
+import "nn.model_state"
+
+extern fn tn_dyn_tensor_read_shape(t:*char, dims:*int) -> int
+extern fn tn_dyn_tensor_create(dtype:int, rank:int, dims:*int, values:*char) -> *char
+extern fn tn_dyn_tensor_apply(op:int, dtype:int, a:*char, b:*char, c:*char) -> *char
+extern fn tn_dyn_tensor_vision(op:int, a:*char, b:*char, c:*char, p0:int, p1:int, p2:int) -> *char
+extern fn tn_dyn_tensor_select(op:int, input:*char, axis:int, indices:*char, values:*char) -> *char
+extern fn tn_dyn_tensor_slice(t:*char, axis:int, first:int, end:int, step:int) -> *char
+extern fn tn_dyn_tensor_retain(t:*char) -> *char
+extern fn tn_dyn_tensor_free(t:*char) -> int
+
+fn _conv1d(module:*Module, input:*char, weight:*char, bias:*char) -> *char:
+  let dims:[int;8]
+  let filters:[int;8]
+  unsafe:
+    if tn_dyn_tensor_read_shape(input, &dims[0]) != 3 || tn_dyn_tensor_read_shape(weight, &filters[0]) != 3:
+      ret 0 as *char
+    let input_shape:[int;4] = [dims[0], dims[1], 1, dims[2]]
+    let weight_shape:[int;4] = [filters[0], filters[1], 1, filters[2]]
+    let x = nn.model_forward._reshape(input, 4, &input_shape[0], nn.model_state.is_training(module))
+    let w = nn.model_forward._reshape(weight, 4, &weight_shape[0], nn.model_state.is_training(module))
+    defer tn_dyn_tensor_free(x)
+    defer tn_dyn_tensor_free(w)
+    if x == 0 || w == 0: ret 0 as *char
+    let out = 0 as *char
+    if nn.model_state._p2(module) != 0:
+      out = _conv_config(module, x, w, bias)
+    else:
+      out = nn.model_forward._record(nn.model_state.is_training(module), MODEL_CONV2D, tn_dyn_tensor_vision(MODEL_CONV2D, x, w, bias, 0, nn.model_state._p1(module), 0), x, w, bias)
+    if out == 0: ret out
+    defer tn_dyn_tensor_free(out)
+    tn_dyn_tensor_read_shape(out, &dims[0])
+    let output_shape:[int;3] = [dims[0], dims[1], dims[3]]
+    ret nn.model_forward._reshape(out, 3, &output_shape[0], nn.model_state.is_training(module))
+
+fn _fp32(module:*Module, input:*char) -> *char:
+  if input == 0: ret input
+  if nn.model_state._dtype(module) == MODEL_FP32: ret tn_dyn_tensor_retain(input)
+  let out = tn_dyn_tensor_apply(MODEL_CAST, MODEL_FP32, input, 0 as *char, 0 as *char)
+  ret nn.model_forward._record(nn.model_state.is_training(module), MODEL_CAST, out, input, 0 as *char, 0 as *char)
+
+fn _math(training:bool, op:int, a:*char, b:*char) -> *char:
+  let out = tn_dyn_tensor_apply(op, MODEL_FP32, a, b, 0 as *char)
+  ret nn.model_forward._record(training, op, out, a, b, 0 as *char)
+
+fn _slice(input:*char, axis:int, first:int, end:int, step:int, training:bool) -> *char:
+  let view = tn_dyn_tensor_slice(input, axis, first, end, step)
+  ret nn.model_forward._record(training, MODEL_SLICE, view, input, 0 as *char, 0 as *char)
+
+fn _zero_tensor(module:*Module, dtype:int, shape:*int) -> *char:
+  let host = tn_dyn_tensor_create(dtype, 4, shape, 0 as *char)
+  defer tn_dyn_tensor_free(host)
+  ret nn.model_layers._device(host, nn.model_state._ordinal(module))
+
+fn _scatter(module:*Module, base:*char, values:*char, axis:int, first:int, count:int) -> *char:
+  let indices = malloc(count * 4) as *i32
+  if indices == 0: ret 0 as *char
+  defer free(indices as *char)
+  let dims:[int;1] = [count]
+  unsafe:
+    for i = 0; i < count; i++: indices[i] = (first + i) as i32
+    let host = tn_dyn_tensor_create(MODEL_I32, 1, &dims[0], indices as *char)
+    defer tn_dyn_tensor_free(host)
+    if host == 0: ret host
+    let index = nn.model_layers._device(host, nn.model_state._ordinal(module))
+    defer tn_dyn_tensor_free(index)
+    if index == 0: ret index
+    let result = tn_dyn_tensor_select(MODEL_SCATTER, base, axis, index, values)
+    ret nn.model_forward._record(nn.model_state.is_training(module), MODEL_SCATTER, result, base, values, 0 as *char)
+
+fn _conv_range(input:int, output:int, offset:int, stride:int) -> ConvRange:
+  let first = 0
+  if offset > 0: first = (offset + stride - 1) / stride
+  let last = input - 1 + offset
+  if last < 0: ret ConvRange{first:first, end:0, offset:offset}
+  let end = last / stride + 1
+  if end > output: end = output
+  ret ConvRange{first:first, end:end, offset:offset}
+
+fn _extend_conv_tap(module:*Module, input:*char, axis:int, output:int, range:ConvRange) -> *char:
+  if input == 0: ret input
+  if range.first == 0 && range.end == output: ret tn_dyn_tensor_retain(input)
+  let dims:[int;8]
+  unsafe:
+    if tn_dyn_tensor_read_shape(input, &dims[0]) != 4: ret 0 as *char
+    dims[axis] = output
+    let zero = _zero_tensor(module, MODEL_FP32, &dims[0])
+    defer tn_dyn_tensor_free(zero)
+    if zero == 0: ret zero
+    ret _scatter(module, zero, input, axis, range.first, range.end - range.first)
+
+fn _conv_tap(module:*Module, input:*char, weight:*char, y:int, x:int, rows:ConvRange, cols:ConvRange) -> *char:
+  let stride = nn.model_state._p1(module)
+  let row_view = _slice(input, 2, rows.first * stride - rows.offset, (rows.end - 1) * stride - rows.offset + 1, stride, nn.model_state.is_training(module))
+  defer tn_dyn_tensor_free(row_view)
+  if row_view == 0: ret row_view
+  let pixels = _slice(row_view, 3, cols.first * stride - cols.offset, (cols.end - 1) * stride - cols.offset + 1, stride, nn.model_state.is_training(module))
+  defer tn_dyn_tensor_free(pixels)
+  if pixels == 0: ret pixels
+  let filter_row = _slice(weight, 2, y, y + 1, 1, nn.model_state.is_training(module))
+  defer tn_dyn_tensor_free(filter_row)
+  if filter_row == 0: ret filter_row
+  let tap = _slice(filter_row, 3, x, x + 1, 1, nn.model_state.is_training(module))
+  defer tn_dyn_tensor_free(tap)
+  if tap == 0: ret tap
+  let out = tn_dyn_tensor_vision(MODEL_CONV2D, pixels, tap, 0 as *char, 0, 1, 0)
+  ret nn.model_forward._record(nn.model_state.is_training(module), MODEL_CONV2D, out, pixels, tap, 0 as *char)
+
+// Each tap reads only its valid input coordinates, including when omitted pixels contain NaNs.
+fn _dilated_conv(module:*Module, input:*char, weight:*char, bias:*char) -> *char:
+  let dims:[int;8]
+  let filters:[int;8]
+  let none = 0 as *char
+  unsafe:
+    if tn_dyn_tensor_read_shape(input, &dims[0]) != 4 || tn_dyn_tensor_read_shape(weight, &filters[0]) != 4:
+      ret none
+    let dilation = nn.model_state._dilation(module)
+    let pad_height = nn.model_state._p0(module)
+    if nn.model_state._kind(module) == MODEL_CONV1D: pad_height = 0
+    let height = dims[2] + 2 * pad_height - (1 + (filters[2] - 1) * dilation)
+    let width = dims[3] + 2 * nn.model_state._p0(module) - (1 + (filters[3] - 1) * dilation)
+    if height < 0 || width < 0: ret none
+    height = height / nn.model_state._p1(module) + 1
+    width = width / nn.model_state._p1(module) + 1
+    let output_shape:[int;4] = [dims[0], filters[0], height, width]
+    let bias_shape:[int;4] = [1, filters[0], 1, 1]
+    let bias_view = nn.model_forward._reshape(bias, 4, &bias_shape[0], nn.model_state.is_training(module))
+    defer tn_dyn_tensor_free(bias_view)
+    if bias_view == 0: ret none
+    let sum = _zero_tensor(module, MODEL_FP32, &output_shape[0])
+    if sum == 0: ret sum
+    for y = 0; y < filters[2]; y++:
+      let rows = _conv_range(dims[2], height, pad_height - y * dilation, nn.model_state._p1(module))
+      if rows.first >= rows.end: continue
+      for x = 0; x < filters[3]; x++:
+        let cols = _conv_range(dims[3], width, nn.model_state._p0(module) - x * dilation, nn.model_state._p1(module))
+        if cols.first >= cols.end: continue
+        let tap = _conv_tap(module, input, weight, y, x, rows, cols)
+        let wide = _extend_conv_tap(module, tap, 3, width, cols)
+        let patch = _extend_conv_tap(module, wide, 2, height, rows)
+        let next = none
+        if patch != 0: next = _math(nn.model_state.is_training(module), MODEL_ADD, sum, patch)
+        tn_dyn_tensor_free(tap)
+        tn_dyn_tensor_free(wide)
+        tn_dyn_tensor_free(patch)
+        tn_dyn_tensor_free(sum)
+        if next == 0: ret next
+        sum = next
+    let result = _math(nn.model_state.is_training(module), MODEL_ADD, sum, bias_view)
+    tn_dyn_tensor_free(sum)
+    ret result
+
+fn _composed_conv(module:*Module) -> bool:
+  ret nn.model_state._dilation(module) > 1 || (nn.model_state._kind(module) == MODEL_CONV1D && nn.model_state._p0(module) > 0)
+
+fn _group_conv(module:*Module, input:*char, weight:*char, bias:*char) -> *char:
+  if _composed_conv(module): ret _dilated_conv(module, input, weight, bias)
+  let out = tn_dyn_tensor_vision(MODEL_CONV2D, input, weight, bias, nn.model_state._p0(module), nn.model_state._p1(module), 0)
+  ret nn.model_forward._record(nn.model_state.is_training(module), MODEL_CONV2D, out, input, weight, bias)
+
+fn _convolve_group(module:*Module, input:*char, weight:*char, bias:*char, group:int, channels:int, outputs:int) -> *char:
+  let x = _slice(input, 1, group * channels, (group + 1) * channels, 1, nn.model_state.is_training(module))
+  let w = _slice(weight, 0, group * outputs, (group + 1) * outputs, 1, nn.model_state.is_training(module))
+  let b = _slice(bias, 0, group * outputs, (group + 1) * outputs, 1, nn.model_state.is_training(module))
+  defer tn_dyn_tensor_free(x)
+  defer tn_dyn_tensor_free(w)
+  defer tn_dyn_tensor_free(b)
+  if x == 0 || w == 0 || b == 0: ret 0 as *char
+  ret _group_conv(module, x, w, b)
+
+fn _grouped_conv(module:*Module, input:*char, weight:*char, bias:*char, dtype:int) -> *char:
+  let groups = nn.model_state._p2(module)
+  let input_dims:[int;8]
+  let filter_dims:[int;8]
+  let bias_dims:[int;8]
+  let none = 0 as *char
+  unsafe:
+    if tn_dyn_tensor_read_shape(input, &input_dims[0]) != 4: ret none
+    if tn_dyn_tensor_read_shape(weight, &filter_dims[0]) != 4: ret none
+    if tn_dyn_tensor_read_shape(bias, &bias_dims[0]) != 1: ret none
+    let channels = filter_dims[1]
+    let outputs = filter_dims[0] / groups
+    if channels < 1 || input_dims[1] % groups != 0 || input_dims[1] / groups != channels: ret none
+    if outputs < 1 || filter_dims[0] % groups != 0 || bias_dims[0] != filter_dims[0]: ret none
+    if filter_dims[2] < 1 || filter_dims[3] < 1: ret none
+    if groups == 1: ret _group_conv(module, input, weight, bias)
+    let merged = none
+    for group = 0; group < groups; group++:
+      let out = _convolve_group(module, input, weight, bias, group, channels, outputs)
+      defer tn_dyn_tensor_free(out)
+      if out == 0:
+        tn_dyn_tensor_free(merged)
+        ret none
+      if merged == 0:
+        let shape:[int;8]
+        tn_dyn_tensor_read_shape(out, &shape[0])
+        shape[1] = filter_dims[0]
+        merged = _zero_tensor(module, dtype, &shape[0])
+        if merged == 0: ret merged
+      let next = _scatter(module, merged, out, 1, group * outputs, outputs)
+      tn_dyn_tensor_free(merged)
+      if next == 0: ret next
+      merged = next
+    ret merged
+
+fn _conv_config(module:*Module, input:*char, weight:*char, bias:*char) -> *char:
+  if !_composed_conv(module) || nn.model_state._dtype(module) == MODEL_FP32:
+    ret _grouped_conv(module, input, weight, bias, nn.model_state._dtype(module))
+  let x = _fp32(module, input)
+  let w = _fp32(module, weight)
+  let b = _fp32(module, bias)
+  defer tn_dyn_tensor_free(x)
+  defer tn_dyn_tensor_free(w)
+  defer tn_dyn_tensor_free(b)
+  if x == 0 || w == 0 || b == 0: ret 0 as *char
+  let result = _grouped_conv(module, x, w, b, MODEL_FP32)
+  defer tn_dyn_tensor_free(result)
+  if result == 0: ret result
+  let cast = tn_dyn_tensor_apply(MODEL_CAST, nn.model_state._dtype(module), result, 0 as *char, 0 as *char)
+  ret nn.model_forward._record(nn.model_state.is_training(module), MODEL_CAST, cast, result, 0 as *char, 0 as *char)

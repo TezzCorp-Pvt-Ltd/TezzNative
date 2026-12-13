@@ -10,44 +10,46 @@ fn read_all(path:str) -> str:
     ret 0 as str
   ret read_file(path)
 
-fn write_all(path:str, data:str) -> int:
-  if path == 0 || data == 0:
-    ret 0 - 1
-  n:int = len(data)
-  if n < 0:
-    ret 0 - 1
-  wrote:int = write_file(path, data, n)
-  if wrote != n:
-    ret 0 - 1
+fn _write_bytes(path:str, data:*char, n:int, mode:str) -> int:
+  if path == 0 || data == 0 || n < 0: ret -1
+  if sizeof(*char) == 4 && n > 2147483647: ret -1
+  h:*char = fopen(path, mode)
+  if h == 0: ret -1
+  wrote:int = fwrite(data, 1, n, h)
+  flushed:int = fflush(h)
+  closed:int = fclose(h)
+  if wrote != n || flushed != 0 || closed != 0: ret -1
   ret wrote
 
+fn write_all(path:str, data:str) -> int:
+  if data == 0: ret -1
+  ret _write_bytes(path, data as *char, len(data), "wb")
+
 fn write_all_bytes(path:str, data:*char, n:int) -> int:
-  if path == 0 || data == 0 || n < 0:
-    ret 0 - 1
-  h:*char = fopen(path, "wb")
-  if h == 0 as *char:
-    ret 0 - 1
-  w:int = fwrite(data, 1, n, h)
-  fclose(h)
-  if w != n:
-    ret 0 - 1
-  ret w
+  ret _write_bytes(path, data, n, "wb")
 
 fn append_all(path:str, data:str) -> int:
-  if path == 0 || data == 0:
-    ret 0 - 1
-  n:int = len(data)
-  h:*char = fopen(path, "ab")
-  if h == 0 as *char:
-    ret 0 - 1
-  w:int = fwrite(data, 1, n, h)
-  fclose(h)
-  ret w
+  if data == 0: ret -1
+  ret _write_bytes(path, data as *char, len(data), "ab")
+
+// Reject equivalent paths before opening a destination in truncating mode.
+fn _distinct_paths(src:str, dst:str) -> bool:
+  flags:int = io.paths.norm_flag_resolve_symlinks()
+  if io.paths.path_sep_ch() == 92:
+    flags = flags + io.paths.norm_flag_lower_case()
+  a:str = io.paths.path_norm_opts(src, flags)
+  if a == 0: ret false
+  defer free(a)
+  b:str = io.paths.path_norm_opts(dst, flags)
+  if b == 0: ret false
+  defer free(b)
+  unsafe:
+    ret strcmp(a as *char, b as *char) != 0
 
 fn copy_file(src:str, dst:str) -> int:
   if src == 0 || dst == 0:
     ret 0 - 1
-  // Use chunk streaming for large-file safety
+  if !_distinct_paths(src, dst): ret -1
   bf:*BigFile = io.bigfile.bigfile_open(src, io.state._get_IO_CHUNK_DEFAULT())
   if bf == 0:
     ret 0 - 1
@@ -55,24 +57,28 @@ fn copy_file(src:str, dst:str) -> int:
   if sw == 0:
     io.bigfile.bigfile_close(bf)
     ret 0 - 1
-  while io.bigfile.bigfile_eof(bf) == 0:
+  result:int = 0
+  while io.bigfile.bigfile_pos(bf) < io.bigfile.bigfile_size(bf):
     chunk:str = io.bigfile.bigfile_read_chunk(bf)
     if chunk == 0:
+      result = -1
       break
     nr:int = io.bigfile.bigfile_last_read(bf)
-    io.streams.stream_write(sw, chunk as *char, nr)
+    wrote:int = io.streams.stream_write(sw, chunk as *char, nr)
     free(chunk)
-  io.bigfile.bigfile_close(bf)
-  io.streams.stream_writer_close(sw)
-  ret 0
+    if wrote != nr:
+      result = -1
+      break
+  if io.bigfile.bigfile_close(bf) != 0: result = -1
+  if io.streams.stream_writer_close(sw) != 0: result = -1
+  ret result
 
 fn move_file(src:str, dst:str) -> int:
+  if src == 0 || dst == 0: ret -1
   if rename(src, dst) == 0:
     ret 0
-  n:int = copy_file(src, dst)
-  if n < 0:
-    ret 0 - 1
-  remove(src)
+  if copy_file(src, dst) != 0: ret -1
+  if remove(src) != 0: ret -1
   ret 0
 
 fn file_size_bytes(path:str) -> int:

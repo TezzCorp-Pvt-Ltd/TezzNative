@@ -88,9 +88,9 @@ for verified platforms.
 | Type system | Stable | Basic assignment and function call checking, arity and unknown-name diagnostics. |
 | Execution | Stable | Bytecode development workflow and in-range conversions between signed 64-bit integers and binary64. |
 | Concurrency | Stable | Bounded local FIFO mailboxes, selective receive, overflow reporting and clearing on restart. |
-| Standard library | Stable | Decimal helpers, Unicode 17 grapheme boundaries, aligned arenas and the documented vector growth operations. |
+| Standard library | Stable | Decimal helpers, Unicode 17 grapheme boundaries, aligned arenas, vector growth and recovery, exact file reads, buffered write errors and UTC formatting. |
 | Networking | Stable | HTTP response status code and reason phrase parsing. |
-| Packages and tooling | Stable | Local first-party imports, checksum verification, missing-file repair, formatter indentation and check mode, and unknown-name diagnostics across lint and full-document editor changes. |
+| Packages and tooling | Stable | Local first-party imports, checksum verification, missing-file repair, formatter indentation and check mode, and diagnostics for unknown names and incomplete expressions during full-document edits. |
 | Self-hosting | Stable | The bootstrap lexer's token spans and rejection cases in the conformance suite. Full self-hosted compilation remains open. |
 
 ### Additional capabilities under verification
@@ -118,6 +118,7 @@ See [stability](docs/STABILITY.md), [target support](docs/PLATFORM_SUPPORT.md),
 
 | Task | Command or reference |
 | --- | --- |
+| Show the compiler version | `tezzc --version` |
 | Create and check a project | `tezz init demo` then work from the project directory |
 | Format or lint | `tezzc fmt hello.tn` and `tezzc lint hello.tn` |
 | Build a project for release | `tezz build --release` |

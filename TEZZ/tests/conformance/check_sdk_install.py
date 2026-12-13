@@ -83,10 +83,24 @@ def verify_linux_linkage(install, env):
                     raise ValueError(f"{name} used {path} instead of its packaged {dependency}")
 
 
+def exercise_backend_values(compiler, scratch, env):
+    """Compare the actual output and process status across all three backends."""
+    probe = scratch / "backend_values.tn"
+    shutil.copyfile(ROOT / "TEZZ/tests/conformance/dx/backend_values.tn", probe)
+    expected = ["13", "0", "-1", "-4294967296", "4294967295",
+                "-9223372036854775808", "9223372036854775807"]
+    for mode in ("--bc", "--ir", "--native"):
+        result = subprocess.run([compiler, "run", mode, probe], cwd=scratch,
+                                env=env, capture_output=True, text=True, timeout=60)
+        if result.returncode != 17 or result.stdout.splitlines() != expected:
+            raise AssertionError((mode, result.returncode, result.stdout, result.stderr))
+
+
 def exercise_shared_sdk(install, scratch, env, suffix):
     """Use the installed SDK from two fresh projects, with a private user cache."""
     launcher = install / "bin" / ("tezz" + suffix)
     compiler = launcher.with_name("tezzc" + suffix)
+    exercise_backend_values(compiler, scratch, env)
     cache = scratch / "user cache"
     env = dict(env, TEZZ_PACKAGE_CACHE=str(cache), TEZZ_BUILD_CACHE="1", TEZZ_BUILD_CACHE_TRACE="1")
     version = json.loads((install / "version.json").read_text(encoding="utf-8"))["version"]
@@ -97,6 +111,10 @@ def exercise_shared_sdk(install, scratch, env, suffix):
         if result.returncode != expected:
             raise AssertionError((args, result))
         return result
+
+    for flag in ("version", "--version", "-V"):
+        reported = command(compiler, flag)
+        assert reported.stdout.strip() == f"tezzc {version}", (flag, reported)
 
     command(launcher, "init", "first")
     command(launcher, "init", "second")
@@ -141,8 +159,11 @@ def exercise_shared_sdk(install, scratch, env, suffix):
     runtime_only = scratch / "runtime only"
     shutil.copytree(first / "build", runtime_only)
     assert not list(runtime_only.rglob("*.tn"))
-    assert command(runtime_only / ("main" + suffix), cwd=runtime_only,
-                   custom_env=environment(runtime_only)).stdout.strip() == "13"
+    # Capture the very first invocation. On Windows a missing number can still
+    # leave a newline and a successful process exit.
+    output = command(runtime_only / ("main" + suffix), cwd=runtime_only,
+                     custom_env=environment(runtime_only))
+    assert output.stdout.splitlines() == ["13"], (output.stdout, output.stderr)
 
     def checksum(text):
         result = 5381
@@ -275,10 +296,9 @@ def exercise(install, scratch, out, platform, arch, revision, require_http3_clie
         return
     compiler = install / "bin" / BINARIES[platform][0]
     tezz = install / "bin" / LAUNCHERS[platform]
-    if arch != "x86":
-        project_area = scratch / "projects"
-        project_area.mkdir()
-        exercise_shared_sdk(install, project_area, env, ".exe" if platform == "windows" else "")
+    project_area = scratch / "projects"
+    project_area.mkdir()
+    exercise_shared_sdk(install, project_area, env, ".exe" if platform == "windows" else "")
     if platform == "linux":
         verify_linux_linkage(install, env)
     bundled_client = (install / "bin" / CURL_LIBRARY[platform]).is_file()

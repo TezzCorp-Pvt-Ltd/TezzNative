@@ -1,0 +1,207 @@
+// Masking and scaled dot-product attention.
+import "str"
+import "math"
+import "../vector.tn"
+import "nn.model_types"
+import "nn.model_convolution"
+import "nn.model_forward"
+import "nn.model_layers"
+import "nn.model_state"
+
+extern fn tn_dyn_tensor_read_shape(t:*char, dims:*int) -> int
+extern fn tn_dyn_tensor_create(dtype:int, rank:int, dims:*int, values:*char) -> *char
+extern fn tn_dyn_tensor_apply(op:int, dtype:int, a:*char, b:*char, c:*char) -> *char
+extern fn tn_dyn_tensor_sdpa(op:int, dtype:int, q:*char, k:*char, v:*char, seed:*char, causal:int) -> *char
+extern fn tn_dyn_tensor_select(op:int, input:*char, axis:int, indices:*char, values:*char) -> *char
+extern fn tn_dyn_tensor_retain(t:*char) -> *char
+extern fn tn_dyn_tensor_free(t:*char) -> int
+extern fn tn_dyn_tensor_tape_values(t:*char) -> *char
+extern fn tn_tensor_storage_data(t:*char) -> *char
+extern fn tn_tensor_storage_release(t:*char) -> int
+
+fn _child(module:*Module, name:str) -> *Module:
+  for i = 0; i < nn.model_state._inference_children(module).len; i++:
+    let child = vector.vector_get<Child>(nn.model_state._inference_children(module), i)
+    if str.str_eq(child.name, name) != 0: ret child.module
+  ret 0 as *Module
+
+fn _attention_mask_valid(input:*char, mask:AttentionMask, decoder_heads:int) -> bool:
+  if mask.allowed == 0 || mask.count < 1 || mask.count > 268435456: ret false
+  let dims:[int;8]
+  let rank = 0
+  unsafe:
+    rank = tn_dyn_tensor_read_shape(input,&dims[0])
+  if rank < 2 || rank > 4: ret false
+  if decoder_heads > 0 && rank != 3: ret false
+  let length = dims[rank-2]
+  if length < 1 || length > 268435456 / length: ret false
+  let sequence_count = 1
+  if rank >= 3: sequence_count = dims[0]
+  if rank == 4: sequence_count = sequence_count * dims[1]
+  if decoder_heads > 0: sequence_count = sequence_count * decoder_heads
+  ret sequence_count <= 268435456 / (length*length) && mask.count == sequence_count*length*length
+
+fn _mask_scores(module:*Module, scores:*char, context:AttentionMask, first:int) -> *char:
+  let none = 0 as *char
+  let shape:[int;8]
+  let rank = 0
+  unsafe:
+    rank = tn_dyn_tensor_read_shape(scores,&shape[0])
+  if rank < 2 || rank > 4: ret none
+  let rows = shape[rank-2]
+  let keys = shape[rank-1]
+  if context.allowed == 0 || keys < 1 || keys > 268435456 / keys || first < 0 || rows < 1: ret none
+  let plane = keys*keys
+  let groups = 1
+  let context_offset = 0
+  let causal_offset = first
+  if rank >= 3:
+    let heads = 1
+    if rank == 4: heads = shape[1]
+    if rows != keys || heads < 1 || heads > context.count / plane: ret none
+    let sample_stride = heads * plane
+    if context.count % sample_stride != 0 || shape[0] > context.count / sample_stride - first: ret none
+    groups = shape[0] * heads
+    context_offset = first * sample_stride
+    causal_offset = 0
+  else:
+    if plane != context.count || rows > keys - first: ret none
+    context_offset = first * keys
+  let row_shape = shape
+  row_shape[rank-1] = 1
+  let mask = 0 as *char
+  let any = 0 as *char
+  unsafe:
+    mask = tn_dyn_tensor_create(MODEL_FP32,rank,&shape[0],none)
+    any = tn_dyn_tensor_create(MODEL_FP32,rank,&row_shape[0],none)
+  defer tn_dyn_tensor_free(mask)
+  defer tn_dyn_tensor_free(any)
+  if mask == 0 || any == 0: ret 0 as *char
+  let mask_storage = tn_dyn_tensor_tape_values(mask)
+  let gate_storage = tn_dyn_tensor_tape_values(any)
+  defer tn_tensor_storage_release(mask_storage)
+  defer tn_tensor_storage_release(gate_storage)
+  if mask_storage == 0 || gate_storage == 0: ret 0 as *char
+  unsafe:
+    let values = tn_tensor_storage_data(mask_storage) as *u32
+    let valid_rows = tn_tensor_storage_data(gate_storage) as *f32
+    for sample = 0; sample < groups; sample++:
+      for row = 0; row < rows; row++:
+        let grid_row = sample*rows+row
+        let mask_row = context_offset+sample*plane+row*keys
+        for col = 0; col < keys; col++:
+          let index = grid_row*keys+col
+          let keep = context.allowed[mask_row+col] != 0 && (nn.model_state._p0(module) == 0 || col <= causal_offset+row)
+          values[index] = 4286578688 as u32
+          if keep:
+            values[index] = 0 as u32
+            valid_rows[grid_row] = 1.0
+        if valid_rows[grid_row] == 0.0:
+          // The row gate also zeros the gradient of a fully masked query.
+          for col = 0; col < keys; col++: values[grid_row*keys+col] = 0 as u32
+  let placed = nn.model_layers._device(mask, nn.model_state._ordinal(module))
+  let row_gate = nn.model_layers._device(any, nn.model_state._ordinal(module))
+  defer tn_dyn_tensor_free(placed)
+  defer tn_dyn_tensor_free(row_gate)
+  if placed == 0 || row_gate == 0: ret 0 as *char
+  let masked = nn.model_convolution._math(nn.model_state.is_training(module), MODEL_ADD, scores, placed)
+  if masked == 0: ret masked
+  defer tn_dyn_tensor_free(masked)
+  let p = nn.model_convolution._math(nn.model_state.is_training(module), MODEL_SOFTMAX, masked, 0 as *char)
+  if p == 0: ret p
+  defer tn_dyn_tensor_free(p)
+  ret nn.model_convolution._math(nn.model_state.is_training(module), MODEL_MUL, p, row_gate)
+
+// Replicate each key/value head for its consecutive group of query heads.
+fn _masked_heads(module:*Module, value:*char, heads:int, existing:int) -> *char:
+  if heads == existing: ret tn_dyn_tensor_retain(value)
+  if existing < 1 || heads < existing || heads % existing != 0: ret 0 as *char
+  let shape:[int;1] = [heads]
+  let none = 0 as *char
+  let indices = none
+  unsafe:
+    indices = tn_dyn_tensor_create(MODEL_I32,1,&shape[0],none)
+  defer tn_dyn_tensor_free(indices)
+  let storage = tn_dyn_tensor_tape_values(indices)
+  if storage == 0: ret none
+  defer tn_tensor_storage_release(storage)
+  unsafe:
+    let ids = tn_tensor_storage_data(storage) as *i32
+    let group = heads / existing
+    for i = 0; i < heads; i++: ids[i] = (i / group) as i32
+  let placed = nn.model_layers._device(indices,nn.model_state._ordinal(module))
+  defer tn_dyn_tensor_free(placed)
+  let output = tn_dyn_tensor_select(MODEL_GATHER,value,1,placed,none)
+  ret nn.model_forward._record(nn.model_state.is_training(module),MODEL_GATHER,output,value,none,none)
+
+fn _masked_attention(module:*Module, q:*char, k:*char, v:*char, context:AttentionMask, first:int) -> *char:
+  let dimensions:[int;8]
+  let keys:[int;8]
+  let values:[int;8]
+  let rank = 0
+  unsafe:
+    rank = tn_dyn_tensor_read_shape(q,&dimensions[0])
+    if rank < 2 || rank > 4 || tn_dyn_tensor_read_shape(k,&keys[0]) != rank || tn_dyn_tensor_read_shape(v,&values[0]) != rank: ret 0 as *char
+  if keys[rank-2] != values[rank-2]: ret 0 as *char
+  if rank >= 3 && (dimensions[0] != keys[0] || keys[0] != values[0]): ret 0 as *char
+  if rank == 4 && keys[1] != values[1]: ret 0 as *char
+  let q32 = nn.model_convolution._fp32(module, q)
+  let k32 = nn.model_convolution._fp32(module, k)
+  let v32 = nn.model_convolution._fp32(module, v)
+  defer tn_dyn_tensor_free(q32)
+  defer tn_dyn_tensor_free(k32)
+  defer tn_dyn_tensor_free(v32)
+  if q32 == 0 || k32 == 0 || v32 == 0 || dimensions[rank-1] == 0: ret 0 as *char
+  let expanded_k = tn_dyn_tensor_retain(k32)
+  let expanded_v = tn_dyn_tensor_retain(v32)
+  if rank == 4 && dimensions[1] != keys[1]:
+    tn_dyn_tensor_free(expanded_k)
+    tn_dyn_tensor_free(expanded_v)
+    expanded_k = _masked_heads(module,k32,dimensions[1],keys[1])
+    expanded_v = _masked_heads(module,v32,dimensions[1],values[1])
+  defer tn_dyn_tensor_free(expanded_k)
+  defer tn_dyn_tensor_free(expanded_v)
+  if expanded_k == 0 || expanded_v == 0: ret 0 as *char
+  let kt = nn.model_convolution._math(nn.model_state.is_training(module), MODEL_TRANSPOSE, expanded_k, 0 as *char)
+  if kt == 0: ret kt
+  defer tn_dyn_tensor_free(kt)
+  let dot = nn.model_convolution._math(nn.model_state.is_training(module), MODEL_MATMUL, q32, kt)
+  if dot == 0: ret dot
+  defer tn_dyn_tensor_free(dot)
+  let scale = nn.model_layers._flat_f32(1, 1.0 / math.sqrt(dimensions[rank-1] as float), nn.model_state._ordinal(module))
+  if scale == 0: ret scale
+  defer tn_dyn_tensor_free(scale)
+  let scores = nn.model_convolution._math(nn.model_state.is_training(module), MODEL_MUL, dot, scale)
+  if scores == 0: ret scores
+  defer tn_dyn_tensor_free(scores)
+  let p = _mask_scores(module,scores,context,first)
+  if p == 0: ret p
+  defer tn_dyn_tensor_free(p)
+  let output = nn.model_convolution._math(nn.model_state.is_training(module), MODEL_MATMUL, p, expanded_v)
+  if output == 0 || nn.model_state._dtype(module) == MODEL_FP32: ret output
+  defer tn_dyn_tensor_free(output)
+  let cast = tn_dyn_tensor_apply(MODEL_CAST, nn.model_state._dtype(module), output, 0 as *char, 0 as *char)
+  ret nn.model_forward._record(nn.model_state.is_training(module), MODEL_CAST, cast, output, 0 as *char, 0 as *char)
+
+fn _attention(module:*Module, input:*char, allowed:*u8, count:int) -> *char:
+  let qm = _child(module, "query")
+  let km = _child(module, "key")
+  let vm = _child(module, "value")
+  if qm == 0 || km == 0 || vm == 0: ret 0 as *char
+  let q = nn.model_forward._forward(qm, input)
+  let k = nn.model_forward._forward(km, input)
+  let v = nn.model_forward._forward(vm, input)
+  defer tn_dyn_tensor_free(q)
+  defer tn_dyn_tensor_free(k)
+  defer tn_dyn_tensor_free(v)
+  if q == 0 || k == 0 || v == 0: ret 0 as *char
+  let result = 0 as *char
+  if allowed == 0:
+    result = tn_dyn_tensor_sdpa(MODEL_SDPA, nn.model_state._dtype(module), q, k, v, 0 as *char, nn.model_state._p0(module))
+    result = nn.model_forward._record(nn.model_state.is_training(module), MODEL_SDPA, result, q, k, v)
+  else:
+    result = _masked_attention(module, q, k, v, AttentionMask{allowed:allowed,count:count}, 0)
+  let output = _child(module, "output")
+  if result == 0 || output == 0: ret result
+  defer tn_dyn_tensor_free(result)
+  ret nn.model_forward._forward(output, result)

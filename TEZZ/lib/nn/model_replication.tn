@@ -1,0 +1,263 @@
+// Replica construction, inference layout validation and quantization.
+import "str"
+import "../vector.tn"
+import "tztensor"
+import "nn.tensor_ops"
+import "nn.q8"
+import "nn.model_types"
+import "nn.model_attention"
+import "nn.model_layers"
+import "nn.model_normalization"
+import "nn.model_state"
+
+extern fn tn_dyn_tensor_read_shape(t:*char, dims:*int) -> int
+extern fn tn_dyn_tensor_int8_expand(packed:*char, inner:int, columns:int) -> *char
+extern fn tn_dyn_tensor_detach(t:*char) -> *char
+extern fn tn_dyn_tensor_free(t:*char) -> int
+
+fn _rank(t:*char) -> int:
+  if t == 0: ret -1
+  let dims:[int;8]
+  unsafe:
+    ret tn_dyn_tensor_read_shape(t, &dims[0])
+
+fn _size(t:*char) -> int:
+  if t == 0: ret -1
+  let dims:[int;8]
+  let rank = 0
+  unsafe:
+    rank = tn_dyn_tensor_read_shape(t, &dims[0])
+  if rank < 0: ret -1
+  let count = 1
+  for axis = 0; axis < rank; axis++:
+    count = count * dims[axis]
+  ret count
+
+fn _precision(dtype:int) -> bool:
+  ret dtype == MODEL_FP32 || dtype == MODEL_FP16 || dtype == MODEL_BF16
+
+fn parameter(tensor:int, trainable:bool) -> *Parameter:
+  let raw = tztensor._compiler_f32_import(tensor, tztensor.tensor_ndim(tensor))
+  if raw == 0: ret 0 as *Parameter
+  defer tn_dyn_tensor_free(raw)
+  if trainable && _size(raw) <= 0: ret 0 as *Parameter
+  let value = tn_dyn_tensor_detach(raw)
+  ret nn.model_state._own_parameter(value, trainable, false)
+
+fn _name_valid(name:str) -> bool:
+  if name == 0 || name[0] == 0 as char: ret false
+  let size = str.str_len(name)
+  for index = 0; index < size; index++:
+    if name[index] == '.' as char: ret false
+  ret true
+
+fn _name_available(module:*Module, name:str) -> bool:
+  if !_name_valid(name): ret false
+  for i = 0; i < nn.model_state._inference_slots(module).len; i++:
+    if str.str_eq(vector.vector_get<Slot>(nn.model_state._inference_slots(module), i).name, name) != 0: ret false
+  for i = 0; i < nn.model_state._inference_children(module).len; i++:
+    if str.str_eq(vector.vector_get<Child>(nn.model_state._inference_children(module), i).name, name) != 0: ret false
+  ret true
+
+// BatchNorm statistics and attention over an unbatched sequence can span a split.
+fn supports_microbatch(module:*Module) -> bool:
+  if module == 0 || nn.model_state._kind(module) == MODEL_BATCH_NORM || nn.model_state._kind(module) == MODEL_ATTENTION: ret false
+  for i = 0; i < nn.model_state._inference_children(module).len; i++:
+    if !supports_microbatch(vector.vector_get<Child>(nn.model_state._inference_children(module), i).module): ret false
+  ret true
+
+fn supports_parallel_batch(module:*Module) -> bool:
+  if module == 0 || nn.model_state._kind(module) == MODEL_BATCH_NORM || nn.model_state._kind(module) == MODEL_ATTENTION: ret false
+  for i = 0; i < nn.model_state._inference_children(module).len; i++:
+    if !supports_parallel_batch(vector.vector_get<Child>(nn.model_state._inference_children(module), i).module): ret false
+  ret true
+
+fn supports_synchronized_batch(module:*Module) -> bool:
+  if module == 0 || nn.model_state._kind(module) == MODEL_ATTENTION || nn.model_state._batch_reduction(module).sum != 0: ret false
+  for i = 0; i < nn.model_state._inference_children(module).len; i++:
+    if !supports_synchronized_batch(vector.vector_get<Child>(nn.model_state._inference_children(module),i).module): ret false
+  ret true
+
+fn replica(source:*Module, ordinal:int) -> *Module:
+  ret _replicate(source,ordinal,false)
+
+// Merge every adapter and copy the complete inference graph with frozen parameters.
+fn inference_replica(source:*Module, ordinal:int) -> *Module:
+  ret _replicate(source,ordinal,true)
+
+fn inference_replica_nf4(source:*Module) -> *Module:
+  let replica = inference_replica(source,-1)
+  if replica == 0 || nn.model_state._pack_affines(replica) != 0:
+    nn.model_state.free_module(replica)
+    ret 0 as *Module
+  ret replica
+
+// An eligible Conv2D always returns NCHW, matching BatchNorm's channel axis.
+fn _fold_conv_batch_norm(conv:*Module, norm:*Module) -> int:
+  if nn.model_state._kind(conv) != MODEL_CONV2D || nn.model_state._kind(norm) != MODEL_BATCH_NORM || nn.model_state._ordinal(conv) >= 0 || nn.model_state._dtype(conv) != MODEL_FP32 || nn.model_state._dtype(norm) != MODEL_FP32 || nn.model_state._compute_dtype(conv) != 0 || !nn.model_state._private_parameters(conv) || !nn.model_state._private_parameters(norm): ret 0
+  let filters = vector.vector_get<Slot>(nn.model_state._inference_slots(conv),0).parameter
+  let bias = vector.vector_get<Slot>(nn.model_state._inference_slots(conv),1).parameter
+  let channels = _size(nn.model_state.parameter_value(bias))
+  if channels != _size(nn.model_state._slot_value(norm,0)): ret 0
+  let ops = nn.tensor_ops.on(false,-1)
+  let inverse = nn.model_normalization._inverse_std(nn.model_state._slot_value(norm,3),channels,nn.model_state._epsilon(norm),-1)
+  defer tn_dyn_tensor_free(inverse)
+  let scale = nn.tensor_ops.mul(ops,nn.model_state._slot_value(norm,0),inverse)
+  defer tn_dyn_tensor_free(scale)
+  let centered = nn.tensor_ops.sub(ops,nn.model_state.parameter_value(bias),nn.model_state._slot_value(norm,2))
+  defer tn_dyn_tensor_free(centered)
+  let scaled_bias = nn.tensor_ops.mul(ops,centered,scale)
+  defer tn_dyn_tensor_free(scaled_bias)
+  let folded_bias = nn.tensor_ops.add(ops,scaled_bias,nn.model_state._slot_value(norm,1))
+  let shape:[int;4] = [channels,1,1,1]
+  let broadcast:*char
+  unsafe:
+    broadcast = nn.tensor_ops.reshape(ops,scale,4,&shape[0])
+  defer tn_dyn_tensor_free(broadcast)
+  let folded_weight = nn.tensor_ops.mul(ops,nn.model_state.parameter_value(filters),broadcast)
+  if folded_weight == 0 || folded_bias == 0:
+    tn_dyn_tensor_free(folded_weight)
+    tn_dyn_tensor_free(folded_bias)
+    ret -1
+  nn.model_state.replace_parameter(filters,folded_weight)
+  nn.model_state.replace_parameter(bias,folded_bias)
+  ret 1
+
+fn optimized_inference_replica(source:*Module) -> *Module:
+  let replica = inference_replica(source,-1)
+  if replica == 0 || nn.model_state._optimize_inference(replica) != 0:
+    nn.model_state.free_module(replica)
+    ret 0 as *Module
+  ret replica
+
+// Report the weight encoding for a fixed-shape inference projection.
+fn _inference_affine_format(module:*Module, inner:int, columns:int) -> int:
+  if nn.model_state._kind(module) == MODEL_PACKED_AFFINE && nn.model_state._p0(module) == inner && nn.model_state._p1(module) == columns && nn.model_state._inference_slots(module).len == 2: ret 3
+  if nn.model_state._kind(module) != MODEL_LINEAR || nn.model_state._inference_slots(module).len != 2: ret -1
+  let parameter = vector.vector_get<Slot>(nn.model_state._inference_slots(module),0).parameter
+  if nn.model_state._q8_rows(parameter) == 0: ret 0
+  if nn.model_state._q8_rows(parameter) != inner || nn.model_state._q8_columns(parameter) != columns: ret -1
+  if nn.model_state._int8_dot(parameter): ret 2
+  if nn.model_state._q8_output_rows(parameter): ret 4
+  ret 1
+
+fn _inference_embedding_format(module:*Module) -> int:
+  if nn.model_state._kind(module) != MODEL_EMBEDDING || nn.model_state._p0(module) != 1 || nn.model_state._inference_slots(module).len != 1: ret -1
+  let parameter = vector.vector_get<Slot>(nn.model_state._inference_slots(module),0).parameter
+  if nn.model_state._int8_dot(parameter) || nn.model_state._q8_output_rows(parameter): ret -1
+  if nn.model_state._q8_rows(parameter) != 0: ret 1
+  ret 0
+
+fn _inference_children_valid(module:*Module) -> bool:
+  if nn.model_state._kind(module) == MODEL_SEQUENTIAL: ret true
+  if nn.model_state._kind(module) == MODEL_TRANSFORMER_DECODER:
+    let query = nn.model_attention._child(module,"query_norm")
+    let key = nn.model_attention._child(module,"key_norm")
+    let required = 9
+    if nn.model_state._experts(module) != 0: required = 6
+    if query == 0 && key == 0: ret nn.model_state._inference_children(module).len == required
+    ret query != 0 && key != 0 && nn.model_state._inference_children(module).len == required+2
+  if nn.model_state._kind(module) == MODEL_BIDIRECTIONAL: ret nn.model_state._inference_children(module).len == 2 && nn.model_attention._child(module,"forward") != 0 && nn.model_attention._child(module,"reverse") != 0
+  if nn.model_state._kind(module) == MODEL_ATTENTION: ret nn.model_attention._child(module,"query") != 0 && nn.model_attention._child(module,"key") != 0 && nn.model_attention._child(module,"value") != 0
+  ret nn.model_state._inference_children(module).len == 0
+
+fn _matrix_shape(parameter:*Parameter, dims:*int) -> bool:
+  if parameter == 0: ret false
+  if nn.model_state._q8_rows(parameter) != 0:
+    dims[0] = nn.model_state._q8_rows(parameter)
+    dims[1] = nn.model_state._q8_columns(parameter)
+    ret true
+  ret tn_dyn_tensor_read_shape(nn.model_state.parameter_value(parameter),dims) == 2
+
+fn _dense_parameter(parameter:*Parameter, ordinal:int) -> *char:
+  if nn.model_state._q8_rows(parameter) == 0:
+    let raw = tn_dyn_tensor_detach(nn.model_state.parameter_value(parameter))
+    defer tn_dyn_tensor_free(raw)
+    ret nn.model_layers._device(raw,ordinal)
+  let host = nn.model_layers._device(nn.model_state.parameter_value(parameter),-1)
+  defer tn_dyn_tensor_free(host)
+  let dense:*char
+  if nn.model_state._int8_dot(parameter): dense = tn_dyn_tensor_int8_expand(host,nn.model_state._q8_rows(parameter),nn.model_state._q8_columns(parameter))
+  else if nn.model_state._q8_output_rows(parameter):
+    let ordered = nn.q8.expand(host,nn.model_state._q8_columns(parameter),nn.model_state._q8_rows(parameter))
+    defer tn_dyn_tensor_free(ordered)
+    dense = nn.tensor_ops.transpose(nn.tensor_ops.on(false,-1),ordered)
+  else: dense = nn.q8.expand(host,nn.model_state._q8_rows(parameter),nn.model_state._q8_columns(parameter))
+  defer tn_dyn_tensor_free(dense)
+  ret nn.model_layers._device(dense,ordinal)
+
+fn _packed_slot(layout:InferenceLayout, index:int) -> bool:
+  if index != 0 || layout.dtype != MODEL_FP32 || layout.compute_dtype != 0: ret false
+  ret layout.kind == MODEL_LINEAR || (layout.kind == MODEL_EMBEDDING && layout.p0 == 1)
+
+fn _inference_slot_count(kind:int) -> int:
+  if kind == MODEL_BATCH_NORM || nn.model_state._is_recurrent(kind): ret 4
+  if kind == MODEL_LINEAR || kind == MODEL_PACKED_AFFINE || kind == MODEL_LAYER_NORM || kind == MODEL_CONV1D || kind == MODEL_CONV2D || kind == MODEL_CONV_CONFIG || kind == MODEL_SPATIAL_CONV || kind == MODEL_TRANSPOSED_CONV: ret 2
+  if kind == MODEL_RMS_NORM || kind == MODEL_EMBEDDING: ret 1
+  if kind == MODEL_SEQUENTIAL || kind == MODEL_TRANSFORMER_DECODER || kind == MODEL_ATTENTION || kind == MODEL_BIDIRECTIONAL || kind == MODEL_MAXPOOL || kind == MODEL_DROPOUT || kind == MODEL_FLATTEN_BATCH || kind == MODEL_RELU || kind == MODEL_GELU || kind == MODEL_SIGMOID || kind == MODEL_SOFTMAX: ret 0
+  ret -1
+
+fn _replicate(source:*Module, ordinal:int, frozen:bool) -> *Module:
+  if source == 0 || ordinal < -1: ret 0 as *Module
+  let entries = vector.vector_new<ReplicaParameter>()
+  if entries == 0: ret 0 as *Module
+  defer vector.vector_free<ReplicaParameter>(entries)
+  let copy = nn.model_state._copy_model(source, ordinal, entries,frozen)
+  for i = 0; i < entries.len; i++:
+    nn.model_state.parameter_release(vector.vector_get<ReplicaParameter>(entries, i).copy)
+  ret copy
+
+fn _layout_hash(module:*Module, hash:u64) -> u64:
+  let words:[int;9] = [nn.model_state._kind(module), nn.model_state._p0(module), nn.model_state._p1(module), nn.model_state._p2(module), nn.model_state._inference_slots(module).len, nn.model_state._inference_children(module).len, 0, 0, nn.model_state._dilation(module)]
+  unsafe:
+    let epsilon = nn.model_state._epsilon(module)
+    let momentum = nn.model_state._momentum(module)
+    words[6] = *((&epsilon) as *int)
+    words[7] = *((&momentum) as *int)
+  for i = 0; i < 9; i++:
+    hash = (hash ^ (words[i] as u64)) * (1099511628211 as u64)
+  if nn.model_state._compute_dtype(module) != 0:
+    hash = (hash ^ (nn.model_state._compute_dtype(module) as u64)) * (1099511628211 as u64)
+  if nn.model_state._kind(module) == MODEL_SPATIAL_CONV || nn.model_state._kind(module) == MODEL_TRANSPOSED_CONV:
+    let config = nn.model_state._spatial(module)
+    hash = (hash ^ (config.groups as u64)) * (1099511628211 as u64)
+    for axis = 0; axis < nn.model_state._p0(module); axis++:
+      let settings:[int;4] = [config.padding[axis], config.stride[axis], config.dilation[axis], config.output_padding[axis]]
+      for i = 0; i < 4; i++:
+        hash = (hash ^ (settings[i] as u64)) * (1099511628211 as u64)
+  for i = 0; i < nn.model_state._inference_children(module).len; i++:
+    let child = vector.vector_get<Child>(nn.model_state._inference_children(module), i)
+    let size = str.str_len(child.name)
+    for j = 0; j < size; j++:
+      hash = (hash ^ ((child.name[j] as u8) as u64)) * (1099511628211 as u64)
+    hash = (hash ^ (size as u64)) * (1099511628211 as u64)
+    hash = _layout_hash(child.module, hash)
+  ret hash
+
+fn layout_signature(module:*Module) -> u64:
+  if module == 0: ret 0 as u64
+  ret _layout_hash(module, 14695981039346656037 as u64)
+
+fn _collect_random(module:*Module, states:*Vector<RandomState>) -> int:
+  if nn.model_state._kind(module) == MODEL_DROPOUT:
+    let value = RandomState{module:module, value:nn.model_state._seed(module)}
+    unsafe:
+      if vector.vector_push<RandomState>(states, &value) != 0: ret -1
+  for i = 0; i < nn.model_state._inference_children(module).len; i++:
+    if _collect_random(vector.vector_get<Child>(nn.model_state._inference_children(module), i).module, states) != 0: ret -1
+  ret 0
+
+fn random_state(module:*Module) -> *Vector<RandomState>:
+  if module == 0: ret 0 as *Vector<RandomState>
+  let states = vector.vector_new<RandomState>()
+  if states != 0 && _collect_random(module, states) != 0:
+    vector.vector_free<RandomState>(states)
+    ret 0 as *Vector<RandomState>
+  ret states
+
+fn copy_forward_state(target:*Module, source:*Module) -> int:
+  if target == 0 || source == 0 || layout_signature(target) != layout_signature(source): ret -1
+  ret nn.model_state._copy_forward_state(target, source)
+
+fn sequential() -> *Module:
+  ret nn.model_state._new(MODEL_SEQUENTIAL)

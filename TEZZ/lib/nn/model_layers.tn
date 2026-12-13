@@ -1,0 +1,402 @@
+// Layer factories, state snapshots and parameter placement.
+import "str"
+import "../vector.tn"
+import "tztensor"
+import "tzgpu"
+import "nn.spatial"
+import "nn.recurrent"
+import "nn.nf4"
+import "nn.q8"
+import "nn.model_types"
+import "nn.model_forward"
+import "nn.model_replication"
+import "nn.model_state"
+
+extern fn tn_dyn_tensor_read_shape(t:*char, dims:*int) -> int
+extern fn tn_dyn_tensor_device(t:*char) -> int
+extern fn tn_dyn_tensor_create(dtype:int, rank:int, dims:*int, values:*char) -> *char
+extern fn tn_dyn_tensor_apply(op:int, dtype:int, a:*char, b:*char, c:*char) -> *char
+extern fn tn_dyn_tensor_q8_embedding(packed:*char, indices:*char, vocabulary:int, width:int) -> *char
+extern fn tn_dyn_tensor_int8_canonical(packed:*char, inner:int, columns:int) -> *char
+extern fn tn_dyn_tensor_select(op:int, input:*char, axis:int, indices:*char, values:*char) -> *char
+extern fn tn_dyn_tensor_retain(t:*char) -> *char
+extern fn tn_dyn_tensor_detach(t:*char) -> *char
+extern fn tn_dyn_tensor_transfer(t:*char, cuda:int, ordinal:int) -> *char
+extern fn tn_dyn_tensor_free(t:*char) -> int
+extern fn tn_dyn_tensor_f32_fill_view(t:*char, value:float) -> int
+extern fn tn_dyn_tensor_tape_values(t:*char) -> *char
+extern fn tn_tensor_storage_data(t:*char) -> *char
+extern fn tn_tensor_storage_release(t:*char) -> int
+extern fn tn_tensor_budget_begin(host_bytes:int, cuda_bytes:int) -> int
+extern fn tn_tensor_budget_end(peaks:*int) -> int
+
+fn sequential_size(module:*Module) -> int:
+  if module == 0 || nn.model_state._kind(module) != MODEL_SEQUENTIAL: ret -1
+  ret nn.model_state._inference_children(module).len
+
+fn sequential_child(module:*Module, index:int) -> *Module:
+  if index < 0 || index >= sequential_size(module): ret 0 as *Module
+  ret vector.vector_get<Child>(nn.model_state._inference_children(module), index).module
+
+fn activation(kind:int) -> *Module:
+  if kind != MODEL_RELU && kind != MODEL_GELU && kind != MODEL_SIGMOID && kind != MODEL_SOFTMAX: ret 0 as *Module
+  ret nn.model_state._new(kind)
+
+fn relu() -> *Module:
+  ret activation(MODEL_RELU)
+
+fn fp32() -> int:
+  ret MODEL_FP32
+
+fn fp16() -> int:
+  ret MODEL_FP16
+
+fn bf16() -> int:
+  ret MODEL_BF16
+
+fn linear(weight:*Parameter, bias:*Parameter) -> *Module:
+  let dims:[int;8]
+  unsafe:
+    if !nn.model_replication._matrix_shape(weight,&dims[0]) || nn.model_replication._rank(nn.model_state.parameter_value(bias)) != 1: ret 0 as *Module
+  if nn.model_state._q8_rows(weight) != 0 && dims[1] != nn.model_replication._size(nn.model_state.parameter_value(bias)): ret 0 as *Module
+  ret nn.model_state._paired(MODEL_LINEAR, weight, "weight", bias, "bias")
+
+fn _adapter_dimensions(weight:*Parameter, bias:*Parameter, down:*Parameter, up:*Parameter, alpha:float) -> AdapterDimensions:
+  let none:AdapterDimensions
+  if weight == 0 || nn.model_state.parameter_trainable(weight): ret none
+  let base_dims:[int;8]
+  unsafe:
+    if tn_dyn_tensor_read_shape(nn.model_state.parameter_value(weight), &base_dims[0]) != 2: ret none
+  ret _adapter_shape(base_dims[0], base_dims[1], bias, down, up, alpha)
+
+fn _adapter_shape(inputs:int, outputs:int, bias:*Parameter, down:*Parameter, up:*Parameter, alpha:float) -> AdapterDimensions:
+  let none:AdapterDimensions
+  if inputs < 1 || outputs < 1 || bias == 0 || down == 0 || up == 0: ret none
+  if nn.model_state.parameter_trainable(bias) || !nn.model_state.parameter_trainable(down) || !nn.model_state.parameter_trainable(up): ret none
+  let down_dims:[int;8]
+  let up_dims:[int;8]
+  unsafe:
+    if tn_dyn_tensor_read_shape(nn.model_state.parameter_value(down), &down_dims[0]) != 2: ret none
+    if tn_dyn_tensor_read_shape(nn.model_state.parameter_value(up), &up_dims[0]) != 2: ret none
+  let rank = down_dims[1]
+  if rank < 1 || down_dims[0] != inputs || up_dims[0] != rank || up_dims[1] != outputs: ret none
+  if nn.model_replication._rank(nn.model_state.parameter_value(bias)) != 1 || nn.model_replication._size(nn.model_state.parameter_value(bias)) != outputs: ret none
+  let scale = alpha / (rank as float)
+  if !((scale as f32) > 0.0 && scale <= 3.4028234663852886e38): ret none
+  ret AdapterDimensions{inputs:inputs, outputs:outputs, scale:scale}
+
+// The frozen base is [input, output]. The two adapters are [input, rank] and [rank, output].
+fn lora_linear(weight:*Parameter, bias:*Parameter, down:*Parameter, up:*Parameter, alpha:float) -> *Module:
+  ret nn.model_state._adapter_layer(MODEL_LORA_LINEAR, weight, bias, down, up, _adapter_dimensions(weight, bias, down, up, alpha))
+
+// Construct from MODEL_FP32 CPU weights, then select CPU or CUDA placement with nn.model_state.place().
+fn qlora_linear(weight:*Parameter, bias:*Parameter, down:*Parameter, up:*Parameter, alpha:float) -> *Module:
+  let dimensions = _adapter_dimensions(weight, bias, down, up, alpha)
+  if dimensions.inputs < 1 || dimensions.outputs < 1 || nn.model_state.parameter_precision(weight) != MODEL_FP32: ret 0 as *Module
+  ret nn.model_state._qlora_layer(nn.nf4.encode(nn.model_state.parameter_value(weight), dimensions.inputs, dimensions.outputs), bias, down, up, dimensions)
+
+fn qlora_template(inputs:int, outputs:int, bias:*Parameter, down:*Parameter, up:*Parameter, alpha:float) -> *Module:
+  let dimensions = _adapter_shape(inputs, outputs, bias, down, up, alpha)
+  if dimensions.inputs < 1: ret 0 as *Module
+  ret nn.model_state._qlora_layer(nn.nf4.empty(inputs, outputs), bias, down, up, dimensions)
+
+fn spatial_options(padding:int, stride:int, dilation:int, groups:int, output_padding:int) -> SpatialOptions:
+  ret nn.spatial.options(padding, stride, dilation, groups, output_padding)
+
+fn conv3d(weight:*Parameter, bias:*Parameter, config:SpatialOptions) -> *Module:
+  ret nn.model_state._spatial_module(weight, bias, config, 3, false)
+
+fn conv_transpose1d(weight:*Parameter, bias:*Parameter, config:SpatialOptions) -> *Module:
+  ret nn.model_state._spatial_module(weight, bias, config, 1, true)
+
+fn conv_transpose2d(weight:*Parameter, bias:*Parameter, config:SpatialOptions) -> *Module:
+  ret nn.model_state._spatial_module(weight, bias, config, 2, true)
+
+fn conv_transpose3d(weight:*Parameter, bias:*Parameter, config:SpatialOptions) -> *Module:
+  ret nn.model_state._spatial_module(weight, bias, config, 3, true)
+
+fn rnn(wx:*Parameter, wh:*Parameter, bx:*Parameter, bh:*Parameter, sequence:bool, reverse:bool) -> *Module:
+  ret nn.model_state._recurrent_module(nn.recurrent.rnn_kind(), wx, wh, bx, bh, sequence, reverse)
+
+fn gru(wx:*Parameter, wh:*Parameter, bx:*Parameter, bh:*Parameter, sequence:bool, reverse:bool) -> *Module:
+  ret nn.model_state._recurrent_module(nn.recurrent.gru_kind(), wx, wh, bx, bh, sequence, reverse)
+
+fn lstm(wx:*Parameter, wh:*Parameter, bx:*Parameter, bh:*Parameter, sequence:bool, reverse:bool) -> *Module:
+  ret nn.model_state._recurrent_module(nn.recurrent.lstm_kind(), wx, wh, bx, bh, sequence, reverse)
+
+fn bidirectional() -> *Module:
+  ret nn.model_state._new(MODEL_BIDIRECTIONAL)
+
+fn flatten_batch() -> *Module:
+  ret nn.model_state._new(MODEL_FLATTEN_BATCH)
+
+fn _token_indices(input:*char, vocabulary:int, ordinal:int) -> *char:
+  let none = 0 as *char
+  let detached = tn_dyn_tensor_detach(input)
+  defer tn_dyn_tensor_free(detached)
+  let host = _device(detached,-1)
+  defer tn_dyn_tensor_free(host)
+  let shape:[int;8]
+  unsafe:
+    let rank = tn_dyn_tensor_read_shape(host,&shape[0])
+    if rank < 2 || shape[rank-1] != 1 || vocabulary < 1: ret none
+    let widened = tn_dyn_tensor_apply(MODEL_CAST,MODEL_FP32,host,none,none)
+    defer tn_dyn_tensor_free(widened)
+    let storage = tn_dyn_tensor_tape_values(widened)
+    if storage == 0: ret none
+    defer tn_tensor_storage_release(storage)
+    let flat:[int;1] = [nn.model_replication._size(host)]
+    let indices = tn_dyn_tensor_create(MODEL_I32,1,&flat[0],none)
+    if indices == 0: ret none
+    defer tn_dyn_tensor_free(indices)
+    let ids_storage = tn_dyn_tensor_tape_values(indices)
+    if ids_storage == 0: ret none
+    defer tn_tensor_storage_release(ids_storage)
+    let input_values = tn_tensor_storage_data(storage) as *f32
+    let ids = tn_tensor_storage_data(ids_storage) as *i32
+    for i = 0; i < nn.model_replication._size(host); i++:
+      let value = input_values[i]
+      if !(value >= 0.0 && (value as float) < (vocabulary as float)): ret none
+      let id = value as i32
+      if (id as f32) != value: ret none
+      ids[i] = id
+    ret _device(indices,ordinal)
+
+fn _embed_tokens(module:*Module, parameter:*Parameter, input:*char) -> *char:
+  let none = 0 as *char
+  let table_shape:[int;8]
+  let input_shape:[int;8]
+  unsafe:
+    if !nn.model_replication._matrix_shape(parameter,&table_shape[0]): ret none
+    let rank = tn_dyn_tensor_read_shape(input,&input_shape[0])
+    if rank < 2: ret none
+    let indices = _token_indices(input,table_shape[0],nn.model_state._ordinal(module))
+    defer tn_dyn_tensor_free(indices)
+    if indices == 0: ret none
+    let rows:*char
+    if nn.model_state._q8_rows(parameter) != 0 && !nn.model_state.is_training(module):
+      rows = tn_dyn_tensor_q8_embedding(nn.model_state.parameter_value(parameter),indices,table_shape[0],table_shape[1])
+    else:
+      let table:*char
+      if nn.model_state._q8_rows(parameter) != 0: table = nn.model_replication._dense_parameter(parameter,nn.model_state._ordinal(module))
+      else: table = tn_dyn_tensor_retain(nn.model_state.parameter_value(parameter))
+      defer tn_dyn_tensor_free(table)
+      let gathered = tn_dyn_tensor_select(MODEL_GATHER,table,0,indices,none)
+      rows = nn.model_forward._record(nn.model_state.is_training(module),MODEL_GATHER,gathered,table,none,none)
+    defer tn_dyn_tensor_free(rows)
+    if rows == 0: ret none
+    input_shape[rank-1] = table_shape[1]
+    ret nn.model_forward._reshape(rows,rank,&input_shape[0],nn.model_state.is_training(module))
+
+fn _expert_slot(name:str) -> bool:
+  ret str.str_eq(name,"gate") != 0 || str.str_eq(name,"up") != 0 || str.str_eq(name,"down") != 0
+
+fn _decoder_slot(name:str, kind:int) -> bool:
+  if str.str_eq(name,"attention_norm") != 0 || str.str_eq(name,"feedforward_norm") != 0 || str.str_eq(name,"query_norm") != 0 || str.str_eq(name,"key_norm") != 0:
+    ret kind == MODEL_RMS_NORM
+  if kind != MODEL_LINEAR && kind != MODEL_LORA_LINEAR && kind != MODEL_QLORA_LINEAR && kind != MODEL_PACKED_AFFINE: ret false
+  let names:[str;7] = ["query","key","value","projection","gate","up","down"]
+  for i = 0; i < 7; i++:
+    if str.str_eq(name,names[i]) != 0: ret true
+  ret false
+
+fn uses_routed_experts(module:*Module) -> bool:
+  if module == 0: ret false
+  if nn.model_state._experts(module) != 0: ret true
+  for i = 0; i < nn.model_state._inference_children(module).len; i++:
+    if uses_routed_experts(vector.vector_get<Child>(nn.model_state._inference_children(module),i).module): ret true
+  ret false
+
+fn _flat_f32(count:int, fill:float, device:int) -> *char:
+  let dims:[int;1] = [count]
+  let host = 0 as *char
+  unsafe:
+    host = tn_dyn_tensor_create(MODEL_FP32, 1, &dims[0], 0 as *char)
+  if host == 0: ret host
+  defer tn_dyn_tensor_free(host)
+  if fill != 0.0 && tn_dyn_tensor_f32_fill_view(host, fill) != 0: ret 0 as *char
+  ret _device(host, device)
+
+fn _collect(module:*Module, prefix:str, states:*Vector<NamedState>) -> int:
+  for i = 0; i < nn.model_state._inference_slots(module).len; i++:
+    let slot = vector.vector_get<Slot>(nn.model_state._inference_slots(module), i)
+    let state = NamedState{name:str.str_cat(prefix, slot.name), parameter:slot.parameter, canonical:states.len, aliases:1}
+    if state.name == 0: ret -1
+    for index = 0; index < states.len; index++:
+      let earlier = vector.vector_get<NamedState>(states, index)
+      if earlier.parameter == state.parameter:
+        state.canonical = earlier.canonical
+        break
+    unsafe:
+      if vector.vector_push<NamedState>(states, &state) != 0:
+        free(state.name as *char)
+        ret -1
+    if state.canonical != states.len - 1:
+      let canonical = vector.vector_get<NamedState>(states, state.canonical)
+      canonical.aliases = canonical.aliases + 1
+  for i = 0; i < nn.model_state._inference_children(module).len; i++:
+    let child = vector.vector_get<Child>(nn.model_state._inference_children(module), i)
+    let path = str.str_cat3(prefix, child.name, ".")
+    if path == 0: ret -1
+    let status = _collect(child.module, path, states)
+    free(path as *char)
+    if status != 0: ret -1
+  ret 0
+
+fn free_state(states:*Vector<NamedState>):
+  if states == 0: ret
+  for i = 0; i < states.len; i++:
+    free(vector.vector_get<NamedState>(states, i).name as *char)
+  vector.vector_free<NamedState>(states)
+
+// The returned list borrows the parameters and owns the names.
+fn state(module:*Module) -> *Vector<NamedState>:
+  if module == 0: ret 0 as *Vector<NamedState>
+  let states = vector.vector_new<NamedState>()
+  if states == 0: ret states
+  if _collect(module, "", states) != 0:
+    free_state(states)
+    ret 0 as *Vector<NamedState>
+  ret states
+
+fn parameter_storage_bytes(parameter:*Parameter) -> int:
+  if parameter == 0: ret 0
+  if nn.model_state._int8_dot(parameter): ret 4*nn.model_replication._size(nn.model_state.parameter_value(parameter))
+  if nn.model_state._q8_rows(parameter) != 0: ret nn.q8.payload_bytes(nn.model_state._q8_rows(parameter),nn.model_state._q8_columns(parameter))
+  let size = nn.model_replication._size(nn.model_state.parameter_value(parameter))
+  if nn.model_state.parameter_precision(parameter) == MODEL_FP32: ret size*4
+  ret size*2
+
+// Unique parameter and buffer payload bytes on their current devices.
+fn storage_bytes(module:*Module) -> int:
+  let entries = state(module)
+  if entries == 0: ret -1
+  defer free_state(entries)
+  let result = 0
+  for i = 0; i < entries.len; i++:
+    let entry = vector.vector_get<NamedState>(entries,i)
+    if entry.canonical == i: result = result+parameter_storage_bytes(entry.parameter)
+  ret result
+
+fn _dense_inference_replica(source:*Module, ordinal:int) -> *Module:
+  let result = nn.model_replication.inference_replica(source,-1)
+  if result == 0: ret result
+  if _unpack_inference(result,ordinal): ret result
+  nn.model_state.free_module(result)
+  ret 0 as *Module
+
+fn _unpack_inference(module:*Module, ordinal:int) -> bool:
+  let entries = state(module)
+  if entries == 0: ret false
+  defer free_state(entries)
+  for i = 0; i < entries.len; i++:
+    let entry = vector.vector_get<NamedState>(entries,i)
+    if entry.canonical == i && !nn.model_state._expand_q8_parameter(entry.parameter): ret false
+  ret nn.model_state.place(module,ordinal,nn.model_state._dtype(module)) == 0
+
+fn _device(t:*char, ordinal:int) -> *char:
+  let source = tn_dyn_tensor_device(t)
+  if source == ordinal: ret tn_dyn_tensor_retain(t)
+  if ordinal < 0: ret tn_dyn_tensor_transfer(t, 0, -1)
+  ret tn_dyn_tensor_transfer(t, 1, ordinal)
+
+fn _placed_parameter_value(parameter:*Parameter, ordinal:int) -> *char:
+  let target = nn.model_state.parameter_target_device(parameter,ordinal)
+  let plain = tn_dyn_tensor_detach(nn.model_state.parameter_value(parameter))
+  if plain == 0: ret plain
+  defer tn_dyn_tensor_free(plain)
+  // CUDA consumes the canonical packed format. Host replicas can reuse tiles.
+  if target >= 0 && nn.model_state._int8_dot(parameter) && nn.model_replication._rank(plain) == 2:
+    let canonical = tn_dyn_tensor_int8_canonical(plain,nn.model_state._q8_rows(parameter),nn.model_state._q8_columns(parameter))
+    defer tn_dyn_tensor_free(canonical)
+    if canonical == 0: ret canonical
+    ret _device(canonical,target)
+  ret _device(plain,target)
+
+fn _free_replacements(values:*Vector<StateReplacement>):
+  for i = 0; i < values.len; i++:
+    tn_dyn_tensor_free(vector.vector_get<StateReplacement>(values, i).value)
+  vector.vector_free<StateReplacement>(values)
+
+fn _capture_buffers(module:*Module, buffers:*Vector<StateReplacement>) -> int:
+  for i = 0; i < nn.model_state._inference_slots(module).len; i++:
+    let parameter = vector.vector_get<Slot>(nn.model_state._inference_slots(module), i).parameter
+    if nn.model_state.parameter_trainable(parameter): continue
+    let retained = tn_dyn_tensor_retain(nn.model_state.parameter_value(parameter))
+    if retained == 0: ret -1
+    let value = StateReplacement{parameter:parameter, value:retained}
+    unsafe:
+      if vector.vector_push<StateReplacement>(buffers, &value) != 0:
+        tn_dyn_tensor_free(retained)
+        ret -1
+  for i = 0; i < nn.model_state._inference_children(module).len; i++:
+    if _capture_buffers(vector.vector_get<Child>(nn.model_state._inference_children(module), i).module, buffers) != 0: ret -1
+  ret 0
+
+fn snapshot_forward(module:*Module) -> ForwardState:
+  let snapshot:ForwardState
+  snapshot.buffers = vector.vector_new<StateReplacement>()
+  snapshot.random = nn.model_replication.random_state(module)
+  if snapshot.buffers == 0 || snapshot.random == 0 || _capture_buffers(module, snapshot.buffers) != 0:
+    if snapshot.buffers != 0: _free_replacements(snapshot.buffers)
+    vector.vector_free<RandomState>(snapshot.random)
+    snapshot.buffers = 0 as *Vector<StateReplacement>
+    snapshot.random = 0 as *Vector<RandomState>
+  ret snapshot
+
+fn free_forward_state(snapshot:ForwardState):
+  if snapshot.buffers != 0: _free_replacements(snapshot.buffers)
+  vector.vector_free<RandomState>(snapshot.random)
+
+// Replay starts from the same buffers and RNG without consuming the snapshot.
+fn restore_forward_state(snapshot:ForwardState) -> int:
+  if snapshot.buffers == 0 || snapshot.random == 0: ret -1
+  for i = 0; i < snapshot.buffers.len; i++:
+    let item = vector.vector_get<StateReplacement>(snapshot.buffers,i)
+    let value = tn_dyn_tensor_retain(item.value)
+    if value == 0: ret -1
+    nn.model_state.replace_parameter(item.parameter,value)
+  nn.model_state.restore_random_state(snapshot.random)
+  ret 0
+
+// The transfer budget includes newly allocated weights and conversion buffers.
+// Storage already resident on the device remains owned by its current scope.
+fn place_with_cuda_budget(module:*Module, ordinal:int, dtype:int, bytes:int) -> int:
+  if bytes < -1: ret -1
+  if ordinal < 0 || bytes == -1: ret nn.model_state.place(module,ordinal,dtype)
+  if tn_tensor_budget_begin(-1,bytes) != 0: ret -1
+  let status = nn.model_state.place(module,ordinal,dtype)
+  let peaks:[int;2]
+  unsafe: tn_tensor_budget_end(&peaks[0])
+  ret status
+
+// Apply the device-wide ceiling before uploading model weights.
+fn place_for_inference(module:*Module, ordinal:int, dtype:int, vram_percent:int) -> int:
+  if vram_percent < 0 || vram_percent > 95: ret -1
+  if ordinal < 0 || vram_percent == 0: ret nn.model_state.place(module,ordinal,dtype)
+  let limit = tzgpu.cuda_tensor_headroom(ordinal,vram_percent)
+  if limit < 0: ret -1
+  ret place_with_cuda_budget(module,ordinal,dtype,limit)
+
+fn _custom_precision(kind:int) -> bool:
+  ret kind == MODEL_LINEAR || kind == MODEL_CONV2D || kind == MODEL_MAXPOOL || kind == MODEL_LAYER_NORM || kind == MODEL_RMS_NORM || kind == MODEL_RELU || kind == MODEL_GELU || kind == MODEL_SIGMOID || kind == MODEL_SOFTMAX
+
+fn export_parameter(parameter:*Parameter) -> int:
+  if parameter == 0: ret 0
+  let raw = nn.model_replication._dense_parameter(parameter,tn_dyn_tensor_device(nn.model_state.parameter_value(parameter)))
+  if raw == 0: ret 0
+  defer tn_dyn_tensor_free(raw)
+  if nn.model_state.parameter_precision(parameter) == MODEL_FP32: ret tztensor._compiler_f32_export(raw)
+  let cast = tn_dyn_tensor_apply(MODEL_CAST, MODEL_FP32, raw, 0 as *char, 0 as *char)
+  defer tn_dyn_tensor_free(cast)
+  ret tztensor._compiler_f32_export(cast)
+
+fn export_parameter_cpu(parameter:*Parameter) -> int:
+  if parameter == 0: ret 0
+  let host = nn.model_replication._dense_parameter(parameter,-1)
+  if host == 0: ret 0
+  defer tn_dyn_tensor_free(host)
+  if nn.model_state.parameter_precision(parameter) == MODEL_FP32: ret tztensor._compiler_f32_export(host)
+  let cast = tn_dyn_tensor_apply(MODEL_CAST, MODEL_FP32, host, 0 as *char, 0 as *char)
+  defer tn_dyn_tensor_free(cast)
+  ret tztensor._compiler_f32_export(cast)

@@ -13,7 +13,8 @@ The [stable API list](STABILITY.md#stable-library-operations) defines the exact
 contracts for module identity, signed casts, numeric formatting and parsing,
 Unicode 17 grapheme boundaries, local mailbox ordering, HTTP status parsing,
 offline library installation and repair, arena alignment, vector growth,
-formatter settings, editor diagnostics and bootstrap token spans.
+exact reads, buffered file writes, UTC formatting, formatter settings, editor
+diagnostics and bootstrap token spans.
 
 The compiler now recognizes the same normalized file through a named import
 and a relative path in either order. This fixes a duplicate `vector` error
@@ -32,9 +33,10 @@ produce an ambiguity error.
   Callers that passed negative capacity to `vec_reserve` should pass zero for
   a no-op. Rebuild 32-bit code that depends on the old eight-byte string slot.
 - **Editor checks.** The formatter suite covers mixed indentation, CRLF, escaped
-  literals, control flow and idempotence. It compares an unknown-name diagnostic
-  with the compiler language server and verifies that corrections and document
-  close clear the diagnostic without changing the file.
+  literals, control flow and idempotence. Lint and the compiler language server
+  agree on the message and position of an unknown name and a missing expression.
+  Both edits are corrected in the same session before closing an invalid buffer.
+  The file on disk stays unchanged.
 - **Bootstrap.** The developer tooling suite runs the same token stream in
   bytecode and native modes, including comment lines and final dedents without
   a trailing newline. Parsing and code generation remain open.
@@ -80,21 +82,68 @@ produce an ambiguity error.
   fixture with its license and stages the example theme in the isolated
   working directory. It exercises all 766 grapheme cases offline.
 
-## Verification record for 13 December 2026
+## Compiler and library changes
+
+- **Compiler version.** `tezzc --version`, `tezzc version` and `tezzc -V`
+  print `tezzc 1.0.0` and exit with status zero. The SDK check compares
+  all three results with `version.json` before creating an external project.
+- **Copy and move.** A failed chunk read, short write, flush error or close
+  error fails the copy. A move that falls back to copying removes the source
+  only after a successful copy. Removal errors propagate. These operations
+  can leave partial destination data. Use distinct files. Normalized paths
+  catch common aliases, but hard links and concurrent replacements can defeat
+  a path comparison. No atomic replacement guarantee is made.
+- **Exact reads.** A request larger than the measured remaining bytes now
+  returns null and leaves the cursor in place. Use `bigfile_read_chunk` for
+  a shorter final block. Check `bigfile_last_read` for actual consumption.
+- **Time.** `time.format_utc` accepts Unix seconds in calendar years 0001
+  through 9999, including negative timestamps. The caller frees the result.
+  `time.sleep` rejects more than 2,147,483 seconds before conversion to
+  milliseconds. Negative delays remain a no-op.
+- **Processes.** `proc_run` exposes the system status. A normal exit of 7
+  returns 7 on Windows and 1792 on Linux. A TezzNative program returning 17
+  exits with 17 in all three tested execution modes.
+- **Native output.** Rebuild Windows binaries for the updated output helpers.
+  x64 keeps the digit buffer and its size across `GetStdHandle`. x86 uses
+  unsigned division when printing the magnitude of the most negative integer.
+  The x86 hosted ABI now includes process calls, directory creation and
+  removal, path separators and the monotonic clock.
+
+## Verification record for 14 December 2026
 
 | Scope | Result |
 | --- | --- |
-| Windows ARM64 | 931 passed, 8 skipped, 0 failed in the general runner with the rebuilt compiler. 18 additional IR iteration checks passed. |
-| Linux ARM64 under WSL | 933 passed, 6 skipped, 0 failed in the general runner. This used a rebuilt Linux compiler and the updated library sources. |
-| Windows ARM64 conformance | 39 core checks, 3 ABI fixtures, 8 Python bridge checks, 48 developer tooling checks and 12 package trust checks passed. The developer tooling suite includes an LSP source check. |
-| Library installation | 124 public imports passed. Three legacy imports produced the expected unsupported diagnostics. Eight offline package cases and 18 archive, install and integrity checks passed. The separate source-size rule still fails. |
-| Windows x86 and x64 | The Intel PC passed arena, vector growth, checked slice and generic vector tests in native and bytecode modes on both architectures. |
+| Windows ARM64 | 937 passed, 8 skipped, 0 failed in the general runner with the rebuilt compiler. 18 additional IR iteration checks passed. |
+| Linux ARM64 under WSL | 939 passed, 6 skipped, 0 failed in the general runner. This used a rebuilt Linux compiler and the updated library sources. |
+| Windows ARM64 conformance, cumulative | 39 core checks, 3 ABI fixtures, 8 Python bridge checks, 48 developer tooling checks and 12 package trust checks passed. The developer tooling suite includes an LSP source check. |
+| Library installation | 124 public imports passed. Three legacy imports produced the expected unsupported diagnostics. Eight offline package cases passed. Windows ARM64 passed 26 package checks. Linux ARM64 passed the same 26 and a write-failure test using `/dev/full`. Both passed the 1,000-line audit. |
+| Windows x86 and x64 | The Intel PC passed arena, vector growth, checked slice, generic vector, JSON limits, file errors and time/process tests in native and bytecode modes on both architectures. |
 | Formatter and editor | 12 checks passed on Windows ARM64, x64 and x86 and Linux ARM64. Both ARM64 platforms also passed 48 developer tooling checks. |
-| Bootstrap lexer comparison | Windows and Linux ARM64 each matched 41 token streams and rejected nine bad inputs in both modes. Intel x86 and x64 each matched the earlier 40-stream corpus and nine rejections in native mode. |
-| Windows SDKs | Each of the ARM64, x64 and x86 installers contained all 298 matching library sources, built both desktop examples, and ran the new regressions after extraction. |
+| Bootstrap lexer comparison | Windows and Linux ARM64 each matched 42 token streams and rejected nine bad inputs in both modes. Intel x86 and x64 each matched 42 token streams and nine rejections in native mode. |
+| Windows SDKs | Each of the ARM64, x64 and x86 installers contained all 308 matching library sources and built both desktop examples. Each extracted SDK created two external projects and passed import overrides, cache invalidation, runtime repair, standalone execution and package checksum tests. |
 | Same-version MSI transactions | Private test installations passed replacement, missing-file repair and removal on all three architectures. Intel x86 and x64 also passed forced rollback. ARM64 ran per-user. Machine-wide ARM64 rollback remains unverified. |
-| Desktop and freestanding GUI | Windows passed 60 checks across native and bytecode. Linux passed the X11 and freestanding surface, managed GUI and editor checks. Default Xvfb failed once at overlay creation (exit 32) on the twentieth repetition. With the repository X11 launcher and its persistent display, 30 native and 30 bytecode runs passed. Neither this result nor the earlier menu retries establish the cause. |
+| Desktop and freestanding GUI | Windows passed 60 checks across native and bytecode. Linux passed the X11 and freestanding surface, managed GUI and editor checks. Twenty repeated bytecode desktop runs passed with Xvfb reset disabled. In an earlier run, default Xvfb failed once at overlay creation (exit 32) on the twentieth repetition. With the repository X11 launcher and its persistent display, 30 native and 30 bytecode runs passed. Neither this result nor the earlier menu retries establish the cause. |
 | CUDA on RTX 3060, previous compiler verification | 86 device checks passed with a freshly compiled SM 8.6 library. The test scanned included headers and called 185 exports. Ten had validation-only coverage, including decoder graph entry points. Numerical checks include packed weights, sparse gradients, graph replay, sampling and paged attention. The CUDA API remains experimental. |
+
+## Native runtime checks
+
+These rows cover the listed fixtures on the 14 December build. The three
+Windows columns use compilers from the extracted installers on the ARM64 PC.
+The Intel PC also ran both Windows targets for the last two rows. Linux ARM64
+ran under WSL. A cell says whether that fixture ran successfully in this pass.
+
+| Native fixture | Windows x86 | Windows x64 | Windows ARM64 | Linux ARM64 | Linux x64 |
+| --- | --- | --- | --- | --- | --- |
+| Directory lifecycle and file rename (`io_dir_api`) | Pass | Pass | Pass | Pass | Untested |
+| Path helpers (`path_portable`) | Pass | Pass | Pass | Pass | Untested |
+| Process output (`windows_proc_out` or `linux_proc_out`) | Pass | Pass | Pass | Pass | Untested |
+| Stream writes (`io_stream_api`) | Pass | Pass | Pass | Pass | Untested |
+| Copy failure and exact reads (`copy_errors`) | Pass | Pass | Pass | Pass | Untested |
+| UTC boundaries and nonzero subprocess status (`time_exit`) | Pass | Pass | Pass | Pass | Untested |
+
+Only named imports exercised by these cases have evidence here. Remaining
+work includes per-symbol coverage, unsupported-target rejection and Linux
+x64 execution.
 
 ## Verification order
 
@@ -104,10 +153,10 @@ produce an ambiguity error.
 | Type system | Generic constraints, inheritance, dispatch, lifetimes and expected rejections | Expand combinations of generic methods, ownership and async cleanup across targets. |
 | Execution | Bytecode, IR and native output with identical results | Expand x86 beyond selected imports and casts. Check reduced-precision arithmetic and native ABI combinations separately. |
 | Concurrency | Futures, await, cancellation, restart limits and ordered mailbox delivery | Exercise shutdown under contention. Remote actors and live code replacement remain open. |
-| Standard library | Import every module, check error paths and isolated installs | Complete the model source split below. Legacy `arduino`, `kernel` and `raspi` entry points report unsupported diagnostics. |
+| Standard library | Import every module, check error paths and isolated installs | Expand error cases to concurrent file changes and hard-link aliases. Legacy `arduino`, `kernel` and `raspi` entry points report unsupported diagnostics. |
 | Networking | HTTP status parsing, loopback, timeouts, framing and connection reuse | Repeat provider-specific TLS, HTTP/2, HTTP/3 and WebSocket interoperability and soak tests for each shipped platform. |
 | C and Python interop | ABI manifests and generated wrapper fixtures | Test extension builds against supported interpreter versions, ownership and error propagation. |
-| Packages and tooling | Lock parity, package repair, offline installation, CLI, formatter and LSP | Check clean installs and same-version repair per architecture. Keep versioned artifacts separate from older package pins. |
+| Packages and tooling | Lock parity, package repair, offline installation, CLI, formatter and LSP | Verify machine-wide rollback on Windows ARM64. Keep versioned artifacts separate from older package pins. |
 | Tensors and neural networks | CPU shape checks, gradients, optimizers, layer fixtures and isolated imports | Compare device results and memory use on representative training runs. A passing fallback path does not verify a GPU kernel. |
 | Local inference | Tokenization, quantization, cache limits and decoder fixtures | Verify real model and tokenizer combinations against a pinned llama.cpp build with matching prompts and output IDs. |
 | Desktop GUI | Retained controls, layouts, input, virtualization and X11 | Repeat long-running resize, editor and accessibility sessions on each supported display backend. |
@@ -116,16 +165,28 @@ produce an ambiguity error.
 | TEZZOS | QEMU boot, storage persistence and restart recovery | Physical boot is pending access. The hosted regression suite does not establish firmware or disk compatibility. |
 | NPU and speech | Speech fixtures and on-device inference fixtures | Verify device-specific inference, speech latency, intelligibility and recognition quality on representative samples. |
 
-## Remaining source-size failure
+## Package structure and fault tests
 
-Eight of the nine oversized files now meet the 1,000-line limit. GUI clipping,
-WebSocket connections, tensor operations, decoder replay, TCSS declarations,
-data views, input history and CUDA entry points have dedicated source files.
-`TEZZ/lib/nn/model.tn` remains at 3,187 lines. Its parameter, module and
-inference-plan fields are private to that module. Extract computations behind
-narrow interfaces while retaining those access checks. The package report
-records installation and source size separately. The combined command still
-exits unsuccessfully until the last file meets the limit.
+The `nn.model` entry point now has 840 lines. All 249 original function
+signatures remain. Ten files separate state, descriptors, layers, execution
+and numeric kernels. The largest has 936 lines. Installed clients are checked
+for rejection of direct reads of `Module.kind`, `Parameter.references` and
+`InferencePlan.rank`. The model suite passed 24 bytecode and native checks.
+
+`check_libraries.py` edits only the disposable installation for the final
+fault tests. A one-shot allocator fails growth, insertion, fill, reserve and
+shrink on a full or expanded vector. Tests check the backing pointer, size,
+capacity and values and verify recovery. A second injection forces the move
+fallback and a real four-byte write of a five-byte buffer. The test checks
+the source size, failure on close and absence of a second write. Linux
+also checks short buffered writes, append, flush, close and copy against
+`/dev/full` when that device is available.
+
+`check_sdk_install.py` compares seven output lines and exit code 17 from
+`tests/conformance/dx/backend_values.tn` in bytecode, IR and native modes.
+Windows x86, x64 and ARM64 and Linux ARM64 passed. The fixture combines an
+array, a returned struct, a pointer-width sanity check, a floating-point cast
+and both signed 64-bit limits. It does not establish every target ABI.
 
 ## Deferred hardware checks
 

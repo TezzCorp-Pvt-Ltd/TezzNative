@@ -17,7 +17,8 @@ fn bigfile_open(path:str, chunk_size:int) -> *BigFile:
     ret 0 as *BigFile
   sz:int = ftell(h)
   if sz < 0:
-    sz = 0
+    fclose(h)
+    ret 0 as *BigFile
   if fseek(h, 0, io.state._get_SEEK_SET()) != 0:
     fclose(h)
     ret 0 as *BigFile
@@ -44,7 +45,9 @@ fn bigfile_open(path:str, chunk_size:int) -> *BigFile:
   ret bf
 
 fn bigfile_read_chunk(bf:*BigFile) -> str:
-  if bf == 0 || (*bf).eof != 0:
+  if bf == 0: ret 0 as str
+  (*bf).last_read = 0
+  if (*bf).eof != 0:
     ret 0 as str
   remaining:int = (*bf).size - (*bf).pos
   if remaining <= 0:
@@ -54,6 +57,7 @@ fn bigfile_read_chunk(bf:*BigFile) -> str:
   to_read:int = (*bf).chunk
   if to_read > remaining:
     to_read = remaining
+  if !_valid_read_size(to_read): ret 0 as str
   buf:*char = malloc(to_read + 1)
   if buf == 0:
     ret 0 as str
@@ -70,28 +74,35 @@ fn bigfile_read_chunk(bf:*BigFile) -> str:
     (*bf).eof = 1
   ret buf as str
 
-// Read exactly n bytes at current position. Returns allocated buffer.
+fn _valid_read_size(n:int) -> bool:
+  if sizeof(*char) == 4: ret n > 0 && n < 2147483647
+  ret n > 0 && n < 9223372036854775807
+
+// Reject impossible requests before touching the cursor. A short read after
+// opening (e.g. concurrent truncation) records the bytes actually consumed.
 
 fn bigfile_read_exact(bf:*BigFile, n:int) -> str:
-  if bf == 0 || n <= 0 || (*bf).eof != 0:
+  if bf == 0: ret 0 as str
+  (*bf).last_read = 0
+  if !_valid_read_size(n) || (*bf).eof != 0 || n > (*bf).size - (*bf).pos:
     ret 0 as str
   buf:*char = malloc(n + 1)
   if buf == 0:
     ret 0 as str
   got:int = fread(buf, 1, n, (*bf).h)
-  buf[got] = 0 as char
   (*bf).pos = (*bf).pos + got
   (*bf).last_read = got
-  if got <= 0:
+  if got != n:
     free(buf)
     (*bf).eof = 1
     ret 0 as str
+  buf[got] = 0 as char
   if (*bf).pos >= (*bf).size:
     (*bf).eof = 1
   ret buf as str
 
 fn bigfile_seek(bf:*BigFile, off:int) -> int:
-  if bf == 0:
+  if bf == 0 || off < 0:
     ret 0 - 1
   r:int = fseek((*bf).h, off, io.state._get_SEEK_SET())
   if r != 0:
@@ -141,13 +152,15 @@ fn bigfile_progress_pct(bf:*BigFile) -> int:
 fn bigfile_close(bf:*BigFile) -> int:
   if bf == 0:
     ret 0 - 1
+  status:int = 0
   if (*bf).h != 0 as *char:
-    fclose((*bf).h)
+    status = fclose((*bf).h)
     (*bf).h = 0 as *char
   if (*bf).path != 0:
     free((*bf).path)
     (*bf).path = 0 as str
   free(bf)
+  if status != 0: ret -1
   ret 0
 
 // Walk a BigFile line by line (newline-delimited).

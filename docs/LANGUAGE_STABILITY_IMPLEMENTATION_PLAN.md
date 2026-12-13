@@ -21,9 +21,13 @@ API list. Preserve the old behavior or provide a migration for breaking changes.
 
 ## Current work
 
-Phase 1 covers core behavior, collections and editor workflows. The latest
-pass fixed arena alignment and same-vector copying. Next are isolated JSON,
-file and process error cases, followed by the neural-network source split.
+Phase 1 has one remaining check, a machine-wide rollback on Windows ARM64.
+The available ARM64 account supports per-user installation. The Intel PC
+covers machine-wide rollback for x86 and x64. The [verification record](LANGUAGE_STABILITY.md)
+tracks the separate results.
+
+Phase 2 has started with a three-backend output and exit-code comparison.
+Next, expand the runtime import matrix and the combined type-system cases.
 The bootstrap lexer tests from Phase 6 run early because both compilers
 already expose a lexer. Later phases retain their own acceptance checks.
 
@@ -46,9 +50,9 @@ already expose a lexer. Later phases retain their own acceptance checks.
   buffers. Verify failure leaves the mark and existing data intact.
 - [x] Preserve element values during vector growth and insertion from the same
   vector. Check size limits, rejected growth and target-sized string slots.
-- [ ] Simulate allocator exhaustion during each growth operation and verify
+- [x] Simulate allocator exhaustion during each growth operation and verify
   recovery without relying on a real out-of-memory condition.
-- [ ] Exercise JSON nesting, invalid UTF-8, filesystem errors, partial file
+- [x] Exercise JSON nesting, invalid UTF-8, filesystem errors, partial file
   operations, process exits and time arithmetic in isolated projects.
 
 ### 3. Packages and tooling
@@ -57,11 +61,12 @@ already expose a lexer. Later phases retain their own acceptance checks.
   rejection and the 124 supported public imports.
 - [x] Build x86, x64 and ARM64 Windows SDKs and verify local replacement,
   missing-file repair and removal. Exercise forced rollback on x86 and x64.
-- [ ] Split the remaining oversized neural-network module while keeping its
+- [x] Split the remaining oversized neural-network module while keeping its
   private fields private. Require the combined packaging check to pass.
 - [x] Check formatting twice for idempotence. Compare unknown-name diagnostics
   from lint and the LSP and clear them on correction and close.
-- [ ] Check incomplete edits, project creation and builds outside the SDK.
+- [x] Check incomplete edits, project creation and builds outside the SDK.
+- [x] Match all three compiler version commands to the installed SDK version.
 - [ ] Verify machine-wide ARM64 rollback with an elevated test installation.
 
 ## Phase 2 · Type system, execution and interop
@@ -77,8 +82,13 @@ already expose a lexer. Later phases retain their own acceptance checks.
 ### 5. Execution
 
 - [x] Compare signed integer conversions in bytecode, IR and native fixtures.
-- [ ] Differentially test arrays, struct returns, pointer widths, floating-point
-  edges and error exits in bytecode, optimized native output and IR.
+- [x] Compare arrays, a struct return, pointer size, a wide floating-point cast,
+  signed integer output and a nonzero process exit across bytecode, IR and
+  native execution with `TEZZ/tests/conformance/dx/backend_values.tn`.
+- [ ] Expand this comparison to exact target layouts, optimized builds,
+  non-finite values, rounding boundaries and checked error exits.
+- [x] Record the [first native runtime checks](LANGUAGE_STABILITY.md#native-runtime-checks)
+  for file, directory, path, clock and process functions.
 - [ ] Publish a runtime import matrix for Windows x86, x64 and ARM64 and Linux
   x64 and ARM64. Reject unsupported target combinations before linking.
 
