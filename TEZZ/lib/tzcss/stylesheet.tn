@@ -5,6 +5,7 @@ import "tzgui_native"
 import "gui_win"
 import "tzgui"
 import "tzgui.geometry"
+import "tzgui.state"
 import "io"
 
 // Zero-initialize a sheet before its first use and release it with sheet_deinit.
@@ -303,6 +304,7 @@ fn _css_keyword(c:*TzCssCursor, property:int) -> int:
         if str.str_eq(value, "system-ui") || str.str_eq(value, "sans-serif"): ret 0
         if str.str_eq(value, "monospace"): ret 1
         if str.str_eq(value, "serif"): ret 2
+        if str.str_eq(value, "emoji"): ret 3
     else if property == CSS_OVERFLOW:
         if str.str_eq(value, "visible"): ret 0
         if str.str_eq(value, "hidden"): ret 1
@@ -332,13 +334,14 @@ fn _css_keyword(c:*TzCssCursor, property:int) -> int:
     ret -1
 
 // A length is a legacy integer px, a fixed-point px/dp/percent, or intrinsic.
-fn _css_length(c:*TzCssCursor, maximum:int, percent:bool, intrinsic:bool) -> int:
+fn _css_length(c:*TzCssCursor, maximum:int, percent:bool, intrinsic:bool, fill:bool) -> int:
     if intrinsic && _css_ident(_css_byte(c)):
         word:[char;32]
         if !_css_word(c, &word[0]): ret -1
         if str.str_eq(&word[0], "auto"): ret 17179869184
         if str.str_eq(&word[0], "max-content"): ret 21474836480
         if str.str_eq(&word[0], "min-content"): ret 25769803776
+        if fill && str.str_eq(&word[0], "fill"): ret tzgui.state._get_TZ_LENGTH_FILL()
         ret -1
     whole:int = _css_number(c, maximum)
     if whole < 0: ret -1
@@ -391,7 +394,8 @@ fn _css_scalar(c:*TzCssCursor, p:int) -> int:
     if p == CSS_FONT_SIZE: max_value = 192
     if p == CSS_CONTROL_SIZE || p == CSS_TRACK_THICKNESS: max_value = 96
     dimension:bool = p == CSS_WIDTH || p == CSS_HEIGHT || (p >= CSS_MIN_WIDTH && p <= CSS_MAX_HEIGHT) || (p >= CSS_INLINE_SIZE && p <= CSS_MAX_BLOCK_SIZE)
-    size:int = _css_length(c, max_value, dimension, dimension)
+    fill:bool = p == CSS_WIDTH || p == CSS_HEIGHT || p == CSS_INLINE_SIZE || p == CSS_BLOCK_SIZE
+    size:int = _css_length(c, max_value, dimension, dimension, fill)
     if size == 0 && (p == CSS_WIDTH || p == CSS_HEIGHT || p == CSS_FONT_SIZE || p == CSS_MAX_WIDTH || p == CSS_MAX_HEIGHT || p == CSS_MAX_INLINE_SIZE || p == CSS_MAX_BLOCK_SIZE): ret -1
     ret size
 
@@ -454,7 +458,7 @@ fn _css_track_value(c:*TzCssCursor) -> int:
             c[0].pos = c[0].pos + 2
             ret 0 - amount
         c[0].pos = start
-        length:int = _css_length(c, 16384, true, false)
+        length:int = _css_length(c, 16384, true, false, false)
         if length < 0: ret -65536
         ret length
     word:[char;32]
@@ -718,7 +722,7 @@ fn _css_group(c:*TzCssCursor, condition:*TzCssCondition, depth:int) -> bool:
             else: ret false
         else if str.str_eq(&name[0], "media"):
             if !_css_expect(c, '(') || !_css_word(c, &name[0]) || !_css_expect(c, ':'): ret false
-            value:int = _css_length(c, 16384, false, false)
+            value:int = _css_length(c, 16384, false, false, false)
             if value <= 8589934592 || value >= 12884901888 || !_css_expect(c, ')'): ret false
             bound:int = value - 8589934592
             if str.str_eq(&name[0], "min-width"):
@@ -902,9 +906,10 @@ fn _css_apply_paint(tree:*TzWidgetTree, widget:*TzWidget, values:*int) -> int:
     style.font_weight = _css_get(values, CSS_FONT_WEIGHT, widget[0].font_weight)
     style.font_family = widget[0].font_family as str
     family:int = values[CSS_FONT_FAMILY]
-    if family == 0: style.font_family = "Segoe UI"
-    if family == 1: style.font_family = "Consolas"
-    if family == 2: style.font_family = "Georgia"
+    if family == 0: style.font_family = "system-ui"
+    if family == 1: style.font_family = "monospace"
+    if family == 2: style.font_family = "serif"
+    if family == 3: style.font_family = "emoji"
     ret tzgui.widget_set_style(tree, widget[0].id, &style)
 
 fn _css_apply_layout(tree:*TzWidgetTree, widget:*TzWidget, values:*int) -> int:
@@ -948,7 +953,12 @@ fn _css_token_resolve(sheet:*TzCssSheet, ref:int, env:*TzCssEnvironment) -> *TzC
 
 fn _css_apply_responsive(widget:*TzWidget, values:*int, env:*TzCssEnvironment) -> int:
     layout:*TzResponsiveStyle = &widget[0].responsive
-    layout[0] = TzResponsiveStyle{ width:values[CSS_WIDTH], height:values[CSS_HEIGHT], min_width:values[CSS_MIN_WIDTH], max_width:values[CSS_MAX_WIDTH], min_height:values[CSS_MIN_HEIGHT], max_height:values[CSS_MAX_HEIGHT], dpi:env[0].dpi, wrap:values[CSS_WRAP], direction:values[CSS_FLOW], text_wrap:values[CSS_TEXT_WRAP], clip:values[CSS_OVERFLOW], reduced_motion:env[0].reduced_motion, padding_start:values[CSS_PADDING_START], padding_end:values[CSS_PADDING_END], margin_start:values[CSS_MARGIN_START], margin_end:values[CSS_MARGIN_END] }
+    width:int = values[CSS_WIDTH]
+    height:int = values[CSS_HEIGHT]
+    fill:int = tzgui.state._get_TZ_LENGTH_FILL()
+    if width < 0 && layout[0].width == fill: width = fill
+    if height < 0 && layout[0].height == fill: height = fill
+    layout[0] = TzResponsiveStyle{ width:width, height:height, min_width:values[CSS_MIN_WIDTH], max_width:values[CSS_MAX_WIDTH], min_height:values[CSS_MIN_HEIGHT], max_height:values[CSS_MAX_HEIGHT], dpi:env[0].dpi, wrap:values[CSS_WRAP], direction:values[CSS_FLOW], text_wrap:values[CSS_TEXT_WRAP], clip:values[CSS_OVERFLOW], reduced_motion:env[0].reduced_motion, padding_start:values[CSS_PADDING_START], padding_end:values[CSS_PADDING_END], margin_start:values[CSS_MARGIN_START], margin_end:values[CSS_MARGIN_END] }
     ret 0
 
 fn _css_length_is_dpi(p:int) -> bool:

@@ -2,6 +2,7 @@
 import "gui"
 import "frame"
 import "os"
+import "str.grapheme"
 import "tzgui.state"
 
 fn _tree_color_scale(color:int, pct:int) -> int:
@@ -409,7 +410,7 @@ fn _tree_font_weight(tree:*TzWidgetTree, slot:int) -> int:
 fn _tree_font_family(tree:*TzWidgetTree, slot:int) -> str:
   family:*char = tree[0].widgets[slot].font_family
   if family == 0:
-    ret "Segoe UI"
+    ret "system-ui"
   ret family as str
 
 fn _responsive_length(value:int, dpi:int, span:int, fallback:int, intrinsic:int) -> int:
@@ -438,6 +439,30 @@ fn _text_next(text:str, i:int) -> int:
 fn _text_break(byte:int) -> bool:
   ret byte == 0 || byte == 10 || byte == 13 || byte == 32 || byte == 9
 
+fn _text_cluster(text:str, bytes:int, at:int) -> int:
+  if (text[at] as int & 128) == 0 && (text[at + 1] as int & 128) == 0: ret at + 1
+  following:int = str.grapheme.next(text, bytes, at)
+  if following <= at: ret _text_next(text, at)
+  ret following
+
+fn _text_fit_clusters(text:str, bytes:int, limit:int, buffer:*char, available:int, size:int, weight:int, family:str) -> int:
+  boundaries:[u16;4097]
+  count:int = 0
+  at:int = 0
+  while at < limit:
+    at = _text_cluster(text, bytes, at)
+    if at > 4096: break
+    count = count + 1
+    boundaries[count] = at as u16
+  if count == 0: ret at
+  low:int = 1
+  high:int = count
+  while low < high:
+    mid:int = (low + high + 1) / 2
+    if _text_advance(text, buffer, boundaries[mid] as int, size, weight, family) <= available: low = mid
+    else: high = mid - 1
+  ret boundaries[low] as int
+
 fn _text_advance(text:str, buffer:*char, bytes:int, size:int, weight:int, family:str) -> int:
   memcpy(buffer, text as *char, bytes)
   buffer[bytes] = 0 as char
@@ -464,44 +489,31 @@ fn _responsive_text(tree:*TzWidgetTree, slot:int, available:int, surface:*GuiSur
   lines:int = 0
   buffer:[char;4097]
   if available <= 0: ret 0
+  bytes:int = len(text)
   while text[0] != 0 && (surface == 0 || lines * step + step <= rect[0].h || lines == 0):
     i:int = 0
     best:int = 0
-    while text[i] != 0 && text[i] != 10 && text[i] != 13 && i < 4092:
-      i = _text_next(text, i)
+    while text[i] != 0 && text[i] != 10 && text[i] != 13 && i < 4096:
+      i = _text_cluster(text, bytes, i)
+      if i > 4096: break
       if _text_break(text[i] as int):
         if _text_advance(text, &buffer[0], i, size, weight, family) > available: break
         best = i
     if best == 0 && i > 0:
-      // Inspect the first scalar as well when the byte midpoint lands
-      // inside a multi-byte sequence at the start of the line.
-      low:int = 0
-      high:int = i
-      while high - low > 1:
-        mid:int = (low + high) / 2
-        while mid > low && (text[mid] as int & 192) == 128:
-          mid = mid - 1
-        if mid == low:
-          mid = _text_next(text, low)
-          if mid >= high: break
-        if _text_advance(text, &buffer[0], mid, size, weight, family) <= available: low = mid
-        else: high = mid
-      best = low
-      if best == 0: best = _text_next(text, 0)
-    if surface != 0 && best > 0:
+      best = _text_fit_clusters(text, bytes, i, &buffer[0], available, size, weight, family)
+    if surface != 0 && best > 0 && best <= 4096:
       memcpy(&buffer[0], text as *char, best)
       buffer[best] = 0 as char
       line:TzRect = TzRect{x:rect[0].x, y:rect[0].y + lines * step, w:available, h:step}
       placed:TzWidgetTextPlacement
       if _text_placement(&buffer[0], &line, _text_alignment(widget), size, weight, family, &placed) > 0:
         gui.gui_text_style(surface, placed.x, placed.y, &buffer[0], color, size, weight, family)
+    while text[best] == ' ' || text[best] == 9:
+      best = best + 1
+    if text[best] == 13: best = best + 1
+    if text[best] == 10: best = best + 1
     text = (text as *char + best) as str
-    while text[0] == ' ' || text[0] == 9:
-      text = (text as *char + 1) as str
-    if text[0] == 13:
-      text = (text as *char + 1) as str
-    if text[0] == 10:
-      text = (text as *char + 1) as str
+    bytes = bytes - best
     lines = lines + 1
   ret lines * step
 
@@ -638,7 +650,7 @@ fn _tree_draw_text(tree:*TzWidgetTree, surface:*GuiSurface, slot:int, rect:*TzRe
   gui.gui_clip_set(surface, clipped.x, clipped.y, clipped.w, clipped.h)
   defer gui.gui_clip_set(surface, clip[0].x, clip[0].y, clip[0].w, clip[0].h)
   if widget[0].responsive.text_wrap > 0:
-    if widget[0].kind == tzgui.state._get_TZ_WIDGET_BUTTON():
+    if widget[0].kind == tzgui.state._get_TZ_WIDGET_BUTTON() || widget[0].responsive.height == tzgui.state._get_TZ_LENGTH_FILL():
       height:int = _responsive_text(tree, slot, content.w, 0 as *GuiSurface, 0 as *TzRect, 0)
       if height < content.h:
         content.y = content.y + (content.h - height) / 2

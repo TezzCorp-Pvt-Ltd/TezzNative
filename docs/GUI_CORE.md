@@ -1147,7 +1147,7 @@ The host application supplies the theme and motion preference.
 | Area | Supported declarations |
 | --- | --- |
 | Paint | RGB hex `background`, `color`, `border-color`, `border-width`, `border-radius`, and `border` shorthand |
-| Typography and icons | `font-size`, `font-weight`, generic `font-family`, `text-align` including logical `start` and `end`, `text-wrap: wrap`, `icon-size`, and `icon-color` |
+| Typography and icons | `font-size`, `font-weight`, `font-family: system-ui\|sans-serif\|serif\|monospace\|emoji`, `text-align` including logical `start` and `end`, `text-wrap: wrap`, `icon-size`, and `icon-color` |
 | Box | `width`, `height`, their min/max variants, equivalent `inline-size` and `block-size` forms, `padding`, `margin`, physical edges and inline start/end edges |
 | Flex | `display: flex`, `flex-direction`, `flex-wrap`, `gap`, `justify-content`, `align-items`, `align-self`, `flex-grow`, and `flex-shrink` |
 | Grid | `display: grid`, `grid-template-columns`, `grid-template-rows`, `grid-column`, `grid-row`, `gap`, `align-items`, and `align-self` |
@@ -1179,10 +1179,32 @@ meaningful. Dimensions and Grid tracks also accept percentages against the
 parent content axis. Fractional lengths support three decimal places and round
 half up to device pixels. The one-time legacy path keeps proportional sizing
 for whole-pixel rules when the stylesheet uses the original declarations alone.
+Responsive styles retain their resolved font, spacing, and border sizes while
+the window resizes. Refresh bindings with the new DPI when display scaling changes.
+
+Use `fill` on `width`, `height`, `inline-size`, or `block-size` to fill available
+space on that axis. A root widget fills the window. An absolute child fills
+from its requested position within the padded viewport. A flex child shares
+remaining main-axis space with other growing children and can stretch across
+the cross axis. A grid child fills its assigned cell. Margins and min/max
+sizes still apply.
+
+```css
+.workspace { display: flex; flex-direction: column; width: fill; height: fill; padding: 20dp; gap: 12dp; }
+.toolbar { width: fill; height: 44dp; flex-shrink: 0; }
+.content { width: fill; height: fill; overflow: hidden; }
+```
+
+For layouts authored in TezzNative, call
+`tzgui.widget_set_fill(tree, widget_id, true, true)` to enable both axes,
+followed by `tzgui.tree_layout(tree)` or an app layout request.
 Text widgets can use `min-content` for the longest word and `max-content` for
 the longest unwrapped line. Block intrinsic sizing measures wrapped text at the
-assigned width. Text wraps at whitespace with a UTF-8 scalar fallback for
-long unbroken text. Native text services perform shaping. Text exceeding its
+assigned width. Text wraps at whitespace and falls back to Unicode grapheme
+boundaries for long unbroken text, keeping emoji sequences and combining marks
+together. Windows uses DirectWrite for shaping and Direct2D for drawing,
+including color glyphs. Linux uses Pango/Cairo when available. Color emoji
+depend on the installed fonts and renderer. Text exceeding its
 content rectangle is clipped. Logical inline edges take precedence over the
 corresponding physical edge.
 
@@ -1209,8 +1231,9 @@ for short windows and reflow their controls at narrow widths.
 Overlapping explicit Grid cells and out-of-range placements return `-2`
 from layout.
 
-The design system supplies `.tz-surface`, `.tz-title`, `.tz-body`,
-`.tz-icon`, `.tz-button`, and `.tz-primary`. Semantic tokens cover typography,
+The design system supplies `.tz-surface`, `.tz-title`, `.tz-heading`, `.tz-body`,
+`.tz-caption`, `.tz-code`, `.tz-emoji`, `.tz-icon`, `.tz-button`, and
+`.tz-primary`. Semantic tokens cover typography,
 spacing, outlines, palettes, and control states. Reduced motion makes retained
 bounds animations complete immediately. Pass `css_collection_style` to
 `tzgui_native.collection_set_style` to map semantic colors, row sizing and

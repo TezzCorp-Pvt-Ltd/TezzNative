@@ -74,7 +74,7 @@ fn widget_set_style(tree:*TzWidgetTree, widget_id:int, style:*TzWidgetStyle) -> 
     tree[0].widgets[slot].font_weight = 900
   tree[0].widgets[slot].font_family = style[0].font_family
   if tree[0].widgets[slot].font_family == 0:
-    tree[0].widgets[slot].font_family = "Segoe UI"
+    tree[0].widgets[slot].font_family = "system-ui"
   if tree[0].widgets[slot].border_width < 0:
     tree[0].widgets[slot].border_width = 0
   if tree[0].widgets[slot].border_width > 256:
@@ -141,6 +141,8 @@ fn widget_set_layout(tree:*TzWidgetTree, widget_id:int, layout:*TzWidgetLayout) 
     tree[0].widgets[slot].pad_bottom = 0
   if tree[0].widgets[slot].pad_left < 0:
     tree[0].widgets[slot].pad_left = 0
+  tree[0].widgets[slot].responsive.pad_left = tree[0].widgets[slot].pad_left
+  tree[0].widgets[slot].responsive.pad_right = tree[0].widgets[slot].pad_right
   if tree[0].height > 0:
     tree[0].widgets[slot].design_pad_top = tree[0].widgets[slot].pad_top * tree[0].design_height / tree[0].height
     tree[0].widgets[slot].design_pad_bottom = tree[0].widgets[slot].pad_bottom * tree[0].design_height / tree[0].height
@@ -192,6 +194,8 @@ fn widget_set_margin(tree:*TzWidgetTree, widget_id:int, top:int, right:int, bott
   tree[0].widgets[slot].margin_right = right
   tree[0].widgets[slot].margin_bottom = bottom
   tree[0].widgets[slot].margin_left = left
+  tree[0].widgets[slot].responsive.margin_left = left
+  tree[0].widgets[slot].responsive.margin_right = right
   if tree[0].height > 0:
     tree[0].widgets[slot].design_margin_top = top * tree[0].design_height / tree[0].height
     tree[0].widgets[slot].design_margin_bottom = bottom * tree[0].design_height / tree[0].height
@@ -218,6 +222,8 @@ fn widget_set_padding(tree:*TzWidgetTree, widget_id:int, top:int, right:int, bot
   tree[0].widgets[slot].pad_right = right
   tree[0].widgets[slot].pad_bottom = bottom
   tree[0].widgets[slot].pad_left = left
+  tree[0].widgets[slot].responsive.pad_left = left
+  tree[0].widgets[slot].responsive.pad_right = right
   if tree[0].height > 0:
     tree[0].widgets[slot].design_pad_top = top * tree[0].design_height / tree[0].height
     tree[0].widgets[slot].design_pad_bottom = bottom * tree[0].design_height / tree[0].height
@@ -286,7 +292,25 @@ fn _layout_bound(size:int, minimum:int, maximum:int) -> int:
   if size < 1: ret 1
   ret size
 
+fn widget_set_fill(tree:*TzWidgetTree, widget_id:int, horizontal:bool, vertical:bool) -> int:
+  if tree == 0: ret -1
+  slot:int = tzgui.geometry._tree_widget_slot_by_id(tree, widget_id)
+  if slot < 0: ret -1
+  item:*TzWidget = &tree[0].widgets[slot]
+  style:*TzResponsiveStyle = &item[0].responsive
+  if style[0].dpi == 0:
+    if !horizontal && !vertical: ret 0
+    style[0] = TzResponsiveStyle{dpi:96, width:-1, height:-1, min_width:-1, max_width:-1, min_height:-1, max_height:-1, wrap:-1, clip:-1, padding_start:-1, padding_end:-1, margin_start:-1, margin_end:-1, pad_left:item[0].pad_left, pad_right:item[0].pad_right, margin_left:item[0].margin_left, margin_right:item[0].margin_right}
+  if horizontal: style[0].width = tzgui.state._get_TZ_LENGTH_FILL()
+  else if style[0].width == tzgui.state._get_TZ_LENGTH_FILL(): style[0].width = -1
+  if vertical: style[0].height = tzgui.state._get_TZ_LENGTH_FILL()
+  else if style[0].height == tzgui.state._get_TZ_LENGTH_FILL(): style[0].height = -1
+  damage:int = tzgui.geometry.tree_request_full_redraw(tree, tzgui.state._get_TZ_FULL_REDRAW_LAYOUT_RESET())
+  if damage < 0: ret damage
+  ret 0
+
 fn _layout_height(tree:*TzWidgetTree, slot:int, width:int, height:int, length:int, fallback:int) -> int:
+  if length == tzgui.state._get_TZ_LENGTH_FILL(): ret fallback
   widget:*TzWidget = &tree[0].widgets[slot]
   intrinsic:int = 0
   if length >= 21474836480 || (length == 17179869184 && widget[0].responsive.text_wrap > 0):
@@ -296,6 +320,7 @@ fn _layout_height(tree:*TzWidgetTree, slot:int, width:int, height:int, length:in
   ret tzgui.geometry._responsive_length(length, widget[0].responsive.dpi, height, fallback, intrinsic)
 
 fn _layout_width(tree:*TzWidgetTree, slot:int, width:int, length:int, fallback:int) -> int:
+  if length == tzgui.state._get_TZ_LENGTH_FILL(): ret fallback
   intrinsic:int = 0
   if length >= 21474836480:
     intrinsic = tzgui.geometry._intrinsic_width(tree, slot, length == 25769803776)
@@ -327,6 +352,8 @@ fn _resolve_item(tree:*TzWidgetTree, slot:int, direction:int, width:int, height:
   item[0].limit_w_max = _layout_width(tree, slot, width, style[0].max_width, 0)
   item[0].layout_w = _layout_bound(_layout_width(tree, slot, width, style[0].width, item[0].layout_w), item[0].limit_w_min, item[0].limit_w_max)
   measured_width:int = item[0].layout_w
+  if style[0].width == tzgui.state._get_TZ_LENGTH_FILL():
+    measured_width = _layout_bound(width - item[0].margin_left - item[0].margin_right, item[0].limit_w_min, item[0].limit_w_max)
   if measured_width > width: measured_width = width
   item[0].limit_h_min = _layout_height(tree, slot, measured_width, height, style[0].min_height, 0)
   item[0].limit_h_max = _layout_height(tree, slot, measured_width, height, style[0].max_height, 0)
@@ -334,7 +361,10 @@ fn _resolve_item(tree:*TzWidgetTree, slot:int, direction:int, width:int, height:
   ret 0
 
 fn _flex_basis(item:*TzWidget, row:bool) -> int:
-  if row: ret item[0].layout_w
+  if row:
+    if item[0].responsive.width == tzgui.state._get_TZ_LENGTH_FILL(): ret _layout_bound(1, item[0].limit_w_min, item[0].limit_w_max)
+    ret item[0].layout_w
+  if item[0].responsive.height == tzgui.state._get_TZ_LENGTH_FILL(): ret _layout_bound(1, item[0].limit_h_min, item[0].limit_h_max)
   ret item[0].layout_h
 
 fn _flex_margin(item:*TzWidget, row:bool) -> int:
@@ -342,7 +372,12 @@ fn _flex_margin(item:*TzWidget, row:bool) -> int:
   ret item[0].margin_top + item[0].margin_bottom
 
 fn _flex_weight(item:*TzWidget, row:bool, remaining:int) -> int:
-  if remaining >= 0: ret item[0].grow
+  if remaining >= 0:
+    if item[0].grow > 0: ret item[0].grow
+    length:int = item[0].responsive.height
+    if row: length = item[0].responsive.width
+    if length == tzgui.state._get_TZ_LENGTH_FILL(): ret 1
+    ret 0
   ret item[0].shrink * _flex_basis(item, row)
 
 fn _flex_sizes(tree:*TzWidgetTree, children:*int, sizes:*int, count:int, room:int, row:bool) -> int:
@@ -419,9 +454,10 @@ fn _layout_flex_line(tree:*TzWidgetTree, panel:*TzWidget, children:*int, sizes:*
     item:*TzWidget = &tree[0].widgets[children[i]]
     if sizes[i] < 0: sizes[i] = 0 - sizes[i]
     free_space = free_space - sizes[i] - _flex_margin(item, row)
-    if row && item[0].responsive.dpi > 0 && item[0].responsive.text_wrap > 0:
+    if row && item[0].responsive.dpi > 0 && item[0].responsive.text_wrap > 0 && item[0].responsive.height != tzgui.state._get_TZ_LENGTH_FILL():
       item[0].layout_h = _layout_bound(_layout_height(tree, children[i], sizes[i], line[0].h, item[0].responsive.height, item[0].layout_h), item[0].limit_h_min, item[0].limit_h_max)
-    natural:int = _flex_basis(item, !row) + _flex_margin(item, !row)
+    natural:int = item[0].layout_w + _flex_margin(item, true)
+    if row: natural = item[0].layout_h + _flex_margin(item, false)
     if line[0].wrap && cross < natural: cross = natural
     i = i + 1
   if line[0].wrap && rtl && !row: line[0].x = line[0].x - cross
@@ -442,11 +478,15 @@ fn _layout_flex_line(tree:*TzWidgetTree, panel:*TzWidget, children:*int, sizes:*
       if row: before = item[0].margin_right
       else: cross_before = item[0].margin_right
     main_offset:int = cursor + before
-    cross_size:int = _flex_basis(item, !row)
+    cross_size:int = item[0].layout_w
+    fill_cross:bool = item[0].responsive.width == tzgui.state._get_TZ_LENGTH_FILL()
+    if row:
+      cross_size = item[0].layout_h
+      fill_cross = item[0].responsive.height == tzgui.state._get_TZ_LENGTH_FILL()
     cross_room:int = cross - _flex_margin(item, !row)
     align:int = item[0].align_self
     if align < 0: align = panel[0].layout_align
-    if align == 3:
+    if align == 3 || fill_cross:
       cross_size = _layout_bound(cross_room, item[0].limit_w_min, item[0].limit_w_max)
       if row: cross_size = _layout_bound(cross_room, item[0].limit_h_min, item[0].limit_h_max)
     else if cross_size > cross_room && panel[0].responsive.dpi > 0 && panel[0].responsive.clip != 0:
@@ -502,6 +542,24 @@ fn _layout_flex(tree:*TzWidgetTree, panel:*TzWidget, children:*int, sized:*int, 
     first = last
   ret 0
 
+fn _absolute_item(tree:*TzWidgetTree, slot:int, area:*TzRect, origin_x:int, origin_y:int) -> int:
+  item:*TzWidget = &tree[0].widgets[slot]
+  x:int = item[0].requested_x
+  y:int = item[0].requested_y
+  width:int = item[0].layout_w
+  height:int = item[0].layout_h
+  if item[0].responsive.width == tzgui.state._get_TZ_LENGTH_FILL():
+    x = x + item[0].margin_left
+    width = _layout_bound(area[0].w - x - item[0].margin_right, item[0].limit_w_min, item[0].limit_w_max)
+    origin_x = area[0].x
+  if item[0].responsive.height == tzgui.state._get_TZ_LENGTH_FILL():
+    y = y + item[0].margin_top
+    height = _layout_bound(area[0].h - y - item[0].margin_bottom, item[0].limit_h_min, item[0].limit_h_max)
+    origin_y = area[0].y
+  else if width != item[0].layout_w && item[0].responsive.text_wrap > 0:
+    height = _layout_bound(_layout_height(tree, slot, width, area[0].h, item[0].responsive.height, height), item[0].limit_h_min, item[0].limit_h_max)
+  ret tzgui.geometry._tree_apply_layout_bounds(tree, slot, origin_x + x, origin_y + y, width, height)
+
 fn tree_layout(tree:*TzWidgetTree) -> int:
   if tree == 0 || tree[0].widgets == 0: ret -1
   parents:*int = tree[0].scratch
@@ -512,6 +570,7 @@ fn tree_layout(tree:*TzWidgetTree) -> int:
   tzgui.geometry._tree_children(tree, heads, siblings)
   changed:int = 0
   parent_count:int = 0
+  window:TzRect = TzRect{w:tree[0].width, h:tree[0].height}
   i:int = 0
   while i < tree[0].capacity:
     item:*TzWidget = &tree[0].widgets[i]
@@ -520,7 +579,7 @@ fn tree_layout(tree:*TzWidgetTree) -> int:
       parent_count = parent_count + 1
       _resolve_item(tree, i, 1, tree[0].width, tree[0].height)
       if item[0].responsive.dpi > 0:
-        changed = changed + tzgui.geometry._tree_apply_layout_bounds(tree, i, item[0].requested_x, item[0].requested_y, item[0].layout_w, item[0].layout_h)
+        changed = changed + _absolute_item(tree, i, &window, 0, 0)
     i = i + 1
 
   parent_idx:int = 0
@@ -551,8 +610,7 @@ fn tree_layout(tree:*TzWidgetTree) -> int:
         i = 0
         while i < child_count:
           slot:int = children[i]
-          item:*TzWidget = &tree[0].widgets[slot]
-          changed = changed + tzgui.geometry._tree_apply_layout_bounds(tree, slot, panel[0].x + item[0].requested_x, panel[0].y + item[0].requested_y, item[0].layout_w, item[0].layout_h)
+          changed = changed + _absolute_item(tree, slot, &area, panel[0].x, panel[0].y)
           i = i + 1
       else:
         tzgui.geometry._tree_sort_slots_by_order(tree, children, child_count)
