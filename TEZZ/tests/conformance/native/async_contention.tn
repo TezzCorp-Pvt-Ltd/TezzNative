@@ -1,0 +1,73 @@
+import "task"
+
+struct Probe:
+    started:int
+    finished:int
+
+    fn finish(self:*Probe) -> int:
+        self.finished += 1
+        ret 0
+
+    async fn compute(self:*Probe, value:int, wait_for_cancel:bool) -> int:
+        self.started += 1
+        defer self.finish()
+        if wait_for_cancel:
+            while task.cancelled() == 0:
+                sleep_ms(10)
+            ret -1
+        sleep_ms(1)
+        ret value * 3 + 1
+
+struct Payload:
+    calls:int
+    answer:int
+
+fn produce(output:*Payload) -> int:
+    output.calls = 1
+    output.answer = 42
+    ret 0
+
+fn main() -> int:
+    probes:[Probe;48]
+    jobs:[Task<int>;48]
+    futures:[*Future<Payload>;48]
+    let i = 0
+    while i < 48:
+        probes[i].started = 0
+        probes[i].finished = 0
+        jobs[i] = probes[i].compute(i, i % 3 == 0)
+        futures[i] = task.spawn_future(produce)
+        i += 1
+
+    // Reverse join order to exercise out-of-order completions.
+    while i > 0:
+        i -= 1
+        let future = task.join_future(futures[i])
+        if !result_is_ok(future): ret 1
+        let data = result_value(future)
+        if data.calls != 1 || data.answer != 42: ret 2
+        let current = jobs[i]
+        if i % 3 == 0:
+            while current.status() == 0:
+                task.yield()
+            if i % 2 == 0:
+                if current.cancel() != 1: ret 3
+            else:
+                continue
+        let result = await current
+        if i % 3 == 0:
+            if result_is_ok(result) || result_error(result) != -125: ret 4
+        else:
+            if !result_is_ok(result) || result_value(result) != i * 3 + 1: ret 5
+
+    if task.shutdown_cancel() != 0: ret 6
+    while i < 48:
+        if i % 6 == 3:
+            let rest = jobs[i]
+            let stopped = await rest
+            if result_is_ok(stopped) || result_error(stopped) != -125: ret 7
+        if probes[i].started != 1 || probes[i].finished != 1: ret 8
+        i += 1
+    if task.pending() != 0 || task.workers() != 0: ret 9
+    if task.shutdown() != 0 || task.shutdown_cancel() != 0: ret 10
+    ret 0

@@ -168,14 +168,19 @@ The first Windows run after the change recorded one server failure (exit
 42) in 300 launches, with two coroutine workers. The next 600 Windows
 launches and 300 Linux ARM64 launches passed across one worker, two workers
 and the default pool. The cause of the remaining failure is unresolved.
-Keep concurrent HTTP scheduling open until it can be isolated.
+An instrumented baseline ran another 1,200 times without reproducing it.
+The server now uses an OS-assigned port and reports separate errors for
+accept, request read, response write and path validation. All 750 revised
+HTTP launches passed as part of [3,000 native stress launches](NETWORK_RUNTIME_CHECKS.md).
+Keep the original failure open until its cause is known.
 
 ## Verification record for 14 December 2026
 
 | Scope | Result |
 | --- | --- |
-| Windows ARM64 | 944 passed, 8 skipped, 0 failed in the general runner with the rebuilt compiler. 18 additional IR iteration checks passed. |
-| Linux ARM64 under WSL | 946 passed, 6 skipped, 0 failed in the general runner. This used a rebuilt Linux compiler and the updated library sources. |
+| Windows ARM64 | 946 passed, 8 skipped, 0 failed in the general runner with the rebuilt compiler. 18 additional IR iteration checks passed. |
+| Linux ARM64 under WSL | 948 passed, 6 skipped, 0 failed in the general runner. This used a rebuilt Linux compiler and the updated library sources. |
+| Native networking and async | [Five targets](NETWORK_RUNTIME_CHECKS.md) passed the import inventory and 3,000 total stress launches. All three Windows installers passed extraction and external-project checks. |
 | Windows ARM64 conformance, cumulative | 39 core checks, 3 ABI fixtures, 8 Python bridge checks, 48 developer tooling checks and 12 package trust checks passed. The developer tooling suite includes an LSP source check. |
 | Library installation | 124 public imports passed. Three legacy imports produced the expected unsupported diagnostics. Eight offline package cases passed. Windows ARM64 passed 26 package checks. Linux ARM64 passed the same 26 and a write-failure test using `/dev/full`. Both passed the 1,000-line audit. |
 | Windows x86 and x64 | The Intel PC passed arena, vector growth, checked slice, generic vector, JSON limits, file errors, time/process, scoped dispatch and cancellation cleanup tests in native and bytecode modes on both architectures. |
@@ -223,7 +228,7 @@ inventory and unsupported-target rejection checks remain open.
 | Core language | Parser, diagnostics, casts, arrays, integer edges, Unicode and unsafe checks | Keep boundary cases in every target matrix and compare optimized output with bytecode. |
 | Type system | Generic constraints, inheritance, dispatch, lifetimes and expected rejections | Expand combinations of generic methods, ownership and async cleanup across targets. |
 | Execution | Bytecode, IR and native output with identical results | Expand x86 beyond selected imports and casts. Check reduced-precision arithmetic and native ABI combinations separately. |
-| Concurrency | Futures, await, cancellation, restart limits and ordered mailbox delivery | Exercise shutdown under contention. Remote actors and live code replacement remain open. |
+| Concurrency | Futures, await, cancellation, contended shutdown, restart limits and ordered mailbox delivery | Isolate the earlier intermittent HTTP server failure. Remote actors and live code replacement remain open. |
 | Standard library | Import every module, check error paths and isolated installs | Expand error cases to concurrent file changes and hard-link aliases. Legacy `arduino`, `kernel` and `raspi` entry points report unsupported diagnostics. |
 | Networking | HTTP status parsing, loopback, timeouts, framing and connection reuse | Repeat provider-specific TLS, HTTP/2, HTTP/3 and WebSocket interoperability and soak tests for each shipped platform. |
 | C and Python interop | ABI manifests, generated C record adapters and locally installed CPython wheels | Verify direct native aggregate calls, external runtime dependencies and portable wheel distribution. |

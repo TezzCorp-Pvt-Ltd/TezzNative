@@ -3,6 +3,7 @@
 import "net.state"
 import "net.transport"
 import "net.urls"
+import "time"
 
 extern fn tn_net_recv_ready(sock:int, buffer:*char, length:int, timeout_ms:int) -> int
 
@@ -414,46 +415,101 @@ fn http_server_accept(listener:int, timeout_ms:int) -> int:
     net_set_timeout(cli, timeout_ms)
   ret cli
 
-// Reads one HTTP request (headers + body when Content-Length is present).
-// Returns heap string (caller frees) or 0 on allocation/read failure.
+// Return the declared byte count, -1 for chunked, or -2 on invalid framing.
+// Stop at the blank line so a body can never supply a framing header.
+fn _request_length(msg:str, header_end:int) -> int:
+  i:int = 0
+  length:int = -1
+  chunked:bool = false
+  while i < header_end:
+    start:int = i
+    while i < header_end && msg[i] != 10 as char:
+      if msg[i] == 0 as char: ret -2
+      i += 1
+    end:int = i
+    i += 1
+    if end > start && msg[end - 1] == 13 as char: end -= 1
+    if end == start: break
+    if start == 0: continue
+    colon:int = start
+    while colon < end && msg[colon] != 58 as char:
+      colon += 1
+    if colon == start || colon >= end: ret -2
+    if msg[colon - 1] == 32 as char || msg[colon - 1] == 9 as char: ret -2
+    if _eq_nocase_range(msg, start, colon, "Content-Length") != 0:
+      if chunked: ret -2
+      value:str = _substr_dup(msg, colon + 1, end)
+      if value == 0: ret -2
+      parsed:int = _parse_content_length(value)
+      free(value)
+      if parsed < 0 || (length >= 0 && parsed != length): ret -2
+      length = parsed
+    else if _eq_nocase_range(msg, start, colon, "Transfer-Encoding") != 0:
+      if chunked || length >= 0: ret -2
+      first:int = _chunk_skip_ws(msg, colon + 1, end)
+      while end > first && (msg[end - 1] == 32 as char || msg[end - 1] == 9 as char):
+        end -= 1
+      if _eq_nocase_range(msg, first, end, "chunked") == 0: ret -2
+      chunked = true
+  if chunked: ret -1
+  if length < 0: ret 0
+  ret length
 
+// Read a single text request. The caller owns a successful result.
 fn http_read_request(sock:int, max_bytes:int) -> str:
-  if sock < 0:
-    ret 0 as str
+  ret _read_request(sock, max_bytes, -1)
+
+// Requires a nonblocking socket. One deadline covers both headers and body.
+fn http_read_request_timeout(sock:int, max_bytes:int, timeout_ms:int) -> str:
+  if timeout_ms < 0 || timeout_ms > 2147483647: ret 0 as str
+  ret _read_request(sock, max_bytes, timeout_ms)
+
+fn _read_request(sock:int, max_bytes:int, timeout_ms:int) -> str:
+  if sock < 0: ret 0 as str
   lim:int = max_bytes
-  if lim <= 0:
-    lim = 65536
+  if lim <= 0: lim = 65536
+  if lim > 2147483647: ret 0 as str
+  start:int = 0
+  if timeout_ms > 0:
+    start = time.monotonic_ns()
+    if start < 0: ret 0 as str
   out:*char = malloc(lim + 1)
-  if out == 0:
-    ret 0 as str
+  if out == 0: ret 0 as str
   got:int = 0
-  header_end:int = 0 - 1
-  target:int = 0 - 1
+  header_end:int = -1
+  target:int = -1
   while got < lim:
     chunk:int = lim - got
-    if chunk > 2048:
-      chunk = 2048
+    if chunk > 2048: chunk = 2048
+    if target >= 0 && chunk > target - got: chunk = target - got
     r:int = 0
     unsafe:
-      r = net_recv(sock, &out[got], chunk)
-    if r <= 0:
-      break
-    got = got + r
+      if timeout_ms < 0:
+        r = net_recv(sock, &out[got], chunk)
+      else:
+        remaining:int = timeout_ms
+        if timeout_ms > 0:
+          now:int = time.monotonic_ns()
+          if now < start: break
+          remaining -= (now - start) / 1000000
+          if remaining <= 0: break
+        r = tn_net_recv_ready(sock, &out[got], chunk, remaining)
+    if r <= 0: break
+    got += r
     out[got] = 0 as char
     if header_end < 0:
       header_end = _find_header_end_index(out, got)
-      if header_end >= 0:
-        cl:int = http_content_length(out as str)
-        if cl < 0:
-          cl = 0
-        target = header_end + cl
-        if target <= got:
-          break
-      continue
+      if header_end < 0: continue
+      body_size:int = _request_length(out as str, header_end)
+      if body_size < -1 || body_size > lim - header_end: break
+      if body_size >= 0: target = header_end + body_size
+    if target < 0:
+      target = _http_chunked_complete_index(out as str, got, header_end)
     if target >= 0 && got >= target:
-      break
-  out[got] = 0 as char
-  ret out as str
+      out[target] = 0 as char
+      ret out as str
+  free(out)
+  ret 0 as str
 
 // Reads one HTTP response and stops when Content-Length or chunked framing is complete.
 // Falls back to close/timeout-delimited reads when the response has no body framing.
@@ -599,12 +655,8 @@ fn http_get_header(req:str, name:str) -> str:
     if c0 == 0 || c0 == 10 || c0 == 13:
       break
     i = i + 1
-  while i < n:
-    c1:int = net.transport._byte_at(req, i)
-    if c1 == 10 || c1 == 13:
-      i = i + 1
-    else:
-      break
+  if i < n && req[i] == 13 as char: i += 1
+  if i < n && req[i] == 10 as char: i += 1
   while i < n:
     c2:int = net.transport._byte_at(req, i)
     if c2 == 0 || c2 == 10 || c2 == 13:
@@ -616,12 +668,8 @@ fn http_get_header(req:str, name:str) -> str:
         break
       i = i + 1
     line_end:int = i
-    while i < n:
-      c4:int = net.transport._byte_at(req, i)
-      if c4 == 10 || c4 == 13:
-        i = i + 1
-      else:
-        break
+    if i < n && req[i] == 13 as char: i += 1
+    if i < n && req[i] == 10 as char: i += 1
 
     if line_end <= line_start:
       continue

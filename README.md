@@ -91,7 +91,7 @@ for verified platforms.
 | Standard library | Stable | Decimal helpers, Unicode 17 grapheme boundaries, aligned arenas, vector growth and recovery, exact file reads, buffered write errors and UTC formatting. |
 | C interop | Stable | [Generated C adapters](docs/C_ABI.md#passing-records-by-value) for the tested plain records, nested arrays and borrowed scalar pointers on Windows x86, x64 and ARM64 and Linux x64 and ARM64. |
 | Python bridge | Stable | [Generated CPython extensions](docs/PYTHON_BRIDGE.md) for the verified scalar and bounded buffer calls, including locally built wheels on Windows x86, x64 and ARM64 and Linux x64 and ARM64. |
-| Networking | Stable | HTTP response status code and reason phrase parsing. |
+| Networking | Stable | HTTP response status code and reason phrase parsing, plus [local TCP and UDP port lookup](docs/NETWORK_RUNTIME_CHECKS.md) for bound IPv4 and IPv6 sockets. |
 | Packages and tooling | Stable | Local first-party imports, checksum verification, missing-file repair, formatter indentation and check mode, and diagnostics for unknown names and incomplete expressions during full-document edits. |
 | Self-hosting | Stable | The bootstrap lexer's token spans and rejection cases in the conformance suite. Full self-hosted compilation remains open. |
 

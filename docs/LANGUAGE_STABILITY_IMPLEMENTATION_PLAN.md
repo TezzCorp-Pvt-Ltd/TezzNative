@@ -30,8 +30,15 @@ Phase 2 covers scoped trait dispatch, invalid borrows and cleanup on return,
 construction failure and cancellation. The 21 runtime checks passed on
 five targets. C callers passed and received plain records by value on all
 five. Eight CPython interpreter and platform combinations passed wheel tests.
-Next, cover direct native C calls, complete the per-symbol runtime inventory
-and test extensions with external runtime dependencies.
+The [runtime inventory](NETWORK_RUNTIME_CHECKS.md) checks 525 fixed import
+mappings. Dynamic imports, direct native C calls and Python extensions with
+external runtime dependencies still need coverage.
+
+Phase 3 now covers contention, shutdown and bounded HTTP request reads.
+All 3,000 native stress launches passed. An earlier Windows server failure
+remains unexplained. The [network test record](NETWORK_RUNTIME_CHECKS.md)
+separates local loopback results from provider-specific interoperability.
+
 The bootstrap lexer tests from Phase 6 run early because both compilers
 already expose a lexer. Later phases retain their own acceptance checks.
 
@@ -97,8 +104,11 @@ already expose a lexer. Later phases retain their own acceptance checks.
   for file, directory, path, clock and process functions.
 - [x] Publish the [runtime fixture matrix](LANGUAGE_STABILITY.md#native-runtime-checks)
   for Windows x86, x64 and ARM64 and Linux x64 and ARM64.
-- [ ] Inventory individual runtime symbols and reject all unsupported
-  target combinations before linking.
+- [x] Compare fixed imports, including generated NPU names, to runtime
+  exports on all five targets. Check Windows x86 socket declarations
+  and reject a missing HTTP ABI before emitting an executable.
+- [ ] Inventory dynamically mapped symbols and reject all unsupported
+  combinations of target, calling convention and provider before linking.
 
 ### 6. C and Python interop
 
@@ -124,7 +134,7 @@ already expose a lexer. Later phases retain their own acceptance checks.
 ### 7. Concurrency
 
 - [x] Test bounded local FIFO ordering, selective removal, overflow and restart.
-- [ ] Verify typed futures, suspended async methods, cancellation and shutdown
+- [x] Verify typed futures, suspended async methods, cancellation and shutdown
   under contention. Count completions and ensure work drains exactly once.
 - [ ] Define ordering, reconnection, failure and version compatibility before
   adding distributed actors and live code replacement.
@@ -136,10 +146,14 @@ already expose a lexer. Later phases retain their own acceptance checks.
   path and check the typed result along with the asynchronous response.
 - [ ] Diagnose the [intermittent Windows server failure](LANGUAGE_STABILITY.md#async-http-stress-checks)
   seen once in the first 300 launches of the revised fixture.
-- [ ] Run loopback TCP and UDP boundary tests. Exercise connection reuse,
-  timeouts, cancellation, partial reads and listener shutdown.
-- [ ] Test TLS, HTTP/1.1, HTTP/2, HTTP/3 and WebSocket clients and listeners
-  against independent peers. Record provider versions and unsupported cases.
+- [x] Run loopback TCP and UDP tests with OS-assigned ports, including
+  IPv6, empty datagrams, cancellation and socket shutdown.
+- [x] Check complete, truncated and size-limited HTTP requests and a
+  nonblocking request deadline. Exercise HTTP connection reuse and cancellation.
+- [x] Test TLS, HTTP/1.1, HTTP/2, HTTP/3 and WebSocket clients and listeners
+  against independent peers on Windows and Linux ARM64. Record provider limits.
+- [ ] Repeat the peer matrix on remaining supported targets, including
+  Windows trust-store cases and provider-specific connection recovery.
 
 ## Phase 4 · Desktop and device workflows
 

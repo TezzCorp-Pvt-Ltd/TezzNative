@@ -139,19 +139,24 @@ def connect_with_retry(port, process):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", required=True, type=Path)
+    parser.add_argument("--sdk", type=Path, default=ROOT)
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     compiler, out = args.compiler.resolve(), args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     source = Path(__file__).parent.resolve() / "support/websocket_peer.tn"
     executable = out / ("websocket-peer.exe" if os.name == "nt" else "websocket-peer")
-    env = dict(os.environ, TEZZ_SDK_ROOT=str(ROOT), TN_ASYNC_THREADS="1")
+    env = dict(os.environ, TEZZ_SDK_ROOT=str(args.sdk.resolve()), TN_ASYNC_THREADS="1")
     built = run([compiler, "buildexe", source, executable, "--verify"], env, out)
     assert built["exit"] == 0, built
     contexts = {"ws": None}
     compression_support = os.name != "nt" or (compiler.parent / "zlib1.dll").is_file()
     client_tls = None
-    tls_support = os.name != "nt" or os.environ.get("TN_OPENSSL_DIR") or (compiler.parent / "libssl-3.dll").is_file()
+    # Keep the provider names in sync with TEZZC/src/net_tls_server.h.
+    tls_support = os.name != "nt" or os.environ.get("TN_OPENSSL_DIR") or any(
+        (compiler.parent / f"libssl-{suffix}.dll").is_file()
+        for suffix in ("3", "3-x64", "4-x64", "4", "4-arm64")
+    )
     if tls_support:
         key, cert, _ = certificate(out, "localhost")
         client_tls = ssl.create_default_context(cafile=cert)

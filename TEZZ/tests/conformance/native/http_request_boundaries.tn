@@ -1,0 +1,53 @@
+import "net"
+
+fn check(listener:int, wire:str, expected:str, limit:int, timed:bool, finish:bool) -> int:
+    let client = net.tcp_connect_timeout("127.0.0.1", net.local_port(listener), 2000)
+    if client < 0: ret 1
+    defer net.close(client)
+    let peer = net.http_server_accept(listener, 2000)
+    if peer < 0: ret 2
+    defer net.close(peer)
+    if net.local_port(peer) != net.local_port(listener): ret 3
+    if net.tcp_send_text(client, wire) != len(wire): ret 4
+    if finish && net.shutdown(client, net.shutdown_send()) != 0: ret 5
+    received:str
+    if timed:
+        if net.set_blocking(peer, 0) != 0: ret 6
+        received = net.http_read_request_timeout(peer, limit, 100)
+    else:
+        received = net.http_read_request(peer, limit)
+    if received == 0:
+        if expected == 0: ret 0
+        ret 7
+    unsafe:
+        defer free(received)
+        if expected == 0 || strcmp(received, expected) != 0: ret 8
+        let fake = net.http_get_header(received, "Fake")
+        if fake != 0:
+            free(fake)
+            ret 9
+    ret 0
+
+fn main() -> int:
+    if net.local_port(-1) != -1: ret 1
+    let listener = net.http_server_listen("127.0.0.1", 0, 4)
+    if listener < 0: ret 2
+    defer net.close(listener)
+    if net.local_port(listener) <= 0: ret 3
+    let upload = "POST / HTTP/1.1\r\nContent-Length: 7\r\n\r\nFake: 1"
+    let chunks = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+    unsafe:
+        let missing = 0 as str
+        for mode in [0, 1]:
+            let timed = mode == 1
+            if check(listener, upload, upload, len(upload), timed, true) != 0: ret 4
+            if check(listener, upload, missing, len(upload) - 1, timed, true) != 0: ret 5
+            if check(listener, "GET / HTTP/1.1\r\nHost: a\r\n", missing, 4096, timed, true) != 0: ret 6
+            if check(listener, "POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\nabc", missing, 4096, timed, true) != 0: ret 7
+            if check(listener, "POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab", missing, 4096, timed, true) != 0: ret 8
+            if check(listener, "POST / HTTP/1.1\r\nContent-Length: 9223372036854775808\r\n\r\n", missing, 4096, timed, true) != 0: ret 9
+            if check(listener, chunks, chunks, 4096, timed, false) != 0: ret 10
+            if check(listener, "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nab", missing, 4096, timed, true) != 0: ret 11
+            if check(listener, "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n", missing, 4096, timed, true) != 0: ret 12
+        if check(listener, "GET / HTTP/1.1\r\n", missing, 4096, true, false) != 0: ret 13
+    ret 0

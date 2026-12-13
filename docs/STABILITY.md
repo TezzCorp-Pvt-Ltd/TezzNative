@@ -57,6 +57,7 @@ for the platforms exercised.
 | Bootstrap lexer | Token kinds, byte widths, line and column values, final dedents and malformed-literal rejection follow the conformance fixtures. | The caller owns the source bytes. The lexer is one step toward a self-hosted compiler. |
 | Actors | Local bounded FIFO send, receive, first matching receive, overflow reporting and clearing on restart preserve message order. | Serialize access to a system and keep borrowed payloads alive. |
 | HTTP | `net.http_status_code` and `net.http_reason_phrase` read the first response line. | Invalid lines return zero and null respectively. Free owned reasons, including an empty reason. |
+| Local ports | [`net.local_port(sock)`](NETWORK_RUNTIME_CHECKS.md) returns the local IPv4 or IPv6 TCP or UDP port in host order. Bind to port zero to let the OS choose. | The socket remains caller-owned. Check for a positive result after binding. Errors return -1. An unassigned port can be zero. |
 | Local packages | First-party installation resolves component dependencies and restores missing files with matching checksums. It rejects modified components during normal sync. | This covers offline library operations. Registry publishing and SDK installer transactions have separate tests. |
 
 ## Further compatibility work
