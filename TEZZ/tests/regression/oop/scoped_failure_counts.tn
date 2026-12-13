@@ -1,0 +1,63 @@
+import "task"
+
+struct Ledger:
+    acquired:int
+    released:int
+    order:int
+
+@scoped
+class Ticket:
+    pub ledger:*Ledger
+    pub number:int
+
+    fn drop(self:*Ticket) -> void:
+        self.ledger.released += 1
+        self.ledger.order = self.ledger.order * 10 + self.number
+
+fn acquire(ledger:*Ledger, number:int) -> Ticket:
+    ledger.acquired += 1
+    ret Ticket{ledger:ledger, number:number}
+
+struct Pair:
+    first:Ticket
+    second:Ticket
+    code:int
+
+fn code(fail:bool) -> Result<int,int>:
+    if fail: ret Err<int,int>(9)
+    ret Ok<int,int>(7)
+
+fn construct(ledger:*Ledger, fail:bool) -> Result<int,int>:
+    let pair = Pair{first:acquire(ledger, 1), second:acquire(ledger, 2), code:code(fail)?}
+    ret Ok<int,int>(pair.code)
+
+async fn park(ledger:*Ledger) -> bool:
+    let first = acquire(ledger, 1)
+    let second = acquire(ledger, 2)
+    sleep_ms(30000)
+    ret true
+
+fn main() -> int:
+    let ledger = Ledger{acquired:0, released:0, order:0}
+    unsafe:
+        for i = 0; i < 64; i++:
+            ledger.order = 0
+            let fail = i % 2 == 0
+            let result = construct(&ledger, fail)
+            if fail:
+                if !result_is_err(result) || result_error(result) != 9: ret 1
+            else:
+                if !result_is_ok(result) || result_value(result) != 7: ret 2
+            if ledger.acquired != 2 * (i + 1) || ledger.released != ledger.acquired: ret 3
+            if ledger.order != 21: ret 4
+        ledger.order = 0
+        let holding = park(&ledger)
+        while holding.status() == 0:
+            task.yield()
+        if task.shutdown_cancel() != 0: ret 5
+        let stopped = await holding
+        if result_is_ok(stopped) || result_error(stopped) != -125: ret 6
+        if ledger.acquired != 130 || ledger.released != 130 || ledger.order != 21: ret 7
+        if task.pending() != 0 || task.shutdown_cancel() != 0: ret 8
+        if ledger.released != 130: ret 9
+    ret 0

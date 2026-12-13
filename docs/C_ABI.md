@@ -3,6 +3,16 @@
 TezzNative C interop is beta, but the starter ABI surface is now gated by
 machine-readable layout checks on Windows and Linux x64.
 
+## Pointer layout on Windows x86
+
+The current compiler uses eight-byte TezzNative pointer slots on x86, x64
+and ARM64. The Windows x86 runtime import table converts individual pointer
+arguments to four-byte C pointers at the call boundary. It does not convert
+pointer fields inside an aggregate. Do not pass a pointer-bearing TezzNative
+record to x86 C by value or reinterpret one as the other. Marshal individual
+fields through a typed adapter. A record with a byte tag, pointer and i32
+count occupied 24 bytes in all three tested TezzNative backends on x86.
+
 ## Current Contract
 
 - `int` lowers to signed 64-bit integer (`int64_t` in generated C headers).

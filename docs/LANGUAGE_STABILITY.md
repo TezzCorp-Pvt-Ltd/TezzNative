@@ -109,17 +109,43 @@ produce an ambiguity error.
   The x86 hosted ABI now includes process calls, directory creation and
   removal, path separators and the monotonic clock.
 
+## Phase 2 verification
+
+- **Scoped dispatch.** A derived class overrides a method on an integer-constrained
+  base. A generic trait call, a virtual call through the base and a borrowed
+  `TraitRef` return the same value. Across 64 lifetimes, early returns and
+  moved owners release exactly once. Separate fixtures reject an escaping
+  trait view, a move during a live borrow and an unsatisfied constraint.
+- **Cleanup.** The fixture constructs 64 pairs, with half failing after both
+  resources have been acquired. It then cancels a suspended task holding
+  two resources. All 130 acquisitions have matching releases, in reverse
+  order per pair. Repeated shutdown leaves the total unchanged. The x86
+  hosted runtime now includes the task frame and cancellation call signatures.
+- **CPython.** The [extension test](../benchmarks/interop/pyext.py) compiled
+  and loaded the generated native implementation under Windows x64 CPython
+  3.11.2 and 3.14.6 on an ARM64 host, and Linux ARM64 CPython 3.14.4 in WSL.
+  Three isolated processes per interpreter ran 1,000 buffer lifetime checks
+  each. Tests include signed and unsigned boundaries, f32 rounding, negative
+  zero, NaN, infinity, incorrect lengths, reference counts and immediate
+  bytearray resizing after failed argument conversion.
+- **C interop.** Clang on Windows ARM64 and GCC on Linux ARM64 compiled
+  the hosted C program and C helper with optimization. C called a TezzNative
+  function pointer and typed exports. TezzNative consumed and returned
+  ownership of a three-byte allocation with an embedded zero to its C
+  allocator. This checks the hosted C path. Direct native aggregate calls
+  remain open.
+
 ## Verification record for 14 December 2026
 
 | Scope | Result |
 | --- | --- |
-| Windows ARM64 | 937 passed, 8 skipped, 0 failed in the general runner with the rebuilt compiler. 18 additional IR iteration checks passed. |
-| Linux ARM64 under WSL | 939 passed, 6 skipped, 0 failed in the general runner. This used a rebuilt Linux compiler and the updated library sources. |
+| Windows ARM64 | 944 passed, 8 skipped, 0 failed in the general runner with the rebuilt compiler. 18 additional IR iteration checks passed. |
+| Linux ARM64 under WSL | 946 passed, 6 skipped, 0 failed in the general runner. This used a rebuilt Linux compiler and the updated library sources. |
 | Windows ARM64 conformance, cumulative | 39 core checks, 3 ABI fixtures, 8 Python bridge checks, 48 developer tooling checks and 12 package trust checks passed. The developer tooling suite includes an LSP source check. |
 | Library installation | 124 public imports passed. Three legacy imports produced the expected unsupported diagnostics. Eight offline package cases passed. Windows ARM64 passed 26 package checks. Linux ARM64 passed the same 26 and a write-failure test using `/dev/full`. Both passed the 1,000-line audit. |
-| Windows x86 and x64 | The Intel PC passed arena, vector growth, checked slice, generic vector, JSON limits, file errors and time/process tests in native and bytecode modes on both architectures. |
+| Windows x86 and x64 | The Intel PC passed arena, vector growth, checked slice, generic vector, JSON limits, file errors, time/process, scoped dispatch and cancellation cleanup tests in native and bytecode modes on both architectures. |
 | Formatter and editor | 12 checks passed on Windows ARM64, x64 and x86 and Linux ARM64. Both ARM64 platforms also passed 48 developer tooling checks. |
-| Bootstrap lexer comparison | Windows and Linux ARM64 each matched 42 token streams and rejected nine bad inputs in both modes. Intel x86 and x64 each matched 42 token streams and nine rejections in native mode. |
+| Bootstrap lexer comparison | Windows and Linux ARM64 each matched 43 token streams and rejected nine bad inputs in both modes. Intel x86 and x64 each matched 43 token streams and nine rejections in native mode. |
 | Windows SDKs | Each of the ARM64, x64 and x86 installers contained all 308 matching library sources and built both desktop examples. Each extracted SDK created two external projects and passed import overrides, cache invalidation, runtime repair, standalone execution and package checksum tests. |
 | Same-version MSI transactions | Private test installations passed replacement, missing-file repair and removal on all three architectures. Intel x86 and x64 also passed forced rollback. ARM64 ran per-user. Machine-wide ARM64 rollback remains unverified. |
 | Desktop and freestanding GUI | Windows passed 60 checks across native and bytecode. Linux passed the X11 and freestanding surface, managed GUI and editor checks. Twenty repeated bytecode desktop runs passed with Xvfb reset disabled. In an earlier run, default Xvfb failed once at overlay creation (exit 32) on the twentieth repetition. With the repository X11 launcher and its persistent display, 30 native and 30 bytecode runs passed. Neither this result nor the earlier menu retries establish the cause. |
@@ -155,7 +181,7 @@ x64 execution.
 | Concurrency | Futures, await, cancellation, restart limits and ordered mailbox delivery | Exercise shutdown under contention. Remote actors and live code replacement remain open. |
 | Standard library | Import every module, check error paths and isolated installs | Expand error cases to concurrent file changes and hard-link aliases. Legacy `arduino`, `kernel` and `raspi` entry points report unsupported diagnostics. |
 | Networking | HTTP status parsing, loopback, timeouts, framing and connection reuse | Repeat provider-specific TLS, HTTP/2, HTTP/3 and WebSocket interoperability and soak tests for each shipped platform. |
-| C and Python interop | ABI manifests and generated wrapper fixtures | Test extension builds against supported interpreter versions, ownership and error propagation. |
+| C and Python interop | ABI manifests and generated wrapper fixtures | Verify by-value aggregate calls, x86 layout conversion, additional interpreter and architecture pairs and distribution wheels. |
 | Packages and tooling | Lock parity, package repair, offline installation, CLI, formatter and LSP | Verify machine-wide rollback on Windows ARM64. Keep versioned artifacts separate from older package pins. |
 | Tensors and neural networks | CPU shape checks, gradients, optimizers, layer fixtures and isolated imports | Compare device results and memory use on representative training runs. A passing fallback path does not verify a GPU kernel. |
 | Local inference | Tokenization, quantization, cache limits and decoder fixtures | Verify real model and tokenizer combinations against a pinned llama.cpp build with matching prompts and output IDs. |
@@ -204,6 +230,7 @@ python TEZZ/tests/run.py --compiler $compiler --suite all --out build/verificati
 python TEZZ/tests/run.py --compiler $compiler --backend ir --filter conversions --out build/verification/conversions-ir
 python TEZZ/tests/run.py --compiler $compiler --backend ir --filter iteration --out build/verification/iteration-ir
 python TEZZ/tests/regression/formatter/check_formatter.py --compiler $compiler
+python benchmarks/interop/pyext.py --compiler $compiler --out build/verification/pyext --cc clang
 ./TEZZ/tests/conformance/run-dx.ps1 -Tezzc $compiler
 python TEZZ/tests/regression/package/check_sources.py --compiler $compiler
 python TEZZ/tests/regression/package/check_install.py --compiler $compiler

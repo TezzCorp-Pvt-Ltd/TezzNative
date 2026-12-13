@@ -85,10 +85,11 @@ for verified platforms.
 | Area | Status | Stable coverage |
 | --- | --- | --- |
 | Core language | Stable | Functions, scalar types including `bool`, arrays, structs, enums, imports, control flow, explicit casts and scoped `unsafe` blocks. |
-| Type system | Stable | Basic assignment and function call checking, arity and unknown-name diagnostics. |
+| Type system | Stable | Assignment and call checking, arity, unknown-name diagnostics, and scoped trait borrows across generic and virtual calls. |
 | Execution | Stable | Bytecode development workflow and in-range conversions between signed 64-bit integers and binary64. |
 | Concurrency | Stable | Bounded local FIFO mailboxes, selective receive, overflow reporting and clearing on restart. |
 | Standard library | Stable | Decimal helpers, Unicode 17 grapheme boundaries, aligned arenas, vector growth and recovery, exact file reads, buffered write errors and UTC formatting. |
+| Python bridge | Stable | [Generated CPython extensions](docs/PYTHON_BRIDGE.md) for the verified scalar and bounded buffer calls on Windows x64 and Linux ARM64. |
 | Networking | Stable | HTTP response status code and reason phrase parsing. |
 | Packages and tooling | Stable | Local first-party imports, checksum verification, missing-file repair, formatter indentation and check mode, and diagnostics for unknown names and incomplete expressions during full-document edits. |
 | Self-hosting | Stable | The bootstrap lexer's token spans and rejection cases in the conformance suite. Full self-hosted compilation remains open. |
@@ -103,7 +104,7 @@ plan lists the tests and fixes needed before each can join the table above.
 | Type system and native execution | Class inheritance, virtual dispatch, generics, traits and scoped ownership. Hosted native output covers Windows and Linux x64 and ARM64. Windows x86 supports selected runtime imports and GUI workflows. |
 | Concurrency and networking | Typed futures, `async fn`, `await`, cancellation, actor supervision, TCP, UDP, TLS, HTTP/1.1 through HTTP/3 and WebSockets. HTTP/2 and HTTP/3 need compatible providers. Distributed actors and hot code replacement remain open. |
 | Standard library and tooling | UTF-8 strings, files, paths, JSON, subprocesses, clocks, math, project commands, publishing, doctor, build tools and VS Code language support. |
-| C and Python interop | C externs, header emission, ABI manifests and generated CPython wrappers for supported primitive and buffer signatures. |
+| C and Python interop | C externs, header emission, ABI manifests, hosted C callbacks and owned buffer tests. By-value aggregate calls and broader Python packaging need more coverage. |
 | Tensors and neural networks | Typed tensors, runtime shapes, views, autograd, optimizers, dense and convolutional layers, recurrent layers and attention. Device tests cover CPU, CUDA and selected Direct3D 12 and DirectML operations. |
 | Local model inference | Selected GGUF families, quantization, bounded caches and CPU or CUDA decoding. Compatibility and token agreement vary by model and backend. |
 | Desktop GUI | Retained Win32, X11 and Wayland interfaces, Flex and Grid, TCSS, localization, virtual grids, previews, inspection, PDF and native printing, and Direct3D 11, EGL or software composition. [GUI guide](docs/GUI_CORE.md#desktop-starter-and-tooling) |
@@ -124,6 +125,7 @@ See [stability](docs/STABILITY.md), [target support](docs/PLATFORM_SUPPORT.md),
 | Build a project for release | `tezz build --release` |
 | Serve a directory locally | `tezz serve` and open `http://127.0.0.1:8000/` |
 | Serve a frontend build | `tezzc serve 3000 --root dist --spa` |
+| Build a CPython extension | `tezzc pyext values.tn extension --module values --emit-native` then [build with setuptools](docs/PYTHON_BRIDGE.md). |
 | Inspect a C ABI | `tezzc cheader`, `abidump`, and `abiverify`. See [C ABI](docs/C_ABI.md). |
 | Set up an editor | Use the [VS Code extension](tezznative-vscode/README.md) or `tezzc lsp --stdio`. |
 

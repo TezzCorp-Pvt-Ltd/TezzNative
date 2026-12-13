@@ -49,6 +49,8 @@ for the platforms exercised.
 | Exact reads | `io.bigfile_read_exact` returns an owned buffer on a complete positive-length read. An overrun of the measured size returns null without consuming bytes. | Free successful reads. A short read after opening can advance the cursor. Check `bigfile_last_read` before retrying. |
 | Buffered writes | `io.write_all`, `write_all_bytes` and `append_all` return a byte count or -1. A failed stream flush stays failed through close. | Always close the stream, including on error. Failed writes can leave partial output. |
 | UTC formatting | `time.format_utc` maps Unix seconds from -62135596800 through 253402300799 to YYYY-MM-DD HH:MM:SS in UTC. | Free the returned string. Out-of-range input and allocation failure return null. |
+| Scoped ownership | A live `TraitRef` prevents moving its scoped owner and cannot escape through a return. Scoped cleanup releases acquired resources once in reverse order on the tested early returns, failed aggregates and task cancellation. | Keep the owner alive through the final view use. Await cancelled tasks before reading their cleanup state. |
+| CPython calls | [Generated wrappers](PYTHON_BRIDGE.md) enforce scalar ranges and paired contiguous byte counts. Mutable input is borrowed and immutable input is copied. | Never retain buffer pointers. The tested interpreter and platform combinations are listed in the verification record. |
 | Formatter | Default indentation is four spaces. `--indent-size 2` and `--indent-size 4` select the width. `--check` leaves the file unchanged. | For the covered control-flow and declaration cases, formatting twice produces the same bytes. |
 | Editor diagnostics | Lint and the language server agree on unknown names and an unfinished parenthesized expression. A corrected full-document change or close clears the diagnostic. | This covers full-document synchronization, including unsaved text. |
 | Bootstrap lexer | Token kinds, byte widths, line and column values, final dedents and malformed-literal rejection follow the conformance fixtures. | The caller owns the source bytes. The lexer is one step toward a self-hosted compiler. |
@@ -66,11 +68,8 @@ These surfaces are useful today but need more conformance tests:
   with starter layout coverage for field offsets, scalar mixes, arrays,
   pointers, by-value structs, nested structs, fixed-width integer C mappings,
   and extern signatures
-- Python bridge generation through `tezzc pyext`; the current scaffold is
-  gated for CPython wrapper emission, primitive conversion, borrowed buffer
-  parameters, setup metadata, ownership docs, and deterministic wrapped/skipped
-  manifests, but it is not yet a full Python packaging or runtime ownership
-  contract.
+- Python wheel distribution for additional interpreters and architectures,
+  external runtime linking and aggregate callback signatures
 - Borrow/mutability diagnostics
 - `fmt`, `lint`, LSP source, VS Code snippets, and curated examples are
   checked by the public developer-experience suite. Broader formatting and

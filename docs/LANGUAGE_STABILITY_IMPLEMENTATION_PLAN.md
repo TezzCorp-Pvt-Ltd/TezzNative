@@ -26,8 +26,10 @@ The available ARM64 account supports per-user installation. The Intel PC
 covers machine-wide rollback for x86 and x64. The [verification record](LANGUAGE_STABILITY.md)
 tracks the separate results.
 
-Phase 2 has started with a three-backend output and exit-code comparison.
-Next, expand the runtime import matrix and the combined type-system cases.
+Phase 2 now covers scoped trait dispatch, invalid borrows and cleanup on
+return, construction failure and cancellation. Generated CPython extensions
+run on three interpreter and platform combinations. Next, verify aggregate
+C calls, additional interpreter targets and exact x86 C layouts.
 The bootstrap lexer tests from Phase 6 run early because both compilers
 already expose a lexer. Later phases retain their own acceptance checks.
 
@@ -74,9 +76,9 @@ already expose a lexer. Later phases retain their own acceptance checks.
 ### 4. Type system
 
 - [x] Gate basic assignment, function calls, arity and unknown symbols.
-- [ ] Combine constrained generics, virtual overrides, trait dispatch and scoped
+- [x] Combine constrained generics, virtual overrides, trait dispatch and scoped
   lifetimes. Check valid calls and reject invalid borrows and escaping values.
-- [ ] Exercise cleanup on early return, cancellation and failed construction
+- [x] Exercise cleanup on early return, cancellation and failed construction
   with counters for every acquired and released value.
 
 ### 5. Execution
@@ -95,10 +97,17 @@ already expose a lexer. Later phases retain their own acceptance checks.
 ### 6. C and Python interop
 
 - [x] Run layout fixtures, ABI manifest checks and Python wrapper generation.
-- [ ] Compile and call C fixtures in both directions, including callbacks,
-  by-value aggregates and returned buffers on each supported architecture.
-- [ ] Build and import generated extensions in clean supported Python versions.
-  Verify errors, reference counts, borrowed buffers and repeated teardown.
+- [x] Compile and call a TezzNative callback from C, consume and release a
+  C-owned buffer, and call typed TezzNative exports from C on Windows and
+  Linux ARM64 using the hosted C backend.
+- [ ] Cover by-value aggregates, direct native linking and the remaining
+  architectures. Reconcile x86 pointer slots with C layout before claiming
+  structure compatibility.
+- [x] Generate native CPython implementations without an external object.
+  Build and import on Windows x64 Python 3.11 and 3.14 and Linux ARM64
+  Python 3.14. Check conversion errors, references, buffer release and teardown.
+- [ ] Expand to additional interpreter versions, Linux x64 and Windows ARM64
+  Python, package wheels and test external runtime dependencies.
 
 ## Phase 3 · Concurrency and networking
 

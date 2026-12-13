@@ -1,77 +1,102 @@
-# Python Bridge
+# Calling TezzNative from Python
 
-Milestone 6 provides the first gated Python bridge surface:
+Use `tezzc pyext` to build an extension for CPython. With `--emit-native`,
+the compiler generates the native implementation and the wrapper from the
+same source. A library can omit `main`. A program can keep its `main`,
+which is excluded from the Python API.
 
-```bash
-tezzc pyext module.tn [out_dir] [--module name]
+## Build a working example
+
+Install Python development headers, setuptools and a compatible C11 toolchain.
+Match the C compiler to the Python interpreter architecture. For example,
+Windows x64 Python on an ARM64 computer needs an x64 extension.
+
+Run these commands from the repository root with the SDK on PATH.
+
+```sh
+tezzc pyext TEZZ/tests/conformance/python_bridge/native_values.tn build/values --module tn_values --emit-native --freestanding
+cd build/values
+python setup.py build_ext --inplace
+python -c "import tn_values as m; print(m.call_helper(40))"
 ```
 
-The command generates a CPython extension scaffold for ABI-safe TezzNative
-functions. It is meant for the adoption path:
+The last command prints `42`. The example uses `--freestanding` to omit
+the default prelude. Callers that rely on prelude modules can omit this flag.
+Run `python -m pip install .` in the output directory to install into the
+active environment.
 
-> Keep Python for orchestration, use TezzNative for native hot paths.
+```python
+import tn_values
 
-## Generated Files
-
-`tezzc pyext TEZZ/tests/conformance/python_bridge/hot_math.tn build/pyext --module tn_hot_math`
-generates:
-
-- `tn_hot_math_pyext.c`: CPython wrapper source.
-- `tn_hot_math.h`: C ABI declarations for wrapped functions.
-- `setup.py`: setuptools extension scaffold.
-- `README.md`: ownership and build notes for the generated module.
-- `pyext_manifest.tnx`: deterministic wrapped/skipped function summary.
-
-## Type Mapping
-
-| TezzNative | Python Input | Python Return |
-| --- | --- | --- |
-| `int` / `i64` | `int` | `int` |
-| `u8` | `int` in `0..255` | `int` |
-| `float` / `f64` | `float` | `float` |
-| `*char` / `*u8` parameter | contiguous buffer object | not returned |
-| `void` return | n/a | `None` |
-
-Structs, pointer returns, function pointers, and unsafe functions are skipped
-in this starter bridge. The manifest records the skip reason instead of hiding
-the function.
-
-## Ownership Rules
-
-- Primitive values are copied between Python and TezzNative.
-- Buffer parameters are borrowed with `PyObject_GetBuffer` for the duration of
-  the call and always released on success or error.
-- Returned primitive values are converted to Python objects.
-- The starter bridge does not transfer ownership of returned pointers.
-
-## Build Shape
-
-The generated `setup.py` accepts native implementation objects or libraries:
-
-```bash
-TEZZ_NATIVE_OBJECTS=/path/to/module.o python -m pip install .
+data = bytearray(b"abc")
+previous = tn_values.exchange(data, len(data), 90)
+assert previous == 99
+assert data == b"abZ"
 ```
 
-`TEZZ_NATIVE_LIBRARIES` can also provide an OS-path-separated list of libraries.
-The shared-library/object build path is intentionally separate from wrapper
-generation so the ABI gate can remain deterministic on Windows and Linux.
+## Generated files and external objects
 
-## Gate
+| File | Purpose |
+| --- | --- |
+| `tn_values_pyext.c` | CPython argument conversion, buffer lifetime and return conversion |
+| `tn_values.h` | Public C signatures for wrapped functions |
+| `tn_values_native.c` | Optimized IR lowered to C and typed entry points, generated with `--emit-native` |
+| `setup.py` | setuptools extension definition |
+| `pyext_manifest.tnx` | Wrapped signatures and skip reasons |
+| `README.md` | Build and ownership notes |
 
-The Python bridge conformance runners validate command generation, wrapper
-contents, buffer release behavior, header declarations, setup metadata,
-ownership docs, and the manifest:
+The native emitter starts at every wrapped function and includes reachable
+helpers. The generated C implementation requires definitions for any external
+libraries it calls. The verified example is self-contained. Keep exported
+names valid in both Python and C and avoid names reserved by the C runtime.
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\TEZZ\tests\conformance\run-python-bridge.ps1 -Tezzc .\TEZZC\tezzc.exe
+For an existing implementation, omit `--emit-native` and set
+`TEZZ_NATIVE_OBJECTS` to matching object paths or `TEZZ_NATIVE_LIBRARIES`
+to library names. Separate entries with the platform's path separator.
+Avoid linking two definitions of the same function.
+
+## Supported values and ownership
+
+| TezzNative signature | Python contract |
+| --- | --- |
+| `int`, `i8` through `i64`, `u8` through `u64` | Integers must fit the declared width. Invalid ranges raise `ValueError` or `OverflowError`. |
+| `bool` | Accepts Python `bool` and returns `bool`. |
+| `f32`, `float`, `f64` | Python float, rounded to the declared precision. |
+| `*char` or `*u8` followed by an integer count | Contiguous buffer and explicit byte count. The count must be between zero and the available byte length. |
+| `void` return | Python `None`. |
+
+Writable buffers are borrowed for the duration of the call. Read-only input
+is copied into temporary storage, so writes to that copy are discarded.
+The wrapper releases acquired views and copies on normal return and on
+argument conversion failures. Never retain the pointer after returning or
+access bytes outside the supplied count. Native code still runs in the
+interpreter process and must respect its own memory and arithmetic contracts.
+
+**Migration.** Unpaired byte pointers are now skipped. Add an integer byte
+count immediately after each pointer and pass it at the Python call site.
+For example, `fn first(data:*char, count:int) -> int` takes two arguments.
+Check the manifest for skipped functions before upgrading callers.
+
+The bridge excludes pointer returns, by-value structs, function parameters
+of callback type, narrow floating formats, asynchronous functions, generic
+templates, methods, unsafe functions, external declarations and kernels.
+Build wheels separately for each interpreter and architecture.
+
+## Reproduce the integration checks
+
+From the repository root, use a Python environment with setuptools and
+the matching development headers. This command builds a fresh extension
+and checks it in three isolated CPython processes.
+
+```sh
+python benchmarks/interop/pyext.py --compiler TEZZC/tezzc.exe --out build/verification/pyext --cc clang
 ```
 
-```bash
-bash TEZZ/tests/conformance/run-python-bridge.sh ./TEZZC/tezzc-linux-x64
-```
+On Linux, supply the Linux compiler path and `--cc gcc`. The optional `--cc`
+argument also compiles the hosted C callback and buffer-ownership test.
+The benchmark checks reference counts, view release after conversion errors,
+mutable and immutable inputs, integer boundaries, floating-point precision,
+negative zero, NaN and infinity. Its timing includes Python loop overhead.
 
-Expected summary:
-
-```text
-PYBRIDGE_SUMMARY passed=8 failed=0
-```
+The existing generation-only checks remain available through
+`TEZZ/tests/conformance/run-python-bridge.ps1` and `run-python-bridge.sh`.
