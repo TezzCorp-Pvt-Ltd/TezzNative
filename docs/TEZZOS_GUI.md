@@ -3,13 +3,15 @@
 TEZZ KERNAL, the x64 kernel in [TEZZOS](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS),
 mounts TezzNative widgets in the framebuffer supplied by the TEZZOS UEFI loader
 or Limine on BIOS. Its `desktop` command uses the kernel allocator, timer,
-i8042 and USB HID input, and RAM-backed filesystem.
+i8042 and USB HID input, and the kernel VFS. Notes can persist across boots
+when TEZZFS is mounted at `/home`.
 [TEZZOS integration guide](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/blob/main/docs/nova_desktop.md).
 
 The TEZZOS framebuffer compositor opens Notes and System in separate surfaces.
 Use F2 or the taskbar to open System, Alt+Tab to switch windows, and drag a
 title bar to move a window. Esc closes System or returns from Notes to the
-shell. [Download the TEZZOS x64 ISO](https://tezznative.org/download/tezzos/0.1.0/tezzos-x64.iso).
+shell. [Download the TEZZOS x64 ISO](https://tezznative.org/download/tezzos/0.1.0/tezzos-x64.iso) or the
+[owner-enrolled UEFI Secure Boot ISO](https://tezznative.org/download/tezzos/0.1.0/tezzos-x64-secure.iso).
 
 USB 2 boot keyboards and mice can be unplugged and reconnected during a TEZZOS
 session. Disconnect clears held keys and pointer buttons, so text entry and
