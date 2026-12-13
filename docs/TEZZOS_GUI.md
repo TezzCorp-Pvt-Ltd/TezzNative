@@ -1,7 +1,7 @@
 # TEZZOS GUI boot and driver integration
 
-The [TEZZ-OS Nova kernel](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS) mounts
-TezzNative widgets in its own x64 Limine framebuffer. Its `desktop` command
+TEZZ KERNAL, the x64 kernel in [TEZZ-OS Nova](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS),
+mounts TezzNative widgets in the framebuffer supplied by Limine. Its `desktop` command
 uses Nova's kernel allocator, timer, i8042 and USB HID input, and RAM-backed
 filesystem. See the [Nova integration guide](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/blob/main/docs/nova_desktop.md).
 
