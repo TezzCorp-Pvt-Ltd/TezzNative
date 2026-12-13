@@ -39,6 +39,7 @@ struct Actor:
   name:str
   module_name:str
   version:int
+  mailbox_head:int
 
 struct ActorNode:
   id:int
@@ -106,12 +107,14 @@ fn _actor_at(sys:*ActorSystem, idx:int) -> *Actor:
 fn _msg_at(sys:*ActorSystem, actor_idx:int, msg_idx:int) -> *ActorMessage:
   if sys == 0 || actor_idx < 0 || msg_idx < 0:
     ret 0 as *ActorMessage
-  if actor_idx == (*sys).actor_cap || actor_idx > (*sys).actor_cap:
+  cap:int = (*sys).mailbox_cap
+  if actor_idx >= (*sys).actor_cap || msg_idx >= cap:
     ret 0 as *ActorMessage
-  if msg_idx == (*sys).mailbox_cap || msg_idx > (*sys).mailbox_cap:
-    ret 0 as *ActorMessage
+  a:*Actor = _actor_at(sys, actor_idx)
+  slot:int = (*a).mailbox_head + msg_idx
+  if slot >= cap: slot -= cap
   unsafe:
-    ret (*sys).messages + actor_idx * (*sys).mailbox_cap + msg_idx
+    ret (*sys).messages + actor_idx * cap + slot
 
 fn _node_at(sys:*ActorSystem, idx:int) -> *ActorNode:
   if sys == 0 || idx < 0 || idx == (*sys).node_cap || idx > (*sys).node_cap:
@@ -152,6 +155,13 @@ fn system_new(actor_cap:int, mailbox_cap:int, node_cap:int) -> *ActorSystem:
     mailbox_cap = 32
   if node_cap <= 0:
     node_cap = 4
+  // Check products before allocating or calculating any row offsets.
+  limit:int = 9223372036854775807
+  if sizeof(*char) == 4: limit = 2147483647
+  if actor_cap > limit / sizeof(Actor) || node_cap > limit / sizeof(ActorNode):
+    ret 0 as *ActorSystem
+  if mailbox_cap > limit / sizeof(ActorMessage) / actor_cap:
+    ret 0 as *ActorSystem
 
   sys:*ActorSystem = (*ActorSystem)malloc(sizeof(ActorSystem))
   if sys == 0:
@@ -190,6 +200,7 @@ fn system_new(actor_cap:int, mailbox_cap:int, node_cap:int) -> *ActorSystem:
     (*a).restart_count = 0
     (*a).max_restarts = 3
     (*a).mailbox_len = 0
+    (*a).mailbox_head = 0
     (*a).handled = 0
     (*a).name = 0 as str
     (*a).module_name = 0 as str
@@ -218,14 +229,12 @@ fn system_free(sys:*ActorSystem) -> int:
   ret ACTOR_OK
 
 fn find_index(sys:*ActorSystem, actor_id:int) -> int:
-  if sys == 0 || actor_id <= 0:
+  if sys == 0 || actor_id <= 0 || actor_id > (*sys).actor_count:
     ret 0 - 1
-  i:int = 0
-  while i < (*sys).actor_count:
-    a:*Actor = _actor_at(sys, i)
-    if (*a).id == actor_id:
-      ret i
-    i = i + 1
+  // Spawn appends one slot per id. A restart retains that slot.
+  idx:int = actor_id - 1
+  a:*Actor = _actor_at(sys, idx)
+  if a != 0 && (*a).id == actor_id: ret idx
   ret 0 - 1
 
 fn spawn(sys:*ActorSystem, name:str) -> int:
@@ -241,6 +250,7 @@ fn spawn(sys:*ActorSystem, name:str) -> int:
   (*a).restart_count = 0
   (*a).max_restarts = 3
   (*a).mailbox_len = 0
+  (*a).mailbox_head = 0
   (*a).handled = 0
   (*a).name = name
   (*a).module_name = 0 as str
@@ -268,8 +278,15 @@ fn link_parent(sys:*ActorSystem, child_id:int, parent_id:int) -> int:
   cidx:int = find_index(sys, child_id)
   if cidx < 0:
     ret 0 - 1
-  if parent_id != 0 && find_index(sys, parent_id) < 0:
-    ret 0 - 1
+  ancestor:int = parent_id
+  remaining:int = (*sys).actor_count
+  while ancestor != 0:
+    if ancestor == child_id || remaining == 0: ret -1
+    idx:int = find_index(sys, ancestor)
+    if idx < 0: ret -1
+    parent:*Actor = _actor_at(sys, idx)
+    ancestor = (*parent).parent
+    remaining -= 1
   child:*Actor = _actor_at(sys, cidx)
   (*child).parent = parent_id
   ret ACTOR_OK
@@ -294,10 +311,7 @@ fn send_from(sys:*ActorSystem, from_id:int, to_id:int, kind:int, tag:int, a0:int
     ret 0 - 1
   cur_len:int = (*actor).mailbox_len
   cap:int = (*sys).mailbox_cap
-  if cur_len == cap:
-    (*sys).dropped = (*sys).dropped + 1
-    ret 0 - 1
-  if cur_len > cap:
+  if cur_len >= cap:
     (*sys).dropped = (*sys).dropped + 1
     ret 0 - 1
   m:*ActorMessage = _msg_at(sys, idx, cur_len)
@@ -339,14 +353,23 @@ fn _remove_msg_at(sys:*ActorSystem, actor_idx:int, msg_idx:int) -> int:
   actor:*Actor = _actor_at(sys, actor_idx)
   if actor == 0 || msg_idx < 0 || msg_idx >= (*actor).mailbox_len:
     ret 0 - 1
+  // FIFO removal advances the ring. Selective receives move the shorter
+  // side of the queue, preserving the order of all unmatched messages.
+  last:int = (*actor).mailbox_len - 1
   i:int = msg_idx
-  while i < (*actor).mailbox_len - 1:
-    dst:*ActorMessage = _msg_at(sys, actor_idx, i)
-    src:*ActorMessage = _msg_at(sys, actor_idx, i + 1)
-    _copy_msg(dst, src)
-    i = i + 1
-  last:*ActorMessage = _msg_at(sys, actor_idx, (*actor).mailbox_len - 1)
-  _clear_msg(last)
+  if msg_idx <= last - msg_idx:
+    while i > 0:
+      _copy_msg(_msg_at(sys, actor_idx, i), _msg_at(sys, actor_idx, i - 1))
+      i -= 1
+    _clear_msg(_msg_at(sys, actor_idx, 0))
+    head:int = (*actor).mailbox_head + 1
+    if head == (*sys).mailbox_cap: head = 0
+    (*actor).mailbox_head = head
+  else:
+    while i < last:
+      _copy_msg(_msg_at(sys, actor_idx, i), _msg_at(sys, actor_idx, i + 1))
+      i += 1
+    _clear_msg(_msg_at(sys, actor_idx, last))
   (*actor).mailbox_len = (*actor).mailbox_len - 1
   (*actor).handled = (*actor).handled + 1
   ret ACTOR_OK
@@ -401,6 +424,7 @@ fn mark_failed(sys:*ActorSystem, actor_id:int) -> int:
   (*a).restart_count = (*a).restart_count + 1
   (*a).alive = ACTOR_ALIVE
   (*a).mailbox_len = 0
+  (*a).mailbox_head = 0
   ret ACTOR_SUPERVISOR_RESTARTED
 
 fn supervise(sys:*ActorSystem, supervisor_id:int) -> int:

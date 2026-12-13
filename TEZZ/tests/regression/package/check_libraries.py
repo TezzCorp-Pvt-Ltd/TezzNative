@@ -25,15 +25,39 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     compiler = args.compiler.resolve()
     sources = package.verified_library_sources(ROOT.parent)
+    oversized = {}
     for library in (ROOT / "lib", ROOT.parent / "TEZZC/lib"):
-        for source in library.rglob("*"):
+        for source in sorted(library.rglob("*")):
             if source.is_file() and source.suffix in {".tn", ".c", ".cu", ".cuh", ".h"}:
-                assert len(source.read_text(encoding="utf-8").splitlines()) <= 1000, source
+                count = len(source.read_text(encoding="utf-8").splitlines())
+                if count > 1000:
+                    oversized[source.relative_to(ROOT.parent).as_posix()] = count
     assert "nn/core.tn" in sources and "tensor/state.tn" in sources
     assert "tztensor.tn" in sources, "SDK libraries must be distributed"
     checks = []
     with tempfile.TemporaryDirectory(prefix="library-package-", dir=out) as temporary:
         work = Path(temporary)
+        library = work / "TEZZ/lib"
+        library.mkdir(parents=True)
+        (work / "tezz.mod").write_text("dep.sample = 1.0.0\n", encoding="utf-8")
+        sample = library / "sample.tn"
+        sample.write_bytes(b"// sample\r\n")
+        metadata = package.package_metadata(work, library)
+        for filename, content in metadata.items():
+            (work / filename).write_bytes(content.encode("utf-8"))
+        sample.write_bytes(b"// sample\n")
+        package.verified_library_sources(work)
+        for path in (sample, work / "tezz.lock", work / "registry.tnx"):
+            original = path.read_bytes()
+            path.write_bytes(original + b"// modified\n")
+            try:
+                package.verified_library_sources(work)
+            except ValueError as error:
+                assert "--metadata-only" in str(error), error
+            else:
+                raise AssertionError(f"release accepted stale metadata for {path}")
+            path.write_bytes(original)
+        checks.append("release rejects drift in facades, lockfile and registry across line endings")
         archive = work / "libraries.zip"
         with zipfile.ZipFile(archive, "w") as writer:
             for name, source in sources.items():
@@ -45,9 +69,15 @@ def main():
         checks.append("recursive archive contains every library source")
         project = work / "project"
         project.mkdir()
-        for name in ("io", "nn", "tensor", "tensor_bridge", "net", "hardware", "arduino", "raspi"):
+        for name in ("io", "nn", "tensor", "tensor_bridge", "net", "hardware", "arduino", "raspi", "runtime"):
             assert tezz_lib.add_library(name, project)
         checks.append("local installation includes complete import closures")
+        assert (project / "lib/vector.tn").is_file()
+        assert (project / "lib/tzoptim.tn").is_file()
+        assert tezz_lib.add_library("tzcss", project)
+        assert tezz_lib.package_versions(project / "tezz.mod")["tzcss"] == "1.0.0"
+        assert "tzcss@1.0.0 " in (project / "tezz.lock").read_text(encoding="utf-8")
+        checks.append("relative imports and first-party package versions survive installation")
         (project / "lib/nn/core.tn").unlink()
         assert tezz_lib.add_library("nn", project, overwrite=False)
         assert (project / "lib/nn/core.tn").is_file()
@@ -63,6 +93,7 @@ def main():
             assert result.returncode == 0, result.stdout + result.stderr
             checks.append("isolated hardware module installation: " + module)
         cases = ["tests/conformance/native/io_stream_api.tn",
+                 "tests/regression/conversions/library_numbers.tn",
                  "tests/conformance/native/net_http_url.tn",
                  "tests/regression/nn/cross_entropy_extreme.tn",
                   "tests/regression/tensor/gradient_finite_difference.tn",
@@ -97,9 +128,12 @@ def main():
         else:
             raise AssertionError("component traversal accepted")
         checks.append("component manifests reject traversal")
-    result = {"status": "pass", "library_sources": len(sources), "checks": checks}
+    result = {"status": "fail" if oversized else "pass", "library_sources": len(sources),
+              "checks": checks, "over_1000_lines": oversized}
     (out / "results.json").write_text(json.dumps(result, indent=2)+"\n", encoding="utf-8")
     print(json.dumps(result, indent=2))
+    if oversized:
+        raise SystemExit(f"{len(oversized)} library sources exceed the 1,000-line limit")
 
 
 if __name__ == "__main__":

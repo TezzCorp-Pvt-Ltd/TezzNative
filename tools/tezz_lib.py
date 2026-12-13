@@ -12,6 +12,7 @@ Manage libraries according to project requirements:
 
 import sys
 import os
+import posixpath
 import re
 import shutil
 from pathlib import Path
@@ -90,10 +91,23 @@ def find_sdk_lib(name):
     return None
 
 
+def import_target(source, imported):
+    """Resolve imports relative to the logical SDK path, including repaired components."""
+    if imported.startswith(("./", "../")):
+        target = posixpath.normpath(posixpath.join(posixpath.dirname(source), imported))
+        if not re.fullmatch(r"(?:[A-Za-z_][A-Za-z0-9_-]*/)*[A-Za-z_][A-Za-z0-9_-]*\.tn", target):
+            raise ValueError(f"invalid library import in {source}: {imported}")
+        return target[:-3].split("/", 1)[0], target
+    parts = imported.split(".")
+    for part in parts:
+        validate_name(part)
+    return parts[0], "/".join(parts) + ".tn"
+
+
 def prepare_library(name, project_dir, overwrite=False):
     """Validate the complete import closure before changing project files."""
     destination = Path(project_dir) / "lib"
-    packages, files = {}, {}
+    packages, files, required = {}, {}, set()
     # The compiler implicitly imports std for every normal project module.
     pending = ["std", validate_name(name)]
     while pending:
@@ -110,7 +124,7 @@ def prepare_library(name, project_dir, overwrite=False):
         components = read_components(facade)
         if facade != local:
             verify_components(facade)
-        sources = [facade]
+        sources = [(f"{current}.tn", facade)]
         for relative, expected in components.items():
             component = destination / relative
             if overwrite or not component.is_file():
@@ -120,14 +134,17 @@ def prepare_library(name, project_dir, overwrite=False):
             if not component.is_file() or source_checksum(component) != expected:
                 raise ValueError(f"missing or modified package component: {relative}")
             files[relative] = component
-            sources.append(component)
-        for source in sources:
+            sources.append((relative, component))
+        for relative, source in sources:
             for imported in re.findall(r'^\s*import\s+["\']([^"\']+)["\']',
                                        source.read_text(encoding="utf-8"), re.MULTILINE):
-                dependency = imported.split(".", 1)[0]
-                validate_name(dependency)
+                dependency, target = import_target(relative, imported)
+                required.add(target)
                 if dependency != current:
                     pending.append(dependency)
+    missing = sorted(required.difference(files))
+    if missing:
+        raise ValueError(f"missing library import: {', '.join(missing)}")
     return packages, files
 
 
@@ -189,7 +206,8 @@ def update_tezz_lock(project_dir, name, version="0.1.0", checksum=None, url=None
                 parts = line.split()
                 if len(parts) >= 3:
                     token = parts[0]
-                    entries[token] = (parts[1], parts[2])
+                    if not token.startswith(name + "@"):
+                        entries[token] = (parts[1], parts[2])
 
     token = f"{name}@{version}"
     entries[token] = (checksum, url)
@@ -204,11 +222,24 @@ def update_tezz_lock(project_dir, name, version="0.1.0", checksum=None, url=None
     with open(lock_path, "w", encoding="ascii") as f:
         f.write(header + payload)
 
+def package_versions(path):
+    if not path.is_file():
+        return {}
+    versions = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key.strip().startswith("dep."):
+            versions[key.strip()[4:]] = value.strip()
+    return versions
+
+
 def add_library(name, project_dir=".", overwrite=True):
     project_dir = os.path.abspath(project_dir)
     try:
         packages, files = prepare_library(name, project_dir, overwrite)
         destination = Path(project_dir) / "lib"
+        versions = package_versions(Path(REPO_ROOT) / "tezz.mod")
+        existing = package_versions(Path(project_dir) / "tezz.mod")
         for relative, source in files.items():
             target = destination / relative
             if not target.resolve().is_relative_to(destination.resolve()):
@@ -219,8 +250,11 @@ def add_library(name, project_dir=".", overwrite=True):
         for package in sorted(packages):
             facade = destination / f"{package}.tn"
             verify_components(facade)
-            update_tezz_mod(project_dir, package, "0.1.0")
-            update_tezz_lock(project_dir, package, "0.1.0", source_checksum(facade))
+            version = versions.get(package, "0.1.0")
+            if packages[package] == facade:
+                version = existing.get(package, version)
+            update_tezz_mod(project_dir, package, version)
+            update_tezz_lock(project_dir, package, version, source_checksum(facade))
         print(f"Installed '{name}': {len(packages)} modules, {len(files)} source files.")
         return True
     except (ValueError, OSError) as error:

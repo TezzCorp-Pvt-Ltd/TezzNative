@@ -76,12 +76,16 @@ Keep indentation consistent within each block. The formatter accepts
 
 ## Language and library status
 
+The [stability checklist](https://github.com/TezzCorp-Pvt-Ltd/TezzNative/blob/main/docs/STABILITY.md)
+tracks the checks behind these ratings, the platforms exercised, and the work
+remaining for each area. A passing fixture covers only the behavior it tests.
+
 | Area | Status | Coverage |
 | --- | --- | --- |
 | Core language | Stable, conformance-gated | Functions, scalar types including `bool`, arrays, structs, enums, imports, loops, explicit casts, and scoped `unsafe` operations. |
 | Type system | Stable core, beta extensions | Static type and call checking, class inheritance and virtual dispatch, generics, traits, and scoped ownership. Check extensions against your target. |
 | Execution | Stable bytecode, beta native | Hosted native output covers Windows and Linux x64 and ARM64. Windows x86 supports GUI and selected runtime imports through the x86 SDK. macOS has a narrower verification scope. |
-| Concurrency | Beta | Typed futures, `async fn`, `await`, cooperative cancellation, and local actor mailboxes with supervision. Distributed actors and hot code replacement remain open. |
+| Concurrency | Beta | Typed futures, `async fn`, `await`, cooperative cancellation, and supervised local actors with bounded FIFO mailboxes and selective receive. Distributed actors and hot code replacement remain open. |
 | Standard library | Module-specific | Strings and UTF-8, collections, files and directories, paths, JSON, subprocesses, clocks, math, and networking. |
 | Networking | Beta, provider-dependent | TCP, UDP, TLS, HTTP/1.1–3, and WebSocket clients and listeners on tested targets. HTTP/2 and HTTP/3 require compatible bundled providers. |
 | C and Python interop | Beta | C externs, header emission, ABI manifests, and a CPython wrapper generator for supported primitive and buffer signatures. |

@@ -18,6 +18,7 @@ dep.data = 0.1.0
 dep.task = 0.1.0
 dep.tnx = 0.1.0
 dep.str = 0.1.0
+dep.runtime = 0.1.0
 dep.std = 0.1.0
 dep.sys = 0.1.0
 dep.os = 0.1.0

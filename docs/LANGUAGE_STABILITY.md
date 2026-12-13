@@ -1,0 +1,107 @@
+# TezzNative v1.0.0 stability checklist
+
+A passing test is evidence for its input, backend and target. Keep the feature
+ratings in the [README](../README.md#language-and-library-status) until the
+corresponding compatibility and recovery checks pass. A skip is never a pass.
+
+## First pass
+
+- **Execution.** The Win32 emitter now loads and stores all 64 bits of a
+  signed integer when converting to and from floating point. Conversion to
+  an integer truncates toward zero and restores the caller's rounding mode.
+  The previous emitter converted a single 32-bit register. This caused an
+  18-place fixed-point conversion of `0.125` to print zero.
+- **Numbers.** `str.int_to_str`, `str.str_pad_int` and `runtime.itoa` handle
+  the lowest signed integer. `str.str_to_int` and `runtime.atoi` read decimal
+  prefixes and saturate at the signed limits. `str.str_to_float` and
+  `runtime.atof` accept decimal prefixes with exponents and return zero on
+  invalid input or range failure. They keep up to 18 significant decimal
+  digits. For strict input validation and round trips on hosted targets, use
+  `parse_int`, `parse_float` and `to_str`.
+- **Formatting.** `str.float_to_fixed(value, places)` rounds the actual
+  binary64 value, with ties away from zero. Negative precision selects six
+  places and precision above 18 selects 18. `str.float_to_str` uses six.
+  These functions return owned strings. The caller frees the result.
+  Fixed-point formatting can produce hundreds of digits for large values.
+  The legacy `runtime.sprintf_*` APIs require a sufficiently large output buffer.
+- **Actors.** Local actor IDs map directly to stable slots. A bounded ring
+  makes FIFO enqueue and removal constant time. Selective receive searches
+  in order and moves the shorter side of the queue. A restart empties the
+  mailbox. Cyclic supervisor links and overflowing allocations are rejected.
+  Payload strings remain borrowed. Keep them alive until the receiver finishes.
+  Rebuild any code that depends on the binary layout of `Actor`, which now
+  includes the mailbox head.
+- **HTTP.** The response helpers read a three-digit status in the range
+  100–599 from the first line. A valid response without a reason returns an
+  owned empty string. A malformed line returns status zero and a null reason.
+  An HTTP/1 response reader discards a response with an invalid status line.
+- **Installation.** The local library helper resolves imports relative to
+  each component, carries first-party package versions into projects and
+  checks the complete source closure. SDK staging rejects stale component
+  inventories, lockfiles and registries. Run
+  `python tools/resolve_hashes.py --metadata-only` after editing a library.
+  Review the generated metadata with the source change.
+- **Reproducibility.** The general runner supplies the Unicode 17 grapheme
+  fixture with its license and stages the example theme in the isolated
+  working directory. It exercises all 766 grapheme cases offline.
+
+## Verification record for 13 December 2026
+
+| Scope | Result |
+| --- | --- |
+| Windows ARM64 | 927 passed, 8 skipped, 0 failed in the general runner with the rebuilt compiler. Eight additional IR conversion checks passed. |
+| Linux ARM64 under WSL | 929 passed, 6 skipped, 0 failed in the general runner. This used the existing Linux compiler with the updated library sources. |
+| Windows ARM64 conformance | 39 core checks, 3 ABI fixtures, 8 Python bridge checks, 46 developer tooling checks, 12 package trust checks and 10 backend checks passed. LSP initialization passed. |
+| Library installation | 124 public imports passed. Three legacy imports produced the expected unsupported diagnostics. Eight offline package cases and 17 archive, install and integrity checks passed. The separate source-size rule still fails. |
+| Windows x86 and x64 | Both architectures passed native numeric library, wide cast, actor mailbox and HTTP status fixtures on the Intel PC. |
+| Windows SDKs | Each of the ARM64, x64 and x86 installers contained all 290 matching library sources, built both desktop examples, and ran the new regressions after extraction. |
+| Same-version MSI transactions | Private test installations passed replacement, missing-file repair and removal on all three architectures. Intel x86 and x64 also passed forced rollback. ARM64 ran per-user. Machine-wide ARM64 rollback remains unverified. |
+| Desktop and freestanding GUI | Windows passed 60 checks in native and bytecode modes combined. On Linux the desktop framework menu test returned 40 once under Xvfb, then passed five consecutive retries and the full rerun. X11 and freestanding surface, managed GUI and editor checks passed. The intermittent menu failure is unresolved. |
+
+## Verification order
+
+| Area | What to exercise | Remaining work before broader promotion |
+| --- | --- | --- |
+| Core language | Parser, diagnostics, casts, arrays, integer edges, Unicode and unsafe checks | Keep boundary cases in every target matrix and compare optimized output with bytecode. |
+| Type system | Generic constraints, inheritance, dispatch, lifetimes and expected rejections | Expand combinations of generic methods, ownership and async cleanup across targets. |
+| Execution | Bytecode, IR and native output with identical results | Expand x86 beyond selected imports and casts. Check reduced-precision arithmetic and native ABI combinations separately. |
+| Concurrency | Futures, await, cancellation, restart limits and ordered mailbox delivery | Exercise shutdown under contention. Remote actors and live code replacement remain open. |
+| Standard library | Import every module, check error paths and isolated installs | Resolve the source-size failures below. Legacy `arduino`, `kernel` and `raspi` entry points report unsupported diagnostics. |
+| Networking | HTTP status parsing, loopback, timeouts, framing and connection reuse | Repeat provider-specific TLS, HTTP/2, HTTP/3 and WebSocket interoperability and soak tests for each shipped platform. |
+| C and Python interop | ABI manifests and generated wrapper fixtures | Test extension builds against supported interpreter versions, ownership and error propagation. |
+| Packages and tooling | Lock parity, package repair, offline installation, CLI, formatter and LSP | Check clean installs and same-version repair per architecture. Keep versioned artifacts separate from older package pins. |
+| Tensors and neural networks | CPU shape checks, gradients, optimizers, layer fixtures and isolated imports | Compare device results and memory use on representative training runs. A passing fallback path does not verify a GPU kernel. |
+| Local inference | Tokenization, quantization, cache limits and decoder fixtures | Verify real model and tokenizer combinations against a pinned llama.cpp build with matching prompts and output IDs. |
+| Desktop GUI | Retained controls, layouts, input, virtualization and X11 | Repeat long-running resize, editor and accessibility sessions on each supported display backend. |
+| TEZZOS GUI | Freestanding surfaces, managed widgets and text editing | Run the desktop after firmware handoff with the actual display and input drivers. |
+| TEZZOS | QEMU boot, storage persistence and restart recovery | Physical boot is pending access. The hosted regression suite does not establish firmware or disk compatibility. |
+| NPU and speech | Speech fixtures and on-device inference fixtures | Verify device-specific inference, speech latency, intelligibility and recognition quality on representative samples. |
+
+The source-size check still reports `gui.tn`, `net.tn`, `tztensor.tn`,
+`nn/generation.tn`, `nn/model.tn`, `tzcss/stylesheet.tn`, `tzgui/data_view.tn`,
+`tzgui/retained_input.tn` and `TEZZC/lib/tzgpu_kernels.cu`. Split these at
+module boundaries while preserving public imports and the generated binary
+interfaces. The check reports all offenders and exits unsuccessfully after
+running the archive and isolated installation checks.
+
+Deferred by request are macOS tests, physical touchscreen and mixed-DPI
+monitor moves, same-host multi-CUDA verification and NPU training.
+
+## Reproduce the checks
+
+Run from the repository root with the matching compiler and runtime present.
+Use separate output directories for each platform and backend.
+
+```powershell
+$compiler = "TEZZC/tezzc.exe"
+python TEZZ/tests/run.py --compiler $compiler --suite all --out build/verification/all
+python TEZZ/tests/run.py --compiler $compiler --backend ir --filter conversions --out build/verification/conversions-ir
+python TEZZ/tests/regression/package/check_sources.py --compiler $compiler
+python TEZZ/tests/regression/package/check_install.py --compiler $compiler
+python TEZZ/tests/regression/package/check_libraries.py --compiler $compiler
+./TEZZ/tests/conformance/run-package-trust.ps1 -Tezzc $compiler
+```
+
+The JSON reports include the per-case outcomes. The general runner records
+compiler identity and subprocess results. Preserve failures and skips with
+the report when comparing builds.

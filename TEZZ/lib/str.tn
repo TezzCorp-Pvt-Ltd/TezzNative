@@ -568,86 +568,139 @@ fn str_count(s:str, sub:str) -> int:
 // Conversion
 // ---------------------------------------------------------------------------
 
-// Integer to decimal string — caller frees
+// Integer and fixed-point conversions return caller-owned strings.
 fn int_to_str(n:int) -> str:
-  if n == 0:
-    p:*char = _str_alloc(1)
-    if p == 0:
-      ret 0 as str
-    unsafe:
-      p[0] = 48 as char
-    ret p as str
-  if n == (0 - 9223372036854775808):
-    ret str_dup("-9223372036854775808")
-  // Handle sign
-  neg:int = 0
-  v:int = n
-  if v < 0:
-    neg = 1
-    v = 0 - v
-  // Count digits
-  tmp:[char;24]
-  digits:int = 0
-  while v > 0:
-    unsafe:
-      tmp[digits] = (48 + v % 10) as char
-    v = v / 10
-    digits = digits + 1
-  total:int = digits
-  if neg != 0:
-    total = total + 1
-  p:*char = _str_alloc(total)
-  if p == 0:
-    ret 0 as str
-  idx:int = 0
-  if neg != 0:
-    unsafe:
-      p[0] = 45 as char
-    idx = 1
-  // digits are reversed in tmp
-  i:int = digits - 1
-  while i >= 0:
-    unsafe:
-      p[idx] = tmp[i]
-    idx = idx + 1
-    i = i - 1
-  ret p as str
+  ret str_pad_int(n, 0)
 
-// Float to string (up to 6 decimal places) — caller frees
 fn float_to_str(x:float) -> str:
-  // Use integer math for whole + fractional parts
-  neg:int = 0
-  v:float = x
-  if v < 0.0:
-    neg = 1
-    v = 0.0 - v
-  whole:int = v as int
-  frac:float = v - (whole as float)
-  // Scale fractional to 6 decimal places
-  frac_scaled:int = (frac * 1000000.0) as int
-  // Build "whole.frac_scaled" string
-  wstr:str = int_to_str(whole)
-  fstr:str = int_to_str(frac_scaled)
-  // Pad frac to 6 digits
-  flen:int = _str_len(fstr)
-  pad:str = "000000"
-  padded_frac:str = str_cat(str_slice(pad, 0, 6 - flen), fstr)
-  dot:str = "."
-  result:str = str_cat3(wstr, dot, padded_frac)
-  if neg != 0:
-    minus:str = "-"
-    final:str = str_cat(minus, result)
-    free(result)
-    free(wstr)
-    free(fstr)
-    free(padded_frac)
-    ret final
-  free(wstr)
-  free(fstr)
-  free(padded_frac)
+  ret float_to_fixed(x, 6)
+
+// Resolve near ties and long decimal tails without rounding the scaled
+// fraction twice. Divide the integer product by powers of two as we go.
+fn _scaled_fraction(value:float, scale:int) -> int:
+  scaled:float = value * (scale as float)
+  if scaled < 0.25: ret 0
+  nearest:int = scaled as int
+  if scale <= 1000000000000:
+    tail:float = scaled - (nearest as float)
+    if tail < 0.499: ret nearest
+    if tail > 0.501: ret nearest + 1
+  bits:int = 0
+  while (value as int) as float != value:
+    value = value * 2.0
+    bits += 1
+  significand:int = value as int
+  result:int = 0
+  while bits > 0:
+    if significand % 2 != 0: result += scale
+    if bits == 1: result += 1
+    result = result / 2
+    significand = significand / 2
+    bits -= 1
   ret result
 
-// String to integer
+// Above 2^63 binary64 values have no fractional bits. Recover the exact
+// integer by doubling its decimal digits, without an out-of-range cast.
+fn _large_fixed(v:float, neg:int, decimals:int) -> str:
+  shift:int = 0
+  while v >= 9223372036854775808.0:
+    v = v * 0.5
+    shift += 1
+  digits:[char;310]
+  n:int = 0
+  whole:int = v as int
+  unsafe:
+    while whole > 0:
+      digits[n] = (whole % 10) as char
+      whole = whole / 10
+      n += 1
+    while shift > 0:
+      carry:int = 0
+      i:int = 0
+      while i < n:
+        digit:int = (digits[i] as int) * 2 + carry
+        digits[i] = (digit % 10) as char
+        carry = digit / 10
+        i += 1
+      if carry != 0:
+        digits[n] = 1 as char
+        n += 1
+      shift -= 1
+    size:int = n + neg
+    if decimals > 0: size += decimals + 1
+    out:*char = _str_alloc(size)
+    if out == 0: ret 0 as str
+    if neg != 0: out[0] = '-' as char
+    i:int = neg
+    while n > 0:
+      n -= 1
+      out[i] = (48 + (digits[n] as int)) as char
+      i += 1
+    if decimals > 0:
+      out[i] = '.' as char
+      i += 1
+      while i < size:
+        out[i] = '0' as char
+        i += 1
+    ret out as str
+
+// Round to the requested places, with ties away from zero.
+fn float_to_fixed(x:float, decimals:int) -> str:
+  if decimals < 0: decimals = 6
+  if decimals > 18: decimals = 18
+  neg:int = 0
+  v:float = x
+  if x < 0.0:
+    neg = 1
+    v = 0.0 - x
+  if x != x: ret str_dup("nan")
+  if v >= 9223372036854775808.0:
+    if v == v * 0.5:
+      if neg != 0: ret str_dup("-inf")
+      ret str_dup("inf")
+    ret _large_fixed(v, neg, decimals)
+  if x == 0.0:
+    bits:int = 0
+    unsafe:
+      memcpy((&bits) as *char, (&x) as *char, 8)
+    if bits < 0: neg = 1
+  whole:int = v as int
+  scale:int = 1
+  i:int = 0
+  while i < decimals:
+    scale *= 10
+    i += 1
+  digits:int = _scaled_fraction(v - (whole as float), scale)
+  if digits >= scale:
+    whole += 1
+    digits = 0
+  size:int = 1
+  temp:int = whole
+  while temp >= 10:
+    size += 1
+    temp = temp / 10
+  total:int = size + neg
+  if decimals > 0: total += decimals + 1
+  out:*char = _str_alloc(total)
+  if out == 0: ret 0 as str
+  unsafe:
+    i = total
+    while decimals > 0:
+      i -= 1
+      out[i] = (48 + digits % 10) as char
+      digits = digits / 10
+      decimals -= 1
+    if i < total:
+      i -= 1
+      out[i] = '.' as char
+    while i > neg:
+      i -= 1
+      out[i] = (48 + whole % 10) as char
+      whole = whole / 10
+    if neg != 0: out[0] = '-' as char
+  ret out as str
+
+// Decimal prefix with saturation. Use parse_int for strict, checked conversion.
 fn str_to_int(s:str) -> int:
   if s == 0:
     ret 0
@@ -674,55 +727,74 @@ fn str_to_int(s:str) -> int:
       c = s[i] as int
     if c < 48 || c > 57:
       break
-    result = result * 10 + (c - 48)
-    i = i + 1
-  ret result * sign
+    digit:int = c - 48
+    // Accumulate negatively so the magnitude of INT64_MIN is never negated.
+    if result < -922337203685477580 || (result == -922337203685477580 && digit > 7):
+      if sign < 0: ret -9223372036854775808
+      ret 9223372036854775807
+    result = result * 10 - digit
+    i += 1
+  if sign < 0: ret result
+  ret 0 - result
 
-// String to float
+// Parse a decimal prefix, including a complete optional exponent. On invalid
+// input or range errors return zero. parse_float exposes the detailed error.
 fn str_to_float(s:str) -> float:
-  if s == 0:
-    ret 0.0
+  if s == 0: ret 0.0
+  n:int = len(s)
   i:int = 0
-  ns:int = _str_len(s)
-  while i < ns:
-    unsafe:
-      if _is_ws_char(s[i] as int) == 0:
-        break
-    i = i + 1
   sign:float = 1.0
-  if i < ns:
-    unsafe:
-      if s[i] as int == 45:
-        sign = 0.0 - 1.0
-        i = i + 1
-      else if s[i] as int == 43:
-        i = i + 1
-  result:float = 0.0
-  while i < ns:
-    c:int = 0
-    unsafe:
-      c = s[i] as int
-    if c < 48 || c > 57:
-      break
-    result = result * 10.0 + (c - 48) as float
-    i = i + 1
-  if i < ns:
-    c2:int = 0
-    unsafe:
-      c2 = s[i] as int
-    if c2 == 46:
-      i = i + 1
-      div:float = 10.0
-      while i < ns:
-        c3:int = 0
-        unsafe:
-          c3 = s[i] as int
-        if c3 < 48 || c3 > 57:
-          break
-        result = result + (c3 - 48) as float / div
-        div = div * 10.0
-        i = i + 1
-  ret result * sign
+  mantissa:int = 0
+  exponent:int = 0
+  unsafe:
+    while i < n && _is_ws_char(s[i] as int) != 0: i += 1
+    if i < n && s[i] == '-': sign = -1.0
+    if i < n && (s[i] == '-' || s[i] == '+'): i += 1
+    point:int = 0
+    while i < n:
+      if s[i] == '.' && point == 0:
+        point = 1
+      else if s[i] >= '0' && s[i] <= '9':
+        if mantissa < 100000000000000000:
+          mantissa = mantissa * 10 + ((s[i] as int) - 48)
+          exponent -= point
+        else:
+          exponent += 1 - point
+      else:
+        break
+      i += 1
+    if mantissa == 0: ret sign * 0.0
+    if i < n && (s[i] == 'e' || s[i] == 'E'):
+      i += 1
+      direction:int = 1
+      if i < n && s[i] == '-': direction = -1
+      if i < n && (s[i] == '-' || s[i] == '+'): i += 1
+      power:int = 0
+      while i < n && s[i] >= '0' && s[i] <= '9':
+        if power > n + 400: ret 0.0
+        power = power * 10 + ((s[i] as int) - 48)
+        i += 1
+      exponent += direction * power
+  if exponent > 308 || exponent < -342: ret 0.0
+  result:float = mantissa as float
+  // Bound scaling work independently of the supplied exponent. Divide in
+  // stages for subnormals so the divisor itself never becomes infinite.
+  while exponent < -300:
+    result = result / 1.0e300
+    exponent += 300
+  inverse:bool = exponent < 0
+  if inverse: exponent = 0 - exponent
+  factor:float = 10.0
+  scale:float = 1.0
+  while exponent > 0:
+    if exponent % 2 != 0:
+      scale = scale * factor
+    exponent = exponent / 2
+    if exponent > 0: factor = factor * factor
+  if inverse: result = result / scale
+  else: result = result * scale
+  if result == result * 0.5: ret 0.0
+  ret sign * result
 
 // Hex string to integer (e.g. "FF" or "0xFF")
 fn hex_to_int(s:str) -> int:
@@ -760,45 +832,23 @@ fn hex_to_int(s:str) -> int:
 fn str_pad_int(n:int, min_width:int) -> str:
   neg:int = 0
   v:int = n
-  if v < 0:
-    neg = 1
-    v = 0 - v
-  tmp:[char;24]
-  digits:int = 0
-  if v == 0:
-    unsafe:
-      tmp[0] = 48 as char
-    digits = 1
-  while v > 0:
-    unsafe:
-      tmp[digits] = (48 + v % 10) as char
-    v = v / 10
-    digits = digits + 1
-  natural:int = digits + neg
-  total:int = min_width
-  if total < natural:
-    total = natural
+  if n < 0: neg = 1
+  if n > 0: v = 0 - n
+  digits:int = 1
+  tmp:int = v
+  while tmp <= -10:
+    digits += 1
+    tmp = tmp / 10
+  total:int = digits + neg
+  if min_width > total: total = min_width
   p:*char = _str_alloc(total)
-  if p == 0:
-    ret 0 as str
-  pos:int = 0
-  if neg != 0:
-    unsafe:
-      p[0] = 45 as char
-    pos = 1
-  pad:int = total - natural
-  i:int = 0
-  while i < pad:
-    unsafe:
-      p[pos + i] = 48 as char
-    i = i + 1
-  pos = pos + pad
-  j:int = digits - 1
-  while j >= 0:
-    unsafe:
-      p[pos] = tmp[j]
-    pos = pos + 1
-    j = j - 1
+  if p == 0: ret 0 as str
+  unsafe:
+    if neg != 0: p[0] = '-' as char
+    while total > neg:
+      total -= 1
+      p[total] = (48 - v % 10) as char
+      v = v / 10
   ret p as str
 
 // Right-pad string with spaces to width — caller frees

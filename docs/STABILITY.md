@@ -4,6 +4,9 @@ This document defines the public stability labels used by TezzNative. The goal
 is to make the language easier to trust: users should know which surfaces are
 ready for real projects and which surfaces are still experimental.
 
+The [v1.0.0 verification checklist](LANGUAGE_STABILITY.md) records the current
+regression coverage and open work by subsystem.
+
 ## Stability Labels
 
 | Label | Meaning |

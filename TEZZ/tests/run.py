@@ -175,16 +175,22 @@ def run_case(source, mode, diag, backend, compiler, out, env, timeout):
     if mode == "check":
         result["status"] = "pass"
         return result
+    arguments = []
+    if label == "tests/regression/modularization/grapheme_break.tn":
+        arguments.append(source.parent / "support/unicode-17/GraphemeBreakTest.txt")
+    if label == "tests/regression/modularization/tzcss_grid.tn":
+        theme = "examples/dx/native_theme.tcss"
+        destination = case_dir / "TEZZ" / theme
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / theme, destination)
     if "speech" in source.relative_to(ROOT).parts:
         prepare = step([sys.executable, ROOT / "tests/regression/speech/prepare_fixtures.py",
                         case_dir / "build/speech-regression/fixtures"])
         if prepare["exit"] != 0:
             result["reason"] = "speech fixture preparation failed"
             return result
-    if backend == "bc":
-        runtime = step([compiler, "run", source, "--bc"])
-    elif backend == "ir":
-        runtime = step([compiler, "run", source, "--ir"])
+    if backend in ("bc", "ir"):
+        runtime = step([compiler, "run", source, "--" + backend, *(["--"] + arguments if arguments else [])])
     else:
         executable = case_dir / ("program.exe" if os.name == "nt" else "program")
         # A stale executable must never make a failed build appear successful.
@@ -193,7 +199,7 @@ def run_case(source, mode, diag, backend, compiler, out, env, timeout):
         if build["exit"] != 0 or build.get("sanitizer_failure") or not executable.is_file():
             result["reason"] = "native build/verification failed or timed out"
             return result
-        runtime = step([executable])
+        runtime = step([executable, *arguments])
     trap_file = source.with_suffix(".trap.txt")
     if runtime.get("sanitizer_failure"):
         result["reason"] = "sanitizer reported invalid memory access or undefined behavior"

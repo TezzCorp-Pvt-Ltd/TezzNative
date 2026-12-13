@@ -15,8 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
-from library_package import manifest_source, source_checksum, verify_components
-from resolve_hashes import hash8_text
+from library_package import verified_library_sources, verify_package_metadata
 
 
 BINARIES = {
@@ -217,26 +216,12 @@ def source_files(source, destination, suffixes):
             shutil.copyfile(path, target)
 
 
-def stage_registry(target, name):
-    rows = []
-    for line in (ROOT / name).read_text(encoding="utf-8").splitlines():
-        if not line or line.startswith("#"):
-            continue
-        key, second, third = line.split()
-        module = key.split("@", 1)[0]
-        checksum = source_checksum(target / "lib" / f"{module}.tn")
-        rows.append(f"{key} {checksum} {third}" if name == "tezz.lock" else f"{key} {second} {checksum}")
-    payload = "\n".join(rows) + "\n"
-    kind = "lock" if name == "tezz.lock" else "registry"
-    header = f"# {kind}-meta v1 lines={len(rows)} payload={hash8_text(payload)} key=none sig=none\n"
-    (target / name).write_text(header + payload, encoding="utf-8", newline="\n")
-
-
 def stage_sources(target):
-    source_files(ROOT / "TEZZ/lib", target / "lib", {".tn"})
-    for module in (target / "lib").glob("*.tn"):
-        module.write_text(manifest_source(module), encoding="utf-8", newline="\n")
-        verify_components(module)
+    # Never silently rewrite stale package pins while building a release.
+    for name, source in verified_library_sources(ROOT).items():
+        destination = target / "lib" / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, destination)
     source_files(ROOT / "TEZZ/tools", target / "tools", {".tn", ".py", ".md"})
     source_files(ROOT / "TEZZ/examples", target / "examples", {".tn", ".tcss"})
     shutil.copyfile(ROOT / "TEZZ/examples/dx/desktop_starter_assets/caption.txt",
@@ -263,7 +248,8 @@ def stage_sources(target):
         raise ValueError("Expected a single TEZZ/lib module root in tezz.mod")
     (target / "tezz.mod").write_text(mod, encoding="utf-8", newline="\n")
     for name in ("tezz.lock", "registry.tnx"):
-        stage_registry(target, name)
+        shutil.copyfile(ROOT / name, target / name)
+    verify_package_metadata(target, target / "lib")
 
 
 def verify_network_meter(bin_dir, arch):

@@ -24,25 +24,13 @@ import hashlib
 import subprocess
 import struct
 from pathlib import Path
-from library_package import manifest_source, source_checksum
+from library_package import manifest_source, package_metadata, verify_components
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 LIB_DIR = os.path.join(REPO_ROOT, "TEZZ", "lib")
 SITE_ROOT = os.path.join(REPO_ROOT, "tezznative.org")
 SITE_LIB_DIR = os.path.join(SITE_ROOT, "download", "sdk", "lib")
 SITE_BIN_DIR = os.path.join(SITE_ROOT, "download", "sdk", "bin")
-MOD_PATH = os.path.join(REPO_ROOT, "tezz.mod")
-LOCK_PATH = os.path.join(REPO_ROOT, "tezz.lock")
-REGISTRY_PATH = os.path.join(REPO_ROOT, "registry.tnx")
-
-hash8_source_file = source_checksum
-
-def hash8_text(text):
-    data = text.encode("utf-8")
-    h = 5381
-    for b in data:
-        h = (((h << 5) + h + b) & 0x7FFFFFFF)
-    return f"{h:08X}"
 
 def sha256_file(path):
     h = hashlib.sha256()
@@ -50,20 +38,6 @@ def sha256_file(path):
         while chunk := f.read(65536):
             h.update(chunk)
     return h.hexdigest().upper()
-
-def get_declared_dependencies():
-    deps = {}
-    if os.path.exists(MOD_PATH):
-        with open(MOD_PATH, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if line.startswith("dep."):
-                    parts = line[4:].split("=", 1)
-                    if len(parts) == 2:
-                        name = parts[0].strip()
-                        ver = parts[1].strip()
-                        deps[name] = ver
-    return deps
 
 def resolve_lock_and_registry(*, mirror_website):
     print("[1/6] Resolving library component and facade checksums...")
@@ -73,47 +47,11 @@ def resolve_lock_and_registry(*, mirror_website):
         content = manifest_source(facade)
         if content != facade.read_text(encoding="utf-8"):
             facade.write_text(content, encoding="utf-8", newline="\n")
-    deps = get_declared_dependencies()
-    if not deps:
-        print("Warning: No dependencies found in tezz.mod. Scanning lib/ directory...")
-        for f in os.listdir(LIB_DIR):
-            if f.endswith(".tn"):
-                deps[f[:-3]] = "0.1.0"
-
-    lock_entries = []
-    registry_entries = []
-
-    for name in sorted(deps.keys()):
-        ver = deps[name]
-        lib_path = os.path.join(LIB_DIR, f"{name}.tn")
-        if not os.path.exists(lib_path):
-            raise FileNotFoundError(lib_path)
-        checksum = hash8_source_file(lib_path)
-        url = f"https://tezznative.org/download/sdk/lib/{name}.tn"
-        lock_entries.append(f"{name}@{ver} {checksum} {url}")
-        registry_entries.append(f"{name}@{ver} {url} {checksum}")
-
-    # Sort strictly
-    lock_entries.sort()
-    registry_entries.sort()
-
-    # Calculate payload hashes
-    lock_payload = "\n".join(lock_entries) + "\n"
-    lock_hash = hash8_text(lock_payload)
-    lock_header = f"# lock-meta v1 lines={len(lock_entries)} payload={lock_hash} key=none sig=none\n"
-
-    reg_payload = "\n".join(registry_entries) + "\n"
-    reg_hash = hash8_text(reg_payload)
-    reg_header = f"# registry-meta v1 lines={len(registry_entries)} payload={reg_hash} key=none sig=none\n"
-
-    # Write root tezz.lock and registry.tnx
-    with open(LOCK_PATH, "w", encoding="utf-8", newline="\n") as f:
-        f.write(lock_header + lock_payload)
-    with open(REGISTRY_PATH, "w", encoding="utf-8", newline="\n") as f:
-        f.write(reg_header + reg_payload)
-
-    print(f"  tezz.lock:    lines={len(lock_entries)} payload={lock_hash}")
-    print(f"  registry.tnx: lines={len(registry_entries)} payload={reg_hash}")
+        verify_components(facade)
+    metadata = package_metadata(REPO_ROOT, public)
+    for filename, content in metadata.items():
+        (Path(REPO_ROOT) / filename).write_text(content, encoding="utf-8", newline="\n")
+        print(f"  {filename}: {content.splitlines()[0]}")
 
     if not mirror_website:
         return
@@ -125,12 +63,8 @@ def resolve_lock_and_registry(*, mirror_website):
 
     # Mirror to the local website workspace.
     os.makedirs(SITE_ROOT, exist_ok=True)
-    with open(os.path.join(SITE_ROOT, "tezz.lock"), "w", encoding="utf-8", newline="\n") as f:
-        f.write(lock_header + lock_payload)
-    with open(os.path.join(SITE_ROOT, "registry.tnx"), "w", encoding="utf-8", newline="\n") as f:
-        f.write(reg_header + reg_payload)
-    for filename, content in (("tezz.lock", lock_header + lock_payload),
-                              ("registry.tnx", reg_header + reg_payload)):
+    for filename, content in metadata.items():
+        (Path(SITE_ROOT) / filename).write_text(content, encoding="utf-8", newline="\n")
         (Path(SITE_LIB_DIR).parent / filename).write_text(content, encoding="utf-8", newline="\n")
 
     print(f"  Synced {sum(1 for _ in public.rglob('*.tn'))} library source files to {sdk}")
@@ -255,8 +189,8 @@ def verify_manifest():
 
 def verify_package_trust():
     print("[6/6] Running package trust conformance gate...")
-    trust_script = os.path.join(REPO_ROOT, "tests", "conformance", "run-package-trust.ps1")
-    compiler = os.path.join(REPO_ROOT, "tezzc.exe")
+    trust_script = os.path.join(REPO_ROOT, "TEZZ", "tests", "conformance", "run-package-trust.ps1")
+    compiler = os.path.join(REPO_ROOT, "TEZZC", "tezzc.exe")
     if os.path.exists(trust_script) and os.path.exists(compiler):
         res = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", trust_script, "-Tezzc", compiler], cwd=REPO_ROOT, capture_output=True, text=True)
         summary_line = [l for l in res.stdout.splitlines() if "PACKAGE_TRUST_SUMMARY" in l]
