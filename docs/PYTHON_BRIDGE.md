@@ -98,5 +98,18 @@ The benchmark checks reference counts, view release after conversion errors,
 mutable and immutable inputs, integer boundaries, floating-point precision,
 negative zero, NaN and infinity. Its timing includes Python loop overhead.
 
+Add `--wheel` to build a wheel with the current interpreter, install it into
+an empty temporary directory and run the same checks against the installed
+extension. Install pip, setuptools and wheel in the build environment first.
+The test disables network package lookup, dependency installation and the
+pip cache. It verifies the imported module's path in each isolated process.
+The JSON report records the wheel filename and interpreter version.
+
+The [verification record](LANGUAGE_STABILITY.md#phase-2-verification) covers
+Windows x64 CPython 3.11 through 3.14, Windows x86 and ARM64 CPython 3.14,
+and Linux x64 and ARM64 CPython 3.14.
+These are local platform wheels. Distribution across other Linux systems
+still requires checking their shared libraries and supported platform tags.
+
 The existing generation-only checks remain available through
 `TEZZ/tests/conformance/run-python-bridge.ps1` and `run-python-bridge.sh`.

@@ -26,10 +26,12 @@ The available ARM64 account supports per-user installation. The Intel PC
 covers machine-wide rollback for x86 and x64. The [verification record](LANGUAGE_STABILITY.md)
 tracks the separate results.
 
-Phase 2 now covers scoped trait dispatch, invalid borrows and cleanup on
-return, construction failure and cancellation. Generated CPython extensions
-run on three interpreter and platform combinations. Next, verify aggregate
-C calls, additional interpreter targets and exact x86 C layouts.
+Phase 2 covers scoped trait dispatch, invalid borrows and cleanup on return,
+construction failure and cancellation. The 21 runtime checks passed on
+five targets. C callers passed and received plain records by value on all
+five. Eight CPython interpreter and platform combinations passed wheel tests.
+Next, cover direct native C calls, complete the per-symbol runtime inventory
+and test extensions with external runtime dependencies.
 The bootstrap lexer tests from Phase 6 run early because both compilers
 already expose a lexer. Later phases retain their own acceptance checks.
 
@@ -87,12 +89,16 @@ already expose a lexer. Later phases retain their own acceptance checks.
 - [x] Compare arrays, a struct return, pointer size, a wide floating-point cast,
   signed integer output and a nonzero process exit across bytecode, IR and
   native execution with `TEZZ/tests/conformance/dx/backend_values.tn`.
-- [ ] Expand this comparison to exact target layouts, optimized builds,
-  non-finite values, rounding boundaries and checked error exits.
+- [x] Check exact pointer slots, field offsets, nested array stride, NaN,
+  infinity, rounding boundaries and checked array traps across three modes.
+  Run separately compiled C callers with optimization disabled and enabled.
+  The x86 PE emitter now uses single-precision operations for `f32`.
 - [x] Record the [first native runtime checks](LANGUAGE_STABILITY.md#native-runtime-checks)
   for file, directory, path, clock and process functions.
-- [ ] Publish a runtime import matrix for Windows x86, x64 and ARM64 and Linux
-  x64 and ARM64. Reject unsupported target combinations before linking.
+- [x] Publish the [runtime fixture matrix](LANGUAGE_STABILITY.md#native-runtime-checks)
+  for Windows x86, x64 and ARM64 and Linux x64 and ARM64.
+- [ ] Inventory individual runtime symbols and reject all unsupported
+  target combinations before linking.
 
 ### 6. C and Python interop
 
@@ -100,14 +106,18 @@ already expose a lexer. Later phases retain their own acceptance checks.
 - [x] Compile and call a TezzNative callback from C, consume and release a
   C-owned buffer, and call typed TezzNative exports from C on Windows and
   Linux ARM64 using the hosted C backend.
-- [ ] Cover by-value aggregates, direct native linking and the remaining
-  architectures. Reconcile x86 pointer slots with C layout before claiming
-  structure compatibility.
+- [x] Pass and return plain records through generated C adapters. Test x86
+  pointer widening and narrowing, nested arrays, nulls and copy isolation.
+- [ ] Exercise direct native linking in both directions, including aggregate
+  returns, callback lifetimes and calls from TezzNative to external C functions.
 - [x] Generate native CPython implementations without an external object.
   Build and import on Windows x64 Python 3.11 and 3.14 and Linux ARM64
   Python 3.14. Check conversion errors, references, buffer release and teardown.
-- [ ] Expand to additional interpreter versions, Linux x64 and Windows ARM64
-  Python, package wheels and test external runtime dependencies.
+- [x] Build, install and import local wheels on Windows x64 CPython 3.11
+  through 3.14, Windows x86 and ARM64 CPython 3.14 and Linux x64 and ARM64
+  CPython 3.14. Check a direct MinGW ARM64 build on CPython 3.13.
+- [ ] Test portable distribution wheels and extensions with external
+  runtime dependencies.
 
 ## Phase 3 · Concurrency and networking
 
@@ -122,6 +132,10 @@ already expose a lexer. Later phases retain their own acceptance checks.
 ### 8. Networking
 
 - [x] Test valid and malformed status lines, including empty reasons.
+- [x] Move the blocking loopback server to `offload`, validate the request
+  path and check the typed result along with the asynchronous response.
+- [ ] Diagnose the [intermittent Windows server failure](LANGUAGE_STABILITY.md#async-http-stress-checks)
+  seen once in the first 300 launches of the revised fixture.
 - [ ] Run loopback TCP and UDP boundary tests. Exercise connection reuse,
   timeouts, cancellation, partial reads and listener shutdown.
 - [ ] Test TLS, HTTP/1.1, HTTP/2, HTTP/3 and WebSocket clients and listeners

@@ -14,7 +14,8 @@ contracts for module identity, signed casts, numeric formatting and parsing,
 Unicode 17 grapheme boundaries, local mailbox ordering, HTTP status parsing,
 offline library installation and repair, arena alignment, vector growth,
 exact reads, buffered file writes, UTC formatting, formatter settings, editor
-diagnostics and bootstrap token spans.
+diagnostics, generated C record adapters, bounded CPython calls and
+bootstrap token spans.
 
 The compiler now recognizes the same normalized file through a named import
 and a relative path in either order. This fixes a duplicate `vector` error
@@ -122,18 +123,52 @@ produce an ambiguity error.
   order per pair. Repeated shutdown leaves the total unchanged. The x86
   hosted runtime now includes the task frame and cancellation call signatures.
 - **CPython.** The [extension test](../benchmarks/interop/pyext.py) compiled
-  and loaded the generated native implementation under Windows x64 CPython
-  3.11.2 and 3.14.6 on an ARM64 host, and Linux ARM64 CPython 3.14.4 in WSL.
+  the generated native implementation, built wheels offline and installed
+  them in empty directories. Windows x64 CPython 3.11.2, 3.12.10, 3.13.17
+  and 3.14.6 ran on an ARM64 host. Windows x86 and native ARM64 both ran
+  CPython 3.14.11. CPython 3.14.4 ran on Linux x64 and ARM64 under WSL.
   Three isolated processes per interpreter ran 1,000 buffer lifetime checks
   each. Tests include signed and unsigned boundaries, f32 rounding, negative
   zero, NaN, infinity, incorrect lengths, reference counts and immediate
-  bytearray resizing after failed argument conversion.
+  bytearray resizing after failed argument conversion. The eight wheel
+  builds exercised 24,000 buffer lifetime iterations. A separate direct
+  Clang build passed on MSYS2 ARM64 CPython 3.13.11.
 - **C interop.** Clang on Windows ARM64 and GCC on Linux ARM64 compiled
   the hosted C program and C helper with optimization. C called a TezzNative
   function pointer and typed exports. TezzNative consumed and returned
   ownership of a three-byte allocation with an embedded zero to its C
   allocator. This checks the hosted C path. Direct native aggregate calls
   remain open.
+- **Records by value.** The [C caller](../TEZZ/tests/conformance/abi/support/by_value.c)
+  passed on Windows x86, x64 and ARM64 with MSVC and on Linux x64 and ARM64
+  with GCC, with optimization off and on. The Intel PC executed both Windows
+  x86 and x64 programs and checked the generated header and source byte for
+  byte. The C packet occupied 56 bytes on x86 and 64 bytes on the 64-bit
+  targets. Tests checked original and returned values, null pointers,
+  pointer identity and dereference, nested arrays, floating-point data and
+  boolean fields. Pointer-to-record parameters and reserved C identifiers
+  were rejected before output.
+- **Native precision.** The Windows x86 native backend used double-precision
+  arithmetic for single-precision registers and omitted width conversions.
+  The first addition in `f32_arithmetic.tn` failed. After the fix, x86 and
+  x64 on Intel passed this fixture and `integer_conversion_boundaries.tn`
+  in bytecode, IR and native modes. The expanded test checks positive and
+  negative halfway values around 2 to the power of 24.
+
+## Async HTTP stress checks
+
+The original Windows ARM64 loopback fixture failed during the general
+suite and twice in 100 repeat launches with exit 40. The server performed
+a blocking request read on a coroutine worker. The
+[revised fixture](../TEZZ/tests/conformance/native/async_http_request.tn)
+uses `offload` for the synchronous server, awaits the async client and the
+typed server result, checks the request path and closes both sockets.
+
+The first Windows run after the change recorded one server failure (exit
+42) in 300 launches, with two coroutine workers. The next 600 Windows
+launches and 300 Linux ARM64 launches passed across one worker, two workers
+and the default pool. The cause of the remaining failure is unresolved.
+Keep concurrent HTTP scheduling open until it can be isolated.
 
 ## Verification record for 14 December 2026
 
@@ -155,21 +190,31 @@ produce an ambiguity error.
 
 These rows cover the listed fixtures on the 14 December build. The three
 Windows columns use compilers from the extracted installers on the ARM64 PC.
-The Intel PC also ran both Windows targets for the last two rows. Linux ARM64
-ran under WSL. A cell says whether that fixture ran successfully in this pass.
+The Intel PC also ran both Windows targets for the last two rows. Linux
+x64 ran under WSL on the Intel PC and Linux ARM64 under WSL on the ARM64 PC.
+Each target passed 21 checks with no skips. The first five fixtures each
+run in bytecode, IR and native mode. The six remaining fixtures run natively.
 
 | Native fixture | Windows x86 | Windows x64 | Windows ARM64 | Linux ARM64 | Linux x64 |
 | --- | --- | --- | --- | --- | --- |
-| Directory lifecycle and file rename (`io_dir_api`) | Pass | Pass | Pass | Pass | Untested |
-| Path helpers (`path_portable`) | Pass | Pass | Pass | Pass | Untested |
-| Process output (`windows_proc_out` or `linux_proc_out`) | Pass | Pass | Pass | Pass | Untested |
-| Stream writes (`io_stream_api`) | Pass | Pass | Pass | Pass | Untested |
-| Copy failure and exact reads (`copy_errors`) | Pass | Pass | Pass | Pass | Untested |
-| UTC boundaries and nonzero subprocess status (`time_exit`) | Pass | Pass | Pass | Pass | Untested |
+| Record alignment, offsets and array stride (`record_layout`) | Pass | Pass | Pass | Pass | Pass |
+| Arithmetic, comparisons and rounding (`f32_arithmetic`) | Pass | Pass | Pass | Pass | Pass |
+| Numeric conversion limits (`integer_conversion_boundaries`) | Pass | Pass | Pass | Pass | Pass |
+| Checked array access (`bounds_read` and `bounds_write`) | Pass | Pass | Pass | Pass | Pass |
+| Directory lifecycle and file rename (`io_dir_api`) | Pass | Pass | Pass | Pass | Pass |
+| Path helpers (`path_portable`) | Pass | Pass | Pass | Pass | Pass |
+| Process output (`windows_proc_out` or `linux_proc_out`) | Pass | Pass | Pass | Pass | Pass |
+| Stream writes (`io_stream_api`) | Pass | Pass | Pass | Pass | Pass |
+| Copy failure and exact reads (`copy_errors`) | Pass | Pass | Pass | Pass | Pass |
+| UTC boundaries and nonzero subprocess status (`time_exit`) | Pass | Pass | Pass | Pass | Pass |
 
-Only named imports exercised by these cases have evidence here. Remaining
-work includes per-symbol coverage, unsupported-target rejection and Linux
-x64 execution.
+The record fixture checks eight-byte TezzNative pointer slots on every
+target. C callers use their platform's pointer width. The trap fixtures
+require matching interpreter diagnostics or the expected native trap code.
+Use `--sdk-root` for an extracted SDK. An initial Windows x86 and x64 run
+picked the checkout's ARM64 DLL and correctly failed architecture checks.
+All six runtime fixtures passed with each matching SDK. A complete symbol
+inventory and unsupported-target rejection checks remain open.
 
 ## Verification order
 
@@ -181,7 +226,7 @@ x64 execution.
 | Concurrency | Futures, await, cancellation, restart limits and ordered mailbox delivery | Exercise shutdown under contention. Remote actors and live code replacement remain open. |
 | Standard library | Import every module, check error paths and isolated installs | Expand error cases to concurrent file changes and hard-link aliases. Legacy `arduino`, `kernel` and `raspi` entry points report unsupported diagnostics. |
 | Networking | HTTP status parsing, loopback, timeouts, framing and connection reuse | Repeat provider-specific TLS, HTTP/2, HTTP/3 and WebSocket interoperability and soak tests for each shipped platform. |
-| C and Python interop | ABI manifests and generated wrapper fixtures | Verify by-value aggregate calls, x86 layout conversion, additional interpreter and architecture pairs and distribution wheels. |
+| C and Python interop | ABI manifests, generated C record adapters and locally installed CPython wheels | Verify direct native aggregate calls, external runtime dependencies and portable wheel distribution. |
 | Packages and tooling | Lock parity, package repair, offline installation, CLI, formatter and LSP | Verify machine-wide rollback on Windows ARM64. Keep versioned artifacts separate from older package pins. |
 | Tensors and neural networks | CPU shape checks, gradients, optimizers, layer fixtures and isolated imports | Compare device results and memory use on representative training runs. A passing fallback path does not verify a GPU kernel. |
 | Local inference | Tokenization, quantization, cache limits and decoder fixtures | Verify real model and tokenizer combinations against a pinned llama.cpp build with matching prompts and output IDs. |
@@ -222,7 +267,10 @@ monitor moves, same-host multi-CUDA verification and NPU training.
 ## Reproduce the checks
 
 Run from the repository root with the matching compiler and runtime present.
-Use separate output directories for each platform and backend.
+Use separate output directories for each platform and backend. For extracted
+installers, pass both `--compiler <sdk>/bin/tezzc.exe` and `--sdk-root <sdk>`
+to the runner. Use `--backend all` to include IR for selected regression
+programs. The runtime matrix already includes IR for its five comparison cases.
 
 ```powershell
 $compiler = "TEZZC/tezzc.exe"
@@ -230,7 +278,9 @@ python TEZZ/tests/run.py --compiler $compiler --suite all --out build/verificati
 python TEZZ/tests/run.py --compiler $compiler --backend ir --filter conversions --out build/verification/conversions-ir
 python TEZZ/tests/run.py --compiler $compiler --backend ir --filter iteration --out build/verification/iteration-ir
 python TEZZ/tests/regression/formatter/check_formatter.py --compiler $compiler
-python benchmarks/interop/pyext.py --compiler $compiler --out build/verification/pyext --cc clang
+python TEZZ/tests/run.py --compiler $compiler --suite runtime-matrix --out build/verification/matrix
+python benchmarks/interop/records.py --compiler $compiler --out build/verification/records --cc clang
+python benchmarks/interop/pyext.py --compiler $compiler --out build/verification/pyext --cc clang --wheel
 ./TEZZ/tests/conformance/run-dx.ps1 -Tezzc $compiler
 python TEZZ/tests/regression/package/check_sources.py --compiler $compiler
 python TEZZ/tests/regression/package/check_install.py --compiler $compiler

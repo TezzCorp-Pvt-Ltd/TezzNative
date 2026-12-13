@@ -113,6 +113,19 @@ def build_compiler(target, cc, env, timeout, sanitize=False):
 
 def discover(suite):
     cases = []
+    if suite == "runtime-matrix":
+        # Run the same cases on each SDK, including x86 with limited imports.
+        for name in ("conformance/abi/support/record_layout",
+                     "regression/floats/f32_arithmetic",
+                     "regression/floats/integer_conversion_boundaries",
+                     "regression/arrays/bounds_read", "regression/arrays/bounds_write"):
+            cases.append((ROOT / "tests" / (name + ".tn"), "runtime", None))
+        process = "windows_proc_out" if os.name == "nt" else "linux_proc_out"
+        for name in ("io_dir_api", "path_portable", process, "io_stream_api"):
+            cases.append((ROOT / "tests/conformance/native" / (name + ".tn"), "native", None))
+        for name in ("io/copy_errors", "runtime/time_exit"):
+            cases.append((ROOT / "tests/regression" / (name + ".tn"), "native", None))
+        return cases
     if suite in ("regression", "all"):
         for source in sorted((ROOT / "tests/regression").rglob("*.tn")):
             if "support" in source.parts:
@@ -245,20 +258,28 @@ def run_case(source, mode, diag, backend, compiler, out, env, timeout):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--compiler", type=Path)
+    parser.add_argument("--sdk-root", type=Path,
+                        help="use libraries and native runtime from this SDK instead of the checkout")
     parser.add_argument("--build", action="store_true", help="build the checked-out compiler C sources first")
     parser.add_argument("--cc", help="C11 compiler for --build")
     parser.add_argument("--sanitize", action="store_true", help="instrument Linux source builds with ASan and UBSan")
-    parser.add_argument("--suite", choices=("regression", "core", "native", "all"), default="regression")
-    parser.add_argument("--backend", choices=("both", "bc", "ir", "native"), default="both")
+    parser.add_argument("--suite", choices=("regression", "core", "native", "runtime-matrix", "all"), default="regression")
+    parser.add_argument("--backend", choices=("both", "all", "bc", "ir", "native"),
+                        help="defaults to bc and native, plus ir for the runtime matrix")
     parser.add_argument("--filter", default="", help="run only cases whose path contains this text")
     parser.add_argument("--timeout", type=float, default=45)
     parser.add_argument("--out", type=Path, default=ROOT / "build/verification")
     args = parser.parse_args()
+    if args.backend is None:
+        args.backend = "all" if args.suite == "runtime-matrix" else "both"
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     compiler = (args.compiler or out / "compiler" / ("tezzc.exe" if os.name == "nt" else "tezzc")).resolve()
     env = os.environ.copy()
-    env["TEZZ_SDK_ROOT"] = str(ROOT)
+    sdk = (args.sdk_root or ROOT).resolve()
+    if args.sdk_root and not (sdk / "lib" / "std.tn").is_file():
+        parser.error(f"SDK root has no lib/std.tn: {sdk}")
+    env["TEZZ_SDK_ROOT"] = str(sdk)
     if args.sanitize:
         if os.name == "nt" or not args.build or args.backend != "bc" or args.suite not in ("regression", "core"):
             parser.error("--sanitize requires a Linux --build with --backend bc")
@@ -266,7 +287,8 @@ def main():
         # and undefined behavior. It does not claim to verify compiler leak freedom.
         env["ASAN_OPTIONS"] = "detect_leaks=0:halt_on_error=1"
         env["UBSAN_OPTIONS"] = "halt_on_error=1:print_stacktrace=1"
-    report = {"host": platform.platform(), "compiler": str(compiler), "suite": args.suite, "results": []}
+    report = {"host": platform.platform(), "compiler": str(compiler), "sdk_root": str(sdk),
+              "suite": args.suite, "results": []}
     if args.build:
         report["build"] = {"status": "running", "sanitizers": args.sanitize}
         (out / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -283,8 +305,9 @@ def main():
     cases = [case for case in discover(args.suite) if args.filter in case[0].relative_to(ROOT).as_posix()]
     if not cases:
         parser.error("no matching tests; refusing to report an empty suite as successful")
+    selected = {"both": ("bc", "native"), "all": ("bc", "ir", "native")}.get(args.backend, (args.backend,))
     for source, mode, diag in cases:
-        backends = ("check",) if mode in ("check", "reject") else (("native",) if mode == "native" else (("bc", "native") if args.backend == "both" else (args.backend,)))
+        backends = ("check",) if mode in ("check", "reject") else (("native",) if mode == "native" else selected)
         for backend in backends:
             result = run_case(source, mode, diag, backend, compiler, out, env, args.timeout)
             report["results"].append(result)

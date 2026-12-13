@@ -1,39 +1,40 @@
 import "net"
 import "task"
 
-async fn serve_one(listener:int) -> int:
+fn serve_one(listener:int) -> int:
   client:int = net.http_server_accept(listener, 3000)
-  if client < 0:
-    net.close(listener)
-    ret 1
+  if client < 0: ret 1
+  defer net.close(client)
   request:str = net.http_read_request(client, 4096)
-  if request == 0:
-    net.close(client)
-    net.close(listener)
-    ret 2
+  if request == 0: ret 2
   unsafe:
-    free(request)
+    defer free(request)
+    let path = net.http_path(request)
+    if path == 0: ret 2
+    defer free(path)
+    if strcmp(path, "/async") != 0: ret 2
   result:int = net.http_respond_text(client, 200, "async-ok")
-  net.close(client)
-  net.close(listener)
   if result < 0:
     ret 3
   ret 0
 
 fn main() -> int:
   port:int = 39600 + (time_now_ns() % 3000)
-  listener:int = net.http_server_listen("127.0.0.1", port, 8)
+  listener:int = -1
+  attempts:int = 0
+  while listener < 0 && attempts < 16:
+    listener = net.http_server_listen("127.0.0.1", port, 8)
+    if listener < 0: port = port + 1
+    attempts = attempts + 1
   if listener < 0:
     ret 1
-  server:*char = serve_one(listener)
+  defer net.close(listener)
 
   port_text:str = net._itoa(port)
   url:str = net._join3("http://127.0.0.1:", port_text, "/async")
   unsafe:
     free(port_text)
   if url == 0:
-    await server
-    task.shutdown()
     ret 2
 
   request:AsyncHttpRequest
@@ -46,16 +47,19 @@ fn main() -> int:
   request.timeout_ms = 3000
   request.max_bytes = 4096
 
+  // The server uses blocking recv. Keep it off the coroutine worker that
+  // must resume the client after connect, including with a single worker.
+  let server = offload(serve_one(listener))
   pending:*char
   unsafe:
     pending = net.http_request_async(&request)
   response_bytes:int = await pending
-  server_result:int = await server
+  let server_result = await server
   unsafe:
     free(url)
   if task.shutdown() != 0:
     ret 3
-  if server_result != 0:
+  if !result_is_ok(server_result) || result_value(server_result) != 0:
     unsafe:
       if request.response != 0:
         free(request.response)

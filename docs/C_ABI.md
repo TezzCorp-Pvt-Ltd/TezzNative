@@ -1,7 +1,8 @@
 # TezzNative C ABI
 
-TezzNative C interop is beta, but the starter ABI surface is now gated by
-machine-readable layout checks on Windows and Linux x64.
+Use `cheader` for layout checks. Add `--emit-native` to generate an implementation
+that C code can call. The [stability record](LANGUAGE_STABILITY.md#phase-2-verification)
+lists the tested compiler and platform combinations.
 
 ## Pointer layout on Windows x86
 
@@ -12,6 +13,45 @@ pointer fields inside an aggregate. Do not pass a pointer-bearing TezzNative
 record to x86 C by value or reinterpret one as the other. Marshal individual
 fields through a typed adapter. A record with a byte tag, pointer and i32
 count occupied 24 bytes in all three tested TezzNative backends on x86.
+
+## Passing records by value
+
+From the repository root, with `tezzc` and Clang on PATH, run the complete
+[TezzNative example](../TEZZ/tests/conformance/abi/support/by_value.tn)
+with its [C caller](../TEZZ/tests/conformance/abi/support/by_value.c).
+
+```sh
+tezzc cheader TEZZ/tests/conformance/abi/support/by_value.tn records.h --emit-native records.c --freestanding
+clang -std=c11 -O2 -I. records.c TEZZ/tests/conformance/abi/support/by_value.c -o records-test.exe
+```
+
+Run `./records-test.exe`. The caller passes a packet with a byte pointer,
+two points, three samples, a double and a boolean. It checks both the
+transformed return value and the unchanged original. The C packet occupies
+56 bytes under Windows x86 MSVC and 64 bytes on the tested 64-bit targets.
+
+- Place the generated `.h` and `.c` together or add the header directory
+  to the compiler's include path. Regenerate both when signatures change.
+  The host compiler supplies its normal C calling convention and layout.
+- A library needs no `main`. The generator exposes concrete synchronous free
+  functions in the root module. It skips `main`, externs, unsafe functions,
+  methods, kernels, async functions and generic declarations or instances.
+  Use distinct names valid in C and avoid collisions with the C headers.
+- Supported signatures use fixed-width integers, `bool`, `f32`, `f64`,
+  pointers to those scalars and plain records. Records may nest and may
+  contain one-dimensional fixed arrays. Functions may also return `void`.
+  The generator rejects pointer-to-record parameters and unsupported fields.
+- Arguments and results copy by value. A pointer field copies the address
+  only. Keep the pointee alive while either side uses it. Supply valid lengths
+  and check null pointers before dereferencing. Never return pointers into
+  a temporary argument or keep pointers to the generated scratch storage.
+- This adapter handles calls from C into the hosted C implementation.
+  The ordinary header and ABI manifest describe TezzNative storage.
+  They do not add conversion code to direct native `extern` calls.
+
+Use `python benchmarks/interop/records.py --compiler TEZZC/tezzc.exe --cc clang --out build/verification/records`
+to test both optimization levels and rejected signatures. Use `--cc cl` in a
+Visual Studio developer shell or `--cc gcc` with a Linux compiler.
 
 ## Current Contract
 

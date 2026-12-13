@@ -88,6 +88,18 @@ def roundtrip(compiler, cc, folder):
     subprocess.run([binary], cwd=folder, check=True, timeout=30)
 
 
+def install_wheel(folder):
+    """Exercise the installer and test only the files shipped in the wheel."""
+    pip = [sys.executable, "-m", "pip", "--disable-pip-version-check", "--no-cache-dir"]
+    subprocess.run([*pip, "wheel", "--no-index", "--no-deps", "--no-build-isolation",
+                    "--wheel-dir", "dist", "."], cwd=folder, check=True, timeout=180)
+    wheel, = (folder / "dist").glob("tn_values-*.whl")
+    target = folder / "installed"
+    subprocess.run([*pip, "install", "--no-index", "--no-deps", "--target", target, wheel],
+                   cwd=folder, check=True, timeout=90)
+    return target, wheel.name
+
+
 def main():
     if not __debug__:
         raise SystemExit("Run without Python assertion stripping")
@@ -95,6 +107,8 @@ def main():
     parser.add_argument("--compiler", required=True, type=Path)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--processes", type=int, default=3)
+    parser.add_argument("--wheel", action="store_true",
+                        help="build and install a wheel offline, then test the installed extension")
     parser.add_argument("--cc", help="also compile a C callback and returned-buffer test with Clang or GCC")
     args = parser.parse_args()
     if args.processes < 1:
@@ -110,18 +124,22 @@ def main():
         assert "fn.no_count=skipped reason=byte buffer requires" in manifest
         if args.cc:
             roundtrip(compiler, args.cc, folder)
-        subprocess.run([sys.executable, "setup.py", "build_ext", "--inplace"], cwd=folder,
-                       check=True, timeout=180)
+        if args.wheel:
+            location, wheel = install_wheel(folder)
+        else:
+            location, wheel = folder, None
+            subprocess.run([sys.executable, "setup.py", "build_ext", "--inplace"], cwd=folder,
+                           check=True, timeout=180)
         samples = []
         for _ in range(args.processes):
             run = subprocess.run([sys.executable, "-I", "-X", "dev", Path(__file__).resolve(),
-                                  "--child", folder], cwd=folder, capture_output=True,
+                                  "--child", location], cwd=location, capture_output=True,
                                  text=True, timeout=60)
             if run.returncode or run.stderr:
                 raise RuntimeError((run.returncode, run.stdout, run.stderr))
             samples.append(json.loads(run.stdout)["ns_per_call_including_python_loop"])
         summary = {"python": sys.version, "processes": len(samples), "status": "pass",
-                   "callback_compiler": args.cc,
+                   "callback_compiler": args.cc, "wheel": wheel,
                    "buffer_iterations": len(samples) * 1000,
                    "median_ns_per_call_including_python_loop": statistics.median(samples)}
         (args.out / "results.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
