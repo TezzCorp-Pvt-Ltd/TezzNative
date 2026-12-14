@@ -50,6 +50,13 @@ model grid. Raw inputs near rounding boundaries still produce differences.
 A QNN execution error also stalled a run. The verifier now bounds the
 device phase and records the failing graph.
 
+Phase 5 now covers [pinned local inference](LOCAL_AI_VERIFICATION.md#pinned-decoder-checks).
+Both Q8 models have recorded metadata, prompt IDs, output IDs and cache
+bounds. All four CPU sequences matched llama.cpp. Each tested CUDA profile
+differed on one Qwen prompt. The measurements close the comparison tasks.
+Cross-device output parity and faster decoding remain optimization goals.
+Tensor interfaces and cross-backend recovery are still open.
+
 Phase 6 passed the [four GUI image checks](TEZZOS_GUI.md#verified-virtual-boards)
 and [x64 boot and recovery tests](LANGUAGE_STABILITY.md#tezzos-boot-and-recovery).
 The reference images reproduced byte for byte across two builds each.
@@ -225,9 +232,9 @@ Physical boot and the self-hosted stages beyond the lexer remain open.
 
 ### 12. Local model inference
 
-- [ ] Validate tokenizers and model metadata with pinned GGUF files and
+- [x] Validate tokenizers and model metadata with pinned GGUF files and
   expected IDs. Check decoder graph replay with real models and bounded caches.
-- [ ] Compare against a pinned llama.cpp build with identical prompts, models,
+- [x] Compare against a pinned llama.cpp build with identical prompts, models,
   output lengths and sampling. Publish token agreement, time to first token,
   decode rate, peak memory and fallback behavior.
 

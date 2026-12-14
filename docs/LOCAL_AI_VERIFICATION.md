@@ -6,6 +6,111 @@ GPU expert cache must keep and transfer. A separate cache policy uses recent
 expert reuse to decide whether a miss should replace resident weights or run
 on CPU.
 
+## Pinned decoder checks
+
+On 14 December 2026 the ARM64 CPU matched all four 32-token llama.cpp
+sequences. The RTX 3060 matched both TinyMoE sequences and one Qwen sequence
+in each CUDA configuration. Changing the Qwen arithmetic changed **which**
+sequence matched. Neither CUDA configuration led llama.cpp on decode speed.
+
+| Windows device and model | Prompt | Matching prefix / 32 | First token, ms (Tezz / llama) | Decode, tokens/s (Tezz / llama) | Peak process memory, MiB (Tezz / llama) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Snapdragon X Elite, Qwen2.5 | France | 32 | 51.3 / 53.8 | 70.7 / 87.7 | 888 / 614 |
+| Snapdragon X Elite, Qwen2.5 | Sky | 32 | 70.5 / 36.4 | 69.8 / 87.4 | 888 / 614 |
+| Snapdragon X Elite, TinyMoE | Rabbit | 32 | 55.1 / 20.2 | 124.9 / 629.8 | 128 / 129 |
+| Snapdragon X Elite, TinyMoE | Bird | 32 | 49.3 / 24.3 | 124.9 / 644.7 | 128 / 129 |
+| RTX 3060, Qwen2.5 fast attention | France | 13 | 33.4 / 15.7 | 289.7 / 308.5 | 969 / 979 |
+| RTX 3060, Qwen2.5 fast attention | Sky | 32 | 33.5 / 14.8 | 288.9 / 307.4 | 969 / 979 |
+| RTX 3060, Qwen2.5 integer products | France | 32 | 32.1 / 9.3 | 256.3 / 310.2 | 969 / 979 |
+| RTX 3060, Qwen2.5 integer products | Sky | 19 | 33.2 / 15.4 | 255.1 / 317.0 | 969 / 979 |
+| RTX 3060, TinyMoE | Rabbit | 32 | 37.7 / 25.1 | 167.2 / 441.1 | 372 / 622 |
+| RTX 3060, TinyMoE | Bird | 32 | 34.8 / 26.4 | 162.5 / 482.5 | 372 / 622 |
+
+Read the [ARM64 CPU](../benchmarks/references/results/pinned-gguf-arm64.json),
+[RTX 3060](../benchmarks/references/results/pinned-gguf-x64.json) and
+[alternate CUDA](../benchmarks/references/results/pinned-gguf-integer.json)
+records for individual samples, IDs and runtime hashes. The alternate run
+repeated TinyMoE with unchanged settings. The table shows its first run only.
+
+### What the numbers measure
+
+- Both engines used the same Q8_0 source files, prompt IDs, six CPU threads,
+  1,024-token context, FP32 KV storage, greedy sampling and 32 output tokens.
+  We alternated order after one warmup and report medians of four runs.
+  The previous harness sent the context limit to llama.cpp alone.
+- TezzNative measures the first token inside generation after loading the
+  model and encoding the prompt. The llama.cpp time starts at a local HTTP
+  request to a loaded server and ends at the first streamed token ID. These
+  clocks differ by transport and scheduling. Neither includes model startup.
+  Decode rate divides 31 subsequent tokens by TezzNative's remaining
+  generation time or llama.cpp's reported prediction time.
+- Memory is the median generator process peak working set and the server
+  process peak across both prompts for each model. These include different
+  runtime costs. Neither measures dedicated VRAM. The CUDA run used a
+  separate CUDA-enabled runtime on the Intel i5-12400F host. A 95% device
+  budget is a ceiling. The Windows SDK alone does not supply this CUDA build.
+- Every dense CUDA sample replayed the decoder graph 31 times. The FP32 KV
+  caches used exactly one row per prompt token and subsequent decode step.
+  TinyMoE reused experts without CPU fallback and kept peak expert storage
+  below 69 MiB of its 270 MiB allowance.
+- The reference itself differs across devices on France. At token 14
+  llama.cpp on ARM64 chose ID 304 and on CUDA chose 3283. TezzNative fast
+  attention matched the ARM64 sequence. Enabling integer Q8 products with
+  default attention matched CUDA on France but chose 1741 instead of 429
+  at token 20 on Sky. The runner checks each complete sequence independently.
+  Agreement on these prompts does not establish general model accuracy.
+
+### Reproduce the pinned runs
+
+The [input and binary pins](../benchmarks/references/gguf-pins.json) identify
+the Qwen2.5-0.5B-Instruct and TinyMoE-100M files, Qwen archive, metadata,
+prompts, IDs and Windows llama.cpp build 187 at `4c0ad42`. The default
+expected sequences are shared. `expected_cuda` records the one distinct CUDA
+reference and `tezz_integer` preserves the alternate Sky result from this run.
+Use Python 3.11 or newer. Verify the saved reports offline with the first
+command. For a fresh run, supply the pinned files and put the matching
+runtime DLLs beside the generated executables.
+
+```powershell
+python benchmarks/references/verify_pinned_decode.py --check-records
+tezzc buildexe benchmarks/references/train_stories260k.tn import_decoder.exe --verify
+.\import_decoder.exe --import-qwen2-preserve-q8 qwen.gguf qwen.tnmodel
+tezzc buildexe TEZZ/examples/generate.tn generate.exe --verify
+.\generate.exe --inspect-gguf qwen2 qwen.gguf
+.\generate.exe qwen.tnmodel cpu 4 "The capital of France is" --context 9 --stats 1 --ids 1
+python benchmarks/references/verify_pinned_decode.py --generate generate.exe --llama-server llama-server.exe --qwen2 qwen.gguf --archive qwen.tnmodel --tinymoe tinymoe.gguf --device cpu --output arm64.json
+```
+
+The CPU profile requires an ARM64 system without CUDA. On the x64 CUDA host
+use `--device cuda --output x64.json`. Add `--cuda-integer` and choose a
+different output file for the alternate run. The runner rejects unexpected
+binaries, metadata, output changes, truncated responses, partial graph
+replay and budget violations. It also exercises the explicit failure and
+automatic CPU paths before measuring speed.
+
+### Context and failure handling
+
+`generate --inspect-gguf llama|qwen2|qwen3 FILE` reads decoder metadata.
+A successful inspection says nothing about the tensor payload. A rejected
+header exits 2. The automated [small header fixture](../TEZZ/tests/regression/sdk_ai/nn_gguf_metadata.tn)
+needs no model files. It checks a valid control, wrong family, duplicate
+dimensions, conflicting families, an empty key, an invalid boolean, an
+invalid EOS ID and truncation.
+
+Omit `--context` to retain the model limit. Specify it once to cap prompt
+plus requested output. A value above the model or draft limit exits 3.
+With five input IDs and four requested IDs, a nine-token context succeeded
+using 196,608 KV bytes. Eight returned status -2 without output. A one-byte
+host budget and an explicit one-byte CUDA budget returned -3 without output.
+Both generation errors exit 4.
+
+With `--stats 1`, `fallback` is 0 for the requested path, 1 for unavailable
+CUDA, 2 for model placement fallback and 3 for a generation budget retry.
+The ARM64 host exercised 1 and the RTX 3060 exercised 3. Both automatic
+runs emitted the same four CPU IDs. The test did not force placement failure.
+A budget retry runs only before the first token and only on eligible dense
+automatic runs. Explicit CUDA never silently changes to CPU.
+
 ## Shared weights and routed experts
 
 The trained TinyMoE-100M checkpoint has ten decoder blocks, eight experts per

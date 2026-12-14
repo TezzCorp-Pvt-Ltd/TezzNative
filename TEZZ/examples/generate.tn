@@ -145,11 +145,14 @@ fn _tokenize_text() -> int:
 fn _run() -> int:
   let device = -1
   let auto = str.str_eq(arg(1),"auto") != 0
+  // 0 = requested path, 1 = no CUDA, 2 = placement, 3 = decode budget.
+  let fallback = 0
   if str.str_eq(arg(1),"cuda") != 0 || auto:
     if tzgpu.tz_cuda_device_count() > 0: device = 0
     else if !auto:
       io.file_write_line(io.stderr_file(),"No CUDA device is available.")
       ret 2
+    else: fallback = 1
   else if str.str_eq(arg(1),"cpu") == 0: ret 1
   let options = GenerationOptions{new_tokens:_number(arg(2)),host_limit:-1,cuda_limit:-1,cpu_threads:1,prefer_cuda_graph:true,cuda_vram_percent:95}
   let output:Output
@@ -164,6 +167,7 @@ fn _run() -> int:
   let prefill_attention_explicit = false
   let routed = str.str_ends_with(arg(0),".gguf") != 0
   let cache_budget = -1
+  let context_limit = 0
   let cache_policy = ""
   let source_q8 = false
   for i = 4; i < args_count(); i = i+2:
@@ -184,6 +188,9 @@ fn _run() -> int:
     let value = _number(arg(i+1))
     if value < 0: ret 1
     if str.str_eq(arg(i),"--host-bytes") != 0: options.host_limit = value
+    else if str.str_eq(arg(i),"--context") != 0:
+      if context_limit != 0 || value < 1 || value > 1048576: ret 1
+      context_limit = value
     else if str.str_eq(arg(i),"--expert-cache-bytes") != 0: cache_budget = value
     else if str.str_eq(arg(i),"--moe-source-q8") != 0:
       if value > 1: ret 1
@@ -245,6 +252,7 @@ fn _run() -> int:
     experts = nn.moe_gguf.load_options(arg(0),device,moe_options)
     if experts.model == 0 && auto && device >= 0:
       device = -1
+      fallback = 2
       moe_options.cache_bytes = 0
       experts = nn.moe_gguf.load_options(arg(0),device,moe_options)
     bundle = InferenceBundle{model:experts.model,tokenizer:experts.tokenizer}
@@ -252,7 +260,9 @@ fn _run() -> int:
     if cache_budget >= 0 || len(cache_policy) != 0 || source_q8: ret 1
     let placement = InferenceLoadOptions{cuda_vram_percent:options.cuda_vram_percent,weight_int8:weight_int8,cpu_fallback:auto && !options.cuda_graph && !options.trace_prefill}
     bundle = nn.inference.load_bundle_with_options(arg(0),device,placement)
-    if bundle.model != 0: device = nn.model.device(bundle.model)
+    if bundle.model != 0:
+      if device >= 0 && nn.model.device(bundle.model) < 0: fallback = 2
+      device = nn.model.device(bundle.model)
   defer nn.moe.free_cache(experts.cache)
   defer nn.inference.free_bundle(bundle)
   if !prefill_explicit && device >= 0 && options.cuda_limit < 0: options.prefill_rows = 128
@@ -281,6 +291,10 @@ fn _run() -> int:
       ret 2
     if draft.tokenizer.context < options.context: options.context = draft.tokenizer.context
     if draft_tokens == 0: draft_tokens = 4
+  if context_limit > options.context:
+    io.file_write_line(io.stderr_file(),"Requested context exceeds the model or draft context.")
+    ret 3
+  if context_limit > 0: options.context = context_limit
   unsafe:
     let ids = malloc(options.context*4) as *i32
     defer free(ids as *char)
@@ -300,12 +314,14 @@ fn _run() -> int:
       if result.status != GENERATE_MEMORY || result.generated != 0: break
       if nn.model.place(bundle.model,-1,nn.model.precision(bundle.model)) != 0: break
       device = -1
+      fallback = 3
       if !prefill_explicit: options.prefill_rows = 0
     if !output.ids && result.generated != 0:
       io.file_write(io.stdout_file(),"\n" as *char,1)
       io.file_flush(io.stdout_file())
     if stats || result.status < 0: _report(result,device)
     if stats:
+      say "context",options.context,"prompt_tokens",count,"fallback",fallback
       say "model_tensor_bytes",nn.model.storage_bytes(bundle.model)
       say "prefill_chunks",result.prefill_chunks
       say "workspace_hits",result.workspace_hits
@@ -331,6 +347,17 @@ fn _run() -> int:
   ret 0
 
 fn main() -> int:
+  if args_count() == 3 && str.str_eq(arg(0),"--inspect-gguf") != 0:
+    let spec:LlamaGGUFSpec
+    if str.str_eq(arg(1),"llama") != 0: spec = nn.sentencepiece.llama_gguf_spec(arg(2))
+    else if str.str_eq(arg(1),"qwen2") != 0: spec = nn.sentencepiece.qwen2_gguf_spec(arg(2))
+    else if str.str_eq(arg(1),"qwen3") != 0: spec = nn.sentencepiece.qwen3_gguf_spec(arg(2))
+    else: ret 1
+    if !spec.valid: ret 2
+    say "vocabulary",spec.vocabulary,"context",spec.context,"blocks",spec.blocks
+    say "width",spec.width,"hidden",spec.hidden,"heads",spec.heads,"kv_heads",spec.kv_heads
+    say "experts",spec.experts,"active_experts",spec.active_experts,"rope_width",spec.rope_width
+    ret 0
   if args_count() == 3 && str.str_eq(arg(0),"--tokenize") != 0: ret _tokenize(false)
   if args_count() == 3 && str.str_eq(arg(0),"--tokenize-qwen-chat") != 0: ret _tokenize(true)
   if args_count() == 3 && str.str_eq(arg(0),"--tokenize-file") != 0: ret _tokenize_file()
@@ -344,6 +371,8 @@ fn main() -> int:
   say "generate MODEL.gguf cpu|cuda|auto NEW_TOKENS PROMPT [--moe-source-q8 1] [--expert-cache-bytes N] [--expert-cache-policy lru|reuse] [--stats 1] [--ids 1]"
   say "generate --pack|--pack-nf4|--pack-q8 TOKENIZER.gguf GRAPH.tnmodel OUTPUT.tnmodel"
   say "generate --tokenize MODEL.tnmodel PROMPT"
+  say "generate --inspect-gguf llama|qwen2|qwen3 MODEL.gguf"
+  say "Use --context N to bound prompt plus output tokens on either model format."
   say "generate --tokenize-qwen-chat MODEL.tnmodel PROMPT"
   say "Add --qwen-chat 1 to format a Qwen2.5 Instruct prompt."
   say "generate --tokenize-file MODEL.tnmodel TEXT_FILE"

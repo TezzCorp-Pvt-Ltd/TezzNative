@@ -4,6 +4,7 @@ import "nn.training"
 import "nn.checkpoint"
 import "str"
 import "str.utf8"
+import "../hashmap.tn"
 
 extern fn speech_file_open(path:str, exclusive:int) -> *char
 extern fn tn_bpe_new(rules:*i32, count:int, vocabulary:int) -> *char
@@ -287,11 +288,16 @@ struct GGUFTokenizer:
   merges:int
   decoder:LlamaGGUFSpec
 
-fn _metadata(archive:*Archive, entries:int, info:*GGUFTokenizer) -> bool:
+fn _metadata(archive:*Archive, entries:int, info:*GGUFTokenizer, keys:*TextHashMap<int>) -> bool:
   for _ = 0; _ < entries; _++:
     let key = _read_text(archive,_gguf_int(archive,info.length_width),true,0 as *SentencePiece)
     if key == 0: ret false
     defer free(key as *char)
+    // Metadata is unordered. Never let a later field override an earlier
+    // decoder dimension, special token or tokenizer selection.
+    if len(key) == 0: ret false
+    let inserted = keys.put(key,1)
+    if result_is_err(inserted) || !result_value(inserted): ret false
     let kind = _gguf_int(archive,4)
     let field = ""
     if str.str_starts_with(key,"llama.") != 0:
@@ -352,6 +358,7 @@ fn _metadata(archive:*Archive, entries:int, info:*GGUFTokenizer) -> bool:
       continue
     if kind == 7:
       let value = _gguf_int(archive,1)
+      if value > 1: ret false
       if str.str_eq(key,"tokenizer.ggml.add_bos_token") != 0:
         info.add_bos = value != 0
         info.bos_flag = true
@@ -376,7 +383,11 @@ fn _metadata(archive:*Archive, entries:int, info:*GGUFTokenizer) -> bool:
         info.fields[slot] = ftell(archive.file)
       if !_skip_value(archive,item,count,info.length_width): ret false
     else if !_skip_value(archive,kind,1,info.length_width): ret false
-  if archive.failed || info.fields[0] <= 0 || info.fields[2] <= 0 || (info.llama_fields && info.qwen_fields): ret false
+  if archive.failed || info.fields[0] <= 0 || info.fields[2] <= 0: ret false
+  if info.llama_fields && (info.qwen_fields || info.qwen3_fields): ret false
+  if info.qwen_fields && info.qwen3_fields: ret false
+  if info.context < 1 || info.context > 1048576 || info.eos < 0 || info.eos >= info.size: ret false
+  if info.bos >= info.size || info.unknown >= info.size: ret false
   if info.llama:
     // Llama GGUF can omit the default unknown token ID.
     if info.unknown == -1: info.unknown = 0
@@ -453,6 +464,11 @@ fn _fill_gguf(tokenizer:*SentencePiece, file:*char, size:int, info:GGUFTokenizer
   let rules = nn.checkpoint._new_archive(file,size-info.fields[3])
   unsafe: ret _read_gguf_merges(tokenizer,&rules,info)
 
+fn _read_metadata(archive:*Archive, entries:int, info:*GGUFTokenizer) -> Result<bool,int>:
+  let keys = hashmap.text_hashmap_new<int>()?
+  unsafe:
+    ret Ok<bool,int>(_metadata(archive,entries,info,&keys))
+
 fn _read_gguf_info(file:*char, size:int, info:*GGUFTokenizer) -> bool:
   if size < 16 || fseek(file,0,0) != 0: ret false
   let archive = nn.checkpoint._new_archive(file,size)
@@ -467,7 +483,9 @@ fn _read_gguf_info(file:*char, size:int, info:*GGUFTokenizer) -> bool:
     let entries = _gguf_int(&archive,info.length_width)
     info.decoder.rope_base = 10000.0
     info.decoder.norm_epsilon = 0.00001
-    ret entries > 0 && entries <= 65536 && _metadata(&archive,entries,info)
+    if entries < 1 || entries > 65536: ret false
+    let parsed = _read_metadata(&archive,entries,info)
+    ret result_is_ok(parsed) && result_value(parsed)
 
 fn load_gguf(path:str) -> *SentencePiece:
   let none = 0 as *SentencePiece

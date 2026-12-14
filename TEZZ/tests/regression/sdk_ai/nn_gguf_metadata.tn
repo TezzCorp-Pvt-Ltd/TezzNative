@@ -1,0 +1,85 @@
+import "io"
+import "nn.checkpoint"
+import "nn.sentencepiece"
+
+// Build a GGUF v3 metadata section without shipping tensors or a vocabulary.
+fn word(a:*Archive, value:int):
+    let bytes:[u8;4]
+    for i = 0; i < 4; i++:
+        bytes[i] = ((value >> (8*i)) & 255) as u8
+    unsafe:
+        nn.checkpoint._write(a,(&bytes[0]) as *char,4)
+
+fn number(a:*Archive, name:str, value:int):
+    nn.checkpoint._put_name(a,name)
+    word(a,4)
+    word(a,value)
+
+fn text_field(a:*Archive, name:str, value:str):
+    nn.checkpoint._put_name(a,name)
+    word(a,8)
+    nn.checkpoint._put_name(a,value)
+
+fn array_field(a:*Archive, name:str, kind:int, value:str):
+    nn.checkpoint._put_name(a,name)
+    word(a,9)
+    word(a,kind)
+    nn.checkpoint._put(a,1)
+    if kind == 8:
+        nn.checkpoint._put_name(a,value)
+    else:
+        word(a,1)
+
+fn fixture(path:str, mode:int) -> bool:
+    let file = fopen(path,"wb")
+    if file == 0: ret false
+    let archive = nn.checkpoint._new_archive(file,0)
+    unsafe:
+        let a = &archive
+        word(a,1179993927)
+        word(a,3)
+        nn.checkpoint._put(a,0)
+        nn.checkpoint._put(a,13)
+        text_field(a,"general.architecture","qwen2")
+        text_field(a,"tokenizer.ggml.model","gpt2")
+        text_field(a,"tokenizer.ggml.pre","qwen2")
+        number(a,"qwen2.context_length",128)
+        number(a,"qwen2.block_count",2)
+        number(a,"qwen2.embedding_length",16)
+        number(a,"qwen2.feed_forward_length",64)
+        number(a,"qwen2.attention.head_count",4)
+        array_field(a,"tokenizer.ggml.tokens",8,"a")
+        array_field(a,"tokenizer.ggml.merges",8,"a a")
+        array_field(a,"tokenizer.ggml.token_type",5,"")
+        if mode == 1:
+            number(a,"qwen2.context_length",128)
+        else if mode == 2:
+            number(a,"qwen3.context_length",128)
+        else if mode == 3:
+            number(a,"",1)
+        else if mode == 4:
+            nn.checkpoint._put_name(a,"tokenizer.ggml.add_bos_token")
+            word(a,7)
+            let bad:u8 = 2
+            nn.checkpoint._write(a,(&bad) as *char,1)
+        else:
+            number(a,"custom.key",7)
+        if mode == 5:
+            number(a,"tokenizer.ggml.eos_token_id",1)
+        else if mode != 6:
+            number(a,"tokenizer.ggml.eos_token_id",0)
+    ret fclose(file) == 0 && !archive.failed
+
+fn main() -> int:
+    let path = "test-metadata.gguf"
+    defer io.file_delete(path)
+    for mode = 0; mode < 7; mode++:
+        if !fixture(path,mode): ret 10+mode
+        let spec = nn.sentencepiece.qwen2_gguf_spec(path)
+        if mode == 0:
+            if !spec.valid || spec.context != 128 || spec.vocabulary != 1 || spec.rope_width != 4: ret 1
+            let wrong = nn.sentencepiece.qwen3_gguf_spec(path)
+            if wrong.valid: ret 2
+        else if spec.valid:
+            ret 20+mode
+    ret 0

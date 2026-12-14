@@ -46,7 +46,7 @@ def communicate_with_peak_tree(proc):
                 peak = max(peak, rss)
 
 
-def run_windows(command, measure_tree=False):
+def windows_peak_rss(handle):
     import ctypes
     from ctypes import wintypes
 
@@ -59,12 +59,23 @@ def run_windows(command, measure_tree=False):
             ("pagefile", ctypes.c_size_t), ("peak_pagefile", ctypes.c_size_t),
         ]
 
+    query_memory = ctypes.WinDLL("psapi", use_last_error=True).GetProcessMemoryInfo
+    query_memory.argtypes = (wintypes.HANDLE, ctypes.POINTER(ProcessMemoryCounters), wintypes.DWORD)
+    counters = ProcessMemoryCounters()
+    counters.size = ctypes.sizeof(counters)
+    if not handle or not query_memory(handle, ctypes.byref(counters), counters.size):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return counters.peak_working_set
+
+
+def run_windows(command, measure_tree=False):
+    import ctypes
+    from ctypes import wintypes
+
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
     kernel.OpenProcess.restype = wintypes.HANDLE
     kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
-    query_memory = ctypes.WinDLL("psapi", use_last_error=True).GetProcessMemoryInfo
-    query_memory.argtypes = (wintypes.HANDLE, ctypes.POINTER(ProcessMemoryCounters), wintypes.DWORD)
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
         handle = kernel.OpenProcess(0x0410, False, proc.pid)
         try:
@@ -73,11 +84,7 @@ def run_windows(command, measure_tree=False):
                 stdout, stderr, tree_peak = communicate_with_peak_tree(proc)
             else:
                 stdout, stderr = proc.communicate(timeout=120)
-            counters = ProcessMemoryCounters()
-            counters.size = ctypes.sizeof(counters)
-            if proc.returncode == 0 and not (handle and query_memory(handle, ctypes.byref(counters), counters.size)):
-                raise ctypes.WinError(ctypes.get_last_error())
-            peak = max(tree_peak, counters.peak_working_set)
+            peak = max(tree_peak, windows_peak_rss(handle) if proc.returncode == 0 else 0)
             return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr), peak
         except subprocess.TimeoutExpired:
             proc.kill()

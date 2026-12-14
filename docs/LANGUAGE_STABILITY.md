@@ -15,7 +15,7 @@ Unicode 17 grapheme boundaries, local mailbox ordering, HTTP status parsing,
 offline library installation and repair, arena alignment, vector growth,
 exact reads, buffered file writes, UTC formatting, formatter settings, editor
 diagnostics, generated C record adapters, bounded CPython calls and
-bootstrap token spans.
+bootstrap token spans and the bounded GGUF checks below.
 
 The compiler now recognizes the same normalized file through a named import
 and a relative path in either order. This fixes a duplicate `vector` error
@@ -217,8 +217,8 @@ bind. It passed in all three execution modes on all five targets.
 
 | Scope | Result |
 | --- | --- |
-| Windows ARM64 | 952 passed, 8 skipped, 0 failed in the general runner with the rebuilt compiler. 18 additional IR iteration checks passed. |
-| Linux ARM64 under WSL | 954 passed, 6 skipped, 0 failed in the general runner. This used a rebuilt Linux compiler and the updated library sources. |
+| Windows ARM64 | 954 passed, 8 skipped, 0 failed in the general runner with the rebuilt compiler. 18 additional IR iteration checks passed. |
+| Linux ARM64 under WSL | 956 passed, 6 skipped, 0 failed in the general runner. This used a rebuilt Linux compiler and the updated library sources. |
 | Native networking and async | [Five targets](NETWORK_RUNTIME_CHECKS.md) passed the import inventory, the original 3,000 stress launches and a further 2,250 after the listener change. All three Windows installers passed extraction and external-project checks. |
 | Windows ARM64 conformance, cumulative | 39 core checks, 3 ABI fixtures, 8 Python bridge checks, 48 developer tooling checks and 12 package trust checks passed. The developer tooling suite includes an LSP source check. |
 | Library installation | 124 public imports passed. Three legacy imports produced the expected unsupported diagnostics. Eight offline package cases passed. Windows ARM64 passed 26 package checks. Linux ARM64 passed the same 26 and a write-failure test using `/dev/full`. Both passed the 1,000-line audit. |
@@ -231,7 +231,23 @@ bind. It passed in all three execution modes on all five targets.
 | ELF imports and deployment | Both Linux targets passed [18 export cases each](RUNTIME_DEVICE_CHECKS.md#native-imports). The inventory found 525 fixed mappings, 154 dynamically named runtime externs and 91 CPU externs on each of five targets. |
 | Snapdragon HTP | [Three QDQ graphs](RUNTIME_DEVICE_CHECKS.md#snapdragon-htp-inference) matched 3,864 prepared values and 3,671 raw values per run. The maximum difference was 0.25. A separate run stalled after QNN system error 1003. |
 | Freestanding targets | [Four reference images](TEZZOS_GUI.md#verified-virtual-boards) passed before and after firmware handoff. The [x64 kernel](#tezzos-boot-and-recovery) passed BIOS, UEFI, Secure Boot and TEZZFS cold boots. |
+| Local decoder | [Pinned Q8 runs](LOCAL_AI_VERIFICATION.md#pinned-decoder-checks) reproduced the Qwen archive byte for byte. Four ARM64 CPU sequences matched llama.cpp. Each CUDA profile matched three of four sequences. The ARM64 MSI example and a separate Intel CUDA build repeated the primary results. |
 | CUDA on RTX 3060, previous compiler verification | 86 device checks passed with a freshly compiled SM 8.6 library. The test scanned included headers and called 185 exports. Ten had validation-only coverage, including decoder graph entry points. Numerical checks include packed weights, sparse gradients, graph replay, sampling and paged attention. The CUDA API remains experimental. |
+
+## Local model checks
+
+The GGUF reader rejects duplicate metadata keys before a later entry can
+replace a dimension. The [standalone test](../TEZZ/tests/regression/sdk_ai/nn_gguf_metadata.tn)
+passed native and bytecode on Windows and Linux ARM64 and IR on Windows ARM64.
+It checks both acceptance and rejection without model downloads.
+
+The [pinned comparison](LOCAL_AI_VERIFICATION.md#pinned-decoder-checks)
+covers Qwen2.5-0.5B-Instruct and TinyMoE-100M with 1,024-token contexts.
+Every measured dense CUDA decode replayed 31 graph steps. A tight host
+budget returned a memory error before emitting output. An automatic run
+with a one-byte CUDA budget retried on CPU without duplicating tokens.
+The two tested GPU profiles diverged from llama.cpp on different prompts.
+The measured decode rates were lower than the reference on both machines.
 
 ## TEZZOS boot and recovery
 

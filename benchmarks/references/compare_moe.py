@@ -13,7 +13,7 @@ import time
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
-from compare_stories260k import run_process
+from compare_stories260k import run_process, windows_peak_rss
 
 
 def request(port, endpoint, data=None):
@@ -23,8 +23,36 @@ def request(port, endpoint, data=None):
         return json.load(response)
 
 
+def completion(port, body, stream):
+    if not stream:
+        return request(port, "completion", body)
+    query = Request(f"http://127.0.0.1:{port}/completion",
+                    json.dumps(dict(body, stream=True)).encode(),
+                    {"Content-Type": "application/json"})
+    tokens = []
+    start = time.perf_counter_ns()
+    with urlopen(query, timeout=120) as response:
+        for line in response:
+            if not line.startswith(b"data:"):
+                continue
+            event = json.loads(line[5:])
+            if event.get("tokens"):
+                if not tokens:
+                    first = time.perf_counter_ns() - start
+                tokens.extend(event["tokens"])
+            if event.get("stop"):
+                if not tokens or event.get("truncated") or event["timings"]["predicted_n"] != len(tokens):
+                    raise RuntimeError("invalid or truncated llama.cpp stream")
+                event["timings"]["loopback_first_token_ns"] = first
+                event["tokens"] = tokens
+                return event
+    raise RuntimeError("missing final llama.cpp timing event")
+
+
 def tezz(args, prompt, policy, rss_path, source_q8, executable=None):
     flags = ["--stats", "1", "--ids", "1", "--cpu-threads", str(args.threads)]
+    if getattr(args, "context", None):
+        flags += ["--context", str(args.context)]
     if args.device == "cuda" and args.archive is None:
         flags += ["--expert-cache-bytes", str(args.expert_cache_bytes),
                   "--expert-cache-policy", policy]
@@ -116,9 +144,9 @@ def compare(args, port, prompt, rss_path):
         if sample % 2:
             rows = [(name, *tezz(args, prompt, policy, rss_path, packed, executable))
                     for name, policy, packed, executable in reversed(profiles)]
-            reply = request(port, "completion", body)
+            reply = completion(port, body, args.stream)
         else:
-            reply = request(port, "completion", body)
+            reply = completion(port, body, args.stream)
             rows = [(name, *tezz(args, prompt, policy, rss_path, packed, executable))
                     for name, policy, packed, executable in profiles]
         if reference_tokens is None:
@@ -126,6 +154,9 @@ def compare(args, port, prompt, rss_path):
         if reference_tokens != reply["tokens"] or len(reference_tokens) != args.tokens:
             raise RuntimeError(f"reference generation changed or stopped before {args.tokens} tokens")
         for policy, target, stats in rows:
+            if args.context and (stats.get("context"), stats.get("prompt_tokens"),
+                                 stats.get("fallback")) != (args.context, len(ids), 0):
+                raise RuntimeError(f"unexpected decoder configuration: {stats}")
             if generated is None:
                 generated = target
             if target != generated or len(target) != args.tokens:
@@ -145,6 +176,11 @@ def compare(args, port, prompt, rss_path):
         result["tezznative_alternate"] = summarize_native(native[profiles[1][0]], len(generated))
     for key in ("prompt_ms", "predicted_ms", "predicted_per_second"):
         result["llama_cpp"][key] = statistics.median(row[key] for row in reference)
+    if args.stream:
+        result["llama_cpp"]["loopback_first_token_ns"] = statistics.median(
+            row["loopback_first_token_ns"] for row in reference)
+        result["llama_cpp"]["decode_tokens_per_second"] = statistics.median(
+            (args.tokens - 1) * 1000 / row["predicted_ms"] for row in reference)
     return result
 
 
@@ -177,11 +213,17 @@ def main():
     parser.add_argument("--lookup", type=int, choices=range(1, 16), metavar="1..15",
                         help="enable prompt lookup in both engines with this maximum draft length")
     parser.add_argument("--context", type=int)
+    parser.add_argument("--stream", action="store_true",
+                        help="measure llama.cpp loopback time to first token and server peak RSS")
     parser.add_argument("--prompt", action="append", required=True)
     parser.add_argument("--tokens", type=int, default=32)
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--runs", type=int, default=3)
     args = parser.parse_args()
+    if args.context is not None and args.context < 1:
+        parser.error("context must be positive")
+    if args.stream and (args.tokens < 2 or platform.system() not in ("Windows", "Linux")):
+        parser.error("stream measurements require Windows or Linux and at least two tokens")
     if args.runs < 1 or args.tokens < 1 or not 1 <= args.threads <= 32 or args.expert_cache_bytes < 0:
         parser.error("expected positive runs, tokens and threads, and a nonnegative expert cache")
     if args.against_expert_cache_policy and (args.archive or args.device != "cuda" or
@@ -208,11 +250,18 @@ def main():
     if args.lookup:
         command += ["--spec-type", "ngram-simple", "--spec-ngram-simple-size-n", "3",
                     "--spec-ngram-simple-size-m", str(args.lookup)]
+    server_peak = None
     with tempfile.TemporaryDirectory() as workdir, tempfile.TemporaryFile() as log:
         with subprocess.Popen(command, stdout=log, stderr=log) as server:
             try:
                 wait_for_server(server, port, log)
                 results = [compare(args, port, prompt, Path(workdir) / "rss.txt") for prompt in args.prompt]
+                if args.stream:
+                    if platform.system() == "Windows":
+                        server_peak = windows_peak_rss(server._handle)
+                    else:
+                        lines = Path(f"/proc/{server.pid}/status").read_text().splitlines()
+                        server_peak = next(int(s.split()[1]) * 1024 for s in lines if s.startswith("VmHWM:"))
             finally:
                 server.terminate()
                 try:
@@ -225,6 +274,7 @@ def main():
         checksum = hashlib.file_digest(model, "sha256").hexdigest()
     print(json.dumps({"device": args.device, "platform": platform.platform(),
                       "threads": args.threads, "runs": args.runs,
+                      "server_peak_rss_bytes": server_peak,
                       "model_sha256": checksum, "context": args.context,
                       "expert_cache_bytes": args.expert_cache_bytes if args.archive is None else None,
                       "expert_cache_policy": args.expert_cache_policy if args.archive is None else None,
