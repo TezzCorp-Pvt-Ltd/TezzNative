@@ -228,7 +228,10 @@ The published five-target matrix passed within the documented provider limits. T
 
 ## Phase 4 · Desktop and device workflows
 
-The [desktop checks](DESKTOP_SPEECH_CHECKS.md) passed. The listener could not understand the default voice. Recognition reached 155 of 300 held-out digits.
+The [desktop checks](DESKTOP_SPEECH_CHECKS.md) passed. The listener could not understand the default voice.
+The default recognizer matched 155 of 300 digits. An isolated-digit model
+matched 286 of 300 on the same split and 1,976 of 3,000 with each speaker
+held out in turn. General speech remains open.
 
 ### 9. Desktop GUI
 

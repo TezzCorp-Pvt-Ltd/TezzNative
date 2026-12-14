@@ -1,5 +1,5 @@
 // Free Spoken Digit Dataset v1.0.10, filenames <digit>_<speaker>_<take>.wav.
-// One CTC character represents one digit. Never train on takes 0 through 4.
+// One CTC character represents one digit. Keep test clips out of training.
 import "stt"
 import "str"
 import "time"
@@ -20,11 +20,152 @@ fn clip(digit:int, speaker:int, take:int) -> str:
         free(file)
     ret path
 
+// Isolated words only. Average 5 time regions by 16 frequency bands.
+// Profile each recording independently. Use the first 64 of 80 mel bins
+// because the 8 kHz recordings contain no signal above 4 kHz.
+fn profile(engine:*SttEngine, path:str, dest:*float) -> int:
+    if stt._stt_read_wav(engine, path) != 0: ret 1
+    if stt._stt_compute_mel(engine) != 0: ret 2
+    unsafe:
+        let frames = (*engine).mel_frames
+        if frames < 5: ret 3
+        let mel = (*engine).mel_buf
+        let mean = 0.0
+        let bin = 0
+        while bin < 80:
+            let start = (bin / 16) * frames / 5
+            let stop = (bin / 16 + 1) * frames / 5
+            let sum = 0.0
+            let frame = start
+            while frame < stop:
+                let offset = frame * 80 + (bin % 16) * 4
+                sum = sum + mel[offset] + mel[offset + 1] + mel[offset + 2] + mel[offset + 3]
+                frame += 1
+            dest[bin] = sum / (((stop - start) * 4) as float)
+            mean = mean + dest[bin]
+            bin += 1
+        // The native input layer centers log mel values around -10.
+        bin = 0
+        while bin < 80:
+            dest[bin] = (dest[bin] - mean / 80.0) * 2.0 - 10.0
+            bin += 1
+    ret 0
+
+fn train_fold(data:*float, held:int) -> int:
+    let model = stt.speech_stt_create(64, 0, 42)
+    if model <= 0: ret 10
+    defer stt.speech_stt_free(model)
+    let start = time.monotonic_ns()
+    let step = 0
+    let loss = 0.0
+    // 977 is coprime to 3000. Visit each clip once per epoch.
+    while step < 60000:
+        let index = (step * 977 + 121 + (step / 3000) * 131) % 3000
+        if (held == -1 && index >= 300) || (held >= 0 && (index / 10) % 6 != held):
+            let label = 3 + index % 10
+            unsafe:
+                if stt.speech_stt_train(model, &data[index * 80], 1, &label, 1, 1000, &loss) != 0: ret 11
+        step += 1
+    let count = 500
+    if held == -1: count = 300
+    if stt.speech_stt_steps(model) != (3000 - count) * 20: ret 12
+    say "Train ms ", (time.monotonic_ns() - start) / 1000000
+    let reader = stt.stt_new()
+    if reader == 0: ret 13
+    defer stt.stt_free(reader)
+    let decoder = model
+    if held == -1:
+        if stt.speech_stt_save(model, arg(1)) != 0: ret 14
+        if stt.stt_load_model(reader, arg(1)) != 0: ret 15
+        unsafe:
+            decoder = (*reader).model_handle
+    let correct = 0
+    let empty = 0
+    let total = 0
+    let i = 0
+    let begin = time.monotonic_ns()
+    while i < 3000:
+        if (held == -1 && i < 300) || (held >= 0 && (i / 10) % 6 == held):
+            output:[char;2]
+            unsafe:
+                let size = stt.speech_stt_predict(decoder, &data[i * 80], 1, &output[0], 2)
+                if size < 0: ret 16
+                if size == 0: empty += 1
+                if size == 1 && output[0] as int == 97 + i % 10: correct += 1
+            total += 1
+        i += 1
+    if total != count: ret 17
+    say "Cached decode ms ", (time.monotonic_ns() - begin) / 1000000
+    say "Held speaker ", held, ", correct ", correct, " of ", total, ", empty ", empty
+    ret 0
+
+fn pooled(engine:*SttEngine, by_speaker:bool) -> int:
+    unsafe:
+        let data = malloc(3000 * 80 * sizeof(float)) as *float
+        if data == 0: ret 18
+        defer free(data as *char)
+        let start = time.monotonic_ns()
+        let i = 0
+        while i < 3000:
+            let path = clip(i % 10, (i / 10) % 6, i / 60)
+            let result = profile(engine, path, &data[i * 80])
+            free(path)
+            if result != 0: ret 19
+            i += 1
+        say "Read and profile 3000 clips ms ", (time.monotonic_ns() - start) / 1000000
+        if !by_speaker: ret train_fold(data, -1)
+        let held = 0
+        while held < 6:
+            let rc = train_fold(data, held)
+            if rc != 0: ret rc
+            held += 1
+    ret 0
+
+// Run the saved isolated-word profile on one WAV or the baseline test split.
+fn classify(engine:*SttEngine, path:str) -> int:
+    features:[float;80]
+    output:[char;2]
+    unsafe:
+        if profile(engine, path, &features[0]) != 0: ret -1
+        if stt.speech_stt_predict((*engine).model_handle, &features[0], 1, &output[0], 2) != 1: ret -1
+        let digit = output[0] as int - 97
+        if digit < 0 || digit > 9: ret -1
+        ret digit
+
+fn replay(engine:*SttEngine, single:bool) -> int:
+    if stt.stt_load_model(engine, arg(1)) != 0: ret 20
+    if stt.stt_training_steps(engine) != 54000: ret 21
+    if single:
+        let digit = classify(engine, arg(0))
+        if digit < 0: ret 22
+        say digit
+        ret 0
+    let start = time.monotonic_ns()
+    let i = 0
+    let correct = 0
+    while i < 300:
+        let path = clip(i % 10, (i / 10) % 6, i / 60)
+        let predicted = classify(engine, path)
+        unsafe:
+            free(path)
+        if predicted < 0: ret 23
+        if predicted == i % 10: correct += 1
+        i += 1
+    say "End to end ms ", (time.monotonic_ns() - start) / 1000000
+    say "Correct ", correct, " of ", i
+    ret 0
+
 fn main() -> int:
-    if args_count() != 2: ret 1
+    if args_count() != 2 && args_count() != 3: ret 1
     let engine = stt.stt_new()
     if engine == 0: ret 2
     defer stt.stt_free(engine)
+    if args_count() == 2 && strcmp(arg(1), "--holdout") == 0: ret pooled(engine, true)
+    if args_count() == 3:
+        if strcmp(arg(2), "--predict") == 0: ret replay(engine, true)
+        if strcmp(arg(2), "--replay") == 0: ret replay(engine, false)
+        if strcmp(arg(2), "--pooled") != 0: ret 1
+        ret pooled(engine, false)
     if stt.stt_create_trainable(engine, 48, 2, 42) != 0: ret 3
     let loss:float = 0.0
     let start = time.monotonic_ns()
