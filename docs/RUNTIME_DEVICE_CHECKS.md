@@ -224,7 +224,10 @@ midpoint. All four outputs must agree with one possible set of adjacent
 input codes. The two outputs of each dense pair must therefore agree on
 both input values. An isolated run requesting `enable_htp_fp16_precision=0`
 produced the same mismatches. The tests do not establish which internal
-conversion caused them. Exact raw f32 agreement remains open.
+conversion caused them. Exact raw f32 agreement remains open on HTP.
+On the same Snapdragon system, DirectML on Adreno matched all 1,288 raw
+values for each of the three identical ONNX graphs. CPU fallback was
+disabled. This gives developers an exact option for these graphs only.
 
 During an earlier repeat, QNN reported system error 1003 during the
 matrix test and the worker stalled. The verifier now runs the device
@@ -232,8 +235,8 @@ phase in a separate process with a 90-second default deadline, including
 shutdown. Use `--device-timeout 45` to repeat the supervised runs.
 Timeout returns 124 and records the current stage in `results.json`.
 An abnormal exit also replaces any stale success report. A forced stall
-and an early worker exit exercised both paths. This protects the verifier.
-Recovery within a running application remains open.
+and an early worker exit exercised both paths. The application has its
+own deadline and recovery policy described below.
 
 Run the [adapter check](../TEZZ/tests/regression/npu/check_ort.py) from a
 native ARM64 Python with the matching C compiler, ONNX Runtime library,
@@ -247,3 +250,59 @@ python TEZZ/tests/regression/npu/check_ort.py --provider QNN --headers $headers 
 For the TezzNative check, compile the fixture with the QNN-enabled SDK.
 Run it beside the generated `relu.onnx`, matching provider runtime and
 ONNX Runtime DLLs. Set `TN_NPU_EP_LIBRARY` to the plugin's full path.
+
+### Windows QNN recovery
+
+Windows CMake builds with `TN_NPU_ORT_QNN=ON` run the provider in
+`tezz-qnn-worker.exe` by default. The ordinary Windows installers do
+not include QNN. The optional ARM64 package requires matching external
+ONNX Runtime and Qualcomm libraries. The device checks used ONNX Runtime
+1.32.0, the 1.23.2 C headers and QNN plugin 2.7.0.
+
+Keep the worker beside its matching `tnrt.dll`. The bytecode runner uses
+the pair in the SDK bin directory. For a native application, `buildexe`
+copies both files when it sees an NPU import and an isolated runtime.
+It rejects a missing companion. Place the vendor's `onnxruntime.dll` and
+`onnxruntime_providers_shared.dll` beside the worker in each location.
+Use the full plugin path in `TN_NPU_EP_LIBRARY` and include its dependency
+directory in `PATH` before starting the application.
+
+One process serves all loaded models in a runtime. Calls are serialized.
+The worker grows a shared buffer for the largest combined input and output
+seen since startup. Each request has a 30-second deadline once dispatched.
+A queued call can wait longer. Cleanup may wait another second for exit.
+A failed inference returns `-1` without writing to the caller's output.
+Treat a provider failure as loss of all model handles. Call `npu.shutdown()`,
+then `npu.init()` and `npu.model_load()` before an explicit retry. Check
+each result and bound retries. The runtime never replays a request or
+switches providers automatically. A bad input count or nonfinite input
+alone leaves the model usable. Setting `TN_QNN_ISOLATE=OFF` at configure
+time restores the in-process adapter and removes this protection.
+
+The [recovery check](../benchmarks/references/check_qnn_recovery.py) ran
+real HTP sessions on Windows ARM64. Its separate test executable substituted
+an ORT error or a stall after loading the model. The original hardware
+error was intermittent. The injected results below measure the caller's
+response to each failure, including the wait for a worker to exit.
+
+| Injected failure | Time to report failure | Successful calls after reload |
+| --- | ---: | ---: |
+| QNN system error 1003 | Under 0.1 s | 32 |
+| Abrupt worker exit | Under 0.1 s | 32 |
+| Blocked inference | About 30 s | 32 |
+| Blocked shutdown | About 30 s | 32 |
+
+The same caller rejected both old handles after each failure. Four
+threads then ran fresh in-place requests. The check also loaded four-
+and 256-element models together, reused the smaller one after releasing
+the larger one and verified that a missing worker reports no device.
+The native and bytecode TezzNative fixture each matched the previous
+1,280-value result, including the 63 adjacent rounding differences.
+
+Use an ARM64 Python and Clang, a QNN SDK bin directory and a separate
+DirectML-enabled runtime. The test writes its temporary worker under
+the output directory and leaves the installed SDK unchanged.
+
+```powershell
+python benchmarks/references/check_qnn_recovery.py --sdk $qnnBin --ort $ortDir --plugin $plugin --headers $headers --cc $clang --gpu $directmlTnrtDll --directml $directmlOrtDll --out build/verification/qnn-recovery
+```

@@ -47,8 +47,9 @@ whether the original failure had the same cause.
 Phase 4 includes [X11 reconnect and Snapdragon HTP checks](RUNTIME_DEVICE_CHECKS.md).
 ReLU, matrix multiplication and convolution gave repeatable results on the
 model grid. Raw inputs near rounding boundaries still produce differences.
-A QNN execution error also stalled a run. The verifier now bounds the
-device phase and records the failing graph.
+The [Windows QNN worker](RUNTIME_DEVICE_CHECKS.md#windows-qnn-recovery)
+kept the caller alive through four injected failures. Adreno DirectML
+matched all 3,864 raw values across the same three graphs.
 
 Phase 5 passed the [training and recovery fixtures](RUNTIME_DEVICE_CHECKS.md#tensor-placement-and-recovery)
 and repeated the [local decoder checks](LOCAL_AI_VERIFICATION.md#pinned-decoder-checks).
@@ -210,8 +211,9 @@ Physical boot and the self-hosted stages beyond the lexer remain open.
 - [x] Determine whether HTP can match the raw f32 CPU results near rounding
   boundaries without preparing inputs on the CPU. Check additional model families.
   The tested raw path differed on all three graphs.
-- [ ] Recover from QNN system error 1003 without losing the caller. Check
-  exact raw f32 agreement on a provider or graph that preserves the rounding rule.
+- [x] Verify Windows ARM64 caller recovery after injected QNN system error
+  1003, worker exit and stalled execution or shutdown. Check raw f32 agreement
+  on a second provider. DirectML matched the CPU for all three test graphs.
 - [ ] Check audio output, rate, pronunciation, recognition and missing devices
   with recorded samples and listening tests. Report latency and accuracy.
 

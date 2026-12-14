@@ -27,7 +27,7 @@ HEADERS = {
 }
 
 
-def fixture_model(quantized=False, operator="Relu"):
+def fixture_model(quantized=False, operator="Relu", *, width=4):
     """Small owned ONNX graphs with f32 ports and optional QDQ."""
     if operator not in ("Relu", "MatMul", "Conv") or (operator != "Relu" and not quantized):
         raise ValueError("Unsupported test graph")
@@ -46,7 +46,9 @@ def fixture_model(quantized=False, operator="Relu"):
             value = value.encode()
         return varint(field*8+2)+varint(len(value))+value
 
-    dimensions = (1, 1, 2, 2) if operator == "Conv" else (1, 4)
+    if width < 1 or (operator != "Relu" and width != 4):
+        raise ValueError("Only ReLU fixtures allow a variable width")
+    dimensions = (1, 1, 2, 2) if operator == "Conv" else (1, width)
     shape = b"".join(message(1, number(1, size)) for size in dimensions)
     tensor_type = message(1, number(1, 1)+message(2, shape))
     value = lambda name: message(1, name)+message(2, tensor_type)
@@ -84,7 +86,7 @@ def fixture_model(quantized=False, operator="Relu"):
     return number(1, 9)+message(7, graph)+message(8, number(2, 13))
 
 
-def compare_qnn(runtime, handle, operator="Relu"):
+def compare_qnn(runtime, handle, operator="Relu", *, check_nonfinite=True):
     """Compare HTP output with an independent scalar reference for the QDQ graph."""
     def reference(x):
         # The model has f32 ports, a 0.25 scale and a uint8 zero point of 128.
@@ -117,7 +119,9 @@ def compare_qnn(runtime, handle, operator="Relu"):
         for base in range(-128, 128, 4):
             inputs.append(tuple((base + i) / 4 + offset for i in range(4)))
     run = runtime.tn_npu_model_run_f64_1d
-    invalid = [(3, 4, 0), (4, 3, 0), (4, 4, float("nan")), (4, 4, float("inf"))]
+    invalid = [(3, 4, 0), (4, 3, 0)]
+    if check_nonfinite:
+        invalid += [(4, 4, float("nan")), (4, 4, float("inf"))]
     for n, m, x in invalid:
         output = vector(*sentinel)
         assert run(handle, vector(x, 0, 1, 2), n, output, m) == -1

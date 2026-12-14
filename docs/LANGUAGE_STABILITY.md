@@ -229,7 +229,8 @@ bind. It passed in all three execution modes on all five targets.
 | Same-version MSI transactions | Private test installations passed replacement, missing-file repair and removal on all three architectures. Intel x86 and x64 also passed forced rollback. ARM64 ran per-user. Machine-wide ARM64 rollback remains unverified. |
 | Desktop and freestanding GUI | Windows passed 60 checks across native and bytecode. Linux passed the X11 and freestanding surface, managed GUI and editor checks. [X11 reset testing](RUNTIME_DEVICE_CHECKS.md#x11-window-lifetime) reproduced failed connections on rapid reopen. After the fix, 1,200 direct opens and 800 TezzNative window lifecycles passed on Linux ARM64. |
 | ELF imports and deployment | Both Linux targets passed [18 export cases each](RUNTIME_DEVICE_CHECKS.md#native-imports). The inventory found 525 fixed mappings, 154 dynamically named runtime externs and 91 CPU externs on each of five targets. |
-| Snapdragon HTP | [Three QDQ graphs](RUNTIME_DEVICE_CHECKS.md#snapdragon-htp-inference) matched 3,864 prepared values and 3,671 raw values per run. The maximum difference was 0.25. A separate run stalled after QNN system error 1003. |
+| Snapdragon HTP | [Three QDQ graphs](RUNTIME_DEVICE_CHECKS.md#snapdragon-htp-inference) matched 3,864 prepared values and 3,671 raw values per run. The maximum difference was 0.25. DirectML on Adreno matched all 3,864 raw values. |
+| Windows ARM64 QNN recovery | The [isolated provider](RUNTIME_DEVICE_CHECKS.md#windows-qnn-recovery) rejected stale handles and preserved output after injected error 1003, worker exit, blocked inference and blocked shutdown. Each explicit reload completed 32 new inferences on HTP. |
 | Freestanding targets | [Four reference images](TEZZOS_GUI.md#verified-virtual-boards) passed before and after firmware handoff. The [x64 kernel](#tezzos-boot-and-recovery) passed BIOS, UEFI, Secure Boot and TEZZFS cold boots. |
 | Tensor placement and training | [Independent reference and hardware checks](RUNTIME_DEVICE_CHECKS.md#tensor-placement-and-recovery) passed on CPU and RTX 3060 CUDA. Native and bytecode runs from each Windows ARM64 and x64 SDK exercised Direct3D 12 and DirectML. |
 | Local decoder | [Pinned Q8 runs](LOCAL_AI_VERIFICATION.md#pinned-decoder-checks) reproduced the Qwen archive byte for byte. Four ARM64 CPU sequences matched llama.cpp. Each CUDA profile matched three of four sequences. The ARM64 MSI example and a separate Intel CUDA build repeated the primary results. |
@@ -352,7 +353,7 @@ close markers, mapped bytes and successful release. See the
 | TEZZOS GUI | Freestanding surfaces, managed widgets and text editing | Validate physical display and input drivers when hardware access is available. |
 | Self-hosting | Bootstrap token streams, errors and source spans | Add a parser, semantic checks, code generation and a reproducible compiler rebuild. |
 | TEZZOS | QEMU boot, storage persistence and restart recovery | Physical boot is pending access. The hosted regression suite does not establish firmware or disk compatibility. |
-| NPU and speech | Speech fixtures and dedicated HTP inference | Resolve provider stalls and rounding differences. Measure speech latency, intelligibility and recognition quality. |
+| NPU and speech | Speech fixtures and dedicated HTP inference | Check additional hardware and models, including raw HTP rounding near midpoints. Measure speech latency, intelligibility and recognition quality. |
 
 ## Package structure and fault tests
 
