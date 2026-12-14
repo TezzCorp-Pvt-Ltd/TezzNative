@@ -293,6 +293,12 @@ included resize cancellation, preserved text, task switching and return
 to the shell. The guest rejected the unsigned and modified images.
 A separate test certificate signed the external-kernel rejection fixture.
 
+The [USB mass-storage test](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/blob/728c7a3020e6e5b0f6a87a0d099ee890f48588d7/README.md#usb-boot-and-physical-test-report)
+booted the standard 0.1.0 release from a virtual xHCI stick on Q35 under
+both UEFI and legacy BIOS. Keyboard and mouse hotplug, desktop save and
+reload, and shell return passed. Secure Boot rejected the unsigned stick.
+These checks do not establish physical firmware or persistent storage support.
+
 TEZZFS now verifies the inactive payload after flushing it and checks
 the committed header before advancing the active slot. The storage suite
 used disposable 512-byte-sector SATA/AHCI volumes. Eleven guest boots

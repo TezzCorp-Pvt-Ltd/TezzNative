@@ -46,7 +46,9 @@ Phase 3 covers contention, shutdown and bounded HTTP request reads.
 replay an identical request after reconnect and check handler versions.
 A compiled handler can replace another between messages with explicit
 state migration. All five hosted targets passed the focused checks.
-The remaining phase gate is the broader transport and provider matrix.
+The [five-target transport matrix](NETWORK_RUNTIME_CHECKS.md#interoperability-and-packaging)
+passed, including Windows certificate identity and HTTP/2 and HTTP/3
+connection recovery. All ten Phase 3 checks are complete.
 
 A duplicate Windows listener reproduced the old server error. The runtime
 now rejects the second bind. The [network test record](NETWORK_RUNTIME_CHECKS.md#listener-ownership)
@@ -186,7 +188,8 @@ providers and passed 309 [peer reports](NETWORK_RUNTIME_CHECKS.md#interoperabili
 
 ## Phase 3 · Concurrency and networking
 
-The five-target matrix passed 1,533 reports. The Windows x86 SDK repeated
+**Stable.** All ten listed checks passed. The five-target matrix passed
+1,533 reports. The Windows x86 SDK repeated
 all 309 reports under ARM64 emulation, outside that total.
 
 ### 7. Concurrency
@@ -213,8 +216,10 @@ all 309 reports under ARM64 emulation, outside that total.
   nonblocking request deadline. Exercise HTTP connection reuse and cancellation.
 - [x] Test TLS, HTTP/1.1, HTTP/2, HTTP/3 and WebSocket clients and listeners
   against independent peers on Windows and Linux ARM64. Record provider limits.
-- [ ] Repeat the peer matrix on remaining supported targets, including
-  Windows trust-store cases and provider-specific connection recovery.
+- [x] Repeat the peer matrix on Windows x86, x64 and ARM64 and Linux x64
+  and ARM64. Verify default trust rejection and process-local trust on
+  Windows. Check 90 HTTP/2 and HTTP/3 session recovery cases after failed
+  pins, response limits and timeouts across the five targets.
 
 ## Phase 4 · Desktop and device workflows
 
@@ -297,7 +302,9 @@ still need verification beyond the bootstrap subset.
 - [x] Repeat x64 QEMU UEFI and legacy BIOS boot, owner-enrolled Secure Boot,
   TEZZFS persistence and interrupted-write recovery with disposable volumes.
 - [ ] Verify hardware boot, input, display, storage and restart on a spare
-  machine when physical access is available.
+  machine using the [physical test report](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/blob/728c7a3020e6e5b0f6a87a0d099ee890f48588d7/README.md#usb-boot-and-physical-test-report).
+  USB mass-storage boot passed in QEMU under UEFI and BIOS. The physical
+  PC result is pending.
 
 ### 15. Self-hosting
 

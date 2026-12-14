@@ -147,6 +147,21 @@ asynchronous request to a second endpoint using the same session. It
 checks the protocol, status and all four binary payload bytes. This is
 an explicit retry. Applications still decide whether replay is safe.
 
+The Phase 3 review reconciled the eleven suite counts for each target.
+The two available full Windows log sets (ARM64 and x86 under emulation)
+also passed a case-by-case audit. Twenty altered copies failed the audit
+after a report was removed, duplicated, skipped or marked failed.
+Historical results for other targets use the recorded suite summaries.
+
+Full Windows and Linux runs now check the minimum case count per backend,
+required TLS identity cases and each recovery mode. To audit an existing
+directory of eleven detailed logs, use the target OS that produced them.
+The audit reads logs only. A partial run cannot establish a full pass.
+
+```sh
+python benchmarks/interop/network_peers.py --audit-logs windows --out build/verification/peers
+```
+
 During concurrent testing an ARM64 Linux HTTP/2 peer saw no streams and a
 Windows ARM64 native WebSocket client timed out. The test listeners now
 allow process startup separately from connected I/O. Both affected suites
