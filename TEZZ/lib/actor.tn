@@ -1,8 +1,6 @@
-// actor module: local actor/mailbox and OTP-style supervision foundation.
-//
-// This is the stable API shape for TezzNative actor work. The current
-// implementation is deterministic and in-process; future native runtimes can
-// replace the internals with real schedulers, IOCP/io_uring, and distribution.
+// package-file actor/peer.tn 2EEF5609
+// Single-owner mailboxes and supervision. Import "actor.peer" explicitly
+// for acknowledged delivery across a connected stream.
 
 let ACTOR_OK:int = 0
 
@@ -26,6 +24,8 @@ struct ActorMessage:
   b:int
   c:int
   payload:str
+  source_node:int
+  owns_payload:int
 
 struct Actor:
   id:int
@@ -40,6 +40,10 @@ struct Actor:
   module_name:str
   version:int
   mailbox_head:int
+  handler:fn(*ActorMessage,int,*int)->int
+  state:int
+  initial:int
+  busy:int
 
 struct ActorNode:
   id:int
@@ -133,6 +137,8 @@ fn _clear_msg(m:*ActorMessage) -> int:
   (*m).b = 0
   (*m).c = 0
   (*m).payload = 0 as str
+  (*m).source_node = 0
+  (*m).owns_payload = 0
   ret ACTOR_OK
 
 fn _copy_msg(dst:*ActorMessage, src:*ActorMessage) -> int:
@@ -146,7 +152,24 @@ fn _copy_msg(dst:*ActorMessage, src:*ActorMessage) -> int:
   (*dst).b = (*src).b
   (*dst).c = (*src).c
   (*dst).payload = (*src).payload
+  (*dst).source_node = (*src).source_node
+  (*dst).owns_payload = (*src).owns_payload
   ret ACTOR_OK
+
+// A successful receive transfers any owned payload to its caller. Local
+// send_from strings remain borrowed. Only pass an initialized message.
+fn message_release(m:*ActorMessage) -> int:
+  if m == 0: ret -1
+  if m.owns_payload != 0 && m.payload != 0:
+    unsafe: free(m.payload as *char)
+  ret _clear_msg(m)
+
+fn _discard(sys:*ActorSystem, idx:int):
+  let a = _actor_at(sys, idx)
+  while a.mailbox_len > 0:
+    a.mailbox_len -= 1
+    message_release(_msg_at(sys, idx, a.mailbox_len))
+  a.mailbox_head = 0
 
 fn system_new(actor_cap:int, mailbox_cap:int, node_cap:int) -> *ActorSystem:
   if actor_cap <= 0:
@@ -193,6 +216,7 @@ fn system_new(actor_cap:int, mailbox_cap:int, node_cap:int) -> *ActorSystem:
   i:int = 0
   while i < actor_cap:
     a:*Actor = _actor_at(sys, i)
+    unsafe: *a = Actor{}
     (*a).id = 0
     (*a).alive = ACTOR_STOPPED
     (*a).parent = 0
@@ -220,6 +244,11 @@ fn system_free(sys:*ActorSystem) -> int:
   if sys == 0:
     ret 0 - 1
   if (*sys).actors != 0:
+    for i = 0; i < sys.actor_count; i++:
+      let a = _actor_at(sys, i)
+      if a.busy != 0: ret -1
+    for i = 0; i < sys.actor_count; i++:
+      _discard(sys, i)
     free((*sys).actors)
   if (*sys).messages != 0:
     free((*sys).messages)
@@ -271,6 +300,7 @@ fn stop(sys:*ActorSystem, actor_id:int) -> int:
   if idx < 0:
     ret 0 - 1
   a:*Actor = _actor_at(sys, idx)
+  if a.busy != 0: ret -1
   (*a).alive = ACTOR_STOPPED
   ret ACTOR_OK
 
@@ -323,6 +353,8 @@ fn send_from(sys:*ActorSystem, from_id:int, to_id:int, kind:int, tag:int, a0:int
   (*m).b = b0
   (*m).c = c0
   (*m).payload = payload
+  m.source_node = 0
+  m.owns_payload = 0
   (*actor).mailbox_len = cur_len + 1
   ret ACTOR_OK
 
@@ -379,7 +411,7 @@ fn receive(sys:*ActorSystem, actor_id:int, out:*ActorMessage) -> int:
   if idx < 0 || out == 0:
     ret 0 - 1
   actor:*Actor = _actor_at(sys, idx)
-  if (*actor).mailbox_len <= 0:
+  if actor.busy != 0 || (*actor).mailbox_len <= 0:
     ret 0 - 1
   first:*ActorMessage = _msg_at(sys, idx, 0)
   _copy_msg(out, first)
@@ -402,6 +434,7 @@ fn receive_match(sys:*ActorSystem, actor_id:int, kind:int, tag:int, from_id:int,
   if idx < 0 || out == 0:
     ret 0 - 1
   actor:*Actor = _actor_at(sys, idx)
+  if actor.busy != 0: ret -1
   i:int = 0
   while i < (*actor).mailbox_len:
     m:*ActorMessage = _msg_at(sys, idx, i)
@@ -416,6 +449,7 @@ fn mark_failed(sys:*ActorSystem, actor_id:int) -> int:
   if idx < 0:
     ret 0 - 1
   a:*Actor = _actor_at(sys, idx)
+  if a.busy != 0: ret -1
   (*a).alive = ACTOR_STOPPED
   if (*a).restart_policy == ACTOR_RESTART_NEVER || (*a).restart_policy == ACTOR_RESTART_TEMPORARY:
     ret ACTOR_SUPERVISOR_STOPPED
@@ -423,8 +457,8 @@ fn mark_failed(sys:*ActorSystem, actor_id:int) -> int:
     ret ACTOR_SUPERVISOR_STOPPED
   (*a).restart_count = (*a).restart_count + 1
   (*a).alive = ACTOR_ALIVE
-  (*a).mailbox_len = 0
-  (*a).mailbox_head = 0
+  _discard(sys, idx)
+  a.state = a.initial
   ret ACTOR_SUPERVISOR_RESTARTED
 
 fn supervise(sys:*ActorSystem, supervisor_id:int) -> int:
@@ -480,6 +514,7 @@ fn set_module(sys:*ActorSystem, actor_id:int, module_name:str, version:int) -> i
   if idx < 0:
     ret 0 - 1
   a:*Actor = _actor_at(sys, idx)
+  if a.handler != 0 || a.busy != 0: ret -1
   (*a).module_name = module_name
   (*a).version = version
   ret ACTOR_OK
@@ -488,6 +523,10 @@ fn hot_reload(sys:*ActorSystem, module_name:str, version:int) -> int:
   if sys == 0 || module_name == 0 || version <= 0:
     ret 0 - 1
   updated:int = 0
+  // Never retag a live handler without replacing its implementation.
+  for j = 0; j < sys.actor_count; j++:
+    let bound = _actor_at(sys, j)
+    if bound.handler != 0 && bound.module_name != 0 && strcmp(bound.module_name, module_name) == 0: ret -1
   (*sys).hot_version = version
   i:int = 0
   while i < (*sys).actor_count:
@@ -505,6 +544,67 @@ fn version_of(sys:*ActorSystem, actor_id:int) -> int:
     ret 0
   a:*Actor = _actor_at(sys, idx)
   ret (*a).version
+
+// A behavior runs on the mailbox owner. Its message is borrowed until
+// return. Only a successful callback commits the staged integer state.
+fn install_handler(sys:*ActorSystem, id:int, name:str, version:int, initial:int, handler:fn(*ActorMessage,int,*int)->int) -> int:
+  let a = _actor_at(sys, find_index(sys, id))
+  if a == 0 || a.alive == 0 || a.busy != 0 || a.handler != 0: ret -1
+  if name == 0 || len(name) == 0 || version <= 0 || handler == 0: ret -1
+  if a.mailbox_len != 0 && a.version != version: ret -1
+  a.module_name = name
+  a.version = version
+  a.initial = initial
+  a.state = initial
+  a.handler = handler
+  ret 0
+
+fn handler_state(sys:*ActorSystem, id:int, out:*int) -> int:
+  let a = _actor_at(sys, find_index(sys, id))
+  if a == 0 || a.handler == 0 || out == 0: ret -1
+  unsafe: *out = a.state
+  ret 0
+
+// The caller supplies a compiled replacement and a pure migration.
+// Queued messages retain the ActorMessage schema and FIFO order.
+fn replace_handler(sys:*ActorSystem, id:int, expected:int, version:int, initial:int, handler:fn(*ActorMessage,int,*int)->int, migrate:fn(int,*int)->int) -> int:
+  let a = _actor_at(sys, find_index(sys, id))
+  if a == 0 || a.alive == 0 || a.busy != 0 || a.handler == 0: ret -1
+  if a.version != expected || version <= expected || handler == 0 || migrate == 0: ret -1
+  let candidate = a.state
+  a.busy = 1
+  let status = -1
+  unsafe: status = migrate(a.state, &candidate)
+  a.busy = 0
+  if status != 0: ret -1
+  a.state = candidate
+  a.initial = initial
+  a.version = version
+  a.handler = handler
+  ret 0
+
+// 1 consumed, 0 idle, -1 invalid/busy, -2 rejected by the handler.
+fn dispatch_one(sys:*ActorSystem, id:int) -> int:
+  let idx = find_index(sys, id)
+  let a = _actor_at(sys, idx)
+  if a == 0 || a.alive == 0 || a.busy != 0 || a.handler == 0: ret -1
+  if a.mailbox_len == 0: ret 0
+  let first = _msg_at(sys, idx, 0)
+  let candidate = a.state
+  let status = -1
+  msg:ActorMessage
+  invoke:fn(*ActorMessage,int,*int)->int = a.handler
+  a.busy = 1
+  unsafe:
+    _copy_msg(&msg, first)
+    msg.owns_payload = 0
+    status = invoke(&msg, a.state, &candidate)
+  a.busy = 0
+  if status != 0: ret -2
+  a.state = candidate
+  message_release(first)
+  _remove_msg_at(sys, idx, 0)
+  ret 1
 
 fn app_new(name:str, actor_cap:int, mailbox_cap:int) -> *OtpApp:
   app:*OtpApp = (*OtpApp)malloc(sizeof(OtpApp))
@@ -555,6 +655,6 @@ fn app_free(app:*OtpApp) -> int:
   if app == 0:
     ret 0 - 1
   if (*app).system != 0:
-    system_free((*app).system)
+    if system_free((*app).system) != 0: ret -1
   free(app)
   ret ACTOR_OK

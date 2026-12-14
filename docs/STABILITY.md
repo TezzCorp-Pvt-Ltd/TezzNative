@@ -61,6 +61,8 @@ for the platforms exercised.
 | TEZZOS reference desktop | [QEMU Q35 and virt](TEZZOS_GUI.md#verified-virtual-boards) support first paint, timer updates, keyboard editing, pointer activation and exit before and after firmware handoff. | This covers the reference desktop on the listed virtual boards. Physical boot and ARM64 kernel support remain open. |
 | Bootstrap lexer | Token kinds, byte widths, line and column values, final dedents and malformed-literal rejection follow the conformance fixtures. | The caller owns the source bytes. The lexer is one step toward a self-hosted compiler. |
 | Actors | Local bounded FIFO send, receive, first matching receive, overflow reporting and clearing on restart preserve message order. | Serialize access to a system and keep borrowed payloads alive. |
+| [Actor handlers](ACTOR_RUNTIME.md#replacing-a-handler) | An owner can replace a compiled callback and migrate integer state between messages. A rejected migration preserves the previous version and state. | Keep callbacks and names alive. The incoming handler must understand queued messages. External effects are outside the state transaction. |
+| [Actor TCP sessions](ACTOR_RUNTIME.md#acknowledged-tcp-peers) | One outstanding frame per directed session, ordered mailbox admission and replay of the last result across reconnects. | Trusted connections only. Preserve both endpoints. Release received payloads with `actor.message_release`. The acknowledgement covers admission only. |
 | HTTP | `net.http_status_code` and `net.http_reason_phrase` read the first response line. | Invalid lines return zero and null respectively. Free owned reasons, including an empty reason. |
 | Local ports | [`net.local_port(sock)`](NETWORK_RUNTIME_CHECKS.md) returns the local IPv4 or IPv6 TCP or UDP port in host order. Bind to port zero to let the OS choose. | The socket remains caller-owned. Check for a positive result after binding. Errors return -1. An unassigned port can be zero. |
 | Listener ownership | [TCP and HTTP listeners and UDP binds](NETWORK_RUNTIME_CHECKS.md#listener-ownership) reject duplicate live endpoints on the same explicit IPv4 or IPv6 loopback address. The original socket continues receiving traffic. | Close each successful socket. For deliberate sharing, request reuse on a raw socket before binding. OS rules govern wildcard binds and restart delays. |
@@ -99,10 +101,9 @@ These surfaces are useful today but need more conformance tests:
   VM/runtime gates also
   cover sorted recursive directory listing and raw glob filters.
 - `net`, `tls`, `tezzserve`, `tezzapi`
-- `actor` operations beyond the stable mailbox subset include restart
-  supervision, fail-closed remote node metadata, hot version tags, and
-  OTP-style app helpers. Distributed actor transport, preemptive scheduling
-  and hot module replacement remain open.
+- `actor` operations beyond the scoped guarantees include supervisor policy
+  management and OTP-style app helpers. Preemptive scheduling, durable
+  replay after process loss and arbitrary live module loading remain open.
 - `tezzdb` and `tezzdbql`
 - `llm_core`; f64/f32 API-shape CPU transformer primitives, f16/bf16 storage
   lane matmul with f32-style accumulation, signed int8/uint8/q4 quantized

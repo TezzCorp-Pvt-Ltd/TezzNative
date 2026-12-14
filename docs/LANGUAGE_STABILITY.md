@@ -66,9 +66,17 @@ produce an ambiguity error.
   makes FIFO enqueue and removal constant time. Selective receive searches
   in order and moves the shorter side of the queue. A restart empties the
   mailbox. Cyclic supervisor links and overflowing allocations are rejected.
-  Payload strings remain borrowed. Keep them alive until the receiver finishes.
-  Rebuild any code that depends on the binary layout of `Actor`, which now
-  includes the mailbox head.
+  Local strings remain borrowed. Release owned text from peer messages
+  with `actor.message_release` after a manual receive. Rebuild code relying
+  on the layout of `Actor` or `ActorMessage`.
+- **[Actor delivery and handler changes](ACTOR_RUNTIME.md).** Windows
+  ARM64, Intel Windows x86 and x64, and Linux ARM64 and x64 under WSL
+  passed the mailbox, reconnect and replacement cases in bytecode, IR
+  and native modes. The [independent TCP peer](../benchmarks/references/check_actor_peers.py)
+  checks 14 incoming frames and four acknowledgement cases per mode.
+  The cases include a 65,536-byte body, a truncated frame, mismatched
+  sessions, sequence gaps, altered retries and an invalid status. They
+  use loopback. No cross-machine network or durable journal is implied.
 - **HTTP.** The response helpers read a three-digit status in the range
   100–599 from the first line. A valid response without a reason returns an
   owned empty string. A malformed line returns status zero and a null reason.
@@ -342,7 +350,7 @@ close markers, mapped bytes and successful release. See the
 | Core language | Parser, diagnostics, casts, arrays, integer edges, Unicode and unsafe checks | Keep boundary cases in every target matrix and compare optimized output with bytecode. |
 | Type system | Generic constraints, inheritance, dispatch, lifetimes and expected rejections | Expand combinations of generic methods, ownership and async cleanup across targets. |
 | Execution | Bytecode, IR and native output with identical results | Expand x86 beyond selected imports and casts. Check reduced-precision arithmetic and native ABI combinations separately. |
-| Concurrency | Futures, await, cancellation, contended shutdown, restart limits and ordered mailbox delivery | Retain per-stage diagnostics for future HTTP failures. Remote actors and live code replacement remain open. |
+| Concurrency | Futures, await, cancellation, contended shutdown, restart limits, acknowledged actor frames and compiled handler migration | Check network partitions between machines, authenticated transports, durable recovery and dynamic module loading. |
 | Standard library | Import every module, check error paths and isolated installs | Expand error cases to concurrent file changes and hard-link aliases. Legacy `arduino`, `kernel` and `raspi` entry points report unsupported diagnostics. |
 | Networking | HTTP status parsing, loopback, timeouts, framing and connection reuse | Repeat provider-specific TLS, HTTP/2, HTTP/3 and WebSocket interoperability and soak tests for each shipped platform. |
 | C and Python interop | Two-way record adapters, retained scalar callbacks and CPython wheels with bundled providers | Verify direct PE and ELF aggregate calls, record-valued callbacks and additional Linux targets beyond the tested Debian userlands. |

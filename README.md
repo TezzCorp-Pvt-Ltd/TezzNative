@@ -87,7 +87,7 @@ for verified platforms.
 | Core language | Stable | Functions, scalar types including `bool`, arrays, structs, enums, imports, control flow, explicit casts and scoped `unsafe` blocks. |
 | Type system | Stable | Assignment and call checking, arity, unknown-name diagnostics, and scoped trait borrows across generic and virtual calls. |
 | Execution | Stable | Bytecode development, in-range conversions between signed 64-bit integers and binary64, and [tested runtime calls](docs/LANGUAGE_STABILITY.md#native-runtime-checks) including signed 32-bit status returns. |
-| Concurrency | Stable | Bounded local FIFO mailboxes, selective receive, overflow reporting and clearing on restart. |
+| Concurrency | Stable | Bounded FIFO mailboxes, selective receive, overflow reporting, restart cleanup, [compiled handler replacement and acknowledged TCP delivery](docs/ACTOR_RUNTIME.md) within a single-owner session. |
 | Standard library | Stable | Decimal helpers, Unicode 17 grapheme boundaries, aligned arenas, vector growth and recovery, exact file reads, read-only file mapping, buffered write errors and UTC formatting. |
 | C interop | Stable | [Generated C libraries](docs/C_ABI.md#calling-c-from-a-generated-library) support two-way calls with plain records, borrowed scalar pointers and named scalar callbacks on Windows x86, x64 and ARM64 and Linux x64 and ARM64. |
 | Python bridge | Stable | [Generated CPython extensions](docs/PYTHON_BRIDGE.md#ship-an-extension-with-a-native-dependency) support scalar and bounded buffer calls, bundled DLLs or Linux shared objects and optional `cp311-abi3` wheels. Windows x64 passed CPython 3.11 through 3.15. [Audited Linux wheels](docs/PYTHON_BRIDGE.md#linux-distribution-wheels) passed on Debian 12 and 13 under WSL on ARM64 and x64. |
@@ -106,7 +106,7 @@ plan lists the tests and fixes needed before each can join the table above.
 | Area | Available today and remaining limits |
 | --- | --- |
 | Type system and native execution | Class inheritance, virtual dispatch, generics, traits and scoped ownership. Hosted native output covers Windows and Linux x64 and ARM64. Windows x86 supports selected runtime imports and GUI workflows. |
-| Concurrency and networking | Typed futures, `async fn`, `await`, cancellation, actor supervision, TCP, UDP, TLS, HTTP/1.1 through HTTP/3 and WebSockets. HTTP/2 and HTTP/3 need compatible providers. Distributed actors and hot code replacement remain open. |
+| Concurrency and networking | Typed futures, `async fn`, `await`, cancellation, actor supervision, TCP, UDP, TLS, HTTP/1.1 through HTTP/3 and WebSockets. HTTP/2 and HTTP/3 need compatible providers. Actor peers require a trusted stream. Durable delivery and dynamic module loading remain open. |
 | Standard library and tooling | UTF-8 strings, files, paths, JSON, subprocesses, clocks, math, project commands, publishing, doctor, build tools and VS Code language support. |
 | C and Python interop | Direct PE and ELF linking of arbitrary external record calls, record-valued callbacks and Linux wheel testing beyond the verified Debian targets remain open. |
 | Tensors and neural networks | Typed tensors, runtime shapes, views, autograd, optimizers, dense and convolutional layers, recurrent layers and attention. Windows ARM64 and x64 SDKs include [Direct3D 12 and DirectML matrix views](docs/RUNTIME_DEVICE_CHECKS.md#matrix-views-for-windows-accelerators). DirectML needs a matching runtime. CUDA uses a separate build. |

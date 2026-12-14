@@ -1,0 +1,58 @@
+import "actor"
+
+let active:*ActorSystem
+
+fn plus(msg:*ActorMessage, state:int, out:*int) -> int:
+    unsafe: *out = state + msg.a
+    ret 0
+
+fn times(msg:*ActorMessage, state:int, out:*int) -> int:
+    if actor.dispatch_one(active, msg.to) != -1: ret 1
+    if actor.mark_failed(active, msg.to) != -1: ret 2
+    if actor.stop(active, msg.to) != -1: ret 3
+    if actor.system_free(active) != -1: ret 4
+    if actor.receive(active, msg.to, msg) != -1: ret 5
+    unsafe: *out = state * msg.a
+    if msg.tag == 17: ret 6
+    ret 0
+
+fn refuse(state:int, out:*int) -> int:
+    unsafe: *out = -999
+    ret -1
+
+fn upgrade(state:int, out:*int) -> int:
+    unsafe: *out = state + 1
+    ret 0
+
+fn main() -> int:
+    let sys = actor.system_new(2, 4, 1)
+    if sys == 0: ret 1
+    active = sys
+    defer actor.system_free(sys)
+    let id = actor.spawn(sys, "counter")
+    let idle = actor.spawn(sys, "other")
+    if actor.dispatch_one(sys, idle) != -1: ret 2
+    if actor.install_handler(sys, id, "calc", 1, 3, plus) != 0: ret 3
+    if actor.install_handler(sys, id, "calc", 1, 3, times) == 0: ret 4
+    if actor.dispatch_one(sys, id) != 0: ret 5
+    if actor.send(sys, id, 1, 0, 4, 0, 0) != 0: ret 6
+    if actor.send(sys, id, 1, 0, 5, 0, 0) != 0: ret 7
+    if actor.dispatch_one(sys, id) != 1: ret 8
+    if actor.replace_handler(sys, id, 1, 2, 10, times, refuse) == 0: ret 9
+    if actor.version_of(sys, id) != 1 || actor.mailbox_len(sys, id) != 1: ret 10
+    if actor.set_module(sys, id, "fake", 2) == 0 || actor.hot_reload(sys, "calc", 2) != -1: ret 11
+    if actor.replace_handler(sys, id, 1, 2, 10, times, upgrade) != 0: ret 12
+    if actor.replace_handler(sys, id, 1, 3, 1, plus, upgrade) == 0: ret 13
+    if actor.replace_handler(sys, id, 2, 1, 1, plus, upgrade) == 0: ret 14
+    if actor.dispatch_one(sys, id) != 1 || actor.version_of(sys, id) != 2: ret 15
+    let state = 0
+    unsafe:
+        if actor.handler_state(sys, id, &state) != 0 || state != 40: ret 16
+    if actor.send(sys, id, 1, 17, 2, 0, 0) != 0: ret 17
+    if actor.dispatch_one(sys, id) != -2 || actor.mailbox_len(sys, id) != 1: ret 18
+    unsafe:
+        if actor.handler_state(sys, id, &state) != 0 || state != 40: ret 19
+    if actor.mark_failed(sys, id) != 1 || actor.mailbox_len(sys, id) != 0: ret 20
+    unsafe:
+        if actor.handler_state(sys, id, &state) != 0 || state != 10: ret 21
+    ret 0

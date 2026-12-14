@@ -38,7 +38,13 @@ executable linking and provider availability still need coverage. Audited
 Linux wheels built on Ubuntu passed offline installation and execution in
 clean Debian 12 and 13 userlands on ARM64 and x64.
 
-Phase 3 now covers contention, shutdown and bounded HTTP request reads.
+Phase 3 covers contention, shutdown and bounded HTTP request reads.
+[Actor sessions](ACTOR_RUNTIME.md) now acknowledge mailbox admission,
+replay an identical request after reconnect and check handler versions.
+A compiled handler can replace another between messages with explicit
+state migration. All five hosted targets passed the focused checks.
+The remaining phase gate is the broader transport and provider matrix.
+
 A duplicate Windows listener reproduced the old server error. The runtime
 now rejects the second bind. The [network test record](NETWORK_RUNTIME_CHECKS.md#listener-ownership)
 covers 2,250 additional native launches. The earlier log cannot establish
@@ -173,8 +179,10 @@ Physical boot and the self-hosted stages beyond the lexer remain open.
 - [x] Test bounded local FIFO ordering, selective removal, overflow and restart.
 - [x] Verify typed futures, suspended async methods, cancellation and shutdown
   under contention. Count completions and ensure work drains exactly once.
-- [ ] Define ordering, reconnection, failure and version compatibility before
-  adding distributed actors and live code replacement.
+- [x] Define ordering, reconnection, failure and version compatibility.
+  Verify cross-process delivery over trusted TCP, bounded replay and live
+  replacement of compiled handlers. Durable restart, peer authentication
+  and arbitrary module loading are outside this contract.
 
 ### 8. Networking
 

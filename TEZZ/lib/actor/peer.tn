@@ -1,0 +1,261 @@
+// A single-owner, one-way actor channel over a trusted connected TCP stream.
+// Keep the endpoints across reconnects. Never reuse a session after losing
+// either endpoint's in-memory history. See docs/ACTOR_RUNTIME.md.
+import "actor"
+import "net"
+import "time"
+
+let _HEADER:int = 96
+let _ACK:int = 32
+let _DATA_MAGIC:int = 0x544E4131
+let _ACK_MAGIC:int = 0x544E5231
+let _MAX_BODY:int = 65536
+
+struct ActorSender:
+  priv session:int
+  priv source:int
+  priv target:int
+  priv sequence:int
+  priv frame:*char
+  priv size:int
+
+struct ActorReceiver:
+  priv system:*ActorSystem
+  priv node:int
+  priv session:int
+  priv source:int
+  priv target:int
+  priv sequence:int
+  priv frame:*char
+  priv size:int
+  priv outcome:int
+
+fn unavailable() -> int: ret -2
+fn incompatible() -> int: ret -3
+fn full() -> int: ret -4
+fn stopped() -> int: ret -5
+fn malformed() -> int: ret -6
+fn duplicate() -> int: ret 1
+fn max_payload() -> int: ret _MAX_BODY
+
+fn sender(session:int, source:int, target:int) -> *ActorSender:
+  let none:*ActorSender
+  if session <= 0 || source <= 0 || target <= 0: ret none
+  unsafe:
+    let tx = malloc(sizeof(ActorSender)) as *ActorSender
+    if tx != 0:
+      *tx = ActorSender{session:session,source:source,target:target,sequence:1}
+    ret tx
+
+fn _remote(sys:*ActorSystem, node:int) -> *ActorNode:
+  let none:*ActorNode
+  if sys == 0 || node < 1 || node > sys.node_count: ret none
+  let remote = actor._node_at(sys, node - 1)
+  if remote == 0 || remote.id != node || remote.local != 0: ret none
+  ret remote
+
+fn receiver(sys:*ActorSystem, node:int, session:int, source:int, target:int) -> *ActorReceiver:
+  let none:*ActorReceiver
+  if session <= 0 || source <= 0 || actor.find_index(sys, target) < 0: ret none
+  if _remote(sys, node) == 0: ret none
+  unsafe:
+    let rx = malloc(sizeof(ActorReceiver)) as *ActorReceiver
+    if rx != 0:
+      *rx = ActorReceiver{system:sys,node:node,session:session,source:source,target:target}
+    ret rx
+
+fn connect_node(sys:*ActorSystem, node:int, timeout_ms:int) -> int:
+  let address = _remote(sys, node)
+  if address == 0 || address.host == 0 || len(address.host) == 0: ret -1
+  if address.port < 1 || address.port > 65535 || timeout_ms < 1: ret -1
+  ret net.tcp_connect_timeout(address.host, address.port, timeout_ms)
+
+fn free_sender(tx:*ActorSender):
+  if tx == 0: ret
+  unsafe:
+    if tx.frame != 0: free(tx.frame)
+    free(tx as *char)
+
+fn free_receiver(rx:*ActorReceiver):
+  if rx == 0: ret
+  unsafe:
+    if rx.frame != 0: free(rx.frame)
+    free(rx as *char)
+
+fn pending(tx:*ActorSender) -> bool:
+  ret tx != 0 && tx.frame != 0
+
+fn _put(buf:*char, off:int, value:int):
+  unsafe:
+    for i = 0; i < 8; i++:
+      buf[off + 7 - i] = ((value >> (8 * i)) & 255) as char
+
+fn _get(buf:*char, off:int) -> int:
+  let value = 0
+  unsafe:
+    for i = 0; i < 8; i++:
+      value = (value << 8) | ((buf[off + i] as int) & 255)
+  ret value
+
+// Snapshot once. A lost reply can only be retried with the same bytes.
+fn prepare(tx:*ActorSender, version:int, kind:int, tag:int, a:int, b:int, c:int, payload:str) -> int:
+  if tx == 0 || version <= 0 || tx.frame != 0 || tx.sequence == 9223372036854775807: ret -1
+  let bytes = 0
+  if payload != 0: bytes = len(payload)
+  if bytes < 0 || bytes > _MAX_BODY: ret -1
+  unsafe:
+    let frame = malloc(_HEADER + bytes)
+    if frame == 0: ret -1
+    _put(frame, 0, _DATA_MAGIC)
+    _put(frame, 8, tx.session)
+    _put(frame, 16, tx.sequence)
+    _put(frame, 24, tx.source)
+    _put(frame, 32, tx.target)
+    _put(frame, 40, version)
+    _put(frame, 48, kind)
+    _put(frame, 56, tag)
+    _put(frame, 64, a)
+    _put(frame, 72, b)
+    _put(frame, 80, c)
+    _put(frame, 88, bytes)
+    for i = 0; i < bytes; i++:
+      frame[_HEADER + i] = (payload as *char)[i]
+    tx.size = _HEADER + bytes
+    tx.frame = frame
+  ret 0
+
+fn _deadline(sock:int, timeout_ms:int) -> int:
+  if sock < 0 || timeout_ms < 1 || timeout_ms > 2147483647: ret -1
+  if net.set_blocking(sock, 0) != 0: ret -1
+  let now = time.monotonic_ns()
+  if now < 0 || now > 9223372036854775807 - timeout_ms * 1000000: ret -1
+  ret now + timeout_ms * 1000000
+
+fn _transfer(sock:int, buf:*char, size:int, writing:bool, until:int) -> int:
+  let events = net.poll_readable()
+  if writing: events = net.poll_writable()
+  let done = 0
+  while done < size:
+    let now = time.monotonic_ns()
+    if now < 0 || now >= until: ret unavailable()
+    let ready = net.poll(sock, events, (until - now + 999999) / 1000000)
+    if ready <= 0 || (ready & events) == 0: ret unavailable()
+    let n = 0
+    unsafe:
+      if writing: n = net.send(sock, buf + done, size - done)
+      else: n = net.recv(sock, buf + done, size - done)
+    if n <= 0 || n > size - done: ret unavailable()
+    done += n
+  ret 0
+
+fn _write(tx:*ActorSender, sock:int, until:int) -> int:
+  if !pending(tx) || until < 0: ret -1
+  ret _transfer(sock, tx.frame, tx.size, true, until)
+
+fn write_pending(tx:*ActorSender, sock:int, timeout_ms:int) -> int:
+  ret _write(tx, sock, _deadline(sock, timeout_ms))
+
+fn _finish(tx:*ActorSender, sock:int, until:int) -> int:
+  if !pending(tx) || until < 0: ret -1
+  let reply:[char;32]
+  if _transfer(sock, reply, _ACK, false, until) != 0: ret unavailable()
+  if _get(reply, 0) != _ACK_MAGIC || _get(reply, 8) != tx.session || _get(reply, 16) != tx.sequence: ret malformed()
+  let status = _get(reply, 24)
+  if status != 0 && status != incompatible() && status != full() && status != stopped(): ret malformed()
+  unsafe: free(tx.frame)
+  tx.frame = 0 as *char
+  tx.size = 0
+  tx.sequence += 1
+  ret status
+
+fn finish(tx:*ActorSender, sock:int, timeout_ms:int) -> int:
+  ret _finish(tx, sock, _deadline(sock, timeout_ms))
+
+// Use this convenience API when another owner is pumping the receiver.
+fn exchange(tx:*ActorSender, sock:int, timeout_ms:int) -> int:
+  let until = _deadline(sock, timeout_ms)
+  let rc = _write(tx, sock, until)
+  if rc != 0: ret rc
+  ret _finish(tx, sock, until)
+
+fn _admit(rx:*ActorReceiver, frame:*char, bytes:int) -> int:
+  let sys = rx.system
+  let id = rx.target
+  if actor.is_alive(sys, id) == 0: ret stopped()
+  if actor.version_of(sys, id) != _get(frame, 40): ret incompatible()
+  let count = actor.mailbox_len(sys, id)
+  if count >= actor.mailbox_capacity(sys):
+    sys.dropped += 1
+    ret full()
+  let payload:*char
+  if bytes > 0:
+    unsafe:
+      payload = malloc(bytes + 1)
+      if payload == 0: ret -1
+      for i = 0; i < bytes; i++:
+        payload[i] = frame[_HEADER + i]
+      payload[bytes] = 0 as char
+  if actor.send_from(sys, rx.source, id, _get(frame, 48), _get(frame, 56), _get(frame, 64), _get(frame, 72), _get(frame, 80), payload as str) != 0:
+    if payload != 0: free(payload)
+    ret -1
+  let msg = actor._msg_at(sys, actor.find_index(sys, id), count)
+  msg.source_node = rx.node
+  if payload != 0: msg.owns_payload = 1
+  ret 0
+
+fn _ack(rx:*ActorReceiver, sock:int, until:int) -> int:
+  let reply:[char;32]
+  _put(reply, 0, _ACK_MAGIC)
+  _put(reply, 8, rx.session)
+  _put(reply, 16, rx.sequence)
+  _put(reply, 24, rx.outcome)
+  ret _transfer(sock, reply, _ACK, true, until)
+
+fn _accept(rx:*ActorReceiver, sock:int, until:int, frame:*char, size:int) -> int:
+  let seq = _get(frame, 16)
+  if seq == rx.sequence:
+    if rx.frame == 0 || size != rx.size: ret malformed()
+    unsafe:
+      for i = 0; i < size; i++:
+        if rx.frame[i] != frame[i]: ret malformed()
+    if _ack(rx, sock, until) != 0: ret unavailable()
+    ret duplicate()
+  let rc = _admit(rx, frame, size - _HEADER)
+  if rc == -1: ret -1
+  // Commit the outcome before attempting the reply, even for a full mailbox.
+  if rx.frame != 0: free(rx.frame)
+  rx.frame = frame
+  rx.size = size
+  rx.sequence = seq
+  rx.outcome = rc
+  if _ack(rx, sock, until) != 0: ret unavailable()
+  ret rc
+
+fn receive_one(rx:*ActorReceiver, sock:int, timeout_ms:int) -> int:
+  if rx == 0: ret -1
+  let until = _deadline(sock, timeout_ms)
+  if until < 0: ret -1
+  let head:[char;96]
+  if _transfer(sock, head, _HEADER, false, until) != 0: ret unavailable()
+  if _get(head, 0) != _DATA_MAGIC || _get(head, 8) != rx.session: ret malformed()
+  if _get(head, 24) != rx.source || _get(head, 32) != rx.target || _get(head, 40) <= 0: ret malformed()
+  let seq = _get(head, 16)
+  if seq < 1 || seq == 9223372036854775807 || (seq != rx.sequence && seq != rx.sequence + 1): ret malformed()
+  let bytes = _get(head, 88)
+  if bytes < 0 || bytes > _MAX_BODY: ret malformed()
+  unsafe:
+    let size = _HEADER + bytes
+    let frame = malloc(size)
+    if frame == 0: ret -1
+    for i = 0; i < _HEADER; i++:
+      frame[i] = head[i]
+    if _transfer(sock, frame + _HEADER, bytes, false, until) != 0:
+      free(frame)
+      ret unavailable()
+    for i = _HEADER; i < size; i++:
+      if frame[i] == 0 as char:
+        free(frame)
+        ret malformed()
+    let result = _accept(rx, sock, until, frame, size)
+    if rx.frame != frame: free(frame)
+    ret result

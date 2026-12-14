@@ -1,0 +1,76 @@
+import "actor.peer"
+import "actor"
+import "net"
+
+fn hop(tx:*ActorSender, rx:*ActorReceiver, client:int, server:int, status:int) -> int:
+    if actor.peer.write_pending(tx, client, 3000) != 0: ret 1
+    if actor.peer.receive_one(rx, server, 3000) != status: ret 2
+    if actor.peer.finish(tx, client, 3000) != status: ret 3
+    if actor.peer.pending(tx): ret 4
+    ret 0
+
+fn main() -> int:
+    let sys = actor.system_new(1, 3, 2)
+    if sys == 0: ret 1
+    defer actor.system_free(sys)
+    let id = actor.spawn(sys, "sink")
+    let listener = net.tcp_listen("127.0.0.1", 0, 4)
+    if listener < 0: ret 2
+    defer net.close(listener)
+    let node = actor.node_add(sys, "peer", "127.0.0.1", net.local_port(listener), 0)
+    let local = actor.node_add(sys, "local", "127.0.0.1", 0, 1)
+    if actor.peer.receiver(sys, local, 1, 7, id) != 0: ret 3
+    let session = 12345678923456789
+    let tx = actor.peer.sender(session, 7, id)
+    let rx = actor.peer.receiver(sys, node, session, 7, id)
+    if tx == 0 || rx == 0: ret 4
+    defer actor.peer.free_sender(tx)
+    defer actor.peer.free_receiver(rx)
+    let sock = actor.peer.connect_node(sys, node, 3000)
+    if sock < 0: ret 5
+    let incoming = net.accept_timeout(listener, 3000)
+    if incoming < 0: ret 6
+    if actor.peer.prepare(tx, 1, 44, 10, -7, session, -session, "hello") != 0: ret 7
+    if actor.peer.prepare(tx, 1, 0, 0, 0, 0, 0, "override") == 0: ret 8
+    if actor.peer.write_pending(tx, sock, 3000) != 0: ret 9
+    if actor.peer.receive_one(rx, incoming, 3000) != 0: ret 10
+    // Drop the unread acknowledgement and retry on a new connection.
+    net.close(sock)
+    net.close(incoming)
+    let client = actor.peer.connect_node(sys, node, 3000)
+    if client < 0: ret 11
+    defer net.close(client)
+    let server = net.accept_timeout(listener, 3000)
+    if server < 0: ret 12
+    defer net.close(server)
+    if actor.peer.write_pending(tx, client, 3000) != 0: ret 13
+    if actor.peer.receive_one(rx, server, 3000) != actor.peer.duplicate(): ret 14
+    if actor.peer.finish(tx, client, 3000) != 0 || actor.mailbox_len(sys, id) != 1: ret 15
+    if actor.peer.prepare(tx, 2, 44, 11, 0, 0, 0, "wrong version") != 0: ret 16
+    if hop(tx, rx, client, server, actor.peer.incompatible()) != 0: ret 17
+    if actor.send_text(sys, 0, id, 33, 12, "borrowed") != 0: ret 18
+    if actor.peer.prepare(tx, 1, 44, 13, 0, 0, 0, "second") != 0: ret 19
+    if hop(tx, rx, client, server, 0) != 0: ret 20
+    if actor.peer.prepare(tx, 1, 44, 14, 0, 0, 0, "overflow") != 0: ret 21
+    if hop(tx, rx, client, server, actor.peer.full()) != 0 || actor.dropped_count(sys) != 1: ret 22
+    msg:ActorMessage
+    unsafe:
+        if actor.receive_match(sys, id, 33, 12, 0, &msg) != 0: ret 23
+        if msg.source_node != 0 || msg.owns_payload != 0 || !text_equals(msg.payload, "borrowed"): ret 24
+        actor.message_release(&msg)
+        if actor.receive(sys, id, &msg) != 0: ret 25
+        if msg.source_node != node || msg.from != 7 || msg.tag != 10 || msg.a != -7: ret 26
+        if msg.b != session || msg.c != -session || !text_equals(msg.payload, "hello"): ret 27
+        actor.message_release(&msg)
+        actor.message_release(&msg)
+        if actor.receive(sys, id, &msg) != 0 || !text_equals(msg.payload, "second"): ret 28
+        actor.message_release(&msg)
+    if actor.stop(sys, id) != 0: ret 29
+    if actor.peer.prepare(tx, 1, 44, 15, 0, 0, 0, "") != 0: ret 30
+    if hop(tx, rx, client, server, actor.peer.stopped()) != 0: ret 31
+    if actor.mark_failed(sys, id) != 1: ret 32
+    if actor.peer.prepare(tx, 1, 44, 16, 0, 0, 0, "discard") != 0: ret 33
+    if hop(tx, rx, client, server, 0) != 0 || actor.mark_failed(sys, id) != 1: ret 34
+    if actor.mailbox_len(sys, id) != 0: ret 35
+    if actor.peer.receive_one(rx, server, 15) != actor.peer.unavailable(): ret 36
+    ret 0
