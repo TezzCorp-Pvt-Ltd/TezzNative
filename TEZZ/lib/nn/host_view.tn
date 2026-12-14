@@ -1,0 +1,55 @@
+// Borrowed FP32 host matrices for synchronous accelerator transfers.
+// Capacity, offset and strides count elements. The caller owns the allocation.
+struct HostMatrixView:
+  data:*f32
+  capacity:int
+  offset:int
+  rows:int
+  columns:int
+  row_stride:int
+  column_stride:int
+
+fn matrix(data:*f32, capacity:int, offset:int, rows:int, columns:int, row_stride:int, column_stride:int) -> HostMatrixView:
+  ret HostMatrixView{data:data,capacity:capacity,offset:offset,rows:rows,columns:columns,row_stride:row_stride,column_stride:column_stride}
+
+fn _gcd(a:int, b:int) -> int:
+  while b != 0:
+    let remainder = a%b
+    a = b
+    b = remainder
+  ret a
+
+// The smallest collision has row and column distances c/gcd and r/gcd.
+// A broadcast read is valid. A write must identify one distinct cell per index.
+fn count(view:HostMatrixView, writable:bool) -> int:
+  if view.data == 0 || view.rows < 1 || view.columns < 1: ret -1
+  if view.capacity < 1 || view.capacity > 536870911 || view.offset < 0 || view.offset >= view.capacity: ret -1
+  if view.rows > 536870911/view.columns || view.row_stride < 0 || view.column_stride < 0: ret -1
+  let room = view.capacity-1-view.offset
+  if view.rows > 1 && view.row_stride > room/(view.rows-1): ret -1
+  room = room-(view.rows-1)*view.row_stride
+  if view.columns > 1 && view.column_stride > room/(view.columns-1): ret -1
+  if writable:
+    if view.rows > 1 && view.row_stride == 0: ret -1
+    if view.columns > 1 && view.column_stride == 0: ret -1
+    if view.rows > 1 && view.columns > 1:
+      let divisor = _gcd(view.row_stride,view.column_stride)
+      if view.column_stride/divisor < view.rows && view.row_stride/divisor < view.columns: ret -1
+  ret view.rows*view.columns
+
+fn _packed(view:HostMatrixView) -> bool:
+  ret (view.rows == 1 || view.row_stride == view.columns) && (view.columns == 1 || view.column_stride == 1)
+
+fn _gather(view:HostMatrixView, packed:*f32):
+  unsafe:
+    for r = 0; r < view.rows; r++:
+      let start = view.offset+r*view.row_stride
+      for c = 0; c < view.columns; c++:
+        packed[r*view.columns+c] = view.data[start+c*view.column_stride]
+
+fn _scatter(packed:*f32, view:HostMatrixView):
+  unsafe:
+    for r = 0; r < view.rows; r++:
+      let start = view.offset+r*view.row_stride
+      for c = 0; c < view.columns; c++:
+        view.data[start+c*view.column_stride] = packed[r*view.columns+c]

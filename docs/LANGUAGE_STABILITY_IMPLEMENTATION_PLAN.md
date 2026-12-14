@@ -50,12 +50,9 @@ model grid. Raw inputs near rounding boundaries still produce differences.
 A QNN execution error also stalled a run. The verifier now bounds the
 device phase and records the failing graph.
 
-Phase 5 now covers [pinned local inference](LOCAL_AI_VERIFICATION.md#pinned-decoder-checks).
-Both Q8 models have recorded metadata, prompt IDs, output IDs and cache
-bounds. All four CPU sequences matched llama.cpp. Each tested CUDA profile
-differed on one Qwen prompt. The measurements close the comparison tasks.
-Cross-device output parity and faster decoding remain optimization goals.
-Tensor interfaces and cross-backend recovery are still open.
+Phase 5 passed the [training and recovery fixtures](RUNTIME_DEVICE_CHECKS.md#tensor-placement-and-recovery)
+and repeated the [local decoder checks](LOCAL_AI_VERIFICATION.md#pinned-decoder-checks).
+The measurements still show a CUDA token difference and slower decoding.
 
 Phase 6 passed the [four GUI image checks](TEZZOS_GUI.md#verified-virtual-boards)
 and [x64 boot and recovery tests](LANGUAGE_STABILITY.md#tezzos-boot-and-recovery).
@@ -222,15 +219,26 @@ Physical boot and the self-hosted stages beyond the lexer remain open.
 
 ### 11. Tensors and neural networks
 
+[Training and recovery checks](RUNTIME_DEVICE_CHECKS.md#tensor-placement-and-recovery)
+cover the v1 checkpoint, two independently calculated AdamW steps, placement
+and rejection before commit. Windows ARM64 and x64 SDKs passed Direct3D 12
+and DirectML view tests. DirectML coverage is for bounded host staging and
+provider execution. The provider does not expose a VRAM residency counter.
+
 - [x] Exercise CPU fixtures and the RTX 3060 CUDA device suite. Keep
   validation-only exports separate from numerical coverage.
-- [ ] Split model construction, placement, kernels and serialization behind
+- [x] Split model construction, placement, kernels and serialization behind
   narrow interfaces. Verify old checkpoints and compare forward results,
   gradients and optimizer state with independent references.
-- [ ] Cover aliasing, shape rejection, non-contiguous views, memory pressure
+- [x] Cover aliasing, shape rejection, non-contiguous views, memory pressure
   and recovery on CPU, CUDA, Direct3D 12 and DirectML. Check device residency.
 
 ### 12. Local model inference
+
+The [pinned comparisons](LOCAL_AI_VERIFICATION.md#pinned-decoder-checks)
+were repeated after the archive changes. Both tokenizer checks passed.
+All four ARM64 CPU sequences and three of four primary RTX 3060 sequences
+matched llama.cpp. Cross-device parity and throughput remain separate goals.
 
 - [x] Validate tokenizers and model metadata with pinned GGUF files and
   expected IDs. Check decoder graph replay with real models and bounded caches.

@@ -2,12 +2,12 @@
 import "str"
 import "../vector.tn"
 import "tztensor"
-import "tzgpu"
 import "nn.spatial"
 import "nn.recurrent"
 import "nn.nf4"
 import "nn.q8"
 import "nn.model_types"
+import "nn.model_placement"
 import "nn.model_forward"
 import "nn.model_replication"
 import "nn.model_state"
@@ -17,18 +17,14 @@ extern fn tn_dyn_tensor_device(t:*char) -> int
 extern fn tn_dyn_tensor_create(dtype:int, rank:int, dims:*int, values:*char) -> *char
 extern fn tn_dyn_tensor_apply(op:int, dtype:int, a:*char, b:*char, c:*char) -> *char
 extern fn tn_dyn_tensor_q8_embedding(packed:*char, indices:*char, vocabulary:int, width:int) -> *char
-extern fn tn_dyn_tensor_int8_canonical(packed:*char, inner:int, columns:int) -> *char
 extern fn tn_dyn_tensor_select(op:int, input:*char, axis:int, indices:*char, values:*char) -> *char
 extern fn tn_dyn_tensor_retain(t:*char) -> *char
 extern fn tn_dyn_tensor_detach(t:*char) -> *char
-extern fn tn_dyn_tensor_transfer(t:*char, cuda:int, ordinal:int) -> *char
 extern fn tn_dyn_tensor_free(t:*char) -> int
 extern fn tn_dyn_tensor_f32_fill_view(t:*char, value:float) -> int
 extern fn tn_dyn_tensor_tape_values(t:*char) -> *char
 extern fn tn_tensor_storage_data(t:*char) -> *char
 extern fn tn_tensor_storage_release(t:*char) -> int
-extern fn tn_tensor_budget_begin(host_bytes:int, cuda_bytes:int) -> int
-extern fn tn_tensor_budget_end(peaks:*int) -> int
 
 fn sequential_size(module:*Module) -> int:
   if module == 0 || nn.model_state._kind(module) != MODEL_SEQUENTIAL: ret -1
@@ -89,7 +85,7 @@ fn _adapter_shape(inputs:int, outputs:int, bias:*Parameter, down:*Parameter, up:
 fn lora_linear(weight:*Parameter, bias:*Parameter, down:*Parameter, up:*Parameter, alpha:float) -> *Module:
   ret nn.model_state._adapter_layer(MODEL_LORA_LINEAR, weight, bias, down, up, _adapter_dimensions(weight, bias, down, up, alpha))
 
-// Construct from MODEL_FP32 CPU weights, then select CPU or CUDA placement with nn.model_state.place().
+// Construct from MODEL_FP32 CPU weights, then select CPU or CUDA placement with nn.model_placement.place().
 fn qlora_linear(weight:*Parameter, bias:*Parameter, down:*Parameter, up:*Parameter, alpha:float) -> *Module:
   let dimensions = _adapter_dimensions(weight, bias, down, up, alpha)
   if dimensions.inputs < 1 || dimensions.outputs < 1 || nn.model_state.parameter_precision(weight) != MODEL_FP32: ret 0 as *Module
@@ -134,7 +130,7 @@ fn _token_indices(input:*char, vocabulary:int, ordinal:int) -> *char:
   let none = 0 as *char
   let detached = tn_dyn_tensor_detach(input)
   defer tn_dyn_tensor_free(detached)
-  let host = _device(detached,-1)
+  let host = nn.model_placement._device(detached,-1)
   defer tn_dyn_tensor_free(host)
   let shape:[int;8]
   unsafe:
@@ -160,7 +156,7 @@ fn _token_indices(input:*char, vocabulary:int, ordinal:int) -> *char:
       let id = value as i32
       if (id as f32) != value: ret none
       ids[i] = id
-    ret _device(indices,ordinal)
+    ret nn.model_placement._device(indices,ordinal)
 
 fn _embed_tokens(module:*Module, parameter:*Parameter, input:*char) -> *char:
   let none = 0 as *char
@@ -215,7 +211,7 @@ fn _flat_f32(count:int, fill:float, device:int) -> *char:
   if host == 0: ret host
   defer tn_dyn_tensor_free(host)
   if fill != 0.0 && tn_dyn_tensor_f32_fill_view(host, fill) != 0: ret 0 as *char
-  ret _device(host, device)
+  ret nn.model_placement._device(host, device)
 
 fn _collect(module:*Module, prefix:str, states:*Vector<NamedState>) -> int:
   for i = 0; i < nn.model_state._inference_slots(module).len; i++:
@@ -292,26 +288,7 @@ fn _unpack_inference(module:*Module, ordinal:int) -> bool:
   for i = 0; i < entries.len; i++:
     let entry = vector.vector_get<NamedState>(entries,i)
     if entry.canonical == i && !nn.model_state._expand_q8_parameter(entry.parameter): ret false
-  ret nn.model_state.place(module,ordinal,nn.model_state._dtype(module)) == 0
-
-fn _device(t:*char, ordinal:int) -> *char:
-  let source = tn_dyn_tensor_device(t)
-  if source == ordinal: ret tn_dyn_tensor_retain(t)
-  if ordinal < 0: ret tn_dyn_tensor_transfer(t, 0, -1)
-  ret tn_dyn_tensor_transfer(t, 1, ordinal)
-
-fn _placed_parameter_value(parameter:*Parameter, ordinal:int) -> *char:
-  let target = nn.model_state.parameter_target_device(parameter,ordinal)
-  let plain = tn_dyn_tensor_detach(nn.model_state.parameter_value(parameter))
-  if plain == 0: ret plain
-  defer tn_dyn_tensor_free(plain)
-  // CUDA consumes the canonical packed format. Host replicas can reuse tiles.
-  if target >= 0 && nn.model_state._int8_dot(parameter) && nn.model_replication._rank(plain) == 2:
-    let canonical = tn_dyn_tensor_int8_canonical(plain,nn.model_state._q8_rows(parameter),nn.model_state._q8_columns(parameter))
-    defer tn_dyn_tensor_free(canonical)
-    if canonical == 0: ret canonical
-    ret _device(canonical,target)
-  ret _device(plain,target)
+  ret nn.model_placement.place(module,ordinal,nn.model_state._dtype(module)) == 0
 
 fn _free_replacements(values:*Vector<StateReplacement>):
   for i = 0; i < values.len; i++:
@@ -358,25 +335,6 @@ fn restore_forward_state(snapshot:ForwardState) -> int:
     nn.model_state.replace_parameter(item.parameter,value)
   nn.model_state.restore_random_state(snapshot.random)
   ret 0
-
-// The transfer budget includes newly allocated weights and conversion buffers.
-// Storage already resident on the device remains owned by its current scope.
-fn place_with_cuda_budget(module:*Module, ordinal:int, dtype:int, bytes:int) -> int:
-  if bytes < -1: ret -1
-  if ordinal < 0 || bytes == -1: ret nn.model_state.place(module,ordinal,dtype)
-  if tn_tensor_budget_begin(-1,bytes) != 0: ret -1
-  let status = nn.model_state.place(module,ordinal,dtype)
-  let peaks:[int;2]
-  unsafe: tn_tensor_budget_end(&peaks[0])
-  ret status
-
-// Apply the device-wide ceiling before uploading model weights.
-fn place_for_inference(module:*Module, ordinal:int, dtype:int, vram_percent:int) -> int:
-  if vram_percent < 0 || vram_percent > 95: ret -1
-  if ordinal < 0 || vram_percent == 0: ret nn.model_state.place(module,ordinal,dtype)
-  let limit = tzgpu.cuda_tensor_headroom(ordinal,vram_percent)
-  if limit < 0: ret -1
-  ret place_with_cuda_budget(module,ordinal,dtype,limit)
 
 fn _custom_precision(kind:int) -> bool:
   ret kind == MODEL_LINEAR || kind == MODEL_CONV2D || kind == MODEL_MAXPOOL || kind == MODEL_LAYER_NORM || kind == MODEL_RMS_NORM || kind == MODEL_RELU || kind == MODEL_GELU || kind == MODEL_SIGMOID || kind == MODEL_SOFTMAX

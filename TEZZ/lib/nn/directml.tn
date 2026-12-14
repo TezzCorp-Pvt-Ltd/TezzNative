@@ -1,4 +1,5 @@
 // Optional Windows GPU inference for ONNX graphs with one fixed FP32 input and output.
+import "nn.host_view"
 extern fn tn_directml_device_count() -> int
 extern fn tn_directml_load(runtime:str, path:str, device:int) -> int
 extern fn tn_directml_free(model:int) -> int
@@ -23,3 +24,21 @@ fn dim(model:int, output:bool, axis:int) -> int:
 
 fn run(model:int, input:*f32, input_size:int, output:*f32, output_size:int) -> int:
   ret tn_directml_run(model,input,input_size,output,output_size)
+
+// Snapshot input before execution and publish output only after success.
+// This also permits input and output views into the same host allocation.
+fn run_views(model:int, input:HostMatrixView, output:HostMatrixView, scratch_bytes:int) -> int:
+  let inputs = nn.host_view.count(input,false)
+  let outputs = nn.host_view.count(output,true)
+  if inputs < 1 || outputs < 1 || inputs+outputs > scratch_bytes/4 || inputs+outputs > 536870911: ret -1
+  if rank(model,false) != 2 || rank(model,true) != 2: ret -1
+  if dim(model,false,0) != input.rows || dim(model,false,1) != input.columns: ret -1
+  if dim(model,true,0) != output.rows || dim(model,true,1) != output.columns: ret -1
+  let data = malloc((inputs+outputs)*4) as *f32
+  if data == 0: ret -1
+  defer free(data as *char)
+  nn.host_view._gather(input,data)
+  unsafe:
+    if run(model,data,inputs,&data[inputs],outputs) != 0: ret -1
+    nn.host_view._scatter(&data[inputs],output)
+  ret 0

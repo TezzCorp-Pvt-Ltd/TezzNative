@@ -7,6 +7,7 @@ import "nn.nf4"
 import "nn.collective"
 import "nn.moe"
 import "nn.model_types"
+import "nn.model_placement"
 import "nn.model_attention"
 import "nn.model_chunks"
 import "nn.model_forward"
@@ -177,7 +178,7 @@ fn _replica_parameter(source:*Parameter, ordinal:int, entries:*Vector<ReplicaPar
   for index = 0; index < entries.len; index++:
     let pair = vector.vector_get<ReplicaParameter>(entries, index)
     if pair.source == source: ret pair.copy
-  let copy = _own_parameter(nn.model_layers._placed_parameter_value(source,ordinal), source.trainable && !frozen, source.keep_fp32)
+  let copy = _own_parameter(nn.model_placement._placed_parameter_value(source,ordinal), source.trainable && !frozen, source.keep_fp32)
   if copy == 0: ret copy
   copy.dtype = source.dtype
   copy.keep_cpu = source.keep_cpu
@@ -196,7 +197,7 @@ fn _copy_model(source:*Module, ordinal:int, entries:*Vector<ReplicaParameter>, f
   if source.experts != 0: ret 0 as *Module
   if frozen && (source.kind == MODEL_LORA_LINEAR || source.kind == MODEL_QLORA_LINEAR):
     let merged = nn.model_forward.merge_lora(source)
-    if merged == 0 || place(merged,ordinal,source.dtype) != 0:
+    if merged == 0 || nn.model_placement.place(merged,ordinal,source.dtype) != 0:
       free_module(merged)
       ret 0 as *Module
     ret merged
@@ -356,7 +357,7 @@ fn _prepare_int8_affines(module:*Module, cpu:bool) -> int:
     if weight.q8_rows != 0 && weight.registrations == 1 && !weight.int8_dot:
       let packed:*char
       if weight.q8_output_rows && weight.q8_rows%32 == 0:
-        let host = nn.model_layers._device(weight.value,-1)
+        let host = nn.model_placement._device(weight.value,-1)
         defer tn_dyn_tensor_free(host)
         packed = tn_dyn_tensor_int8_pack_q8_profile(host,weight.q8_rows,weight.q8_columns,cpu as int)
       else:
@@ -496,7 +497,7 @@ fn _copy_forward_state(target:*Module, source:*Module) -> int:
     for i = 2; i < 4; i++:
       let state = vector.vector_get<Slot>(target.slots, i).parameter
       let peer = vector.vector_get<Slot>(source.slots, i).parameter
-      let moved = nn.model_layers._device(peer.value, target.ordinal)
+      let moved = nn.model_placement._device(peer.value, target.ordinal)
       if moved == 0: ret -1
       replace_parameter(state, moved)
   for i = 0; i < target.children.len; i++:
@@ -762,42 +763,20 @@ fn replace_parameter(parameter:*Parameter, value:*char):
   parameter.value = value
   tn_dyn_tensor_free(previous)
 
-// Convert unique tensors first. A failed conversion leaves the original model intact.
-fn place(module:*Module, ordinal:int, dtype:int) -> int:
-  if module == 0 || module.parent != 0 || ordinal < -1 || !nn.model_replication._precision(dtype): ret -1
-  if ordinal == module.ordinal && dtype == module.dtype: ret 0
-  if nn.model_layers.uses_routed_experts(module): ret -1
-  let states = nn.model_layers.state(module)
-  if states == 0: ret -1
-  defer nn.model_layers.free_state(states)
-  let staged = vector.vector_new<StateReplacement>()
-  if staged == 0: ret -1
-  defer nn.model_layers._free_replacements(staged)
-  for i = 0; i < states.len; i++:
-    let item = vector.vector_get<NamedState>(states, i)
-    if item.canonical != i: continue
-    // A placement change must include every registered alias.
-    if item.aliases != item.parameter.registrations: ret -1
-    let moved = nn.model_layers._placed_parameter_value(item.parameter,ordinal)
-    if moved == 0: ret -1
-    let value = moved
-    let target = parameter_target_precision(item.parameter, dtype)
-    if target != item.parameter.dtype:
-      value = tn_dyn_tensor_apply(MODEL_CAST, target, moved, 0 as *char, 0 as *char)
-      tn_dyn_tensor_free(moved)
-    if value == 0: ret -1
-    let entry = StateReplacement{parameter:item.parameter, value:value}
-    unsafe:
-      if vector.vector_push<StateReplacement>(staged, &entry) != 0:
-        tn_dyn_tensor_free(value)
-        ret -1
+fn _root(module:*Module) -> bool:
+  ret module != 0 && module.parent == 0
+
+fn _registrations(parameter:*Parameter) -> int:
+  ret parameter.registrations
+
+// All fallible work is complete before replacing the first owned tensor.
+fn _commit_placement(module:*Module, staged:*Vector<StateReplacement>, ordinal:int, dtype:int):
   for i = 0; i < staged.len; i++:
     let entry = vector.vector_get<StateReplacement>(staged, i)
     replace_parameter(entry.parameter, entry.value)
     entry.parameter.dtype = parameter_target_precision(entry.parameter, dtype)
     entry.value = 0 as *char
   _set_placement(module, ordinal, dtype)
-  ret 0
 
 fn precision(module:*Module) -> int:
   if module == 0: ret 0
@@ -849,7 +828,7 @@ fn _dropout(module:*Module, input:*char) -> *char:
     mask = tn_dyn_tensor_create(MODEL_FP32, rank, &dims[0], buffer as *char)
   defer tn_dyn_tensor_free(mask)
   if mask == 0: ret mask
-  let device_mask = nn.model_layers._device(mask, module.ordinal)
+  let device_mask = nn.model_placement._device(mask, module.ordinal)
   if device_mask == 0: ret device_mask
   defer tn_dyn_tensor_free(device_mask)
   let out = tn_dyn_tensor_apply(MODEL_MUL, module.dtype, input, device_mask, 0 as *char)

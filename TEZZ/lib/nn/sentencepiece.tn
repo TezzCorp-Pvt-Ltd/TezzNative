@@ -1,7 +1,7 @@
 // Llama SentencePiece and Qwen byte BPE metadata for GGUF and portable exports.
 import "nn.model"
 import "nn.training"
-import "nn.checkpoint"
+import "nn.archive_io"
 import "str"
 import "str.utf8"
 import "../hashmap.tn"
@@ -209,7 +209,7 @@ fn _read_text(archive:*Archive, size:int, gguf:bool, owner:*SentencePiece) -> st
     let text = _piece_text(owner,size+1)
     if text == 0: ret none
     if gguf: _read_gguf_bytes(archive,text,size)
-    else: nn.checkpoint._read(archive,text,size)
+    else: nn.archive_io._read(archive,text,size)
     text[size] = 0 as char
     if archive.failed || len(text as str) != size:
       if owner == 0: free(text)
@@ -445,7 +445,7 @@ fn _fill_gguf(tokenizer:*SentencePiece, file:*char, size:int, info:GGUFTokenizer
     let offset = info.fields[slot]
     if offset == 0 && slot == 1 && tokenizer.qwen2: continue
     if fseek(file,offset,0) != 0: ret false
-    let archive = nn.checkpoint._new_archive(file,size-offset)
+    let archive = nn.archive_io._new_archive(file,size-offset)
     for i = 0; i < tokenizer.size; i++:
       unsafe:
         let entry = &tokenizer.pieces[i]
@@ -461,7 +461,7 @@ fn _fill_gguf(tokenizer:*SentencePiece, file:*char, size:int, info:GGUFTokenizer
   if !_index(tokenizer): ret false
   if !tokenizer.qwen2: ret true
   if fseek(file,info.fields[3],0) != 0: ret false
-  let rules = nn.checkpoint._new_archive(file,size-info.fields[3])
+  let rules = nn.archive_io._new_archive(file,size-info.fields[3])
   unsafe: ret _read_gguf_merges(tokenizer,&rules,info)
 
 fn _read_metadata(archive:*Archive, entries:int, info:*GGUFTokenizer) -> Result<bool,int>:
@@ -471,7 +471,7 @@ fn _read_metadata(archive:*Archive, entries:int, info:*GGUFTokenizer) -> Result<
 
 fn _read_gguf_info(file:*char, size:int, info:*GGUFTokenizer) -> bool:
   if size < 16 || fseek(file,0,0) != 0: ret false
-  let archive = nn.checkpoint._new_archive(file,size)
+  let archive = nn.archive_io._new_archive(file,size)
   unsafe:
     if _gguf_int(&archive,4) != 1179993927: ret false
     let version = _gguf_int(&archive,4)
@@ -556,60 +556,60 @@ fn qwen3_gguf_spec(path:str) -> LlamaGGUFSpec:
 fn write_metadata(archive:*Archive, tokenizer:*SentencePiece):
   let size = tokenizer.size
   if tokenizer.qwen2: size = -size
-  nn.checkpoint._put(archive,size)
-  nn.checkpoint._put(archive,tokenizer.context)
-  nn.checkpoint._put(archive,tokenizer.bos)
-  nn.checkpoint._put(archive,tokenizer.eos)
-  nn.checkpoint._put(archive,tokenizer.unknown)
-  nn.checkpoint._put(archive,tokenizer.add_bos as int)
-  nn.checkpoint._put(archive,tokenizer.space_prefix as int)
+  nn.archive_io._put(archive,size)
+  nn.archive_io._put(archive,tokenizer.context)
+  nn.archive_io._put(archive,tokenizer.bos)
+  nn.archive_io._put(archive,tokenizer.eos)
+  nn.archive_io._put(archive,tokenizer.unknown)
+  nn.archive_io._put(archive,tokenizer.add_bos as int)
+  nn.archive_io._put(archive,tokenizer.space_prefix as int)
   unsafe:
     for i = 0; i < tokenizer.size && !archive.failed; i++:
       let entry = tokenizer.pieces[i]
-      nn.checkpoint._put(archive,entry.kind)
-      nn.checkpoint._put_float(archive,entry.score)
-      nn.checkpoint._put(archive,entry.size)
-      nn.checkpoint._write(archive,entry.text as *char,entry.size)
+      nn.archive_io._put(archive,entry.kind)
+      nn.archive_io._put_float(archive,entry.score)
+      nn.archive_io._put(archive,entry.size)
+      nn.archive_io._write(archive,entry.text as *char,entry.size)
     if tokenizer.qwen2:
-      nn.checkpoint._put(archive,tokenizer.merge_count)
+      nn.archive_io._put(archive,tokenizer.merge_count)
       for i = 0; i < tokenizer.merge_count*3 && !archive.failed; i++:
-        nn.checkpoint._put(archive,tokenizer.merges[i] as int)
+        nn.archive_io._put(archive,tokenizer.merges[i] as int)
 
 fn _read_metadata_body(archive:*Archive, tokenizer:*SentencePiece) -> bool:
-  tokenizer.context = nn.checkpoint._get(archive)
-  tokenizer.bos = nn.checkpoint._get(archive)
-  tokenizer.eos = nn.checkpoint._get(archive)
-  tokenizer.unknown = nn.checkpoint._get(archive)
-  let bos = nn.checkpoint._get(archive)
-  let prefix = nn.checkpoint._get(archive)
+  tokenizer.context = nn.archive_io._get(archive)
+  tokenizer.bos = nn.archive_io._get(archive)
+  tokenizer.eos = nn.archive_io._get(archive)
+  tokenizer.unknown = nn.archive_io._get(archive)
+  let bos = nn.archive_io._get(archive)
+  let prefix = nn.archive_io._get(archive)
   if bos < 0 || bos > 1 || prefix < 0 || prefix > 1: ret false
   tokenizer.add_bos = bos != 0
   tokenizer.space_prefix = prefix != 0
   for i = 0; i < tokenizer.size; i++:
     unsafe:
       let entry = &tokenizer.pieces[i]
-      entry.kind = nn.checkpoint._get(archive)
-      entry.score = nn.checkpoint._get_float(archive)
-      entry.size = nn.checkpoint._get(archive)
+      entry.kind = nn.archive_io._get(archive)
+      entry.score = nn.archive_io._get_float(archive)
+      entry.size = nn.archive_io._get(archive)
       entry.text = _read_text(archive,entry.size,false,tokenizer)
       if entry.text == 0: ret false
   if archive.failed || !_index(tokenizer): ret false
   if !tokenizer.qwen2: ret true
-  let merges = nn.checkpoint._get(archive)
+  let merges = nn.archive_io._get(archive)
   if merges < 1 || merges > _MERGE_LIMIT || merges > archive.remaining/24: ret false
   tokenizer.merge_count = merges
   unsafe:
     tokenizer.merges = malloc(merges*12) as *i32
     if tokenizer.merges == 0: ret false
     for i = 0; i < merges*3; i++:
-      let id = nn.checkpoint._get(archive)
+      let id = nn.archive_io._get(archive)
       if archive.failed || id < 0 || id >= tokenizer.size: ret false
       tokenizer.merges[i] = id as i32
   ret _start_bpe(tokenizer)
 
 fn read_metadata(archive:*Archive) -> *SentencePiece:
   let none = 0 as *SentencePiece
-  let size = nn.checkpoint._get(archive)
+  let size = nn.archive_io._get(archive)
   let qwen2 = size < 0
   if size < -_VOCAB_LIMIT: ret none
   if qwen2: size = -size

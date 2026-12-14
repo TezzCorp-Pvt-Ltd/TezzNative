@@ -208,10 +208,12 @@ fn _norm_squared(gradient:*char, result:*float) -> int:
 
 fn _finite_tensor(value:*char) -> int:
   if value == 0: ret 0
-  let square:float
+  // FP16, BF16 and FP32 values cannot overflow a binary64 sum at any
+  // supported tensor length. Avoid two tensor-sized FP64 temporaries.
+  let total:float
   unsafe:
-    if _norm_squared(value, &square) != 0: ret -1
-  if !(square >= 0.0 && square <= 1.7976931348623157e308): ret -2
+    if tn_dyn_tensor_reduce(_SUM,value,0 as *char,&total) != 0: ret -1
+  if !(total >= -1.7976931348623157e308 && total <= 1.7976931348623157e308): ret -2
   ret 0
 
 fn _gradient_norm(optimizer:*Optimizer, result:*float) -> int:
@@ -375,14 +377,12 @@ fn _commit_update(optimizer:*Optimizer, factor:float, validate:bool) -> int:
 fn _update_ready(optimizer:*Optimizer) -> bool:
   ret optimizer != 0 && optimizer.step < 9223372036854775807 && _current(optimizer)
 
+// A finite gradient can still overflow the destination, especially in FP16.
+// Validate staged values and moments before changing any live parameter.
 fn update(optimizer:*Optimizer) -> int:
   if !_update_ready(optimizer): ret -1
-  if optimizer.clip == 0.0: ret _commit_update(optimizer, 1.0, false)
-  let norm:float
-  unsafe:
-    if _gradient_norm(optimizer, &norm) != 0: ret -1
-  if norm <= optimizer.clip: ret _commit_update(optimizer, 1.0, false)
-  ret _commit_update(optimizer, optimizer.clip / norm, false)
+  if optimizer.clip == 0.0: ret _commit_update(optimizer,1.0,true)
+  ret update_scaled(optimizer,1.0)
 
 fn _scaled_factor(optimizer:*Optimizer, scale:float, factor:*float) -> int:
   if !_update_ready(optimizer) || factor == 0 || !(scale >= 1.0 && scale <= 3.4028234663852886e38): ret -1

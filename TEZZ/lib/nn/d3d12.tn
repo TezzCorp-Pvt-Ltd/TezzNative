@@ -1,4 +1,5 @@
 // Optional Direct3D 12 operations. Resident handles belong to the calling scope.
+import "nn.host_view"
 extern fn tn_d3d12_tensor_device_count() -> int
 extern fn tn_d3d12_tensor_begin(ordinal:int, staging_bytes:int) -> int
 extern fn tn_d3d12_tensor_stat(kind:int) -> int
@@ -96,6 +97,32 @@ fn upload(rows:int, columns:int, values:*f32, count:int) -> int:
 
 fn download(tensor:int, output:*f32, count:int) -> int:
   ret tn_d3d12_tensor_download(tensor,output,count)
+
+// The host packing allowance is separate from the device's resident budget.
+fn upload_view(view:HostMatrixView, scratch_bytes:int) -> int:
+  let count = nn.host_view.count(view,false)
+  if count < 1 || scratch_bytes < 0: ret -1
+  if nn.host_view._packed(view):
+    unsafe: ret upload(view.rows,view.columns,&view.data[view.offset],count)
+  if count > scratch_bytes/4: ret -1
+  let packed = malloc(count*4) as *f32
+  if packed == 0: ret -1
+  defer free(packed as *char)
+  nn.host_view._gather(view,packed)
+  ret upload(view.rows,view.columns,packed,count)
+
+fn download_view(tensor:int, view:HostMatrixView, scratch_bytes:int) -> int:
+  let count = nn.host_view.count(view,true)
+  if count < 1 || scratch_bytes < 0 || dim(tensor,0) != view.rows || dim(tensor,1) != view.columns: ret -1
+  if nn.host_view._packed(view):
+    unsafe: ret download(tensor,&view.data[view.offset],count)
+  if count > scratch_bytes/4: ret -1
+  let packed = malloc(count*4) as *f32
+  if packed == 0: ret -1
+  defer free(packed as *char)
+  if download(tensor,packed,count) != 0: ret -1
+  nn.host_view._scatter(packed,view)
+  ret 0
 
 fn free_tensor(tensor:int) -> int:
   ret tn_d3d12_tensor_free(tensor)

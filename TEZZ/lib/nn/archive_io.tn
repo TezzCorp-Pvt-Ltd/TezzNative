@@ -1,0 +1,178 @@
+// Shared checked little-endian stream for model, tokenizer and gradient archives.
+import "nn.model"
+import "str"
+
+extern fn tn_dyn_tensor_read_shape(t:*char, dims:*int) -> int
+extern fn tn_dyn_tensor_create(dtype:int, rank:int, dims:*int, values:*char) -> *char
+extern fn tn_dyn_tensor_file_f32(source:*char, count:int) -> *char
+extern fn tn_dyn_tensor_detach(t:*char) -> *char
+extern fn tn_dyn_tensor_tape_values(t:*char) -> *char
+extern fn tn_dyn_tensor_free(t:*char) -> int
+extern fn tn_tensor_storage_data(storage:*char) -> *char
+extern fn tn_tensor_storage_release(storage:*char) -> int
+
+let _FP32:int = 3
+
+struct Archive:
+  file:*char
+  checksum:u64
+  remaining:int
+  failed:bool
+  transfer:fn(int,*char,int)->int
+  context:int
+
+fn _new_archive(file:*char, remaining:int) -> Archive:
+  ret Archive{file:file, checksum:14695981039346656037 as u64, remaining:remaining}
+
+fn _new_stream_archive(transfer:fn(int,*char,int)->int, context:int, remaining:int) -> Archive:
+  let archive = _new_archive(0 as *char,remaining)
+  archive.transfer = transfer
+  archive.context = context
+  archive.failed = transfer == 0 || remaining < 0
+  ret archive
+
+fn _mix(archive:*Archive, bytes:*char, count:int):
+  let hash = archive.checksum
+  unsafe:
+    for i = 0; i < count; i++:
+      hash = (hash ^ ((bytes[i] as u8) as u64)) * (1099511628211 as u64)
+  archive.checksum = hash
+
+fn _write(archive:*Archive, data:*char, bytes:int):
+  if archive.failed || bytes == 0: ret
+  if data == 0 || bytes < 0:
+    archive.failed = true
+    ret
+  if archive.transfer != 0:
+    let transfer = archive.transfer
+    if bytes > archive.remaining || transfer(archive.context,data,bytes) != bytes:
+      archive.failed = true
+      ret
+    archive.remaining = archive.remaining-bytes
+  else if fwrite(data,1,bytes,archive.file) != bytes:
+    archive.failed = true
+    ret
+  _mix(archive, data, bytes)
+
+fn _read(archive:*Archive, data:*char, bytes:int):
+  if archive.failed || bytes == 0: ret
+  if data == 0 || bytes < 0 || bytes > archive.remaining:
+    archive.failed = true
+    ret
+  let received = 0
+  if archive.transfer != 0:
+    let transfer = archive.transfer
+    received = transfer(archive.context,data,bytes)
+  else: received = fread(data,1,bytes,archive.file)
+  if received != bytes:
+    archive.failed = true
+    ret
+  archive.remaining = archive.remaining - bytes
+  _mix(archive, data, bytes)
+
+fn _put(archive:*Archive, value:int):
+  let encoded:[u8;8]
+  for i = 0; i < 8; i++:
+    encoded[i] = ((value >> (8 * i)) & 255) as u8
+  unsafe:
+    _write(archive, (&encoded[0]) as *char, 8)
+
+fn _get(archive:*Archive) -> int:
+  let encoded:[u8;8]
+  unsafe:
+    _read(archive, (&encoded[0]) as *char, 8)
+  if archive.failed: ret 0
+  let result = 0
+  for i = 0; i < 8; i++:
+    result = result | ((encoded[i] as int) << (8 * i))
+  ret result
+
+fn _put_float(archive:*Archive, value:float):
+  unsafe:
+    _put(archive, *((&value) as *int))
+
+fn _get_float(archive:*Archive) -> float:
+  let bits = _get(archive)
+  unsafe:
+    ret *((&bits) as *float)
+
+fn _put_name(archive:*Archive, name:str):
+  let size = str.str_len(name)
+  _put(archive, size)
+  _write(archive, name as *char, size)
+
+fn _check_name(archive:*Archive, name:str) -> bool:
+  let size = _get(archive)
+  if archive.failed || size != str.str_len(name) || size > archive.remaining: ret false
+  let raw = malloc(size)
+  if raw == 0: ret false
+  defer free(raw)
+  _read(archive, raw, size)
+  if archive.failed: ret false
+  unsafe:
+    for i = 0; i < size; i++:
+      if raw[i] != name[i]: ret false
+  ret true
+
+fn _width(dtype:int) -> int:
+  if dtype == _FP32: ret 4
+  ret 2
+
+fn _put_tensor(archive:*Archive, value:*char, dtype:int):
+  let host = tn_dyn_tensor_detach(value)
+  if host == 0:
+    archive.failed = true
+    ret
+  defer tn_dyn_tensor_free(host)
+  let placed = nn.model._device(host, -1)
+  if placed == 0:
+    archive.failed = true
+    ret
+  defer tn_dyn_tensor_free(placed)
+  let dims:[int;8]
+  unsafe:
+    let rank = tn_dyn_tensor_read_shape(placed, &dims[0])
+    _put(archive, dtype)
+    _put(archive, rank)
+    for axis = 0; axis < rank; axis++:
+      _put(archive, dims[axis])
+  let storage = tn_dyn_tensor_tape_values(placed)
+  if storage == 0:
+    archive.failed = true
+    ret
+  defer tn_tensor_storage_release(storage)
+  _write(archive, tn_tensor_storage_data(storage), nn.model._size(placed) * _width(dtype))
+
+fn _get_tensor(archive:*Archive, rank:int, dims:*int, dtype:int, device:int, mapped:bool) -> *char:
+  if rank < 0 || rank > 8 || (rank > 0 && dims == 0): ret 0 as *char
+  if dtype != _FP32 && dtype != nn.model.fp16() && dtype != nn.model.bf16(): ret 0 as *char
+  if mapped && (device != -1 || dtype != _FP32): ret 0 as *char
+  if _get(archive) != dtype || _get(archive) != rank || archive.failed: ret 0 as *char
+  let count = 1
+  unsafe:
+    for axis = 0; axis < rank; axis++:
+      let extent = _get(archive)
+      if extent < 0 || extent != dims[axis] || (extent != 0 && count > 9223372036854775807/extent): ret 0 as *char
+      count = count * extent
+  if count > archive.remaining/_width(dtype): ret 0 as *char
+  let bytes = count * _width(dtype)
+  if archive.failed || bytes > archive.remaining: ret 0 as *char
+  if mapped:
+    let tensor = tn_dyn_tensor_file_f32(0 as *char,count)
+    if tensor == 0: ret 0 as *char
+    let storage = tn_dyn_tensor_tape_values(tensor)
+    if storage != 0:
+      _read(archive,tn_tensor_storage_data(storage),bytes)
+      tn_tensor_storage_release(storage)
+      if !archive.failed: ret tensor
+    tn_dyn_tensor_free(tensor)
+    ret 0 as *char
+  let payload = malloc(bytes + 1)
+  if payload == 0: ret 0 as *char
+  defer free(payload)
+  _read(archive, payload, bytes)
+  if archive.failed: ret 0 as *char
+  let host = tn_dyn_tensor_create(dtype, rank, dims, payload)
+  if host == 0 || device < 0: ret host
+  defer tn_dyn_tensor_free(host)
+  ret nn.model._device(host, device)

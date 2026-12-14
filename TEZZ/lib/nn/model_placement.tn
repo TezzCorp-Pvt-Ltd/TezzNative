@@ -1,0 +1,91 @@
+// Placement policy and temporary storage. Only model_state adopts staged values.
+import "../vector.tn"
+import "tzgpu"
+import "nn.model_types"
+import "nn.model_state"
+import "nn.model_layers"
+import "nn.model_replication"
+
+extern fn tn_dyn_tensor_device(t:*char) -> int
+extern fn tn_dyn_tensor_apply(op:int, dtype:int, a:*char, b:*char, c:*char) -> *char
+extern fn tn_dyn_tensor_int8_canonical(packed:*char, inner:int, columns:int) -> *char
+extern fn tn_dyn_tensor_retain(t:*char) -> *char
+extern fn tn_dyn_tensor_detach(t:*char) -> *char
+extern fn tn_dyn_tensor_transfer(t:*char, cuda:int, ordinal:int) -> *char
+extern fn tn_dyn_tensor_free(t:*char) -> int
+extern fn tn_tensor_budget_begin(host_bytes:int, cuda_bytes:int) -> int
+extern fn tn_tensor_budget_end(peaks:*int) -> int
+
+// An empty model and a parameterless layer never attempt a tensor transfer.
+fn valid_device(ordinal:int) -> bool:
+  ret ordinal == -1 || (ordinal >= 0 && ordinal < tzgpu.tz_cuda_device_count())
+
+fn _device(t:*char, ordinal:int) -> *char:
+  let source = tn_dyn_tensor_device(t)
+  if source == ordinal: ret tn_dyn_tensor_retain(t)
+  if ordinal < 0: ret tn_dyn_tensor_transfer(t, 0, -1)
+  ret tn_dyn_tensor_transfer(t, 1, ordinal)
+
+fn _placed_parameter_value(parameter:*Parameter, ordinal:int) -> *char:
+  let target = nn.model_state.parameter_target_device(parameter,ordinal)
+  let plain = tn_dyn_tensor_detach(nn.model_state.parameter_value(parameter))
+  if plain == 0: ret plain
+  defer tn_dyn_tensor_free(plain)
+  // CUDA consumes the canonical packed format. Host replicas can reuse tiles.
+  if target >= 0 && nn.model_state._int8_dot(parameter) && nn.model_replication._rank(plain) == 2:
+    let canonical = tn_dyn_tensor_int8_canonical(plain,nn.model_state._q8_rows(parameter),nn.model_state._q8_columns(parameter))
+    defer tn_dyn_tensor_free(canonical)
+    if canonical == 0: ret canonical
+    ret _device(canonical,target)
+  ret _device(plain,target)
+
+// Convert unique tensors first. A failed conversion leaves the original model intact.
+fn place(module:*Module, ordinal:int, dtype:int) -> int:
+  if module == 0 || !nn.model_state._root(module) || !valid_device(ordinal) || !nn.model_replication._precision(dtype): ret -1
+  if ordinal == nn.model_state.device(module) && dtype == nn.model_state.precision(module): ret 0
+  if nn.model_layers.uses_routed_experts(module): ret -1
+  let states = nn.model_layers.state(module)
+  if states == 0: ret -1
+  defer nn.model_layers.free_state(states)
+  let staged = vector.vector_new<StateReplacement>()
+  if staged == 0: ret -1
+  defer nn.model_layers._free_replacements(staged)
+  for i = 0; i < states.len; i++:
+    let item = vector.vector_get<NamedState>(states, i)
+    if item.canonical != i: continue
+    // A placement change must include every registered alias.
+    if item.aliases != nn.model_state._registrations(item.parameter): ret -1
+    let moved = _placed_parameter_value(item.parameter,ordinal)
+    if moved == 0: ret -1
+    let value = moved
+    let target = nn.model_state.parameter_target_precision(item.parameter, dtype)
+    if target != nn.model_state.parameter_precision(item.parameter):
+      value = tn_dyn_tensor_apply(MODEL_CAST, target, moved, 0 as *char, 0 as *char)
+      tn_dyn_tensor_free(moved)
+    if value == 0: ret -1
+    let entry = StateReplacement{parameter:item.parameter, value:value}
+    unsafe:
+      if vector.vector_push<StateReplacement>(staged, &entry) != 0:
+        tn_dyn_tensor_free(value)
+        ret -1
+  nn.model_state._commit_placement(module,staged,ordinal,dtype)
+  ret 0
+
+// The transfer budget includes newly allocated weights and conversion buffers.
+// Storage already resident on the device remains owned by its current scope.
+fn place_with_cuda_budget(module:*Module, ordinal:int, dtype:int, bytes:int) -> int:
+  if bytes < -1: ret -1
+  if ordinal < 0 || bytes == -1: ret place(module,ordinal,dtype)
+  if tn_tensor_budget_begin(-1,bytes) != 0: ret -1
+  let status = place(module,ordinal,dtype)
+  let peaks:[int;2]
+  unsafe: tn_tensor_budget_end(&peaks[0])
+  ret status
+
+// Apply the device-wide ceiling before uploading model weights.
+fn place_for_inference(module:*Module, ordinal:int, dtype:int, vram_percent:int) -> int:
+  if vram_percent < 0 || vram_percent > 95: ret -1
+  if ordinal < 0 || vram_percent == 0: ret place(module,ordinal,dtype)
+  let limit = tzgpu.cuda_tensor_headroom(ordinal,vram_percent)
+  if limit < 0: ret -1
+  ret place_with_cuda_budget(module,ordinal,dtype,limit)

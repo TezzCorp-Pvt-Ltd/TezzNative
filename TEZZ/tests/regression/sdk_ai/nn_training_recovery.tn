@@ -1,0 +1,222 @@
+import "nn.model"
+import "nn.training"
+import "nn.checkpoint"
+import "tztensor"
+import "tzautodiff"
+import "io"
+import "str"
+import "../../../lib/vector.tn"
+
+extern fn get_env(name:str) -> str
+extern fn tn_dyn_tensor_device(t:*char) -> int
+extern fn tn_dyn_tensor_detach(t:*char) -> *char
+extern fn tn_dyn_tensor_free(t:*char) -> int
+extern fn tn_dyn_tensor_adjoint_buffer(t:*char) -> *char
+extern fn tn_dyn_tensor_apply(op:int, dtype:int, a:*char, b:*char, c:*char) -> *char
+extern fn tn_tensor_budget_begin(host_bytes:int, cuda_bytes:int) -> int
+extern fn tn_tensor_budget_end(peaks:*int) -> int
+
+fn linear_model() -> *Module:
+    let raw:[[f32;2];2] = [[0.5,-0.25],[0.125,0.75]]
+    let offset:[f32;2] = [0.125,-0.25]
+    let w = tensor_from_array(raw)
+    let b = tensor_from_array(offset)
+    defer tensor_free(w)
+    defer tensor_free(b)
+    let ws = tensor_export_f32(w)
+    let bs = tensor_export_f32(b)
+    defer tztensor.tensor_free(ws)
+    defer tztensor.tensor_free(bs)
+    let weight = nn.model.parameter(ws,true)
+    let bias = nn.model.parameter(bs,true)
+    defer nn.model.parameter_release(weight)
+    defer nn.model.parameter_release(bias)
+    ret nn.model.linear(weight,bias)
+
+fn sample(target:bool, device:int) -> int:
+    let raw:[[f32;2];2] = [[1.0,2.0],[-2.0,1.0]]
+    if target:
+        raw[0][0] = 0.0
+        raw[0][1] = 1.0
+        raw[1][0] = -1.0
+        raw[1][1] = 0.0
+    let host = tensor_from_array(raw)
+    defer tensor_free(host)
+    if device == -1: ret tensor_export_f32(host)
+    let gpu = tensor_cuda(host,device)
+    defer tensor_free(gpu)
+    ret tensor_export_f32(gpu)
+
+extern fn tn_dyn_tensor_tape_values(t:*char) -> *char
+extern fn tn_tensor_storage_data(storage:*char) -> *char
+extern fn tn_tensor_storage_release(storage:*char) -> int
+
+fn matches(tensor:*char, expected:*f32, size:int) -> bool:
+    if tensor == 0 || nn.model._size(tensor) != size: ret false
+    // Read back a detached value. The original GPU tape must stay live.
+    let plain = tn_dyn_tensor_detach(tensor)
+    if plain == 0: ret false
+    defer tn_dyn_tensor_free(plain)
+    let host = nn.model._device(plain,-1)
+    if host == 0: ret false
+    defer tn_dyn_tensor_free(host)
+    let storage = tn_dyn_tensor_tape_values(host)
+    if storage == 0: ret false
+    defer tn_tensor_storage_release(storage)
+    unsafe:
+        let values = tn_tensor_storage_data(storage) as *f32
+        if values == 0: ret false
+        for i = 0; i < size; i++:
+            let delta = values[i]-expected[i]
+            if !(delta >= -0.000003 && delta <= 0.000003): ret false
+    ret true
+
+// X W + b and gradients of sum((X W + b - Y)^2)/4, independently
+// evaluated with scalar arithmetic. Check gradients before applying AdamW.
+fn first_step(opt:*Optimizer, x:int, y:int) -> int:
+    if nn.model.zero_and_track(opt.module) != 0: ret 1
+    defer tzautodiff.autodiff_reset()
+    let logits = nn.model.forward(opt.module,x)
+    if logits == 0: ret 2
+    defer tztensor.tensor_free(logits)
+    let raw = tztensor._compiler_f32_import(logits,2)
+    let labels = tztensor._compiler_f32_import(y,2)
+    defer tn_dyn_tensor_free(raw)
+    defer tn_dyn_tensor_free(labels)
+    let expected:[f32;4] = [0.875,1.0,-0.75,1.0]
+    unsafe:
+        if !matches(raw,&expected[0],4): ret 3
+    let loss:*char
+    unsafe: loss = tn_dyn_tensor_apply(150,3,raw,labels,0 as *char)
+    if loss == 0: ret 4
+    defer tn_dyn_tensor_free(loss)
+    unsafe:
+        if tztensor._compiler_f32_record(loss,raw,labels,0 as *char,150) != 0 || tztensor._compiler_f32_backprop(loss) != 0: ret 5
+    let grad:[f32;6] = [0.1875,-1.0,1.0,0.5,0.5625,0.5]
+    for i = 0; i < 2; i++:
+        let entry = vector.vector_get<OptimizerEntry>(opt.entries,i)
+        let gradient = tn_dyn_tensor_adjoint_buffer(nn.model.parameter_value(entry.parameter))
+        defer tn_dyn_tensor_free(gradient)
+        unsafe:
+            if !matches(gradient,&grad[4*i],4-2*i): ret 6+i
+    if nn.training.update(opt) != 0: ret 8
+    ret 0
+
+fn state_ok(opt:*Optimizer, step:int, ordinal:int) -> bool:
+    // m = 0.5*m + 0.5*g, v = 0.75*v + 0.25*g*g. Decoupled decay
+    // is applied to the old value before the bias-corrected Adam step.
+    let value:[f32;6] = [0.374381666,-0.12468875,-0.000155,0.624065,-0.000154028,-0.374685]
+    let first:[f32;6] = [0.09375,-0.5,0.5,0.25,0.28125,0.25]
+    let second:[f32;6] = [0.0087890625,0.25,0.25,0.0625,0.0791015625,0.0625]
+    if step == 2:
+        value = [0.355103744,-0.008435757,-0.110358866,0.560115356,-0.113239914,-0.46570448]
+        first = [0.01489059,-0.562189687,0.499690729,0.1240675,0.29683632,0.18687844]
+        second = [0.0076148,0.2849624,0.24984546,0.04687587,0.08372815,0.05070394]
+    if opt.step != step || opt.entries.len != 2: ret false
+    for i = 0; i < 2; i++:
+        let entry = vector.vector_get<OptimizerEntry>(opt.entries,i)
+        let parameter = nn.model.parameter_value(entry.parameter)
+        if entry.steps != step || tn_dyn_tensor_device(parameter) != ordinal: ret false
+        if tn_dyn_tensor_device(entry.first) != ordinal || tn_dyn_tensor_device(entry.second) != ordinal: ret false
+        unsafe:
+            if !matches(parameter,&value[4*i],4-2*i): ret false
+            if !matches(entry.first,&first[4*i],4-2*i): ret false
+            if !matches(entry.second,&second[4*i],4-2*i): ret false
+    ret true
+
+// Frozen CPU checkpoint from TezzNative 86b2bced, after the first step.
+// SHA-256 12a1a0e9cd1b23c529d14f102d44e63dbd71a3c023431cec559d6adcf555a28a
+fn historical(path:str) -> bool:
+    let hex = "544e4e434b5054310100000000000000c072206cccbb6712030000000000000001000000000000000100000000000000000000000000000007000000000000005b000000000000002a000000000000000000000000003040030000000000000002000000000000000100000000000000020000000000000000000000000000000200000000000000000000000000c03f7b14ae47e17a843f000000000000e03f000000000000e83ff168e388b5f8e43e0000000000000000000000000000f03f0600000000000000776569676874000000000000000001000000000000000300000000000000020000000000000002000000000000000200000000000000f4aebf3ed05cffbd008822b9b9c21f3f04000000000000006269617301000000000000000100000000000000030000000000000001000000000000000200000000000000008221b9b6d6bfbe000000000000000001000000000000000300000000000000010000000000000004000000000000000000c03d000000bf0000003f0000803e0300000000000000010000000000000004000000000000000000103c0000803e0000803e0000803d000000000000000001000000000000000300000000000000010000000000000002000000000000000000903e0000803e0300000000000000010000000000000002000000000000000000a23d0000803d9437fe9e28583114"
+    let data:[u8;514]
+    unsafe:
+        for i = 0; i < 1028; i++:
+            let n = hex[i] as int - 48
+            if n > 9: n = n-39
+            if i%2 == 0: data[i/2] = (n*16) as u8
+            else: data[i/2] = (data[i/2] as int+n) as u8
+        let file = io.file_open(path,"wb")
+        if file == 0: ret false
+        let count = io.file_write(file,(&data[0]) as *char,514)
+        ret io.file_close(file) == 0 && count == 514
+
+fn recovery(device:int, x:int, y:int) -> int:
+    let path = "nn-v1-recovery.ckpt"
+    if !historical(path): ret 1
+    defer io.file_delete(path)
+    let model = linear_model()
+    defer nn.model.free_module(model)
+    if nn.model.place(model,device,nn.model.fp32()) != 0: ret 2
+    let opt = nn.training.optimizer(model,nn.training.adamw(0.125,0.5,0.75,0.00001,0.01),0.0)
+    if opt == 0: ret 3
+    defer nn.training.free_optimizer(opt)
+    let code = first_step(opt,x,y)
+    if code != 0: ret 10+code
+    if !state_ok(opt,1,device): ret 4
+    if nn.training.train_mean_squared_error(opt,x,y) != 0 || !state_ok(opt,2,device): ret 5
+    let progress = Progress{epoch:99}
+    let peaks:[int;2]
+    unsafe:
+        if tn_tensor_budget_begin(16,16) != 0: ret 6
+        let status = nn.checkpoint.load(path,opt,&progress)
+        tn_tensor_budget_end(&peaks[0])
+        if status != -1 || progress.epoch != 99 || !state_ok(opt,2,device): ret 7
+        if nn.checkpoint.load(path,opt,&progress) != 0 || !state_ok(opt,1,device): ret 8
+    if progress.epoch != 7 || progress.sample != 91 || progress.random_state != 42 || progress.loss_scale != 16.0 || progress.finite_steps != 3: ret 9
+    if nn.training.train_mean_squared_error(opt,x,y) != 0 || !state_ok(opt,2,device): ret 19
+    ret 0
+
+fn overflow(device:int, x:int, y:int) -> int:
+    let model = linear_model()
+    defer nn.model.free_module(model)
+    if nn.model.place(model,device,nn.model.fp16()) != 0: ret 1
+    let opt = nn.training.optimizer(model,nn.training.sgd(10000000000.0,0.0,0.0),0.0)
+    if opt == 0: ret 2
+    defer nn.training.free_optimizer(opt)
+    let entry = vector.vector_get<OptimizerEntry>(opt.entries,0)
+    let old = nn.model.parameter_value(entry.parameter)
+    if nn.training.train_mean_squared_error(opt,x,y) != -2: ret 3
+    if opt.step != 0 || entry.steps != 0 || nn.model.parameter_value(entry.parameter) != old: ret 4
+    vector.vector_get<Group>(opt.groups,0).rate = 0.125
+    if nn.training.train_mean_squared_error(opt,x,y) != 0 || opt.step != 1: ret 5
+    ret 0
+
+fn placement(device:int) -> int:
+    let empty = nn.model.relu()
+    defer nn.model.free_module(empty)
+    let missing = tensor_cuda_count()
+    if missing < 0: missing = 0
+    if nn.model.place(empty,missing,nn.model.fp32()) != -1 || nn.model.device(empty) != -1: ret 1
+    if nn.model.replica(empty,missing) != 0 || nn.model.inference_replica(empty,missing) != 0: ret 2
+    let model = linear_model()
+    defer nn.model.free_module(model)
+    let states = nn.model.state(model)
+    if states == 0: ret 3
+    defer nn.model.free_state(states)
+    let weight = vector.vector_get<NamedState>(states,0).parameter
+    let original = nn.model.parameter_value(weight)
+    let second = nn.model.sequential()
+    if nn.model.register(second,"alias",weight) != 0: ret 4
+    let refused = nn.model.place(model,device,nn.model.fp16())
+    nn.model.free_module(second)
+    if refused != -1 || nn.model.parameter_value(weight) != original: ret 5
+    if device >= 0:
+        if nn.model.place_with_cuda_budget(model,device,nn.model.fp32(),16) != -1: ret 6
+        if nn.model.device(model) != -1 || nn.model.parameter_value(weight) != original: ret 7
+    if nn.model.place(model,device,nn.model.fp16()) != 0 || nn.model.parameter_precision(weight) != nn.model.fp16(): ret 8
+    ret 0
+
+fn main() -> int:
+    let device = -1
+    if str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"),"1") != 0: device = 0
+    let result = placement(device)
+    if result != 0: ret result
+    let x = sample(false,device)
+    let y = sample(true,device)
+    defer tztensor.tensor_free(x)
+    defer tztensor.tensor_free(y)
+    result = recovery(device,x,y)
+    if result != 0: ret 20+result
+    result = overflow(device,x,y)
+    if result != 0: ret 50+result
+    ret 0

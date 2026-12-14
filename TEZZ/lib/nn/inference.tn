@@ -1,7 +1,7 @@
 // Versioned inference graph and weights archive. Training checkpoints have a separate format.
 import "nn.model"
 import "nn.training"
-import "nn.checkpoint"
+import "nn.archive_io"
 import "nn.spatial"
 import "nn.sentencepiece"
 import "nn.q8"
@@ -51,41 +51,41 @@ struct InferenceLoadOptions:
   cpu_fallback:bool
 
 fn _write_layout(archive:*Archive, layer:InferenceLayout):
-  nn.checkpoint._put(archive,layer.kind)
-  nn.checkpoint._put(archive,layer.dtype)
-  nn.checkpoint._put(archive,layer.compute_dtype)
-  nn.checkpoint._put(archive,layer.p0)
-  nn.checkpoint._put(archive,layer.p1)
-  nn.checkpoint._put(archive,layer.p2)
-  nn.checkpoint._put(archive,layer.dilation)
-  nn.checkpoint._put_float(archive,layer.epsilon)
-  nn.checkpoint._put_float(archive,layer.momentum)
-  nn.checkpoint._put(archive,layer.seed)
-  nn.checkpoint._put(archive,layer.spatial.groups)
+  nn.archive_io._put(archive,layer.kind)
+  nn.archive_io._put(archive,layer.dtype)
+  nn.archive_io._put(archive,layer.compute_dtype)
+  nn.archive_io._put(archive,layer.p0)
+  nn.archive_io._put(archive,layer.p1)
+  nn.archive_io._put(archive,layer.p2)
+  nn.archive_io._put(archive,layer.dilation)
+  nn.archive_io._put_float(archive,layer.epsilon)
+  nn.archive_io._put_float(archive,layer.momentum)
+  nn.archive_io._put(archive,layer.seed)
+  nn.archive_io._put(archive,layer.spatial.groups)
   for axis = 0; axis < 3; axis++:
-    nn.checkpoint._put(archive,layer.spatial.padding[axis])
-    nn.checkpoint._put(archive,layer.spatial.stride[axis])
-    nn.checkpoint._put(archive,layer.spatial.dilation[axis])
-    nn.checkpoint._put(archive,layer.spatial.output_padding[axis])
+    nn.archive_io._put(archive,layer.spatial.padding[axis])
+    nn.archive_io._put(archive,layer.spatial.stride[axis])
+    nn.archive_io._put(archive,layer.spatial.dilation[axis])
+    nn.archive_io._put(archive,layer.spatial.output_padding[axis])
 
 fn _read_layout(archive:*Archive) -> InferenceLayout:
   let layer:InferenceLayout
-  layer.kind = nn.checkpoint._get(archive)
-  layer.dtype = nn.checkpoint._get(archive)
-  layer.compute_dtype = nn.checkpoint._get(archive)
-  layer.p0 = nn.checkpoint._get(archive)
-  layer.p1 = nn.checkpoint._get(archive)
-  layer.p2 = nn.checkpoint._get(archive)
-  layer.dilation = nn.checkpoint._get(archive)
-  layer.epsilon = nn.checkpoint._get_float(archive)
-  layer.momentum = nn.checkpoint._get_float(archive)
-  layer.seed = nn.checkpoint._get(archive)
-  layer.spatial.groups = nn.checkpoint._get(archive)
+  layer.kind = nn.archive_io._get(archive)
+  layer.dtype = nn.archive_io._get(archive)
+  layer.compute_dtype = nn.archive_io._get(archive)
+  layer.p0 = nn.archive_io._get(archive)
+  layer.p1 = nn.archive_io._get(archive)
+  layer.p2 = nn.archive_io._get(archive)
+  layer.dilation = nn.archive_io._get(archive)
+  layer.epsilon = nn.archive_io._get_float(archive)
+  layer.momentum = nn.archive_io._get_float(archive)
+  layer.seed = nn.archive_io._get(archive)
+  layer.spatial.groups = nn.archive_io._get(archive)
   for axis = 0; axis < 3; axis++:
-    layer.spatial.padding[axis] = nn.checkpoint._get(archive)
-    layer.spatial.stride[axis] = nn.checkpoint._get(archive)
-    layer.spatial.dilation[axis] = nn.checkpoint._get(archive)
-    layer.spatial.output_padding[axis] = nn.checkpoint._get(archive)
+    layer.spatial.padding[axis] = nn.archive_io._get(archive)
+    layer.spatial.stride[axis] = nn.archive_io._get(archive)
+    layer.spatial.dilation[axis] = nn.archive_io._get(archive)
+    layer.spatial.output_padding[axis] = nn.archive_io._get(archive)
   ret layer
 
 fn _write_graph_name(archive:*Archive, name:str):
@@ -93,15 +93,15 @@ fn _write_graph_name(archive:*Archive, name:str):
   if size < 1 || size > GRAPH_MAX_NAME:
     archive.failed = true
     ret
-  nn.checkpoint._put_name(archive,name)
+  nn.archive_io._put_name(archive,name)
 
 fn _read_graph_name(archive:*Archive) -> str:
-  let size = nn.checkpoint._get(archive)
+  let size = nn.archive_io._get(archive)
   if archive.failed || size < 1 || size > GRAPH_MAX_NAME || size > archive.remaining: ret 0 as str
   unsafe:
     let name = malloc(size+1) as *char
     if name == 0: ret 0 as str
-    nn.checkpoint._read(archive,name,size)
+    nn.archive_io._read(archive,name,size)
     name[size] = 0 as char
     if archive.failed || str.str_len(name as str) != size:
       free(name)
@@ -109,11 +109,11 @@ fn _read_graph_name(archive:*Archive) -> str:
     ret name as str
 
 fn _write_packed_q8(archive:*Archive, data:*char, rows:int, columns:int, encoding:int):
-  nn.checkpoint._put(archive,encoding)
-  nn.checkpoint._put(archive,2)
-  nn.checkpoint._put(archive,rows)
-  nn.checkpoint._put(archive,columns)
-  nn.checkpoint._write(archive,data,nn.q8.payload_bytes(rows,columns))
+  nn.archive_io._put(archive,encoding)
+  nn.archive_io._put(archive,2)
+  nn.archive_io._put(archive,rows)
+  nn.archive_io._put(archive,columns)
+  nn.archive_io._write(archive,data,nn.q8.payload_bytes(rows,columns))
 
 fn _write_q8(archive:*Archive, value:*char) -> bool:
   let dims:[int;8]
@@ -138,7 +138,7 @@ fn _write_stored_q8(archive:*Archive, parameter:*Parameter, state:*GraphState):
   if !state.q8 || nn.model._inference_int8(parameter) || (output_rows && !state.source_q8):
     let dense = nn.model._dense_parameter(parameter,-1)
     defer tn_dyn_tensor_free(dense)
-    if !state.q8 || state.source_q8 || !_write_q8(archive,dense): nn.checkpoint._put_tensor(archive,dense,nn.model.fp32())
+    if !state.q8 || state.source_q8 || !_write_q8(archive,dense): nn.archive_io._put_tensor(archive,dense,nn.model.fp32())
     ret
   let shape:[int;8]
   let storage = tn_dyn_tensor_tape_values(nn.model.parameter_value(parameter))
@@ -155,35 +155,35 @@ fn _write_parameter(archive:*Archive, state:*GraphState, parameter:*Parameter):
   let table = state.parameters
   for i = 0; i < table.len; i++:
     if vector.vector_get<GraphParameter>(table,i).parameter == parameter:
-      nn.checkpoint._put(archive,i)
+      nn.archive_io._put(archive,i)
       ret
   let value = nn.model.parameter_value(parameter)
   let dtype = nn.model.parameter_precision(parameter)
   let count = nn.model._size(value)
-  if count < 1 || count > GRAPH_MAX_TENSOR_BYTES / nn.checkpoint._width(dtype):
+  if count < 1 || count > GRAPH_MAX_TENSOR_BYTES / nn.archive_io._width(dtype):
     archive.failed = true
     ret
-  nn.checkpoint._put(archive,table.len)
+  nn.archive_io._put(archive,table.len)
   let entry = GraphParameter{parameter:parameter}
   unsafe:
     if vector.vector_push<GraphParameter>(table,&entry) != 0:
       archive.failed = true
       ret
-  nn.checkpoint._put(archive,nn.model._inference_keep_fp32(parameter) as int)
+  nn.archive_io._put(archive,nn.model._inference_keep_fp32(parameter) as int)
   if nn.model._inference_q8(parameter): _write_stored_q8(archive,parameter,state)
   else if !state.q8 || state.source_q8 || dtype != nn.model.fp32() || !_write_q8(archive,value):
-    nn.checkpoint._put_tensor(archive,value,dtype)
+    nn.archive_io._put_tensor(archive,value,dtype)
 
 fn _read_tensor_payload(archive:*Archive, dtype:int, rank:int, dims:*int, count:int, q8:bool) -> *char:
   let none = 0 as *char
-  let bytes = count * nn.checkpoint._width(dtype)
+  let bytes = count * nn.archive_io._width(dtype)
   if q8: bytes = nn.q8.payload_bytes(dims[0],dims[1])
   if archive.failed || bytes < 1 || bytes > archive.remaining: ret none
   unsafe:
     let payload = malloc(bytes)
     if payload == 0: ret none
     defer free(payload)
-    nn.checkpoint._read(archive,payload,bytes)
+    nn.archive_io._read(archive,payload,bytes)
     if archive.failed: ret none
     if q8: ret nn.q8.create(payload,dims[0],dims[1])
     ret tn_dyn_tensor_create(dtype,rank,dims,payload)
@@ -191,12 +191,12 @@ fn _read_tensor_payload(archive:*Archive, dtype:int, rank:int, dims:*int, count:
 fn _read_parameter(archive:*Archive, state:*GraphState) -> *Parameter:
   let none = 0 as *Parameter
   let table = state.parameters
-  let index = nn.checkpoint._get(archive)
+  let index = nn.archive_io._get(archive)
   if archive.failed || index < 0 || index > table.len: ret none
   if index < table.len: ret vector.vector_get<GraphParameter>(table,index).parameter
-  let keep = nn.checkpoint._get(archive)
-  let dtype = nn.checkpoint._get(archive)
-  let rank = nn.checkpoint._get(archive)
+  let keep = nn.archive_io._get(archive)
+  let dtype = nn.archive_io._get(archive)
+  let rank = nn.archive_io._get(archive)
   let output_rows = dtype == _Q8_OUTPUT_ROWS
   let q8 = dtype == _Q8_F32 || output_rows
   if q8:
@@ -205,9 +205,9 @@ fn _read_parameter(archive:*Archive, state:*GraphState) -> *Parameter:
   if (keep != 0 && keep != 1) || !nn.model._precision(dtype) || rank < 0 || rank > 8: ret none
   let dims:[int;8]
   let count = 1
-  let width = nn.checkpoint._width(dtype)
+  let width = nn.archive_io._width(dtype)
   for axis = 0; axis < rank; axis++:
-    let extent = nn.checkpoint._get(archive)
+    let extent = nn.archive_io._get(archive)
     if extent < 1 || extent > GRAPH_MAX_TENSOR_BYTES / width / count: ret none
     dims[axis] = extent
     count = count * extent
@@ -239,12 +239,12 @@ fn _write_node(archive:*Archive, state:*GraphState, module:*Module, depth:int):
     ret
   nn.model.free_module(checked)
   _write_layout(archive,layout)
-  nn.checkpoint._put(archive,slots.len)
+  nn.archive_io._put(archive,slots.len)
   for i = 0; i < slots.len && !archive.failed; i++:
     let slot = vector.vector_get<Slot>(slots,i)
     _write_graph_name(archive,slot.name)
     _write_parameter(archive,state,slot.parameter)
-  nn.checkpoint._put(archive,children.len)
+  nn.archive_io._put(archive,children.len)
   for i = 0; i < children.len && !archive.failed; i++:
     let child = vector.vector_get<Child>(children,i)
     _write_graph_name(archive,child.name)
@@ -259,7 +259,7 @@ fn _free_slots(slots:*Vector<Slot>):
 fn _read_layer(archive:*Archive, state:*GraphState) -> *Module:
   let none = 0 as *Module
   let layout = _read_layout(archive)
-  let count = nn.checkpoint._get(archive)
+  let count = nn.archive_io._get(archive)
   if archive.failed || count < 0 || count != nn.model._inference_slot_count(layout.kind): ret none
   let slots = vector.vector_new<Slot>()
   defer _free_slots(slots)
@@ -292,7 +292,7 @@ fn _read_node(archive:*Archive, state:*GraphState, depth:int) -> *Module:
   if depth > GRAPH_MAX_DEPTH || state.nodes > GRAPH_MAX_NODES: ret none
   let layer = _read_layer(archive,state)
   if layer == 0: ret none
-  let count = nn.checkpoint._get(archive)
+  let count = nn.archive_io._get(archive)
   if archive.failed || count < 0 || count > GRAPH_MAX_NODES - state.nodes:
     nn.model.free_module(layer)
     ret none
@@ -331,20 +331,20 @@ fn _export(path:str, source:*Module, tokenizer:*SentencePiece, nf4:bool, optimiz
   defer free(temporary as *char)
   let file = speech_file_open(temporary,1)
   if file == 0: ret -1
-  let archive = nn.checkpoint._new_archive(file,0)
+  let archive = nn.archive_io._new_archive(file,0)
   let state = GraphState{parameters:table,q8:q8,source_q8:source_q8}
   let version = GRAPH_VERSION
   if tokenizer != 0: version = TEXT_GRAPH_VERSION
   if q8: version = Q8_GRAPH_VERSION
   if source_q8: version = SOURCE_Q8_GRAPH_VERSION
   unsafe:
-    nn.checkpoint._put(&archive,GRAPH_MAGIC)
-    nn.checkpoint._put(&archive,version)
-    nn.checkpoint._put(&archive,nn.model.layout_signature(frozen) as int)
+    nn.archive_io._put(&archive,GRAPH_MAGIC)
+    nn.archive_io._put(&archive,version)
+    nn.archive_io._put(&archive,nn.model.layout_signature(frozen) as int)
     _write_node(&archive,&state,frozen,1)
     if tokenizer != 0 && !archive.failed: nn.sentencepiece.write_metadata(&archive,tokenizer)
     let checksum = archive.checksum
-    nn.checkpoint._put(&archive,checksum as int)
+    nn.archive_io._put(&archive,checksum as int)
   let closed = fclose(file)
   if archive.failed || closed != 0 || speech_file_replace(temporary,path) != 0:
     speech_file_remove(temporary)
@@ -391,18 +391,18 @@ fn load_bundle_with_options(path:str, device:int, options:InferenceLoadOptions) 
   if fseek(file,0,2) != 0: ret none
   let bytes = ftell(file)
   if bytes < 32 || fseek(file,0,0) != 0: ret none
-  let archive = nn.checkpoint._new_archive(file,bytes-8)
+  let archive = nn.archive_io._new_archive(file,bytes-8)
   let table = vector.vector_new<GraphParameter>()
   defer _free_parameters(table)
   if table == 0: ret none
   let state = GraphState{parameters:table}
   unsafe:
-    if nn.checkpoint._get(&archive) != GRAPH_MAGIC: ret none
-    let version = nn.checkpoint._get(&archive)
+    if nn.archive_io._get(&archive) != GRAPH_MAGIC: ret none
+    let version = nn.archive_io._get(&archive)
     if version != GRAPH_VERSION && version != TEXT_GRAPH_VERSION && version != Q8_GRAPH_VERSION && version != SOURCE_Q8_GRAPH_VERSION: ret none
     state.source_q8 = version == SOURCE_Q8_GRAPH_VERSION
     state.q8 = version == Q8_GRAPH_VERSION || state.source_q8
-    let layout = nn.checkpoint._get(&archive) as u64
+    let layout = nn.archive_io._get(&archive) as u64
     let model = _read_node(&archive,&state,1)
     if model == 0: ret none
     let bundle = InferenceBundle{model:model}
@@ -411,8 +411,8 @@ fn load_bundle_with_options(path:str, device:int, options:InferenceLoadOptions) 
       if bundle.tokenizer == 0:
         free_bundle(bundle)
         ret none
-    let footer = nn.checkpoint._new_archive(file,8)
-    let checksum = nn.checkpoint._get(&footer) as u64
+    let footer = nn.archive_io._new_archive(file,8)
+    let checksum = nn.archive_io._get(&footer) as u64
     if archive.failed || archive.remaining != 0 || footer.failed || checksum != archive.checksum || layout != nn.model.layout_signature(model):
       free_bundle(bundle)
       ret none
@@ -448,6 +448,6 @@ fn is_archive(path:str) -> bool:
   let file = speech_file_open(path,0)
   if file == 0: ret false
   defer fclose(file)
-  let archive = nn.checkpoint._new_archive(file,8)
+  let archive = nn.archive_io._new_archive(file,8)
   unsafe:
-    ret nn.checkpoint._get(&archive) == GRAPH_MAGIC && !archive.failed
+    ret nn.archive_io._get(&archive) == GRAPH_MAGIC && !archive.failed

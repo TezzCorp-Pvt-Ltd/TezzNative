@@ -3,6 +3,95 @@
 Results for the 14 December 2026 stability build. See the
 [implementation plan](LANGUAGE_STABILITY_IMPLEMENTATION_PLAN.md) for open work.
 
+## Tensor placement and recovery
+
+The 14 December 2026 v1.0.0 build keeps the public `nn.model`,
+`nn.training` and `nn.checkpoint` entry points. Layer factories construct
+models, `nn.model_placement` validates the target and stages unique parameters,
+and `nn.model_state` owns the final swap. Execution and numerical kernels
+remain separate. The checkpoint, inference, tokenizer and gradient readers
+now share `nn.archive_io`. Use the public save and load functions in projects.
+The underscored stream helpers formerly in `nn.checkpoint` are internal.
+
+### What failed and how to recover
+
+- The previous build let a layer with no parameters report device 99999.
+  Placement and replication now validate CUDA ordinals even for empty layers.
+  CPU is -1. A rejected move leaves the original tensors in place. When a
+  weight is registered in two modules, move the tree containing both or
+  release the other registration first.
+- An ordinary FP16 SGD step with a rate of 10 billion previously returned
+  success and advanced the step after overflow. The update now validates
+  staged weights and moment buffers before committing. A nonfinite staged
+  value returns -2. Lower the rate or change precision and retry. Validation
+  uses a binary64 sum for the supported storage types and avoids allocating
+  two full FP64 buffers per value. This check adds work to ordinary updates.
+- The checkpoint reader validates rank, extents, element count and remaining
+  payload before allocation. The test gives a two-step model just 16 bytes
+  of tensor storage for a restore. The failed load preserves all six live
+  parameters, both sets of moments, step and caller progress. Retrying with
+  the limit lifted restores the old first step and reproduces the second.
+
+The [training test](../TEZZ/tests/regression/sdk_ai/nn_training_recovery.tn)
+embeds a 514-byte version 1 checkpoint written with the library at
+`86b2bced`. The new CPU writer reproduced its SHA-256
+`12a1a0e9cd1b23c529d14f102d44e63dbd71a3c023431cec559d6adcf555a28a`.
+The [scalar reference](../benchmarks/references/check_training_recovery.py)
+calculates the matrix output, the six MSE gradients, two AdamW updates and
+both moments independently. It checks 46 expected values and the 18 stored
+values. The TezzNative fixture uses an absolute tolerance of 0.000003.
+A CUDA readback detaches the observation so the original tape stays live.
+
+### Matrix views for Windows accelerators
+
+`nn.host_view.matrix(data, capacity, offset, rows, columns, row_stride,
+column_stride)` borrows an FP32 allocation for one synchronous operation.
+Capacity, offset and strides count elements. The caller keeps the allocation
+alive and supplies its actual capacity. The limit is 536,870,911 elements.
+Positive dimensions and nonnegative strides are required. A broadcast is
+valid for input. Writes require distinct addresses for every cell.
+
+| Operation | Storage and failure behavior |
+| --- | --- |
+| `nn.d3d12.upload_view(view, scratch_bytes)` | Packed input needs no host scratch. Strided input needs four bytes per element. On success the caller owns a resident handle and must call `free_tensor` before ending the scope. |
+| `nn.d3d12.download_view(handle, view, scratch_bytes)` | Requires matching rows and columns. A strided destination uses four scratch bytes per element. Invalid dimensions, overlapping writes and insufficient scratch return -1. |
+| `nn.directml.run_views(model, input, output, scratch_bytes)` | Requires fixed rank-two FP32 ports. Reserves four bytes per input and output element together. Input is copied before execution, so the views may alias. Only a successful run writes the result. |
+
+The scratch limit covers the wrapper's host allocations. Direct3D 12 has a
+separate resident budget. DirectML owns its internal allocations and exposes
+no device memory counter here. Session creation disables CPU fallback.
+The tests exercise insufficient scratch, shape mismatches, recovery and
+in-place output. They do not force an operating-system GPU reset or exhaust
+all physical VRAM.
+
+### Tested configurations
+
+| Target | Evidence |
+| --- | --- |
+| Windows ARM64 and Linux ARM64 under WSL | Native, bytecode and IR passed the CPU recovery case. Both general suites also ran the host bounds checks. |
+| Snapdragon Adreno and Intel PC with RTX 3060 | Each extracted ARM64 or x64 SDK passed six programs in native and bytecode modes. These cover resident D3D12 operations, training, DirectML ReLU, strided transfers and CPU recovery. A 32-byte resident scope rejected a third allocation and succeeded after one release. |
+| RTX 3060 CUDA | The recovery test checked live weights and both moments on device 0, a failed placement, FP16 overflow and a successful retry. Four strided bridge, matrix, vision and SDK view fixtures also passed with CUDA required. |
+
+Both Windows ARM64 and x64 installers in this release enable
+`TN_D3D12_TENSOR` and `TN_DIRECTML`. DirectML still needs a matching
+ONNX Runtime DirectML DLL. The CUDA verification used the separate CUDA
+runtime. The x86 installer has no GPU commitment.
+
+Run the following from the repository root. For the optional Windows
+checks, point `TEZZ_TEST_DIRECTML_RUNTIME` to the absolute provider DLL
+path and `TEZZ_TEST_DIRECTML_MODEL` to the fixed [1, 4] FP32 ReLU graph
+from [fixture_model()](../TEZZ/tests/regression/npu/check_ort.py).
+Set `TEZZ_TEST_REQUIRE_D3D12=1` to require a real adapter. For the separate
+CUDA training run, set `TEZZ_TEST_REQUIRE_CUDA=1` and use a CUDA build.
+
+```powershell
+python benchmarks/references/check_training_recovery.py
+tezzc run --native TEZZ/tests/regression/sdk_ai/nn_training_recovery.tn
+tezzc run --native TEZZ/tests/regression/sdk_ai/nn_accelerator_views.tn
+tezzc run --native TEZZ/tests/regression/sdk_ai/nn_directml.tn
+tezzc run --native TEZZ/tests/regression/sdk_ai/nn_d3d12_resident.tn
+```
+
 ## Native imports
 
 A Linux ARM64 build of a program calling an absent runtime function used to

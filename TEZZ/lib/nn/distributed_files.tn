@@ -2,7 +2,7 @@
 import "nn.model"
 import "nn.training"
 import "nn.budget"
-import "nn.checkpoint"
+import "nn.archive_io"
 import "../vector.tn"
 import "str"
 import "time"
@@ -53,27 +53,27 @@ fn _gradient(optimizer:*Optimizer, index:int) -> *char:
   ret tn_dyn_tensor_adjoint_buffer(nn.model.parameter_value(entry.parameter))
 
 fn _header(archive:*Archive, optimizer:*Optimizer, round:GradientRound, first:int):
-  nn.checkpoint._put(archive,_SHARD_MAGIC)
-  nn.checkpoint._put(archive,_SHARD_VERSION)
-  nn.checkpoint._put(archive,nn.model.layout_signature(optimizer.module) as int)
-  nn.checkpoint._put(archive,nn.model.precision(optimizer.module))
-  nn.checkpoint._put(archive,optimizer.step)
-  nn.checkpoint._put(archive,round.token)
-  nn.checkpoint._put(archive,round.samples)
-  nn.checkpoint._put(archive,_operation(round))
-  nn.checkpoint._put(archive,first)
+  nn.archive_io._put(archive,_SHARD_MAGIC)
+  nn.archive_io._put(archive,_SHARD_VERSION)
+  nn.archive_io._put(archive,nn.model.layout_signature(optimizer.module) as int)
+  nn.archive_io._put(archive,nn.model.precision(optimizer.module))
+  nn.archive_io._put(archive,optimizer.step)
+  nn.archive_io._put(archive,round.token)
+  nn.archive_io._put(archive,round.samples)
+  nn.archive_io._put(archive,_operation(round))
+  nn.archive_io._put(archive,first)
 
 fn _write(archive:*Archive, optimizer:*Optimizer, round:GradientRound, first:int, samples:int, weighted_loss:float) -> int:
   _header(archive,optimizer,round,first)
-  nn.checkpoint._put(archive,samples)
-  nn.checkpoint._put_float(archive,weighted_loss)
-  nn.checkpoint._put(archive,optimizer.entries.len)
+  nn.archive_io._put(archive,samples)
+  nn.archive_io._put_float(archive,weighted_loss)
+  nn.archive_io._put(archive,optimizer.entries.len)
   for i = 0; i < optimizer.entries.len && !archive.failed; i++:
     let gradient = _gradient(optimizer,i)
     if gradient == 0 || nn.training._finite_tensor(gradient) != 0: archive.failed = true
-    else: nn.checkpoint._put_tensor(archive,gradient,_FP32)
+    else: nn.archive_io._put_tensor(archive,gradient,_FP32)
     tn_dyn_tensor_free(gradient)
-  nn.checkpoint._put(archive,archive.checksum as int)
+  nn.archive_io._put(archive,archive.checksum as int)
   if archive.failed: ret -1
   ret 0
 
@@ -110,7 +110,7 @@ fn save_shard(path:str, optimizer:*Optimizer, input:int, target:int, round:Gradi
   defer free(part as *char)
   let file = speech_file_open(part,1)
   if file == 0: ret -1
-  let archive = nn.checkpoint._new_archive(file,0)
+  let archive = nn.archive_io._new_archive(file,0)
   let status = -1
   unsafe: status = _save_shard(&archive,optimizer,input,target,round,shard)
   let closed = fclose(file)
@@ -141,7 +141,7 @@ fn shard_bytes(optimizer:*Optimizer) -> int:
 fn stream_shard(write:fn(int,*char,int)->int, context:int, optimizer:*Optimizer, input:int, target:int, round:GradientRound, shard:GradientShard) -> int:
   let bytes = shard_bytes(optimizer)
   if write == 0 || bytes < 104: ret -1
-  let archive = nn.checkpoint._new_stream_archive(write,context,bytes)
+  let archive = nn.archive_io._new_stream_archive(write,context,bytes)
   unsafe:
     let status = _save_shard(&archive,optimizer,input,target,round,shard)
     if status != 0: ret status
@@ -155,7 +155,7 @@ fn _merge_tensor(archive:*Archive, optimizer:*Optimizer, index:int) -> int:
   let dims:[int;8]
   unsafe:
     let rank = tn_dyn_tensor_read_shape(destination,&dims[0])
-    let contribution = nn.checkpoint._get_tensor(archive,rank,&dims[0],_FP32,tn_dyn_tensor_device(destination),false)
+    let contribution = nn.archive_io._get_tensor(archive,rank,&dims[0],_FP32,tn_dyn_tensor_device(destination),false)
     if contribution == 0: ret -1
     defer tn_dyn_tensor_free(contribution)
     if nn.training._finite_tensor(contribution) != 0: ret -1
@@ -163,21 +163,21 @@ fn _merge_tensor(archive:*Archive, optimizer:*Optimizer, index:int) -> int:
 
 fn _read(archive:*Archive, optimizer:*Optimizer, round:GradientRound, first:int, loss:*float) -> int:
   unsafe:
-    if nn.checkpoint._get(archive) != _SHARD_MAGIC || nn.checkpoint._get(archive) != _SHARD_VERSION: ret -1
-    if (nn.checkpoint._get(archive) as u64) != nn.model.layout_signature(optimizer.module): ret -1
-    if nn.checkpoint._get(archive) != nn.model.precision(optimizer.module) || nn.checkpoint._get(archive) != optimizer.step: ret -1
-    if nn.checkpoint._get(archive) != round.token || nn.checkpoint._get(archive) != round.samples: ret -1
-    if nn.checkpoint._get(archive) != _operation(round) || nn.checkpoint._get(archive) != first: ret -1
-    let samples = nn.checkpoint._get(archive)
-    let weighted = nn.checkpoint._get_float(archive)
+    if nn.archive_io._get(archive) != _SHARD_MAGIC || nn.archive_io._get(archive) != _SHARD_VERSION: ret -1
+    if (nn.archive_io._get(archive) as u64) != nn.model.layout_signature(optimizer.module): ret -1
+    if nn.archive_io._get(archive) != nn.model.precision(optimizer.module) || nn.archive_io._get(archive) != optimizer.step: ret -1
+    if nn.archive_io._get(archive) != round.token || nn.archive_io._get(archive) != round.samples: ret -1
+    if nn.archive_io._get(archive) != _operation(round) || nn.archive_io._get(archive) != first: ret -1
+    let samples = nn.archive_io._get(archive)
+    let weighted = nn.archive_io._get_float(archive)
     if samples < 1 || samples > round.samples-first || !(weighted >= 0.0 && weighted <= 1.7976931348623157e308): ret -1
-    if nn.checkpoint._get(archive) != optimizer.entries.len || archive.failed: ret -1
+    if nn.archive_io._get(archive) != optimizer.entries.len || archive.failed: ret -1
     for i = 0; i < optimizer.entries.len; i++:
       if _merge_tensor(archive,optimizer,i) != 0: ret -1
     if archive.failed || archive.remaining != 0: ret -1
     let checksum = archive.checksum
     archive.remaining = 8
-    if (nn.checkpoint._get(archive) as u64) != checksum || archive.failed: ret -1
+    if (nn.archive_io._get(archive) as u64) != checksum || archive.failed: ret -1
     *loss = *loss+weighted
     ret samples
 
@@ -189,12 +189,12 @@ fn _read_file(path:str, optimizer:*Optimizer, round:GradientRound, first:int, ma
   if fseek(file,0,2) != 0: ret -1
   let bytes = ftell(file)
   if bytes < 104 || bytes > max_bytes || fseek(file,0,0) != 0: ret -1
-  let archive = nn.checkpoint._new_archive(file,bytes-8)
+  let archive = nn.archive_io._new_archive(file,bytes-8)
   unsafe: ret _read(&archive,optimizer,round,first,loss)
 
 fn _read_source(source:GradientSource, optimizer:*Optimizer, round:GradientRound, first:int, max_bytes:int, loss:*float) -> int:
   if source.read == 0 || source.bytes < 104 || source.bytes > max_bytes: ret -1
-  let archive = nn.checkpoint._new_stream_archive(source.read,source.context,source.bytes-8)
+  let archive = nn.archive_io._new_stream_archive(source.read,source.context,source.bytes-8)
   unsafe: ret _read(&archive,optimizer,round,first,loss)
 
 fn _commit(optimizer:*Optimizer, paths:*str, sources:*GradientSource, count:int, round:GradientRound, max_shard_bytes:int, mean_loss:*float) -> int:
