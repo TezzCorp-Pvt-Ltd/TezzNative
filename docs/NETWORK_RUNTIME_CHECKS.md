@@ -25,6 +25,26 @@ assigned port can report zero. The caller still owns and closes the socket.
 Use the matching compiler, library and runtime together. An older `tnrt`
 does not export `tn_net_local_port`.
 
+## Listener ownership
+
+`net.tcp_listen`, `net.http_server_listen` and `net.udp_bind` reject a
+second live bind of the same kind to the same loopback address and port.
+Check for a negative return value before accepting traffic. Close every
+successful socket. The OS can delay rebinding a recently closed TCP port.
+
+On Windows these helpers request exclusive address use before binding.
+The development server uses the same TCP helper. Linux retains TCP
+address reuse for restarts and leaves UDP reuse off. For applications
+that intentionally share an endpoint, create a raw socket and call
+`net.set_reuse_address(socket, 1)` **before** `net.bind`. Platform rules
+still apply. Setting the option on an exclusive listener can fail.
+
+The [ownership fixture](../TEZZ/tests/regression/net/listener_ownership.tn)
+tries the competing bind and then checks a byte received by the original
+socket on both `127.0.0.1` and `::1`. It covers matching address families
+and explicit loopback addresses. Wildcard and dual-stack overlap depend
+on OS policy.
+
 ## Reading one HTTP request
 
 `net.http_read_request(sock, max_bytes)` now returns null on an incomplete
@@ -73,9 +93,22 @@ async methods. Of those methods, 32 return values, eight receive explicit
 cancellation and eight are cancelled by shutdown. Each method must enter
 and clean up once. The test checks the cancellation result, zero pending
 tasks and workers, and repeat shutdown. These are native runtime results.
-They do not establish general scheduler fairness. An
-[earlier Windows HTTP failure](LANGUAGE_STABILITY.md#async-http-stress-checks)
-remains unexplained.
+They do not establish general scheduler fairness. A forced duplicate
+bind reproduced the [earlier Windows HTTP error code](LANGUAGE_STABILITY.md#async-http-stress-checks).
+
+### Follow-up after the listener change
+
+| Target | Async HTTP | Listener ownership | Other three fixtures | Failures |
+| --- | ---: | ---: | ---: | ---: |
+| Windows ARM64 | 300 | 300 | 0 | 0 |
+| Windows x64 | 45 | 45 | 135 | 0 |
+| Windows x86 | 45 | 45 | 135 | 0 |
+| Linux ARM64 under WSL | 300 | 300 | 0 | 0 |
+| Linux x64 under WSL | 300 | 300 | 0 | 0 |
+| **Total** | **990** | **990** | **270** | **0** |
+
+These 2,250 launches are separate from the earlier four-fixture run.
+A zero in the third workload column means that group was omitted.
 
 ## Interoperability and packaging
 
@@ -107,9 +140,9 @@ when deploying. A successful listener test alone cannot verify client support.
 
 The export check found all 525 fixed import mappings on all five targets,
 including the 17 generated NPU names. It compares 51 socket and TLS calling
-conventions with C declarations and checks all 353 x86 ABI entries against
+conventions with C declarations and checks all 355 x86 ABI entries against
 the corresponding runtime and CPU exports. Of the fixed import targets,
-229 lack an x86 signature.
+227 lack an x86 signature.
 For example, a native x86 build using `net.http_versions()` produced a
 diagnostic and no executable. An exported symbol alone does not establish
 device support, a matching ABI or working behavior. The
@@ -119,9 +152,10 @@ target and provider rejection coverage remains open.
 
 ## Reproduce
 
-Run these from the checkout with a matching compiler and runtime. Use
-`--runs 15` for the Intel Windows counts or `--runs 20` for Intel Linux.
-For a separate SDK, pass its root with `--sdk` to the stress runner.
+Use a matching compiler and runtime. The runner defaults to all five
+fixtures. For the follow-up use `--runs 15` on Intel Windows. On ARM64
+and Intel Linux use `--runs 100 --cases async_http_request listener_ownership`.
+Intel Linux used `--parallel 4`. For a separate SDK pass its root with `--sdk`.
 
 ```powershell
 python benchmarks/interop/async_runtime.py --compiler TEZZC/tezzc.exe --runs 100 --out build/verification/async

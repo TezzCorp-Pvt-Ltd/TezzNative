@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import statistics
 import subprocess
 import sys
@@ -109,8 +110,12 @@ def main():
     parser.add_argument("--processes", type=int, default=3)
     parser.add_argument("--wheel", action="store_true",
                         help="build and install a wheel offline, then test the installed extension")
+    parser.add_argument("--keep-wheel", action="store_true",
+                        help="retain the verified wheel in the report directory")
     parser.add_argument("--cc", help="also compile a C callback and returned-buffer test with Clang or GCC")
     args = parser.parse_args()
+    if args.keep_wheel and not args.wheel:
+        parser.error("--keep-wheel requires --wheel")
     if args.processes < 1:
         parser.error("--processes must be positive")
     args.out.mkdir(parents=True, exist_ok=True)
@@ -142,6 +147,8 @@ def main():
                    "callback_compiler": args.cc, "wheel": wheel,
                    "buffer_iterations": len(samples) * 1000,
                    "median_ns_per_call_including_python_loop": statistics.median(samples)}
+        if args.keep_wheel:
+            shutil.copy2(folder / "dist" / wheel, args.out / wheel)
         (args.out / "results.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(summary))
 

@@ -90,8 +90,8 @@ for verified platforms.
 | Concurrency | Stable | Bounded local FIFO mailboxes, selective receive, overflow reporting and clearing on restart. |
 | Standard library | Stable | Decimal helpers, Unicode 17 grapheme boundaries, aligned arenas, vector growth and recovery, exact file reads, read-only file mapping, buffered write errors and UTC formatting. |
 | C interop | Stable | [Generated C libraries](docs/C_ABI.md#calling-c-from-a-generated-library) support two-way calls with plain records, borrowed scalar pointers and named scalar callbacks on Windows x86, x64 and ARM64 and Linux x64 and ARM64. |
-| Python bridge | Stable | [Generated CPython extensions](docs/PYTHON_BRIDGE.md#ship-an-extension-with-a-native-dependency) support scalar and bounded buffer calls, bundled DLLs or Linux shared objects and optional `cp311-abi3` wheels. One Windows x64 wheel passed on CPython 3.11 through 3.15. |
-| Networking | Stable | HTTP response status code and reason phrase parsing, plus [local TCP and UDP port lookup](docs/NETWORK_RUNTIME_CHECKS.md) for bound IPv4 and IPv6 sockets. |
+| Python bridge | Stable | [Generated CPython extensions](docs/PYTHON_BRIDGE.md#ship-an-extension-with-a-native-dependency) support scalar and bounded buffer calls, bundled DLLs or Linux shared objects and optional `cp311-abi3` wheels. Windows x64 passed CPython 3.11 through 3.15. [Audited Linux wheels](docs/PYTHON_BRIDGE.md#linux-distribution-wheels) passed on Debian 12 and 13 under WSL on ARM64 and x64. |
+| Networking | Stable | HTTP status and reason parsing, local port lookup, and [duplicate bind rejection](docs/NETWORK_RUNTIME_CHECKS.md#listener-ownership) on IPv4 and IPv6 loopback for TCP and UDP. |
 | Packages and tooling | Stable | Local first-party imports, checksum verification, missing-file repair, formatter indentation and check mode, and diagnostics for unknown names and incomplete expressions during full-document edits. |
 | Self-hosting | Stable | The bootstrap lexer's token spans and rejection cases in the conformance suite. Full self-hosted compilation remains open. |
 
@@ -105,7 +105,7 @@ plan lists the tests and fixes needed before each can join the table above.
 | Type system and native execution | Class inheritance, virtual dispatch, generics, traits and scoped ownership. Hosted native output covers Windows and Linux x64 and ARM64. Windows x86 supports selected runtime imports and GUI workflows. |
 | Concurrency and networking | Typed futures, `async fn`, `await`, cancellation, actor supervision, TCP, UDP, TLS, HTTP/1.1 through HTTP/3 and WebSockets. HTTP/2 and HTTP/3 need compatible providers. Distributed actors and hot code replacement remain open. |
 | Standard library and tooling | UTF-8 strings, files, paths, JSON, subprocesses, clocks, math, project commands, publishing, doctor, build tools and VS Code language support. |
-| C and Python interop | Direct PE and ELF linking of arbitrary external record calls, record-valued callbacks and Linux wheel compatibility across distributions remain open. |
+| C and Python interop | Direct PE and ELF linking of arbitrary external record calls, record-valued callbacks and Linux wheel testing beyond the verified Debian targets remain open. |
 | Tensors and neural networks | Typed tensors, runtime shapes, views, autograd, optimizers, dense and convolutional layers, recurrent layers and attention. Device tests cover CPU, CUDA and selected Direct3D 12 and DirectML operations. |
 | Local model inference | Selected GGUF families, quantization, bounded caches and CPU or CUDA decoding. Compatibility and token agreement vary by model and backend. |
 | Desktop GUI | Retained Win32, X11 and Wayland interfaces, Flex and Grid, TCSS, localization, virtual grids, previews, inspection, PDF and native printing, and Direct3D 11, EGL or software composition. [GUI guide](docs/GUI_CORE.md#desktop-starter-and-tooling) |

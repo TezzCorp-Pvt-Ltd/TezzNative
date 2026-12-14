@@ -120,6 +120,7 @@ def discover(suite):
                      "regression/floats/native_kernel_widths",
                      "regression/floats/native_signed_status",
                      "regression/runtime/mmap_imports",
+                     "regression/net/listener_ownership",
                      "regression/floats/integer_conversion_boundaries",
                      "regression/arrays/bounds_read", "regression/arrays/bounds_write"):
             cases.append((ROOT / "tests" / (name + ".tn"), "runtime", None))
@@ -149,6 +150,39 @@ def discover(suite):
         for source in sorted((ROOT / "tests/conformance/native").glob("*.tn")):
             cases.append((source, "native", None))
     return cases
+
+
+def run_async_io(command, case_dir, step, backend):
+    """Keep the >2 GiB seek test cheap on Windows filesystems with sparse support."""
+    import ctypes
+    import msvcrt
+
+    # Opening with "wb" clears the sparse attribute. Only use this separate
+    # file for the nonzero offset operations, which open with "r+b".
+    path = case_dir / "async_offset.tmp"
+    try:
+        file = path.open("xb")
+    except FileExistsError:
+        return step(command)
+    try:
+        with file:
+            handle = ctypes.c_void_p(msvcrt.get_osfhandle(file.fileno()))
+            returned = ctypes.c_ulong()
+            fsctl_set_sparse = 0x000900C4
+            sparse = ctypes.windll.kernel32.DeviceIoControl(
+                handle, fsctl_set_sparse, None, 0, None, 0, ctypes.byref(returned), None)
+        if not sparse:
+            return step(command)
+        extra = [] if backend == "native" else ["--"]
+        record = step([*command, *extra, "--sparse-offset"])
+        if record["exit"] == 0:
+            with path.open("rb") as check:
+                check.seek(1 << 31)
+                if check.read(2) != b"A" or path.stat().st_size != (1 << 31) + 1:
+                    record["offset_mismatch"] = True
+        return record
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def run_case(source, mode, diag, backend, compiler, out, env, timeout):
@@ -206,7 +240,7 @@ def run_case(source, mode, diag, backend, compiler, out, env, timeout):
             result["reason"] = "speech fixture preparation failed"
             return result
     if backend in ("bc", "ir"):
-        runtime = step([compiler, "run", source, "--" + backend, *(["--"] + arguments if arguments else [])])
+        command = [compiler, "run", source, "--" + backend, *(["--"] + arguments if arguments else [])]
     else:
         executable = case_dir / ("program.exe" if os.name == "nt" else "program")
         # A stale executable must never make a failed build appear successful.
@@ -215,10 +249,17 @@ def run_case(source, mode, diag, backend, compiler, out, env, timeout):
         if build["exit"] != 0 or build.get("sanitizer_failure") or not executable.is_file():
             result["reason"] = "native build/verification failed or timed out"
             return result
-        runtime = step([executable, *arguments])
+        command = [executable, *arguments]
+    if os.name == "nt" and label in ("tests/conformance/native/async_tasks.tn",
+                                    "tests/regression/io/vm_async_runtime.tn"):
+        runtime = run_async_io(command, case_dir, step, backend)
+    else:
+        runtime = step(command)
     trap_file = source.with_suffix(".trap.txt")
     if runtime.get("sanitizer_failure"):
         result["reason"] = "sanitizer reported invalid memory access or undefined behavior"
+    elif runtime.get("offset_mismatch"):
+        result["reason"] = "sparse offset write did not land at 2 GiB"
     elif trap_file.is_file():
         code = runtime["exit"]
         if backend != "native":

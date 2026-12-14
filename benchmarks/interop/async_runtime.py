@@ -14,6 +14,7 @@ CASES = {
     "async_contention": "conformance/native",
     "http_request_boundaries": "conformance/native",
     "reactor_suspend": "regression/async",
+    "listener_ownership": "regression/net",
 }
 SERVER_FAILURES = {
     70: "server task failed", 71: "accept failed", 72: "request missing",

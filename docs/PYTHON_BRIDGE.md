@@ -165,8 +165,47 @@ processes. Omit `--abi3` to exercise the interpreter-specific build.
 The [verification record](LANGUAGE_STABILITY.md#phase-2-verification) covers
 Windows x64 CPython 3.11 through 3.14, Windows x86 and ARM64 CPython 3.14,
 and Linux x64 and ARM64 CPython 3.14.
-These are local platform wheels. Distribution across other Linux systems
-still requires checking their shared libraries and supported platform tags.
-
-The existing generation-only checks remain available through
+The generation-only checks remain available through
 `TEZZ/tests/conformance/run-python-bridge.ps1` and `run-python-bridge.sh`.
+
+## Linux distribution wheels
+
+A local `linux_*` wheel records the build platform. To distribute a limited-API
+extension, build once per architecture from a clean generated directory.
+Set up any external libraries using the variables above. Check the policy
+before and after repair.
+
+```sh
+TEZZ_PY_ABI3=1 python3 -m pip wheel --no-deps --no-build-isolation -w local .
+python3 -m auditwheel show local/*.whl
+python3 -m auditwheel repair --only-plat --plat manylinux_2_28_$(uname -m) -w dist local/*.whl
+python3 -m auditwheel show dist/*.whl
+```
+
+If the requested policy fails, rebuild with compatible dependencies and a
+suitable toolchain. Renaming a file does not change its binary requirements.
+Check redistribution terms for bundled libraries.
+
+### Reproduce the offline installs
+
+Run the [distribution check](../benchmarks/interop/linux_distribution.py)
+as an ordinary user on Linux x64 or ARM64. It needs a C compiler, Python
+development headers, pip, setuptools, wheel, auditwheel, patchelf, APT,
+dpkg-deb, debian-archive-keyring, chroot and unprivileged user and network
+namespaces. Use a Linux filesystem for temporary files. Run from the checkout.
+
+```sh
+python3 benchmarks/interop/linux_distribution.py --compiler TEZZC/tezzc --out build/verification/linux-wheels
+```
+
+APT downloads Debian 12 and 13 packages into temporary directories.
+The check extracts them without installing them on the host. It verifies
+archive checksums and wheel tags, disables networking for the target,
+and installs both wheels with pip using `--no-index --no-deps`. A missing
+provider must produce an import error naming the library. After restoration,
+each extension runs in three fresh Python processes. The output includes
+both wheels and a JSON report with SHA-256 hashes and target versions.
+
+The [tested matrix](LANGUAGE_STABILITY.md#phase-2-verification) covers
+Debian glibc 2.36 and 2.41 under WSL. It leaves runtime testing on glibc
+2.28, other distributions, musl and free-threaded CPython open.

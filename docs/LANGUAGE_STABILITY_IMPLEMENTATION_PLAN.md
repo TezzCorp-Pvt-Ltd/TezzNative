@@ -27,20 +27,22 @@ covers machine-wide rollback for x86 and x64. The [verification record](LANGUAGE
 tracks the separate results.
 
 Phase 2 covers scoped trait dispatch, invalid borrows and cleanup on return,
-construction failure and cancellation. The 30 runtime checks passed on
+construction failure and cancellation. The 33 runtime checks passed on
 five targets. Generated libraries exchanged plain records with C in both
 directions on all five. Eight interpreter and platform combinations passed
 both standalone and externally linked CPython wheel tests. One Windows x64
 wheel ran unchanged on CPython 3.11 through 3.15.
 The [runtime inventory](NETWORK_RUNTIME_CHECKS.md) checks 525 fixed mappings
 and 245 standard-library externs that use prefix-based resolution. Direct
-executable linking, provider availability and Linux distribution compatibility
-still need coverage.
+executable linking and provider availability still need coverage. Audited
+Linux wheels built on Ubuntu passed offline installation and execution in
+clean Debian 12 and 13 userlands on ARM64 and x64.
 
 Phase 3 now covers contention, shutdown and bounded HTTP request reads.
-All 3,000 native stress launches passed. An earlier Windows server failure
-remains unexplained. The [network test record](NETWORK_RUNTIME_CHECKS.md)
-separates local loopback results from provider-specific interoperability.
+A duplicate Windows listener reproduced the old server error. The runtime
+now rejects the second bind. The [network test record](NETWORK_RUNTIME_CHECKS.md#listener-ownership)
+covers 2,250 additional native launches. The earlier log cannot establish
+whether the original failure had the same cause.
 
 Phase 4 now includes [X11 reconnect and Snapdragon HTP checks](RUNTIME_DEVICE_CHECKS.md).
 The display tests passed after a bounded retry. HTP returned the adjacent
@@ -109,6 +111,8 @@ already expose a lexer. Later phases retain their own acceptance checks.
   The x86 PE emitter now uses single-precision operations for `f32`.
 - [x] Record the [first native runtime checks](LANGUAGE_STABILITY.md#native-runtime-checks)
   for file, directory, path, clock and process functions.
+- [x] Enable native Windows x86 async file reads and writes. Verify a byte
+  beyond the signed 32-bit offset limit on all three Windows architectures.
 - [x] Publish the [runtime fixture matrix](LANGUAGE_STABILITY.md#native-runtime-checks)
   for Windows x86, x64 and ARM64 and Linux x64 and ARM64.
 - [x] Compare fixed imports, including generated NPU names, to runtime
@@ -149,8 +153,9 @@ already expose a lexer. Later phases retain their own acceptance checks.
   install offline and check relocation, missing dependencies and buffer bounds.
 - [x] Build limited-API wheels on five targets. Install one Windows x64
   wheel unchanged across CPython 3.11 through 3.15 and two physical PCs.
-- [ ] Validate Linux distribution tags and shared-library compatibility
-  on clean systems outside the build distribution.
+- [x] Check the [Linux distribution wheels](PYTHON_BRIDGE.md#linux-distribution-wheels)
+  on clean Debian 12 and 13 userlands outside the Ubuntu build distribution.
+  Cover standalone and bundled libraries on ARM64 and x64.
 
 ## Phase 3 · Concurrency and networking
 
@@ -167,8 +172,9 @@ already expose a lexer. Later phases retain their own acceptance checks.
 - [x] Test valid and malformed status lines, including empty reasons.
 - [x] Move the blocking loopback server to `offload`, validate the request
   path and check the typed result along with the asynchronous response.
-- [ ] Diagnose the [intermittent Windows server failure](LANGUAGE_STABILITY.md#async-http-stress-checks)
-  seen once in the first 300 launches of the revised fixture.
+- [x] Reproduce and fix a [Windows listener collision](LANGUAGE_STABILITY.md#async-http-stress-checks)
+  that causes the old server failure code. Test duplicate binds and delivery
+  to the original IPv4 and IPv6 sockets. The historical exit code was ambiguous.
 - [x] Run loopback TCP and UDP tests with OS-assigned ports, including
   IPv6, empty datagrams, cancellation and socket shutdown.
 - [x] Check complete, truncated and size-limited HTTP requests and a

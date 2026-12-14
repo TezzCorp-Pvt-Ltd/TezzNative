@@ -145,8 +145,19 @@ produce an ambiguity error.
   the ARM64 host ran unchanged on 3.12.10, 3.13.17 and 3.14.6 there, and
   on 3.15.2 on the Intel PC. Its imports included `python3.dll`. A
   self-contained limited-API wheel passed the 3.11.2 scalar and buffer
-  tests. The Linux tests used local platform tags under WSL. They do not
-  establish compatibility across Linux distributions.
+  tests.
+- **Linux distribution wheels.** Ubuntu under WSL with CPython 3.14.4 built
+  standalone and bundled `cp311-abi3` wheels for each architecture. The
+  [offline tests](PYTHON_BRIDGE.md#linux-distribution-wheels) installed the
+  same audited pair on both Debian releases per CPU. Each target rejected
+  the missing provider and passed 6,000 buffer iterations after restoration.
+  These are isolated userlands sharing the WSL kernel.
+
+  | Target | CPython | glibc | ARM64 | x64 |
+  | --- | --- | --- | --- | --- |
+  | Debian 12 | 3.11.2 | 2.36 | Pass | Pass |
+  | Debian 13 | 3.13.5 | 2.41 | Pass | Pass |
+
 - **C interop.** Clang on Windows ARM64 and GCC on Linux ARM64 compiled
   the hosted C program and C helper with optimization. C called a TezzNative
   function pointer and typed exports. TezzNative consumed and returned
@@ -189,20 +200,26 @@ typed server result, checks the request path and closes both sockets.
 The first Windows run after the change recorded one server failure (exit
 42) in 300 launches, with two coroutine workers. The next 600 Windows
 launches and 300 Linux ARM64 launches passed across one worker, two workers
-and the default pool. The cause of the remaining failure is unresolved.
+and the default pool.
 An instrumented baseline ran another 1,200 times without reproducing it.
 The server now uses an OS-assigned port and reports separate errors for
 accept, request read, response write and path validation. All 750 revised
 HTTP launches passed as part of [3,000 native stress launches](NETWORK_RUNTIME_CHECKS.md).
-Keep the original failure open until its cause is known.
+A controlled Windows ARM64 reproduction held the chosen endpoint open
+with a first HTTP listener. The previous runtime allowed a second listener,
+then failed its accept (server result 1, program exit 42). With the updated
+runtime the same program rejects the second bind (exit 8). The original log
+recorded only 42, which also covered other errors. The [regression test](../TEZZ/tests/regression/net/listener_ownership.tn)
+requires the original listener to keep receiving traffic after a rejected
+bind. It passed in all three execution modes on all five targets.
 
 ## Verification record for 14 December 2026
 
 | Scope | Result |
 | --- | --- |
-| Windows ARM64 | 950 passed, 8 skipped, 0 failed in the general runner with the rebuilt compiler. 18 additional IR iteration checks passed. |
-| Linux ARM64 under WSL | 952 passed, 6 skipped, 0 failed in the general runner. This used a rebuilt Linux compiler and the updated library sources. |
-| Native networking and async | [Five targets](NETWORK_RUNTIME_CHECKS.md) passed the import inventory and 3,000 total stress launches. All three Windows installers passed extraction and external-project checks. |
+| Windows ARM64 | 952 passed, 8 skipped, 0 failed in the general runner with the rebuilt compiler. 18 additional IR iteration checks passed. |
+| Linux ARM64 under WSL | 954 passed, 6 skipped, 0 failed in the general runner. This used a rebuilt Linux compiler and the updated library sources. |
+| Native networking and async | [Five targets](NETWORK_RUNTIME_CHECKS.md) passed the import inventory, the original 3,000 stress launches and a further 2,250 after the listener change. All three Windows installers passed extraction and external-project checks. |
 | Windows ARM64 conformance, cumulative | 39 core checks, 3 ABI fixtures, 8 Python bridge checks, 48 developer tooling checks and 12 package trust checks passed. The developer tooling suite includes an LSP source check. |
 | Library installation | 124 public imports passed. Three legacy imports produced the expected unsupported diagnostics. Eight offline package cases passed. Windows ARM64 passed 26 package checks. Linux ARM64 passed the same 26 and a write-failure test using `/dev/full`. Both passed the 1,000-line audit. |
 | Windows x86 and x64 | The Intel PC passed arena, vector growth, checked slice, generic vector, JSON limits, file errors, time/process, scoped dispatch and cancellation cleanup tests in native and bytecode modes on both architectures. |
@@ -221,7 +238,7 @@ These rows cover the listed fixtures on the 14 December build. The three
 Windows columns use compilers from the extracted installers on the ARM64 PC.
 The Intel PC also ran both Windows targets for the last two rows. Linux
 x64 ran under WSL on the Intel PC and Linux ARM64 under WSL on the ARM64 PC.
-Each target passed 30 checks with no skips. The first eight fixtures each
+Each target passed 33 checks with no skips. The first nine fixtures each
 run in bytecode, IR and native mode. The six remaining fixtures run natively.
 
 | Native fixture | Windows x86 | Windows x64 | Windows ARM64 | Linux ARM64 | Linux x64 |
@@ -232,6 +249,7 @@ run in bytecode, IR and native mode. The six remaining fixtures run natively.
 | Packed f32 and binary64 kernels (`native_kernel_widths`) | Pass | Pass | Pass | Pass | Pass |
 | Signed GGUF failure codes (`native_signed_status`) | Pass | Pass | Pass | Pass | Pass |
 | Mapped files and failure outputs (`mmap_imports`) | Pass | Pass | Pass | Pass | Pass |
+| TCP and UDP listener ownership (`listener_ownership`) | Pass | Pass | Pass | Pass | Pass |
 | Checked array access (`bounds_read` and `bounds_write`) | Pass | Pass | Pass | Pass | Pass |
 | Directory lifecycle and file rename (`io_dir_api`) | Pass | Pass | Pass | Pass | Pass |
 | Path helpers (`path_portable`) | Pass | Pass | Pass | Pass | Pass |
@@ -245,7 +263,19 @@ target. C callers use their platform's pointer width. The trap fixtures
 require matching interpreter diagnostics or the expected native trap code.
 Use `--sdk-root` for an extracted SDK. An initial Windows x86 and x64 run
 picked the checkout's ARM64 DLL and correctly failed architecture checks.
-The Intel PC also ran the three new fixtures in all three modes on x86 and x64.
+The Intel PC also ran the kernel, status, mapping and listener fixtures
+in all three modes on x86 and x64.
+
+### Async file offsets
+
+Windows x86 previously rejected native `tn_aio_read_start` and
+`tn_aio_write_start`. Both now pass the path and buffer as pointers and
+the length and offset as 64-bit integers. The native task fixture writes
+and reads byte 65 at offset 2,147,483,648. One earlier Windows ARM64 run
+timed out with a 2,147,483,649-byte file on disk. A rerun passed. The
+Windows runner now uses a separate sparse file when supported and checks
+the exact byte and size independently. It retains the ordinary file path
+on filesystems without sparse support. The 45-second timeout is unchanged.
 
 ### Runtime declaration and data-width checks
 
@@ -255,7 +285,7 @@ The [declaration test](../benchmarks/interop/check_runtime_abi.py) now
 rejects 14 incorrect signatures in both `check` and `buildexe`, preserves
 existing output and accepts both C convention spellings. All five targets
 passed. The [inventory generator](../benchmarks/interop/native_signatures.py)
-compares 962 source declarations and checks the 353 Windows x86 entries.
+compares 962 source declarations and checks the 355 Windows x86 entries.
 These counts include internal functions. Export availability is checked
 separately.
 
@@ -273,10 +303,10 @@ close markers, mapped bytes and successful release. See the
 | Core language | Parser, diagnostics, casts, arrays, integer edges, Unicode and unsafe checks | Keep boundary cases in every target matrix and compare optimized output with bytecode. |
 | Type system | Generic constraints, inheritance, dispatch, lifetimes and expected rejections | Expand combinations of generic methods, ownership and async cleanup across targets. |
 | Execution | Bytecode, IR and native output with identical results | Expand x86 beyond selected imports and casts. Check reduced-precision arithmetic and native ABI combinations separately. |
-| Concurrency | Futures, await, cancellation, contended shutdown, restart limits and ordered mailbox delivery | Isolate the earlier intermittent HTTP server failure. Remote actors and live code replacement remain open. |
+| Concurrency | Futures, await, cancellation, contended shutdown, restart limits and ordered mailbox delivery | Retain per-stage diagnostics for future HTTP failures. Remote actors and live code replacement remain open. |
 | Standard library | Import every module, check error paths and isolated installs | Expand error cases to concurrent file changes and hard-link aliases. Legacy `arduino`, `kernel` and `raspi` entry points report unsupported diagnostics. |
 | Networking | HTTP status parsing, loopback, timeouts, framing and connection reuse | Repeat provider-specific TLS, HTTP/2, HTTP/3 and WebSocket interoperability and soak tests for each shipped platform. |
-| C and Python interop | Two-way record adapters, retained scalar callbacks and CPython wheels with bundled providers | Verify direct PE and ELF aggregate calls, record-valued callbacks and cross-distribution Linux wheels. |
+| C and Python interop | Two-way record adapters, retained scalar callbacks and CPython wheels with bundled providers | Verify direct PE and ELF aggregate calls, record-valued callbacks and additional Linux targets beyond the tested Debian userlands. |
 | Packages and tooling | Lock parity, package repair, offline installation, CLI, formatter and LSP | Verify machine-wide rollback on Windows ARM64. Keep versioned artifacts separate from older package pins. |
 | Tensors and neural networks | CPU shape checks, gradients, optimizers, layer fixtures and isolated imports | Compare device results and memory use on representative training runs. A passing fallback path does not verify a GPU kernel. |
 | Local inference | Tokenization, quantization, cache limits and decoder fixtures | Verify real model and tokenizer combinations against a pinned llama.cpp build with matching prompts and output IDs. |

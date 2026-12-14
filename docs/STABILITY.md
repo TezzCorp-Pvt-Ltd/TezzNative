@@ -53,13 +53,14 @@ for the platforms exercised.
 | UTC formatting | `time.format_utc` maps Unix seconds from -62135596800 through 253402300799 to YYYY-MM-DD HH:MM:SS in UTC. | Free the returned string. Out-of-range input and allocation failure return null. |
 | Scoped ownership | A live `TraitRef` prevents moving its scoped owner and cannot escape through a return. Scoped cleanup releases acquired resources once in reverse order on the tested early returns, failed aggregates and task cancellation. | Keep the owner alive through the final view use. Await cancelled tasks before reading their cleanup state. |
 | C record calls | [Generated adapters](C_ABI.md#calling-c-from-a-generated-library) copy plain records field by field for both exports and root-module C imports. Named scalar callbacks remain callable while the library is loaded. | Pair the generated header with its implementation. Pointees remain borrowed. Release callbacks before unloading. Direct executable linking and pointer-to-record parameters are outside this contract. |
-| CPython calls | [Generated wrappers](PYTHON_BRIDGE.md) enforce scalar ranges and paired contiguous byte counts. Mutable input is borrowed and immutable input is copied. Wheels can carry explicit DLLs or Linux shared objects. | Never retain buffer pointers. Optional `cp311-abi3` targets GIL-enabled CPython 3.11 or later. The verification record lists tested combinations. Wheels remain OS and architecture specific. |
+| CPython calls | [Generated wrappers](PYTHON_BRIDGE.md) enforce scalar ranges and paired contiguous byte counts. Mutable input is borrowed and immutable input is copied. Wheels can carry explicit DLLs or Linux shared objects. | Never retain buffer pointers. Optional `cp311-abi3` targets GIL-enabled CPython 3.11 or later. The [Linux distribution check](PYTHON_BRIDGE.md#linux-distribution-wheels) covers Debian 12 and 13 on ARM64 and x64. Build separately for each OS and architecture. |
 | Formatter | Default indentation is four spaces. `--indent-size 2` and `--indent-size 4` select the width. `--check` leaves the file unchanged. | For the covered control-flow and declaration cases, formatting twice produces the same bytes. |
 | Editor diagnostics | Lint and the language server agree on unknown names and an unfinished parenthesized expression. A corrected full-document change or close clears the diagnostic. | This covers full-document synchronization, including unsaved text. |
 | Bootstrap lexer | Token kinds, byte widths, line and column values, final dedents and malformed-literal rejection follow the conformance fixtures. | The caller owns the source bytes. The lexer is one step toward a self-hosted compiler. |
 | Actors | Local bounded FIFO send, receive, first matching receive, overflow reporting and clearing on restart preserve message order. | Serialize access to a system and keep borrowed payloads alive. |
 | HTTP | `net.http_status_code` and `net.http_reason_phrase` read the first response line. | Invalid lines return zero and null respectively. Free owned reasons, including an empty reason. |
 | Local ports | [`net.local_port(sock)`](NETWORK_RUNTIME_CHECKS.md) returns the local IPv4 or IPv6 TCP or UDP port in host order. Bind to port zero to let the OS choose. | The socket remains caller-owned. Check for a positive result after binding. Errors return -1. An unassigned port can be zero. |
+| Listener ownership | [TCP and HTTP listeners and UDP binds](NETWORK_RUNTIME_CHECKS.md#listener-ownership) reject duplicate live endpoints on the same explicit IPv4 or IPv6 loopback address. The original socket continues receiving traffic. | Close each successful socket. For deliberate sharing, request reuse on a raw socket before binding. OS rules govern wildcard binds and restart delays. |
 | Local packages | First-party installation resolves component dependencies and restores missing files with matching checksums. It rejects modified components during normal sync. | This covers offline library operations. Registry publishing and SDK installer transactions have separate tests. |
 
 ## Further compatibility work
@@ -72,7 +73,7 @@ These surfaces are useful today but need more conformance tests:
   with starter layout coverage for field offsets, scalar mixes, arrays,
   pointers, by-value structs, nested structs, fixed-width integer C mappings,
   and extern signatures
-- Linux distribution wheel tags, additional interpreters and architectures,
+- Additional Linux distributions, interpreters and architectures,
   direct executable linking of user libraries and aggregate callback signatures
 - Borrow/mutability diagnostics
 - `fmt`, `lint`, LSP source, VS Code snippets, and curated examples are
