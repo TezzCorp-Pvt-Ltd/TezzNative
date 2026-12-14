@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import socket
@@ -49,10 +50,35 @@ def completion(port, body, stream):
     raise RuntimeError("missing final llama.cpp timing event")
 
 
+def configure_q8(args):
+    """Select one precision profile for a whole sweep, independent of prompt content."""
+    if not args.cuda_q8_profile:
+        return
+    if args.device != "cuda" or not args.archive or args.weight_int8:
+        raise ValueError("CUDA Q8 profiles require a dense CUDA archive without --weight-int8")
+    compact = args.cuda_q8_profile == "compact"
+    if args.kv_fp16 and not compact:
+        raise ValueError("only the compact preset uses --kv-fp16")
+    args.kv_fp16 = compact
+    if args.prefill_rows is None:
+        args.prefill_rows = 1024
+    os.environ.update(
+        TEZZ_CUDA_FAST_ATTENTION="1", TEZZ_CUDA_Q8_FP16="1", TEZZ_CUDA_Q8_MIXED="1",
+        TEZZ_CUDA_Q8_INT8="1" if compact or args.cuda_q8_profile == "integer" else "0",
+        TEZZ_CUDA_Q8_MMA={"mixed": "0", "mixed-mma": "1", "integer": "1",
+                          "compact": "fp16-scale"}[args.cuda_q8_profile],
+        NVIDIA_TF32_OVERRIDE="0",
+    )
+
+
 def tezz(args, prompt, policy, rss_path, source_q8, executable=None):
     flags = ["--stats", "1", "--ids", "1", "--cpu-threads", str(args.threads)]
     if getattr(args, "context", None):
         flags += ["--context", str(args.context)]
+    if getattr(args, "kv_fp16", False):
+        flags += ["--kv-fp16", "1"]
+    if getattr(args, "prefill_rows", None) is not None:
+        flags += ["--prefill-rows", str(args.prefill_rows)]
     if args.device == "cuda" and args.archive is None:
         flags += ["--expert-cache-bytes", str(args.expert_cache_bytes),
                   "--expert-cache-policy", policy]
@@ -216,6 +242,12 @@ def main():
     parser.add_argument("--lookup", type=int, choices=range(1, 16), metavar="1..15",
                         help="enable prompt lookup in both engines with this maximum draft length")
     parser.add_argument("--context", type=int)
+    parser.add_argument("--cuda-q8-profile", choices=("mixed", "mixed-mma", "integer", "compact"),
+                        help="set CUDA precision for all prompts, defaulting to 1024 prefill rows")
+    parser.add_argument("--kv-fp16", action="store_true",
+                        help="use FP16 KV storage in TezzNative and retain the FP32 reference")
+    parser.add_argument("--prefill-rows", type=int, choices=range(1025), metavar="0..1024",
+                        help="override TezzNative prompt chunk size")
     parser.add_argument("--stream", action="store_true",
                         help="measure llama.cpp loopback time to first token and server peak RSS")
     parser.add_argument("--prompt", action="append", required=True)
@@ -223,6 +255,10 @@ def main():
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--runs", type=int, default=3)
     args = parser.parse_args()
+    try:
+        configure_q8(args)
+    except ValueError as error:
+        parser.error(str(error))
     if args.context is not None and args.context < 1:
         parser.error("context must be positive")
     if args.stream and (args.tokens < 2 or platform.system() not in ("Windows", "Linux")):
@@ -278,6 +314,15 @@ def main():
     print(json.dumps({"device": args.device, "platform": platform.platform(),
                       "threads": args.threads, "runs": args.runs,
                       "server_peak_rss_bytes": server_peak,
+                      "weight_int8": args.weight_int8,
+                      "cpu_q8_dot": os.environ.get("TEZZ_CPU_Q8_DOT") == "1",
+                      "prefill_rows": args.prefill_rows,
+                      "tezznative_kv": "f16" if args.kv_fp16 else "f32",
+                      "reference_kv": "f32",
+                      "cuda_flags": {name: os.environ.get(name) for name in (
+                          "TEZZ_CUDA_FAST_ATTENTION", "TEZZ_CUDA_Q8_FP16", "TEZZ_CUDA_Q8_INT8",
+                          "TEZZ_CUDA_Q8_MIXED", "TEZZ_CUDA_Q8_MMA", "NVIDIA_TF32_OVERRIDE"
+                      )} if args.device == "cuda" else None,
                       "model_sha256": checksum, "context": args.context,
                       "expert_cache_bytes": args.expert_cache_bytes if args.archive is None else None,
                       "expert_cache_policy": args.expert_cache_policy if args.archive is None else None,

@@ -319,7 +319,7 @@ def main():
                 observed.append(list(map(int, ids.split())))
                 require(observed[-1] == case["ids"], f"wrong tokenizer IDs: {ids}")
     if cuda:
-        os.environ.update(TEZZ_CUDA_Q8_INT8="0", TEZZ_CUDA_FAST_ATTENTION="1",
+        os.environ.update(TEZZ_CUDA_Q8_INT8="0", TEZZ_CUDA_Q8_MMA="0", TEZZ_CUDA_FAST_ATTENTION="1",
                           TEZZ_CUDA_Q8_FP16="1", NVIDIA_TF32_OVERRIDE="0")
     report = {"profile": profile, "inputs": evidence, "limits": limits(args, models["qwen2"]),
               "runtime": {p.name: digest(p) for p in [args.generate, *sorted(args.generate.parent.glob("tz*.dll")),

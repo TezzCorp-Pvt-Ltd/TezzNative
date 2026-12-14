@@ -105,23 +105,7 @@ def check_mixed(folder, pins, previous):
             "tnrt.dll": "de4ee963e83852bb12c16a9c6c96afd180848a4836d3a0723cec62a386ff43ba",
         },
     }
-    for platform in ("arm64", "x64"):
-        report = update[platform]
-        require(report["runtime"] == binaries[platform], "wrong decoder binaries")
-        require(report["profile"] == platform and report["cpu_q8_dot"] is (platform == "arm64")
-                and report["cuda_mixed"] is (platform == "x64") and not report["cuda_integer"]
-                and report["qwen2"]["runs"] == report["llama"]["runs"] == 4, "wrong mixed profile")
-        require(validate_report(report, pins), "mixed profile pinned drift")
-
-    reference = update["x64"]["llama"]["results"][0]["reference_generated_ids"]
-    for run, mode in zip(update["small_cache"], ("auto", "required", "off"), strict=True):
-        size = 1 if mode == "required" else 8
-        require(run["mode"] == mode and run["code"] == (4 if size == 1 else 0), "wrong cache policy")
-        require(run["data"][:size] == list(map(str, reference[:size])), "small cache token drift")
-        stats = counters("\n".join(run["data"][size:]))
-        require(stats["generated"] == size and stats["status"] == (-5 if size == 1 else 0)
-                and stats["expert_cuda_peak_bytes"] == 1880064 and stats["expert_cache_evictions"] > 0
-                and stats.get("graph_steps", 0) == 0, "unexpected small cache replay")
+    check_pinned_profiles(update, pins, binaries)
 
     # Prompt and llama.cpp continuation from the first 766-token trial.
     long_pins = ("72a960601e1de7c14087d9307cdef21a70e73d0d0d43df507b2b080fc9dc1918",
@@ -145,20 +129,131 @@ def check_mixed(folder, pins, previous):
             require(row["reference_matching_prefix"] == prefix and (prefix == 32 or
                     (size == 766 and pin == long_pins[0] and prefix == 27 and
                      actual[27:] == [1008, 3108, 315, 279, 829])), "unexpected token drift")
-            native = row["samples"]["tezznative"]["lru"]
-            reference = row["samples"]["llama_cpp"]
-            require(len(native) == len(reference) == 4, "missing round")
-            for t, ref in zip(native, reference):
-                validate_graph(t, 31)
-                require(t["status"] == t["device"] == t["fallback"] == 0 and
-                        t["generated"] == ref["predicted_n"] == 32 and
-                        t["prompt_tokens"] == ref["prompt_n"] == size and
-                        t["prefill_chunks"] == (size + 255) // 256 and
-                        0 < t["first_token_ns"] < t["elapsed_ns"] and
-                        0 < t["cuda_tensor_peak"] <= t["cuda_tensor_limit"] and
-                        ref["loopback_first_token_ns"] > 0 and ref["predicted_ms"] > 0,
-                        "invalid mixed sample")
-            validate_medians(row, native, reference)
+            check_samples(row, size, 256)
+
+
+def check_pinned_profiles(update, pins, binaries):
+    for platform in ("arm64", "x64"):
+        report = update[platform]
+        require(report["runtime"] == binaries[platform], "wrong decoder binaries")
+        require(report["profile"] == platform and report["cpu_q8_dot"] is (platform == "arm64")
+                and report["cuda_mixed"] is (platform == "x64") and not report["cuda_integer"]
+                and report["qwen2"]["runs"] == report["llama"]["runs"] == 4, "wrong mixed profile")
+        require(validate_report(report, pins), "mixed profile pinned drift")
+
+    reference = update["x64"]["llama"]["results"][0]["reference_generated_ids"]
+    for run, mode in zip(update["small_cache"], ("auto", "required", "off"), strict=True):
+        size = 1 if mode == "required" else 8
+        require(run["mode"] == mode and run["code"] == (4 if size == 1 else 0), "wrong cache policy")
+        require(run["data"][:size] == list(map(str, reference[:size])), "small cache token drift")
+        stats = counters("\n".join(run["data"][size:]))
+        require(stats["generated"] == size and stats["status"] == (-5 if size == 1 else 0)
+                and stats["expert_cuda_peak_bytes"] == 1880064 and stats["expert_cache_evictions"] > 0
+                and stats.get("graph_steps", 0) == 0, "unexpected small cache replay")
+
+
+def check_samples(row, size, chunk):
+    native = row["samples"]["tezznative"]["lru"]
+    reference = row["samples"]["llama_cpp"]
+    require(len(native) == len(reference) == 4, "missing round")
+    for t, ref in zip(native, reference):
+        validate_graph(t, 31)
+        require(t["status"] == t["device"] == t["fallback"] == 0 and
+                t["generated"] == ref["predicted_n"] == 32 and
+                t["prompt_tokens"] == ref["prompt_n"] == size and
+                t["prefill_chunks"] == (size + chunk - 1) // chunk and
+                0 < t["first_token_ns"] < t["elapsed_ns"] and
+                0 < t["cuda_tensor_peak"] <= t["cuda_tensor_limit"] and
+                ref["loopback_first_token_ns"] > 0 and ref["predicted_ms"] > 0,
+                "invalid mixed sample")
+    validate_medians(row, native, reference)
+
+
+def validate_additional_cpu(holdout, prior, integer, prefixes, pin):
+    require(holdout["cpu_q8_dot"] is integer and holdout["weight_int8"] is integer,
+            "wrong CPU precision")
+    for key in ("model_sha256", "llama_cpp_version", "context", "device", "threads", "runs"):
+        require(holdout[key] == prior[key], f"ARM64 configuration drift: {key}")
+    ids = [[row[k] for k in ("prompt", "prompt_ids", "generated_ids", "reference_generated_ids")]
+           for row in holdout["results"]]
+    require(hashlib.sha256(json.dumps(ids).encode()).hexdigest() == pin, "additional ARM64 sequences changed")
+    for row, expected in zip(holdout["results"], prefixes, strict=True):
+        prefix = next((i for i in range(32) if row["generated_ids"][i] != row["reference_generated_ids"][i]), 32)
+        require(row["reference_matching_prefix"] == prefix == expected, "wrong ARM64 prefix")
+        native, refs = row["samples"]["tezznative"]["lru"], row["samples"]["llama_cpp"]
+        require(len(native) == len(refs) == 4, "missing CPU round")
+        for sample, ref in zip(native, refs):
+            require(sample["device"] == -1 and sample["status"] == sample["fallback"] == 0 and
+                    sample["context"] == 1024 and sample["prompt_tokens"] == ref["prompt_n"] == len(row["prompt_ids"]) and
+                    sample["generated"] == ref["predicted_n"] == 32 and
+                    0 < sample["first_token_ns"] < sample["elapsed_ns"] and ref["predicted_ms"] > 0,
+                    "unexpected ARM64 execution")
+        validate_medians(row, native, refs)
+
+
+def check_extended(folder, pins):
+    update = json.loads((folder / "q8-extended.json").read_text())
+    previous = json.loads((folder / "q8-mixed.json").read_text())
+    binaries = {
+        "arm64": {
+            "generate.exe": "0cbe10012e0823a48688a7f76ba698d51895674195f90cf2787f6ed6d43e3aaf",
+            "tzcpu.dll": "171d58bb58320241c63df938b5d786ae8a0179fb4a0ca665df1b5ac97a40e660",
+            "tnrt.dll": "bf2588bc7279a11bcfbd86c071d58a302ea7d984e0df5fb512aca2565de7e651"
+        },
+        "x64": {
+            "generate.exe": "55b22d0467aaeeeacb07b720e9854b73cabeb7c56fb07ed0f8ec16d6188089a4",
+            "tzcpu.dll": "e9284f2f3949b3f92425af79590704e1595f8a957925addc22982a813b63af7d",
+            "tzgpu.dll": "b3b1135b08917a4ff280ec65bef16e93e1eeb8579fae3206db1d266e5f319fd1",
+            "tnrt.dll": "3cba295d0c7f6a3153b7b33aa4642c9468658f29c0bdb25340b8a9415ac1fc70"
+        }
+    }
+    check_pinned_profiles(update, pins, binaries)
+    for key, integer, prefixes, pin in (
+        ("additional_arm64", True, (7, 32, 17), "4fba55cffb9baabc7ad715eb9017e365960cd7ee2b0e5d6362fb04315306c16b"),
+        ("additional_arm64_float", False, (32, 19, 32), "315440783d000cf50de26432f775748695a2062976f81f2c94d3baf21f7a80d9"),
+    ):
+        validate_additional_cpu(update[key], update["arm64"]["qwen2"], integer, prefixes, pin)
+    # Verify actual storage counters alongside the requested precision.
+    for compact, full in zip(update["compact"]["results"], update["integer"]["results"], strict=True):
+        for small, large in zip(compact["samples"]["tezznative"]["lru"],
+                                full["samples"]["tezznative"]["lru"], strict=True):
+            require(0 < small["cache_bytes"] * 2 == large["cache_bytes"], "wrong compact KV allocation")
+    profiles = (
+        ("mixed", 0, "0", "0", "f32", (32, 32, 32, 27)),
+        ("integer", 0, "1", "1", "f32", (13, 32, 10, 32)),
+        ("compact", 0, "1", "fp16-scale", "f16", (32, 32, 32, 32)),
+        ("qwen3", 1, "0", "1", "f32", (32, 32, 32, 32)),
+        ("tinyllama", None, "0", "0", "f32", (32, 32, 32)),
+    )
+    for name, model, integer, mma, kv, prefixes in profiles:
+        trial = update[name]
+        prior = previous["dense"][model or 0]
+        for key in ("llama_cpp_version", "context", "device", "threads", "tezznative_cuda_vram_percent",
+                    "reference_flash_attention", "require_cuda_graph"):
+            require(trial[key] == prior[key], f"{name} comparison changed: {key}")
+        flags = {"TEZZ_CUDA_FAST_ATTENTION": "1", "TEZZ_CUDA_Q8_FP16": "1",
+                 "TEZZ_CUDA_Q8_INT8": integer, "TEZZ_CUDA_Q8_MIXED": "1",
+                 "TEZZ_CUDA_Q8_MMA": mma, "NVIDIA_TF32_OVERRIDE": "0"}
+        require(trial["cuda_flags"] == flags and trial["tezznative_kv"] == kv and
+                trial["reference_kv"] == "f32", "unexpected precision settings")
+        require(trial["alternate_profile"] is None and trial["runs"] == 4 and
+                trial["prefill_rows"] == (None if model is None else 1024), "unexpected run settings")
+        if model is None:
+            require(trial["model_sha256"] == "a4c9bb1dbaa372f6381a035fa5c02ef087aaa1ff1f843a56a22328114f03fc59", "wrong TinyLlama checkpoint")
+            ref = [[row[k] for k in ("prompt", "prompt_ids", "reference_generated_ids")] for row in trial["results"]]
+            require(hashlib.sha256(json.dumps(ref).encode()).hexdigest() ==
+                    "9a720a705ec93d7c0bf0c7cdef3846de7f5c12603c3d21afc789a148733f0dc0", "TinyLlama reference changed")
+        else:
+            require(trial["model_sha256"] == prior["model_sha256"], "wrong Qwen checkpoint")
+        for i, (row, expected) in enumerate(zip(trial["results"], prefixes, strict=True)):
+            if model is not None:
+                for key in ("prompt", "prompt_ids", "reference_generated_ids"):
+                    require(row[key] == prior["results"][i][key], f"changed reference: {key}")
+            actual, reference = row["generated_ids"], row["reference_generated_ids"]
+            require(len(actual) == len(reference) == 32, "incomplete sequence")
+            prefix = next((n for n in range(32) if actual[n] != reference[n]), 32)
+            require(prefix == row["reference_matching_prefix"] == expected, f"{name} output drift")
+            check_samples(row, len(row["prompt_ids"]), trial["prefill_rows"] or 256)
 
 
 def main():
@@ -183,6 +278,7 @@ def main():
         require(len(result["results"][2]["prompt_ids"]) == 250, "missing scratch boundary transition")
     check_decoder_update(folder, pins, dense)
     check_mixed(folder, pins, dense)
+    check_extended(folder, pins)
     longer = json.loads((folder / "cuda-q8-128.json").read_text())
     check_pair(qwen["sha256"], longer, prompts, 128, 5)
     for short, long, right in zip(dense[0]["results"][:2], longer["results"], current["qwen2"]["results"],

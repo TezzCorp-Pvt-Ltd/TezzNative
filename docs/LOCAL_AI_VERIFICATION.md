@@ -1,5 +1,106 @@
 # Local AI verification
 
+## Extended Q8 verification
+
+Windows, December 15, 2026. 18 of 20 cases matched all 32 generated token IDs. TezzNative decoded faster in 15 of those 18 cases.
+The table uses one configuration for all prompts of each model and device.
+The first 17 are regression cases used in development. The last three are
+additional ARM64 prompts measured after the kernel changes. Japan and
+Village diverged at outputs 8 and 18. We exclude both from speed wins.
+These results do not establish a general speed or accuracy lead.
+
+- On Snapdragon X Elite, the Sky prompt reached 90.83 tokens/s
+  versus 83.32 for llama.cpp. The new NEON dot-product path processes
+  eight output columns together and retains FP64 accumulation. It uses
+  canonical weights if the CPU lacks dot products or a conversion would lose precision.
+- The compact Qwen2.5 profile matched output 28 and the entire continuation
+  on the 766-token input. Its median first token took 193.4 ms,
+  compared with 235.7 ms for the previous mixed build and
+  37.6 ms for llama.cpp. With FP32 KV in both engines, integer
+  prefill and decode also matched this input but diverged on two others.
+  Compact KV occupied 9,793,536 bytes instead of 19,587,072 on this prompt.
+  Peak generation tensor storage rose from 84.9 MB to 108.0 MB as the chunk size grew.
+- Qwen3 used integer prefill and mixed decoding. First-token latency on the
+  long prompt went from 419.0 to 336.8 ms. The longer
+  prompt fits in one chunk when the row limit is 1,024. This trades higher
+  temporary memory for fewer passes through the model.
+- TinyLlama-1.1B adds three prompts from a fourth checkpoint. See the rates
+  below. llama.cpp decoded faster on all three.
+
+| Device | Model | Prompt | TezzNative tok/s | llama.cpp tok/s | Matching prefix | First token ms, TezzNative / llama.cpp |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| X Elite | Qwen2.5 | France | 91.7 | 80.8 | 32/32 | 33.8 / 54.1 |
+| X Elite | Qwen2.5 | Sky | 90.8 | 83.3 | 32/32 | 46.2 / 30.7 |
+| X Elite | TinyMoE | Rabbit | 644.8 | 604.9 | 32/32 | 15.0 / 24.3 |
+| X Elite | TinyMoE | Lily | 651.7 | 610.1 | 32/32 | 13.9 / 15.2 |
+| RTX 3060 | TinyMoE | Rabbit | 1006.0 | 449.8 | 32/32 | 35.5 / 34.4 |
+| RTX 3060 | TinyMoE | Lily | 982.6 | 459.5 | 32/32 | 33.7 / 15.6 |
+| RTX 3060 | Qwen2.5 | France | 334.2 | 300.6 | 32/32 | 25.8 / 17.9 |
+| RTX 3060 | Qwen2.5 | Sky | 329.4 | 304.6 | 32/32 | 27.4 / 27.1 |
+| RTX 3060 | Qwen2.5 | 250 | 310.2 | 284.6 | 32/32 | 59.2 / 36.1 |
+| RTX 3060 | Qwen2.5 | 766 | 279.7 | 274.2 | 32/32 | 193.4 / 37.6 |
+| RTX 3060 | Qwen3 | France | 260.3 | 216.9 | 32/32 | 27.8 / 18.0 |
+| RTX 3060 | Qwen3 | Sky | 259.7 | 215.8 | 32/32 | 32.6 / 21.2 |
+| RTX 3060 | Qwen3 | 250 | 226.0 | 182.9 | 32/32 | 97.8 / 27.1 |
+| RTX 3060 | Qwen3 | 766 | 189.6 | 135.5 | 32/32 | 336.8 / 68.7 |
+| RTX 3060 | TinyLlama | Once | 185.7 | 208.2 | 32/32 | 34.6 / 29.4 |
+| RTX 3060 | TinyLlama | Dragon | 186.2 | 209.2 | 32/32 | 39.8 / 10.1 |
+| RTX 3060 | TinyLlama | Japan | 188.2 | 210.6 | 32/32 | 37.5 / 23.8 |
+| X Elite | Qwen2.5 | Japan | 91.1 | 84.1 | 7/32 | 35.5 / 45.3 |
+| X Elite | Qwen2.5 | Circle | 92.6 | 85.4 | 32/32 | 50.5 / 67.8 |
+| X Elite | Qwen2.5 | Village | 92.5 | 84.4 | 17/32 | 56.8 / 44.1 |
+
+### Additional ARM64 checks
+
+The Japan, Circle and Village prompts use the same INT8 settings as France
+and Sky. With both `TEZZ_CPU_Q8_DOT=0` and `--weight-int8 0`, floating-point
+activations matched Japan and Village but differed on Circle at token 20.
+The three floating-point trials measured about 29 to 30 tokens/s. Both versions
+are recorded. The table counts only the INT8 runs, with the same configuration
+across all five prompts.
+
+### Qwen2.5 precision comparison on RTX 3060
+
+The original mixed configuration still diverges on the long prompt.
+All three trials use the same source weights, prompt IDs and llama.cpp
+continuations. Each cell shows the number of matching IDs before the first
+difference, out of 32. The reference keeps FP32 keys and values throughout.
+
+| TezzNative profile | KV | France | Sky | 250 | 766 | 766 first token ms | 766 tokens/s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| mixed | f32 | 32 | 32 | 32 | 27 | 221.7 | 287.4 |
+| integer | f32 | 13 | 32 | 10 | 32 | 190.7 | 280.7 |
+| compact | f16 | 32 | 32 | 32 | 32 | 193.4 | 279.7 |
+
+### How to reproduce
+
+Compare Qwen2.5-0.5B-Instruct, Qwen3-0.6B, TinyMoE-100M and TinyLlama-1.1B
+Q8_0 with llama.cpp `4c0ad42`. Use the [precision settings](BENCHMARKS.md#q8-integer-prefill-on-cuda)
+with `benchmarks/references/compare_moe.py`. The compact GPU profile uses
+`--kv-fp16` and half activation scales. The integer profile uses FP32 scales
+and FP32 KV. TinyLlama uses mixed decoding and TinyMoE uses the resident
+expert cache. All dense Qwen runs set `--prefill-rows 1024`.
+The pinned GPU checks separately repeat the two short Qwen2.5 prompts
+with the original mixed profile. On ARM64, use `--weight-int8 1` for dense
+Qwen and set `TEZZ_CPU_Q8_DOT=1` for direct Q8 weights.
+
+The table reports medians of four alternating runs after warmup, greedy
+generation, 1,024 context slots, six CPU threads, CUDA Graph replay for all
+31 decode steps on GPU and Flash Attention in the GPU reference. Decode rates
+exclude the first token and include TezzNative graph setup. TezzNative times
+generation internally. The llama.cpp first token includes local HTTP streaming.
+Neither timer includes model load. The repeated word ` blue` before the France
+question creates the two long prompts. Natural text and longer outputs still
+need independent testing.
+
+[Windows ARM64 CPU](https://tezznative.org/download/language-stability/decoder-20261215/tezznative-q8-win-arm64.zip)
+and [Windows x64 CUDA](https://tezznative.org/download/language-stability/decoder-20261215/tezznative-q8-win-x64.zip)
+are standalone decoders. Supply the models and dependencies described in
+each archive. Check the [manifest](https://tezznative.org/download/language-stability/decoder-20261215/release.json)
+and [raw results](../benchmarks/references/results/q8-extended.json).
+Run `python benchmarks/references/check_cuda_q8.py` to recompute rates,
+verify token prefixes and check profiles against the recorded binaries.
+
 ## Mixed Q8 verification
 
 Windows, December 14, 2026. 13 of 14 cases matched all 32 generated token IDs. TezzNative decoded faster in 12 of those 13 cases.

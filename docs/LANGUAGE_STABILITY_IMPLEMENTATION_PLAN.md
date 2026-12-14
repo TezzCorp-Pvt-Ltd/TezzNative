@@ -282,10 +282,25 @@ provider execution. The provider does not expose a VRAM residency counter.
 
 ### 12. Local model inference
 
-The [mixed Q8 update](LOCAL_AI_VERIFICATION.md#mixed-q8-verification)
-resolved both earlier Qwen2.5 differences and accelerated TinyMoE on CPU
-and CUDA. 13 of 14 cases matched all 32 generated token IDs. TezzNative decoded faster in 12 of those 13 cases.
-GPU first-token latency and the new 766-token Qwen2.5 divergence remain open.
+The [extended Q8 comparison](LOCAL_AI_VERIFICATION.md#extended-q8-verification)
+covers four checkpoints on Snapdragon X Elite and RTX 3060. 18 of 20 cases matched all 32 generated token IDs. TezzNative decoded faster in 15 of those 18 cases.
+ARM64 Sky now leads in decode throughput. The compact CUDA profile matches
+the full Qwen2.5 continuation on all four prompts. The mixed CUDA profile
+still diverges on the 766-token input. GPU first-token latency, TinyLlama
+throughput and generalization to other prompts remain open.
+
+#### Follow-up performance checks
+
+- [x] Match the 766-token Qwen2.5 case on CUDA and preserve the three
+  shorter continuations in the same compact configuration.
+- [x] Beat the ARM64 Sky decode baseline with 32 matching IDs.
+- [x] Add a fourth checkpoint and additional ARM64 prompts. Publish the
+  full trial set including divergent cases.
+- [ ] Bring GPU first-token latency below the matched reference for both
+  long Qwen inputs. Measure the effect on peak workspace.
+- [ ] Close the TinyLlama throughput gap and reproduce both additional
+  ARM64 continuations with a single configuration. Retest on new prompts
+  before making a broader performance claim.
 
 The [pinned comparisons](LOCAL_AI_VERIFICATION.md#pinned-decoder-checks)
 cover both GGUF tokenizers, the Qwen archive and the metadata for each model.

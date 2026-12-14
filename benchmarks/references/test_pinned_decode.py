@@ -6,8 +6,16 @@ import io
 import json
 import subprocess
 import sys
+from pathlib import Path
+import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+import os
 
+import compare_moe
+
+import check_cuda_q8
 import verify_pinned_decode as verifier
 
 
@@ -88,6 +96,53 @@ class PinnedDecodeTests(unittest.TestCase):
             report["qwen2"]["results"][0]["generated_ids"][13] = 304
             with self.assertRaises(RuntimeError):
                 verifier.validate_report(report, self.pins)
+
+    def test_q8_presets_reproduce_recorded_precision(self):
+        trials = json.loads((verifier.HERE / "results/q8-extended.json").read_text())
+        for name, key in (("mixed", "mixed"), ("mixed-mma", "qwen3"),
+                          ("integer", "integer"), ("compact", "compact")):
+            with self.subTest(profile=name), patch.dict(os.environ, {}, clear=True):
+                args = SimpleNamespace(cuda_q8_profile=name, device="cuda", archive="test.tnmodel",
+                                       weight_int8=False, kv_fp16=False, prefill_rows=None)
+                compare_moe.configure_q8(args)
+                self.assertEqual(dict(os.environ), trials[key]["cuda_flags"])
+                self.assertEqual(args.prefill_rows, trials[key]["prefill_rows"])
+                self.assertEqual(args.kv_fp16, trials[key]["tezznative_kv"] == "f16")
+                args.device = "cpu"
+                with self.assertRaises(ValueError):
+                    compare_moe.configure_q8(args)
+
+    def test_extended_q8_profiles(self):
+        folder = verifier.HERE / "results"
+        with tempfile.TemporaryDirectory() as temp, redirect_stdout(io.StringIO()):
+            staging = Path(temp)
+            (staging / "q8-mixed.json").write_bytes((folder / "q8-mixed.json").read_bytes())
+            source = folder / "q8-extended.json"
+            target = staging / source.name
+            target.write_bytes(source.read_bytes())
+            check_cuda_q8.check_extended(staging, self.pins)
+            for path, value in (
+                ("compact/cuda_flags/TEZZ_CUDA_Q8_MMA", "0"),
+                ("compact/tezznative_kv", "f32"),
+                ("integer/results/3/generated_ids/27", -1),
+                ("mixed/results/3/reference_matching_prefix", 32),
+                ("qwen3/results/3/samples/tezznative/lru/0/prefill_chunks", 3),
+                ("tinyllama/results/0/reference_generated_ids/1", -1),
+                ("additional_arm64/results/0/reference_matching_prefix", 32),
+                ("additional_arm64_float/weight_int8", True),
+                ("compact/results/3/samples/tezznative/lru/0/cache_bytes", 19587072),
+            ):
+                with self.subTest(path=path):
+                    record = json.loads(source.read_bytes())
+                    node = record
+                    keys = [int(k) if k.isdigit() else k for k in path.split("/")]
+                    for key in keys[:-1]:
+                        node = node[key]
+                    self.assertNotEqual(node[keys[-1]], value)
+                    node[keys[-1]] = value
+                    target.write_text(json.dumps(record))
+                    with self.assertRaises(RuntimeError):
+                        check_cuda_q8.check_extended(staging, self.pins)
 
     def test_wrong_profile_and_duplicate_counter(self):
         with self.assertRaisesRegex(RuntimeError, "published profile"):

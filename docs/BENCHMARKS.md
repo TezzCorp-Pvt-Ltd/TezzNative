@@ -182,6 +182,45 @@ that fit in one page of up to 2,048 tokens. Unsupported caches use the existing
 attention path. `compare_offline_decoders.py` accepts `--tezz-fast-prefill` and
 `--tezz-vram-percent 95` for the candidate and requires matching token IDs.
 
+The dense generator still defaults to 256 rows on CUDA without an explicit
+byte limit. The generation API accepts up to 1,024 prompt rows per chunk.
+Use smaller chunks to limit peak workspace. A paged KV cache still stops
+each chunk at the page boundary.
+
+### Q8 integer prefill on CUDA
+
+Build the GPU runtime for SM 80 or later. For aligned output-row Q8 weights,
+at least 64 prompt rows and both matrix dimensions at least 128, the optional
+path quantizes 32 activations at a time. It accumulates signed integer dot
+products on Tensor Cores and rescales each block into FP32. A panel with
+unrepresentable activations falls back to FP32. Unsupported shapes retain
+the previous dispatch. Run each profile in a new process.
+
+| Environment variable | Mixed | Integer | Compact |
+| --- | --- | --- | --- |
+| `TEZZ_CUDA_FAST_ATTENTION` | 1 | 1 | 1 |
+| `TEZZ_CUDA_Q8_FP16` | 1 | 1 | 1 |
+| `TEZZ_CUDA_Q8_MIXED` | 1 | 1 | 1 |
+| `TEZZ_CUDA_Q8_INT8` | 0 | 1 | 1 |
+| `TEZZ_CUDA_Q8_MMA` | 0 | 1 | fp16-scale |
+| `NVIDIA_TF32_OVERRIDE` | 0 | 0 | 0 |
+
+For a reproducible sweep, select one preset for all prompts. Use `mixed`,
+`integer` or `compact` for the Qwen2.5 comparison and `mixed-mma` for Qwen3.
+The benchmark sets the environment and cache format in its own process.
+
+```powershell
+$long = (' blue' * 761) + ' The capital of France is'
+python benchmarks/references/compare_moe.py --generate ./generate.exe --llama-server ./llama-server.exe --model ./qwen.gguf --archive ./qwen.tnmodel --device cuda --threads 6 --context 1024 --tokens 32 --runs 4 --stream --reference-flash-attention --require-cuda-graph --cuda-q8-profile compact --prompt $long
+```
+
+The compact profile rounds representable activation scales to FP16 and uses
+`--kv-fp16 1` in `generate`. For `compare_moe.py`, use `--kv-fp16` without
+a value. The llama.cpp comparison keeps its historical FP32 KV cache.
+Use `--prefill-rows 1024` for the Qwen sweep. The Qwen3 trial uses mixed
+decoding with integer prefill (`TEZZ_CUDA_Q8_MMA=1`). Compare generated
+IDs before comparing speed. See the [decoder trials](LOCAL_AI_VERIFICATION.md#extended-q8-verification).
+
 For kernel-level timing, use `--trace-prefill 1` in place of `--profile-prefill 1`.
 The CUDA capture range covers initial KV allocation through selection of the
 first generated token. It excludes model loading and subsequent decoding.

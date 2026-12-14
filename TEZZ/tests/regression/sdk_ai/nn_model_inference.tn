@@ -440,7 +440,8 @@ fn test_int8_weight_layout(device:int) -> int:
   defer tn_dyn_tensor_free(source)
   defer tn_dyn_tensor_free(host)
   if source == 0 || host == 0: ret 160
-  if str.str_eq(get_env("TEZZ_TEST_REQUIRE_VNNI"),"1") != 0 && nn.model._rank(host) != 2: ret 169
+  if str.str_eq(get_env("TEZZ_TEST_REQUIRE_VNNI"),"1") != 0 || str.str_eq(get_env("TEZZ_TEST_REQUIRE_TILES"),"1") != 0:
+    if nn.model._rank(host) != 2: ret 169
   let restored = tn_dyn_tensor_int8_canonical(host,64,16)
   defer tn_dyn_tensor_free(restored)
   let a = tn_dyn_tensor_tape_values(source)
@@ -453,9 +454,9 @@ fn test_int8_weight_layout(device:int) -> int:
     let canonical = tn_tensor_storage_data(b)
     for i = 0; i < 32*36; i++:
       if original[i] != canonical[i]: ret 162
-    let samples:[f32;128]
-    for i = 0; i < 128; i++: samples[i] = ((i%31-16) as f32)/16.0
-    let dims:[int;2] = [2,64]
+    let samples:[f32;192]
+    for i = 0; i < 192; i++: samples[i] = ((i%31-16) as f32)/16.0
+    let dims:[int;2] = [3,64]
     let offsets:[int;1] = [16]
     let ops = nn.tensor_ops.on(false,-1)
     let input = nn.tensor_ops.from_host(ops,3,2,&dims[0],(&samples[0]) as *char)
@@ -473,8 +474,29 @@ fn test_int8_weight_layout(device:int) -> int:
     if left == 0 || right == 0: ret 163
     let control = tn_tensor_storage_data(left)
     let candidate = tn_tensor_storage_data(right)
-    for i = 0; i < 2*16*4; i++:
+    for i = 0; i < 3*16*4; i++:
       if control[i] != candidate[i]: ret 164
+    // Also exercise the one-row decode path with a nonzero bias and ReLU.
+    let single:[int;2] = [1,64]
+    let shifts:[f32;16]
+    for i = 0; i < 16; i++: shifts[i] = (i-8) as f32
+    let one = nn.tensor_ops.from_host(ops,3,2,&single[0],(&samples[0]) as *char)
+    let shifted = nn.tensor_ops.from_host(ops,3,1,&offsets[0],(&shifts[0]) as *char)
+    defer tn_dyn_tensor_free(one)
+    defer tn_dyn_tensor_free(shifted)
+    let ref_one = tn_dyn_tensor_int8_linear(one,source,shifted,64,1)
+    let out_one = tn_dyn_tensor_int8_linear(one,host,shifted,64,1)
+    defer tn_dyn_tensor_free(ref_one)
+    defer tn_dyn_tensor_free(out_one)
+    let ref_values = tn_dyn_tensor_tape_values(ref_one)
+    let out_values = tn_dyn_tensor_tape_values(out_one)
+    defer tn_tensor_storage_release(ref_values)
+    defer tn_tensor_storage_release(out_values)
+    if ref_values == 0 || out_values == 0: ret 171
+    let ref_data = tn_tensor_storage_data(ref_values)
+    let out_data = tn_tensor_storage_data(out_values)
+    for i = 0; i < 16*4; i++:
+      if ref_data[i] != out_data[i]: ret 172
     if device >= 0:
       let table = nn.model._inference_parameter_q8_output_rows(nn.model._device(raw,-1),64,16,false)
       let offset = nn.model._inference_parameter(nn.model._device(bias,-1),nn.model.fp32(),false)
