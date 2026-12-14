@@ -46,9 +46,7 @@ Phase 3 covers contention, shutdown and bounded HTTP request reads.
 replay an identical request after reconnect and check handler versions.
 A compiled handler can replace another between messages with explicit
 state migration. All five hosted targets passed the focused checks.
-The [transport matrix](NETWORK_RUNTIME_CHECKS.md#interoperability-and-packaging)
-covers TLS client identity and HTTP/2 and HTTP/3 session recovery on all
-five targets. Long-duration soak testing remains outside the release scope.
+The remaining phase gate is the broader transport and provider matrix.
 
 A duplicate Windows listener reproduced the old server error. The runtime
 now rejects the second bind. The [network test record](NETWORK_RUNTIME_CHECKS.md#listener-ownership)
@@ -61,10 +59,6 @@ model grid. Raw inputs near rounding boundaries still produce differences.
 The [Windows QNN worker](RUNTIME_DEVICE_CHECKS.md#windows-qnn-recovery)
 kept the caller alive through four injected failures. Adreno DirectML
 matched all 3,864 raw values across the same three graphs.
-
-Phase 5 passed the [training and recovery fixtures](RUNTIME_DEVICE_CHECKS.md#tensor-placement-and-recovery)
-and repeated the [local decoder checks](LOCAL_AI_VERIFICATION.md#pinned-decoder-checks).
-The measurements still show a CUDA token difference and slower decoding.
 
 Phase 6 passed the [four GUI image checks](TEZZOS_GUI.md#verified-virtual-boards)
 and [x64 boot and recovery tests](LANGUAGE_STABILITY.md#tezzos-boot-and-recovery).
@@ -143,10 +137,7 @@ providers and passed 309 [peer reports](NETWORK_RUNTIME_CHECKS.md#interoperabili
   for Windows x86, x64 and ARM64 and Linux x64 and ARM64.
 - [x] Compare fixed imports, including generated NPU names, to runtime
   exports on all five targets. Check Windows x86 socket declarations
-  and reject an unregistered ABI before emitting an executable.
-- [x] Share the 962-entry signature table with PE32 and verify all 525 fixed
-  mappings. Run the provider query and exercise x87 double returns and
-  eight-byte network record slots on 32-bit Windows.
+  and reject a missing HTTP ABI before emitting an executable.
 - [x] Inventory prefix-mapped externs declared by the standard library on
   five targets. Reject missing, hidden, undefined and data-only ELF imports
   before writing an executable. Check both Linux targets with sectionless libraries.
@@ -222,10 +213,8 @@ all 309 reports under ARM64 emulation, outside that total.
   nonblocking request deadline. Exercise HTTP connection reuse and cancellation.
 - [x] Test TLS, HTTP/1.1, HTTP/2, HTTP/3 and WebSocket clients and listeners
   against independent peers on Windows and Linux ARM64. Record provider limits.
-- [x] Repeat the applicable peer tests on Windows x86 and x64 and Linux x64.
-  Verify default trust rejection and process-local trust on all three Windows
-  targets without installing a root. Check HTTP/2 and HTTP/3 session reuse
-  after failed pins, response limits and timeouts on all five provider builds.
+- [ ] Repeat the peer matrix on remaining supported targets, including
+  Windows trust-store cases and provider-specific connection recovery.
 
 ## Phase 4 · Desktop and device workflows
 
@@ -285,9 +274,9 @@ were repeated after the archive changes. Both tokenizer checks passed.
 All four ARM64 CPU sequences and three of four primary RTX 3060 sequences
 matched llama.cpp. Cross-device parity and throughput remain separate goals.
 
-- [x] Validate tokenizers and model metadata with pinned GGUF files and
+- [ ] Validate tokenizers and model metadata with pinned GGUF files and
   expected IDs. Check decoder graph replay with real models and bounded caches.
-- [x] Compare against a pinned llama.cpp build with identical prompts, models,
+- [ ] Compare against a pinned llama.cpp build with identical prompts, models,
   output lengths and sampling. Publish token agreement, time to first token,
   decode rate, peak memory and fallback behavior.
 

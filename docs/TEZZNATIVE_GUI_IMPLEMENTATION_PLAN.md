@@ -365,8 +365,8 @@ The repeatable commands are in the [rendering guide](GUI_CORE.md#rendering-and-a
 
 ### Phase 12 · Native desktop services and display parity
 
-**Status** · Desktop services and compositor checks implemented. Physical
-mixed-DPI monitor moves and physical touchscreen verification are deferred.
+**Status** · Partial. Existing foreground windows, dialogs, clipboard, and overlays
+have backend-specific support.
 
 - Finish capability-backed menus, transient windows, drag and drop,
   notifications, tray, and clipboard integration. Test both usable fallbacks
@@ -381,30 +381,10 @@ mixed-DPI monitor moves and physical touchscreen verification are deferred.
 desktops. Use compositor fixtures for protocol edge cases and physical
 multi-monitor and touch devices for UX verification.
 
-#### Verification · December 11, 2026
-
-Windows and Linux share modeless window ownership, file-drop reads, tray
-events, desktop notification requests, and display-change events. The
-retained context menu supports keyboard, pointer, touch, and accessible
-activation on each hosted desktop. Windows also supplies its native menu bar.
-Linux tray and notification availability follows the session D-Bus services.
-
-X11 passed direct and incremental XDND file transfers, UTF-8 path decoding,
-short-buffer retry, and native maximize, minimize, and restore under Openbox.
-The Wayland fixture moved a window between 125% and 150% outputs, then
-dragged an overlay to a second output and removed that output. The overlay
-resumed on the original output and kept its framebuffer contents.
-Weston passed both the normal-window fallback without layer shell and
-touch-only focus, selection, scrolling, contact cancellation, and capture.
-The XDG portal and D-Bus fixture covered file pickers, notification submission,
-and tray activation. Windows checked transient ownership, tray activation,
-display-change events, and existing GUI behavior.
-
-The compositor checks use virtual outputs and injected input. Physical
-mixed-DPI monitor moves and physical touchscreen verification are deferred. XInput 2.2 now provides raw touch events to retained X11 windows and
+XInput 2.2 now provides raw touch events to retained X11 windows and
 draggable overlays. The Xwayland checks cover two contacts, editor focus,
-focus cancellation, and overlay movement on ARM64 and Intel.
-See the [desktop services and display checks](GUI_CORE.md#desktop-services-and-display-changes).
+focus cancellation, and overlay movement on ARM64 and Intel. Physical
+mixed-DPI monitor moves and physical touchscreen verification are deferred.
 
 Windows, X11, and Wayland now expose desktop color, contrast, and motion
 preferences. The Desktop Starter reapplies TCSS to a running window when the
@@ -434,28 +414,6 @@ offers, timeout, and cancellation when a receiver disables drops or closes.
 The public desktop API can start an outbound copy drag on native Wayland
 from a pointer press or touch gesture. It reports delivery or cancellation,
 encodes absolute UTF-8 paths, and supports app cancellation. The compositor
-Display changes keep X11 resize limits in 96-DPI units. Windows collection
-captions and bodies stay aligned through live resize and DPI-only changes.
-The XWayland touch fixture verifies that overlays stay under the finger
-when DPI changes mid-drag. The managed app loop repaints retained widgets
-and custom canvases even when a DPI change leaves the framebuffer size
-unchanged.
-[Display and input behavior](GUI_CORE.md#windows-input-events)
-
-Windows, X11, and Wayland expose the current display through
-`window_display_info`. Apps can read output dimensions and effective DPI,
-and check flags for a global rectangle and usable work area. Display
-changes include output moves and work-area updates on Windows and X11.
-[Desktop display query](GUI_CORE.md#desktop-services-and-display-changes)
-
-Display changes keep X11 resize limits in 96-DPI units. Windows collection
-captions and bodies stay aligned through live resize and DPI-only changes.
-The XWayland touch fixture verifies that overlays stay under the finger
-when DPI changes mid-drag. The managed app loop repaints retained widgets
-and custom canvases even when a DPI change leaves the framebuffer size
-unchanged.
-[Display and input behavior](GUI_CORE.md#windows-input-events)
-
 tests verify a separate drop target, and the language contract exercises the
 native and bytecode entry points.
 [File drag API and test commands](GUI_CORE.md#desktop-services-and-display-changes)
@@ -477,6 +435,20 @@ Synthetic touch runs cover copying, cancellation, and touch-to-mouse
 handoff. Physical mixed-DPI monitor moves and physical touchscreen verification
 are deferred.
 [Desktop file-drag contract](GUI_CORE.md#desktop-services-and-display-changes)
+
+Display changes keep X11 resize limits in 96-DPI units. Windows collection
+captions and bodies stay aligned through live resize and DPI-only changes.
+The XWayland touch fixture verifies that overlays stay under the finger
+when DPI changes mid-drag. The managed app loop repaints retained widgets
+and custom canvases even when a DPI change leaves the framebuffer size
+unchanged.
+[Display and input behavior](GUI_CORE.md#windows-input-events)
+
+Windows, X11, and Wayland expose the current display through
+`window_display_info`. Apps can read output dimensions and effective DPI,
+and check flags for a global rectangle and usable work area. Display
+changes include output moves and work-area updates on Windows and X11.
+[Desktop display query](GUI_CORE.md#desktop-services-and-display-changes)
 
 Desktop windows support fullscreen requests and confirmed state events on
 Win32, X11, and native Wayland. The tests exercise restored bounds,
@@ -554,8 +526,9 @@ the verification scope under the phase that ships it.
 
 ### Phase 15 · Workspace controls and layout persistence
 
-**Status** · Implemented for the Windows and Linux desktop baseline.
-Phase 21 records deferred physical mixed-DPI and touchscreen verification.
+**Status** · In progress. Resizable split panes and the Workspace
+integration are implemented. Docking, saved layouts, and the remaining
+workspace controls are open.
 
 - Add horizontal and vertical split panes with minimum sizes, responsive
   orientation, pointer and touch capture, keyboard resizing, and accessible
@@ -576,19 +549,9 @@ on Linux X11, Weston, and Sway. An external AT-SPI client resized the
 Workspace divider and confirmed the selected folder stayed selected.
 [Split pane API](GUI_CORE.md#resizable-split-panes)
 
-Workspace Tools exercises tab moves, floating native windows, automatic
-redocking, layout restoration, searchable selection, and calendar editing.
-Native and bytecode contracts cover tab order, floating-window ownership,
-missing groups, corrupt layout recovery, Gregorian leap dates, and popup
-focus and cleanup. On Linux, an external accessibility client used the
-actual tool window to drag a tab, filter a choice, select a date, float
-the Inspector, and restore a saved layout.
-[Docking and saved layouts](GUI_CORE.md#dockable-tools-and-saved-layouts) ·
-[Workspace Tools source](../TEZZ/examples/dx/workspace_tools.tn)
-
 ### Phase 16 · Observable state and forms
 
-**Status** · Implemented for the Windows and Linux desktop baseline.
+**Status** · Planned.
 
 - Add typed observable values and collections. Bind model properties to
   text, values, visibility, and enablement across views.
@@ -599,24 +562,6 @@ the Inspector, and restore a saved layout.
 Verify two open views of one model, rejected edits, worker results, and
 subscription lifetime through removal and window closure.
 [WPF data binding](https://learn.microsoft.com/en-us/dotnet/desktop/wpf/data/)
-
-`tzgui.observable` supplies typed values and lists with nested batches,
-ordered subscriptions, owned UTF-8 text, and safe removal during delivery.
-`tzgui.binding` covers labels, visibility, enablement, native edit controls,
-sliders, toggles, progress, and custom collection presentations. Native fields
-support live validation, explicit submission, and read-only mirrors. Bound
-widgets detach when removed, when the window closes, or when the model closes.
-Background results update the model through the UI-thread work completion API.
-
-Native and bytecode checks on Windows ARM64, x64, and x86 and on Linux ARM64
-X11, Weston, and Sway cover shared values, rejected drafts, Unicode and line
-endings, batched records, and disposal. The hosted Linux i386 contract passes
-under X11 and Weston. A separate Linux accessibility client submitted valid
-and invalid text to the Profile Forms example, observed updates in the peer
-window, and verified the background task's shared result and enablement.
-Phase 17 tracks incremental model changes, remote paging, and accessible grids.
-[Observable state and validated forms](GUI_CORE.md#observable-state-and-validated-forms) ·
-[Profile Forms source](../TEZZ/examples/dx/profile_forms.tn)
 
 ### Phase 17 · Large data and accessible grids
 
@@ -701,7 +646,7 @@ low-end Intel frame pacing still needs wider coverage. Physical mixed-DPI
 monitor moves and macOS verification are deferred.
 
 [Retained layers and pacing guide](GUI_CORE.md#retained-layers-and-frame-pacing)
-[Matched Windows desktop fixture](../benchmarks/gui/desktop_compare/README.md#snapdragon-x-elite-results)
+[Matched Windows desktop fixture](../benchmarks/gui/desktop_compare/README.md)
 
 ### Phase 20 · Live GUI tools and reusable tests
 
@@ -1082,25 +1027,10 @@ The backend integrates native input, retained accessibility, clipboard,
 and dialogs. Native Wayland uses the shared Linux editor for single-line,
 multiline, password, and rich-text controls. Rich Notes supports keyboard
 navigation, accessible formatting, undo and redo, and RTF exchange.
-The native Wayland editor checks pass on Linux ARM64, x86-64, and i386.
-Rich Notes also passes native executable and bytecode checks under Weston
-with keyboard and styled clipboard input from separate clients.
-
-Wayland also uses the shared Linux collection controls for all six list and
-tree modes. The Notification Settings example exercises pointer and keyboard
-selection, Tab focus, branch expansion, and independent checkboxes under
-Weston in native and bytecode runs. AT-SPI exposes the controls and their rows.
-
 Wayland routes touch to native editors, lists, and trees. Taps move the
 caret or select a row, drags select text, and vertical swipes scroll these
 controls where applicable. Weston tests cover a touch-only seat, gesture
 cancellation, and raw touch events outside native controls.
-
-The native Wayland editor exchanges UTF-8 surrounding text with input
-methods that use `text-input-v3`. It validates deletion boundaries and
-applies replacement batches as one undo step. Password fields withhold
-surrounding text. The Weston protocol fixture checks Unicode replacements,
-selection and formatting preservation, serial ordering, and password privacy.
 
 Network Meter supports native Wayland overlays through layer shell and
 viewporter. It uses a translucent body with a reflective rim and accepts
