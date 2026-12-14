@@ -81,6 +81,31 @@ a timer wakeup, typing, Backspace, Tab and Enter, cursor movement, click
 activation, and exit. Firmware mode returns to the boot manager. Handoff mode
 stops the guest application and leaves a completion pixel in the framebuffer.
 
+## Verified virtual boards
+
+Each row passed on QEMU 10.2.0 with 384 MiB RAM and networking disabled.
+The x64 reference runs on Q35. The ARM64 reference uses the virt board
+with a Cortex-A57 CPU. The ARM64 row covers the reference desktop only.
+
+| Target | Execution | Display | Input |
+| --- | --- | --- | --- |
+| x64 | UEFI | GOP, 1280 ? 800 | xHCI USB keyboard and mouse with i8042 disabled |
+| x64 | After handoff | Mapped framebuffer, 1280 ? 800 | i8042 PS/2 keyboard and mouse |
+| ARM64 | UEFI | VirtIO GPU PCI via GOP, 1280 ? 800 | xHCI USB keyboard and mouse |
+| ARM64 | After handoff | RAM framebuffer, 800 ? 600 | VirtIO MMIO keyboard and mouse |
+
+The linker sets the PE timestamp to zero. Two builds of each image with
+the same source and toolchain produced identical SHA-256 hashes. The
+verifier checks image identity before boot. It checks the first paint,
+timer, three separate edits, exact restoration of the previous field
+after Backspace, Tab and Enter, pointer movement, click and exit. A
+mismatched image failed before launch and invalidated the old run report.
+
+The output directory contains `uefi-run.json` after success. It records
+the emulator version, virtual hardware, firmware and variable-template
+hashes, image digest, display dimensions and checks. Rebuild and verify
+in separate output directories for the two execution modes.
+
 ## Kernel integration boundary
 
 The SDK includes the scanout code, event records, driver sources, and the

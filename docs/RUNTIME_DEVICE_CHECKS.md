@@ -114,7 +114,37 @@ The production API does not round arbitrary model inputs to this grid.
 The [compiled TezzNative check](../TEZZ/tests/regression/npu/support/qnn_device.tn)
 independently compared 1,280 values in each of five runs. All five runs
 reported the same 63 differences. The extra eight inputs in the Python
-reference include the saturation probes. The result covers only this model.
+reference include the saturation probes.
+
+### Cross-checking dense and convolution operations
+
+The ARM64 adapter also ran a 4 × 4 matrix that computes pairwise sums
+and differences, and a 1 × 1 convolution that negates each pixel in a
+2 × 2 image. Both use the same quarter-step quantization grid. Each
+graph ran 322 four-value vectors, including saturation probes. Three
+separate supervised runs produced the same counts.
+
+| Graph | Exact raw outputs | Exact outputs with prepared inputs | Largest absolute error |
+| --- | ---: | ---: | ---: |
+| ReLU | 1,225 / 1,288 | 1,288 / 1,288 | 0.25 |
+| Matrix multiplication | 1,284 / 1,288 | 1,288 / 1,288 | 0.25 |
+| Convolution | 1,162 / 1,288 | 1,288 / 1,288 | 0.25 |
+
+The verifier accepts a different code only within 1/128 of a rounding
+midpoint. All four outputs must agree with one possible set of adjacent
+input codes. The two outputs of each dense pair must therefore agree on
+both input values. An isolated run requesting `enable_htp_fp16_precision=0`
+produced the same mismatches. The tests do not establish which internal
+conversion caused them. Exact raw f32 agreement remains open.
+
+During an earlier repeat, QNN reported system error 1003 during the
+matrix test and the worker stalled. The verifier now runs the device
+phase in a separate process with a 90-second default deadline, including
+shutdown. Use `--device-timeout 45` to repeat the supervised runs.
+Timeout returns 124 and records the current stage in `results.json`.
+An abnormal exit also replaces any stale success report. A forced stall
+and an early worker exit exercised both paths. This protects the verifier.
+Recovery within a running application remains open.
 
 Run the [adapter check](../TEZZ/tests/regression/npu/check_ort.py) from a
 native ARM64 Python with the matching C compiler, ONNX Runtime library,

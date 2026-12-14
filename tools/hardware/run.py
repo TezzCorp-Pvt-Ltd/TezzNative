@@ -133,9 +133,13 @@ class QmpDisplay:
         self.command("qmp_capabilities")
 
     def _read(self):
-        for line in self.process.stdout:
-            self.messages.put(json.loads(line))
-        self.messages.put(None)
+        try:
+            for line in self.process.stdout:
+                self.messages.put(json.loads(line))
+        except (ValueError, OSError) as error:
+            self.messages.put({"error": str(error)})
+        finally:
+            self.messages.put(None)
 
     def _receive(self):
         try:
@@ -222,13 +226,17 @@ def _verify_uefi_ref(display, output, handoff):
     shutil.copyfile(display.frame, output / "boot-ready.ppm")
     field = (left + 19, top + 72, 96, 30)
     display.key("a")
+    first = display.until(lambda frame: _frame_region(frame, *field) != _frame_region(ready, *field),
+                          "the first editor character")
     display.key("b")
+    second = display.until(lambda frame: _frame_region(frame, *field) != _frame_region(first, *field),
+                           "the second editor character")
     display.key("c")
-    typed = display.until(lambda frame: _frame_region(frame, *field) != _frame_region(ready, *field),
-                          "typed editor content")
+    display.until(lambda frame: _frame_region(frame, *field) != _frame_region(second, *field),
+                  "the third editor character")
     display.key("backspace")
-    display.until(lambda frame: _frame_region(frame, *field) != _frame_region(typed, *field),
-                  "the editor deletion")
+    display.until(lambda frame: _frame_region(frame, *field) == _frame_region(second, *field),
+                  "the exact two-character editor contents after Backspace")
     display.key("tab")
     display.key("ret")
     display.until(lambda frame: frame[2][:3] == alternate, "keyboard button activation")
@@ -265,13 +273,15 @@ def verify_uefi_gui(arch, output, firmware, variables, timeout=75):
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("emulator timeout must be finite and positive")
     output, firmware, variables = (Path(path).resolve() for path in (output, firmware, variables))
+    (output / "uefi-run.json").unlink(missing_ok=True)
     image = output / "EFI" / "BOOT" / UEFI_ARCHES[arch][2]
     report = json.loads((output / f"uefi-{arch}-build.json").read_text(encoding="utf-8"))
     digest = hashlib.sha256(image.read_bytes()).hexdigest()
-    if report.get("target") != "uefi-" + arch or digest != report.get("image_sha256"):
+    if (report.get("status") != "pass" or report.get("target") != "uefi-" + arch
+            or not isinstance(report.get("handoff"), bool) or digest != report.get("image_sha256")):
         raise RuntimeError("Build the matching default TEZZOS reference program before verification")
     arm = arch == "arm64"
-    handoff = report.get("handoff", False)
+    handoff = report["handoff"]
     emulator = require_tool("qemu-system-aarch64" if arm else "qemu-system-x86_64")
     devices = ["-machine", "virt", "-cpu", "cortex-a57"] if arm else ["-machine", "q35"]
     if handoff and arm:
@@ -314,6 +324,10 @@ def verify_uefi_gui(arch, output, firmware, variables, timeout=75):
                     process.wait(timeout=4)
                 process.stdin.close()
                 process.stdout.close()
-    result.update(target="uefi-" + arch, status="pass", image_sha256=digest, handoff=handoff)
+    result.update(target="uefi-" + arch, status="pass", image_sha256=digest, handoff=handoff,
+                  board=devices[1], devices=devices, emulator_version=subprocess.check_output(
+                      [emulator, "--version"], text=True, timeout=10).splitlines()[0],
+                  firmware_sha256=hashlib.sha256(firmware.read_bytes()).hexdigest(),
+                  vars_template_sha256=hashlib.sha256(variables.read_bytes()).hexdigest())
     (output / "uefi-run.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     return result

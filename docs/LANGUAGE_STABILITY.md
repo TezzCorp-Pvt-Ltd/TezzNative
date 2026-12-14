@@ -229,8 +229,29 @@ bind. It passed in all three execution modes on all five targets.
 | Same-version MSI transactions | Private test installations passed replacement, missing-file repair and removal on all three architectures. Intel x86 and x64 also passed forced rollback. ARM64 ran per-user. Machine-wide ARM64 rollback remains unverified. |
 | Desktop and freestanding GUI | Windows passed 60 checks across native and bytecode. Linux passed the X11 and freestanding surface, managed GUI and editor checks. [X11 reset testing](RUNTIME_DEVICE_CHECKS.md#x11-window-lifetime) reproduced failed connections on rapid reopen. After the fix, 1,200 direct opens and 800 TezzNative window lifecycles passed on Linux ARM64. |
 | ELF imports and deployment | Both Linux targets passed [18 export cases each](RUNTIME_DEVICE_CHECKS.md#native-imports). The inventory found 525 fixed mappings, 154 dynamically named runtime externs and 91 CPU externs on each of five targets. |
-| Snapdragon HTP | [CPU comparison](RUNTIME_DEVICE_CHECKS.md#snapdragon-htp-inference) found 63 one-step rounding differences in 1,288 raw values. HTP matched all 1,288 values prepared on the model grid. The optional QNN runtime disabled CPU fallback. |
+| Snapdragon HTP | [Three QDQ graphs](RUNTIME_DEVICE_CHECKS.md#snapdragon-htp-inference) matched 3,864 prepared values and 3,671 raw values per run. The maximum difference was 0.25. A separate run stalled after QNN system error 1003. |
+| Freestanding targets | [Four reference images](TEZZOS_GUI.md#verified-virtual-boards) passed before and after firmware handoff. The [x64 kernel](#tezzos-boot-and-recovery) passed BIOS, UEFI, Secure Boot and TEZZFS cold boots. |
 | CUDA on RTX 3060, previous compiler verification | 86 device checks passed with a freshly compiled SM 8.6 library. The test scanned included headers and called 185 exports. Ten had validation-only coverage, including decoder graph entry points. Numerical checks include packed weights, sparse gradients, graph replay, sampling and paged attention. The CUDA API remains experimental. |
+
+## TEZZOS boot and recovery
+
+[TEZZOS 12eaf66](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/commit/12eaf6695266034fc8d955dac0f801e4250f1d8b)
+ran on x64 QEMU Q35 with 512 MiB RAM. The standard ISO passed Limine
+BIOS and UEFI boot. The release-signed ISO passed owner-enrolled Secure
+Boot as a CD with xHCI input and as a disk with i8042. Desktop checks
+included resize cancellation, preserved text, task switching and return
+to the shell. The guest rejected the unsigned and modified images.
+A separate test certificate signed the external-kernel rejection fixture.
+
+TEZZFS now verifies the inactive payload after flushing it and checks
+the committed header before advancing the active slot. The storage suite
+used disposable 512-byte-sector SATA/AHCI volumes. Eleven guest boots
+covered a large file, cold reload, damaged and unrecognized volumes, and
+a desktop note saved under Secure Boot. Three reconstructed interruption
+points covered a partial payload, a full payload without header publication
+and a torn header. The last case recovered the previous files and accepted
+a new commit, which survived the next boot. This leaves physical power loss
+and machine boot unverified. [Download the image digests and results](https://tezznative.org/download/tezzos/0.1.0/release.json).
 
 ## Native runtime checks
 
@@ -311,10 +332,10 @@ close markers, mapped bytes and successful release. See the
 | Tensors and neural networks | CPU shape checks, gradients, optimizers, layer fixtures and isolated imports | Compare device results and memory use on representative training runs. A passing fallback path does not verify a GPU kernel. |
 | Local inference | Tokenization, quantization, cache limits and decoder fixtures | Verify real model and tokenizer combinations against a pinned llama.cpp build with matching prompts and output IDs. |
 | Desktop GUI | Retained controls, layouts, input, virtualization and X11 | Repeat long-running resize, editor and accessibility sessions on each supported display backend. |
-| TEZZOS GUI | Freestanding surfaces, managed widgets and text editing | Run the desktop after firmware handoff with the actual display and input drivers. |
+| TEZZOS GUI | Freestanding surfaces, managed widgets and text editing | Validate physical display and input drivers when hardware access is available. |
 | Self-hosting | Bootstrap token streams, errors and source spans | Add a parser, semantic checks, code generation and a reproducible compiler rebuild. |
 | TEZZOS | QEMU boot, storage persistence and restart recovery | Physical boot is pending access. The hosted regression suite does not establish firmware or disk compatibility. |
-| NPU and speech | Speech fixtures and dedicated HTP inference | Investigate raw f32 rounding, test additional models and measure speech latency, intelligibility and recognition quality. |
+| NPU and speech | Speech fixtures and dedicated HTP inference | Resolve provider stalls and rounding differences. Measure speech latency, intelligibility and recognition quality. |
 
 ## Package structure and fault tests
 

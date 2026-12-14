@@ -93,6 +93,7 @@ for verified platforms.
 | Python bridge | Stable | [Generated CPython extensions](docs/PYTHON_BRIDGE.md#ship-an-extension-with-a-native-dependency) support scalar and bounded buffer calls, bundled DLLs or Linux shared objects and optional `cp311-abi3` wheels. Windows x64 passed CPython 3.11 through 3.15. [Audited Linux wheels](docs/PYTHON_BRIDGE.md#linux-distribution-wheels) passed on Debian 12 and 13 under WSL on ARM64 and x64. |
 | Networking | Stable | HTTP status and reason parsing, local port lookup, and [duplicate bind rejection](docs/NETWORK_RUNTIME_CHECKS.md#listener-ownership) on IPv4 and IPv6 loopback for TCP and UDP. |
 | Packages and tooling | Stable | Local first-party imports, checksum verification, missing-file repair, formatter indentation and check mode, and diagnostics for unknown names and incomplete expressions during full-document edits. |
+| TEZZOS GUI reference | Stable | [Four QEMU configurations](docs/TEZZOS_GUI.md#verified-virtual-boards) cover the x64 and ARM64 reference desktop before and after firmware handoff, including drawing, editing, pointer input and exit. |
 | Self-hosting | Stable | The bootstrap lexer's token spans and rejection cases in the conformance suite. Full self-hosted compilation remains open. |
 
 ### Additional capabilities under verification
@@ -109,9 +110,8 @@ plan lists the tests and fixes needed before each can join the table above.
 | Tensors and neural networks | Typed tensors, runtime shapes, views, autograd, optimizers, dense and convolutional layers, recurrent layers and attention. Device tests cover CPU, CUDA and selected Direct3D 12 and DirectML operations. |
 | Local model inference | Selected GGUF families, quantization, bounded caches and CPU or CUDA decoding. Compatibility and token agreement vary by model and backend. |
 | Desktop GUI | Retained Win32, X11 and Wayland interfaces, Flex and Grid, TCSS, localization, virtual grids, previews, inspection, PDF and native printing, and Direct3D 11, EGL or software composition. [GUI guide](docs/GUI_CORE.md#desktop-starter-and-tooling) |
-| TEZZOS GUI reference | QEMU tests cover freestanding x64 and ARM64 desktops in UEFI and after handoff on the tested boards. [Driver guide](docs/TEZZOS_GUI.md) |
-| TEZZOS | TEZZ KERNAL boots under x64 QEMU with UEFI, owner-enrolled Secure Boot or legacy BIOS via Limine. TEZZFS can persist desktop notes on SATA/AHCI. Physical boot remains unverified. [Kernel guide](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS) |
-| NPU and speech | [Snapdragon HTP inference](docs/RUNTIME_DEVICE_CHECKS.md#snapdragon-htp-inference) matched the CPU on all grid-aligned ReLU inputs. Near rounding boundaries, 63 of 1,288 raw values differed by one quantization step. Speech quality and device tests remain open. |
+| TEZZOS | TEZZ KERNAL boots under x64 QEMU with UEFI, owner-enrolled Secure Boot or legacy BIOS via Limine. [TEZZFS recovery tests](docs/LANGUAGE_STABILITY.md#tezzos-boot-and-recovery) cover interrupted writes and saving again after rollback on SATA/AHCI. Physical boot remains unverified. [Kernel guide](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS) |
+| NPU and speech | [Snapdragon HTP inference](docs/RUNTIME_DEVICE_CHECKS.md#snapdragon-htp-inference) matched the CPU on grid-aligned ReLU, matrix multiplication and convolution tests. Raw input rounding and provider recovery remain open. Speech quality and device tests remain open. |
 
 See [stability](docs/STABILITY.md), [target support](docs/PLATFORM_SUPPORT.md),
 [stdlib inventory](docs/STDLIB_INVENTORY.md), and [the public feature guide](https://tezznative.org/docs/features).

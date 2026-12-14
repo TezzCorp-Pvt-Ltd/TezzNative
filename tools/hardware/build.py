@@ -68,11 +68,12 @@ def build_uefi(arch, source, compiler, output, handoff=False):
                                   "-c", path, "-o", obj], stage, env))
             objects.append(obj)
         staged_image = stage / filename
-        steps.append(execute([linker, "/nodefaultlib", "/subsystem:efi_application",
+        steps.append(execute([linker, "/nodefaultlib", "/timestamp:0", "/subsystem:efi_application",
                               "/entry:tn_uefi_gui_entry", "/machine:" + machine, "/opt:ref",
                               "/out:" + str(staged_image), *objects], stage, env))
         image.parent.mkdir(parents=True, exist_ok=True)
         staged_image.replace(image)
+    (output / "uefi-run.json").unlink(missing_ok=True)
     report = {"target": "uefi-" + arch, "status": "pass", "image": str(image), "handoff": handoff,
               "image_sha256": hashlib.sha256(image.read_bytes()).hexdigest(), "steps": steps}
     (output / ("uefi-" + arch + "-build.json")).write_text(

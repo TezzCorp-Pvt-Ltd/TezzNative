@@ -44,12 +44,16 @@ now rejects the second bind. The [network test record](NETWORK_RUNTIME_CHECKS.md
 covers 2,250 additional native launches. The earlier log cannot establish
 whether the original failure had the same cause.
 
-Phase 4 now includes [X11 reconnect and Snapdragon HTP checks](RUNTIME_DEVICE_CHECKS.md).
-The display tests passed after a bounded retry. HTP returned the adjacent
-quantized value for 63 raw inputs. Keep that numerical difference visible.
+Phase 4 includes [X11 reconnect and Snapdragon HTP checks](RUNTIME_DEVICE_CHECKS.md).
+ReLU, matrix multiplication and convolution gave repeatable results on the
+model grid. Raw inputs near rounding boundaries still produce differences.
+A QNN execution error also stalled a run. The verifier now bounds the
+device phase and records the failing graph.
 
-The bootstrap lexer tests from Phase 6 run early because both compilers
-already expose a lexer. Later phases retain their own acceptance checks.
+Phase 6 passed the [four GUI image checks](TEZZOS_GUI.md#verified-virtual-boards)
+and [x64 boot and recovery tests](LANGUAGE_STABILITY.md#tezzos-boot-and-recovery).
+The reference images reproduced byte for byte across two builds each.
+Physical boot and the self-hosted stages beyond the lexer remain open.
 
 ## Phase 1 · Small library and tooling fixes
 
@@ -199,8 +203,11 @@ already expose a lexer. Later phases retain their own acceptance checks.
 
 - [x] Repeat Snapdragon inference with known inputs and compare results to a
   CPU reference. Distinguish provider execution from CPU fallback.
-- [ ] Determine whether HTP can match the raw f32 CPU results near rounding
+- [x] Determine whether HTP can match the raw f32 CPU results near rounding
   boundaries without preparing inputs on the CPU. Check additional model families.
+  The tested raw path differed on all three graphs.
+- [ ] Recover from QNN system error 1003 without losing the caller. Check
+  exact raw f32 agreement on a provider or graph that preserves the rounding rule.
 - [ ] Check audio output, rate, pronunciation, recognition and missing devices
   with recorded samples and listening tests. Report latency and accuracy.
 
@@ -228,12 +235,12 @@ already expose a lexer. Later phases retain their own acceptance checks.
 
 ### 13. TEZZOS GUI reference
 
-- [ ] Rebuild x64 and ARM64 images. Run UEFI and post-handoff input, display,
+- [x] Rebuild x64 and ARM64 images. Run UEFI and post-handoff input, display,
   drawing and event-loop tests. Record the exact board and driver per run.
 
 ### 14. TEZZOS
 
-- [ ] Repeat x64 QEMU UEFI and legacy BIOS boot, owner-enrolled Secure Boot,
+- [x] Repeat x64 QEMU UEFI and legacy BIOS boot, owner-enrolled Secure Boot,
   TEZZFS persistence and interrupted-write recovery with disposable volumes.
 - [ ] Verify hardware boot, input, display, storage and restart on a spare
   machine when physical access is available.

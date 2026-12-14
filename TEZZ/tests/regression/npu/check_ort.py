@@ -7,12 +7,16 @@ Contract test doubles and real-runtime absence checks are reported separately.
 import argparse
 import ctypes
 import hashlib
+from itertools import product
 import json
+import math
 import os
 from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
+import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -23,8 +27,10 @@ HEADERS = {
 }
 
 
-def relu_model(quantized=False):
-    """Owned ReLU ONNX fixture with optional QDQ and f32 model ports."""
+def fixture_model(quantized=False, operator="Relu"):
+    """Small owned ONNX graphs with f32 ports and optional QDQ."""
+    if operator not in ("Relu", "MatMul", "Conv") or (operator != "Relu" and not quantized):
+        raise ValueError("Unsupported test graph")
     def varint(number):
         result = bytearray()
         while number > 127:
@@ -40,21 +46,35 @@ def relu_model(quantized=False):
             value = value.encode()
         return varint(field*8+2)+varint(len(value))+value
 
-    shape = message(1, number(1, 1))+message(1, number(1, 4))
+    dimensions = (1, 1, 2, 2) if operator == "Conv" else (1, 4)
+    shape = b"".join(message(1, number(1, size)) for size in dimensions)
     tensor_type = message(1, number(1, 1)+message(2, shape))
     value = lambda name: message(1, name)+message(2, tensor_type)
     def node(op, inputs, output):
         data = b"".join(message(1, name) for name in inputs)
         return message(1, data+message(2, output)+message(4, op))
 
-    graph = message(2, "tezz_npu_relu")+message(11, value("input"))+message(12, value("output"))
+    graph = message(2, "tezz_npu_" + operator.lower())+message(11, value("input"))+message(12, value("output"))
     if quantized:
         def quantizer(op, source, output):
             return node(op, (source, "scale", "zero"), output)
 
         graph += quantizer("QuantizeLinear", "input", "xq")
         graph += quantizer("DequantizeLinear", "xq", "x")
-        graph += node("Relu", ("x",), "y")
+        if operator == "Relu":
+            graph += node("Relu", ("x",), "y")
+        else:
+            # Weights share the activation grid. The dense columns compute
+            # pairwise sums/differences, the 1x1 convolution negates each pixel.
+            weights = (-1,) if operator == "Conv" else (
+                1, 1, 0, 0,  1, -1, 0, 0,  0, 0, 1, 1,  0, 0, 1, -1)
+            dims = (1, 1, 1, 1) if operator == "Conv" else (4, 4)
+            initializer = b"".join(number(1, dim) for dim in dims)
+            initializer += number(2, 2) + message(8, "weights_q")
+            initializer += message(9, bytes(128 + 4 * weight for weight in weights))
+            graph += message(5, initializer)
+            graph += quantizer("DequantizeLinear", "weights_q", "weights")
+            graph += node(operator, ("x", "weights"), "y")
         graph += quantizer("QuantizeLinear", "y", "yq")
         graph += quantizer("DequantizeLinear", "yq", "output")
         graph += message(5, number(2, 1)+message(8, "scale")+message(9, struct.pack("<f", 0.25)))
@@ -64,13 +84,30 @@ def relu_model(quantized=False):
     return number(1, 9)+message(7, graph)+message(8, number(2, 13))
 
 
-def compare_qnn(runtime, handle):
+def compare_qnn(runtime, handle, operator="Relu"):
     """Compare HTP output with an independent scalar reference for the QDQ graph."""
     def reference(x):
         # The model has f32 ports, a 0.25 scale and a uint8 zero point of 128.
         value = ctypes.c_float(x).value
         code = max(0, min(255, round(value * 4) + 128))
-        return max(0, code - 128) / 4
+        return (code - 128) / 4
+
+    def predict(grid):
+        a, b, c, d = grid
+        if operator == "MatMul":
+            return list(map(reference, (a+b, a-b, c+d, c-d)))
+        if operator == "Conv":
+            return list(map(reference, (-a, -b, -c, -d)))
+        return [max(0, x) for x in (a, b, c, d)]
+
+    def allowed_codes(raw, code):
+        # Only admit the other adjacent code within 1/128 of a midpoint.
+        # For a dense layer the pair of outputs must be possible together.
+        yield code
+        x = ctypes.c_float(raw).value
+        for other in (code - 0.25, code + 0.25):
+            if -32 <= other <= 31.75 and abs(x - (code + other) / 2) <= 1 / 128:
+                yield other
 
     vector = ctypes.c_double * 4
     sentinel = [41, 42, 43, 44]
@@ -90,7 +127,12 @@ def compare_qnn(runtime, handle):
     for values in inputs:
         data, output = vector(*values), vector(*sentinel)
         assert run(handle, data, 4, output, 4) == 0, values
-        expected = list(map(reference, values))
+        grid = list(map(reference, values))
+        expected = predict(grid)
+        if list(output) != expected:
+            candidates = (allowed_codes(raw, code) for raw, code in zip(values, grid))
+            assert any(list(output) == predict(codes) for codes in product(*candidates)), (
+                operator, values, expected, list(output))
         for x, y, actual in zip(values, expected, output):
             if x * 4 == round(x * 4):
                 on_grid += 1
@@ -98,8 +140,7 @@ def compare_qnn(runtime, handle):
                 differences.append((x, y, actual))
         assert list(data) == list(values)
         # A second run separates conversion of off-grid f32 ports from the
-        # quantized ReLU itself. Keep negative inputs negative through Q/DQ.
-        grid = [max(-128, min(127, round(ctypes.c_float(x).value * 4))) / 4 for x in values]
+        # quantized operation itself. Keep negative inputs through Q/DQ.
         prepared = vector(*sentinel)
         assert run(handle, vector(*grid), 4, prepared, 4) == 0
         assert list(prepared) == expected, (grid, expected, list(prepared))
@@ -110,7 +151,37 @@ def compare_qnn(runtime, handle):
             "mismatches": differences, "rejected_inputs": len(invalid)}
 
 
+def supervise(command, output, provider, timeout):
+    """Keep a blocked vendor call or shutdown from hanging the test runner."""
+    results = output / "results.json"
+    progress = output / "device-stage.txt"
+    results.unlink(missing_ok=True)
+    progress.unlink(missing_ok=True)
+    deadline = None
+    expired = False
+    with subprocess.Popen(command) as worker:
+        while worker.poll() is None:
+            if deadline is None and progress.is_file():
+                deadline = time.monotonic() + timeout
+            if deadline is not None and time.monotonic() >= deadline:
+                expired = True
+                worker.kill()
+                worker.wait()
+                break
+            time.sleep(0.05)
+    if not expired and results.is_file() and worker.returncode in (0, 1):
+        return worker.returncode
+    stage = progress.read_text(encoding="utf8") if progress.is_file() else "build"
+    failure = {"provider": provider, "stage": stage, "worker_exit": worker.returncode,
+               "device_execution": "timeout" if expired else "worker_failed"}
+    results.write_text(json.dumps(failure, indent=2) + "\n", encoding="utf8")
+    print(json.dumps(failure), file=sys.stderr)
+    return 124 if expired else 1
+
+
 def main():
+    if not __debug__:
+        raise RuntimeError("The device verifier requires Python assertions")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--provider", choices=["AMD", "QNN"], required=True)
     parser.add_argument("--headers", type=Path, default=ROOT/"build/deps/onnxruntime-headers")
@@ -121,13 +192,28 @@ def main():
     parser.add_argument("--fetch-headers", action="store_true")
     parser.add_argument("--contract-only", action="store_true")
     parser.add_argument("--require-device", action="store_true")
+    parser.add_argument("--device-timeout", type=float, default=90,
+                        help="seconds allowed for device execution and teardown")
+    parser.add_argument("--device-worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.contract_only and args.require_device:
         parser.error("--require-device cannot be combined with --contract-only")
     output, headers, vendor = args.out.resolve(), args.headers.resolve(), args.runtime.resolve()
     output.mkdir(parents=True, exist_ok=True)
+    if not math.isfinite(args.device_timeout) or args.device_timeout <= 0:
+        parser.error("--device-timeout must be positive and finite")
+    if not args.device_worker and not args.contract_only:
+        return supervise([sys.executable, *sys.argv, "--device-worker"], output,
+                         args.provider, args.device_timeout)
     headers.mkdir(parents=True, exist_ok=True)
     report = {"provider": args.provider, "contract": "pending", "device_execution": "not_run", "commands": []}
+
+    def stage(name):
+        path = output / "device-stage.txt"
+        pending = path.with_suffix(".tmp")
+        pending.write_text(name, encoding="utf8")
+        pending.replace(path)
+        report["stage"] = name
     try:
         for name, digest in HEADERS.items():
             path = headers/name
@@ -181,6 +267,13 @@ def main():
         library = output/("npu.dll" if os.name == "nt" else "npu.so")
         flags = ["-static-libgcc"] if os.name == "nt" else ["-fPIC", "-pthread", "-lm", "-Wl,-rpath,"+str(output)]
         command(common+["-shared", fixture.with_name("ort_bridge.c"), libraries[0], "-o", library]+flags)
+        model = output/"relu.onnx"
+        model.write_bytes(fixture_model(quantized=args.provider == "QNN" and bool(args.plugin)))
+        parser_test = output/("fixture-parser.exe" if os.name == "nt" else "fixture-parser")
+        command(common+[fixture.with_name("onnx_fixture.c"), libraries[0], "-o", parser_test]+flags)
+        command([parser_test, model], {**env, "PATH": str(vendor)+os.pathsep+env["PATH"]})
+        report["owned_fixture_parser"] = "pass_not_device_execution"
+        stage("initialization")
         directory = os.add_dll_directory(str(vendor)) if os.name == "nt" else None
         runtime = ctypes.CDLL(str(library))
         integer, pointer = ctypes.c_longlong, ctypes.POINTER(ctypes.c_double)
@@ -191,12 +284,6 @@ def main():
         }.items():
             function = getattr(runtime, "tn_npu_"+name)
             function.argtypes, function.restype = arguments, integer
-        model = output/"relu.onnx"
-        model.write_bytes(relu_model(quantized=args.provider == "QNN" and bool(args.plugin)))
-        parser_test = output/("fixture-parser.exe" if os.name == "nt" else "fixture-parser")
-        command(common+[fixture.with_name("onnx_fixture.c"), libraries[0], "-o", parser_test]+flags)
-        command([parser_test, model], {**env, "PATH": str(vendor)+os.pathsep+env["PATH"]})
-        report["owned_fixture_parser"] = "pass_not_device_execution"
         plugin_dir = None
         if args.plugin:
             path = args.plugin.resolve(strict=True)
@@ -221,6 +308,7 @@ def main():
                 raise RuntimeError("Required dedicated NPU is absent; no device execution verified")
         else:
             assert runtime.tn_npu_init() == 0
+            stage("Relu")
             handle = runtime.tn_npu_model_load(str(model).encode())
             assert handle > 0, "NPU could not compile the owned ReLU fixture"
             assert runtime.tn_npu_model_run_f64_1d(handle, data, 4, result, 4) == 0
@@ -235,10 +323,26 @@ def main():
             assert runtime.tn_npu_model_free(handle) == 0
             assert runtime.tn_npu_model_run_f64_1d(handle, data, 4, result, 4) == -1
             assert list(result) == [0, 0, 1.25, 4]
-            if report.get("cpu_reference", {}).get("mismatches"):
+            if args.provider == "QNN" and args.plugin:
+                report["additional_graphs"] = {}
+                for operator in ("MatMul", "Conv"):
+                    stage(operator)
+                    path = output / (operator.lower() + ".onnx")
+                    path.write_bytes(fixture_model(True, operator))
+                    other = runtime.tn_npu_model_load(str(path).encode())
+                    assert other > 0, "Could not compile " + operator
+                    try:
+                        stats = compare_qnn(runtime, other, operator)
+                        report["additional_graphs"][operator] = stats
+                        assert stats["max_abs_error"] <= (0.5 if operator == "MatMul" else 0.25), stats
+                    finally:
+                        assert runtime.tn_npu_model_free(other) == 0
+            if (report.get("cpu_reference", {}).get("mismatches") or
+                    any(stats["mismatches"] for stats in report.get("additional_graphs", {}).values())):
                 report["device_execution"] = "bounded_qdq_rounding_differences"
             else:
-                report["device_execution"] = "pass_qdq_relu_f32_ports" if args.provider == "QNN" and args.plugin else "pass_relu_f32_only"
+                report["device_execution"] = "pass_qdq_f32_ports" if args.provider == "QNN" and args.plugin else "pass_relu_f32_only"
+        stage("shutdown")
         assert runtime.tn_npu_shutdown() == 0
         report["adapter_sha256"] = hashlib.sha256(library.read_bytes()).hexdigest()
         report["vendor_runtime_sha256"] = hashlib.sha256(libraries[0].read_bytes()).hexdigest()
@@ -246,8 +350,11 @@ def main():
             directory.close()
         if plugin_dir:
             plugin_dir.close()
+        stage("complete")
         return 0
     except (AssertionError, RuntimeError, OSError) as error:
+        if report.get("stage"):
+            report["device_execution"] = "failed"
         report["error"] = str(error)
         return 1
     finally:
