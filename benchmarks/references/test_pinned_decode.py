@@ -68,6 +68,27 @@ class PinnedDecodeTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     verifier.validate_report(report, self.pins, record="x64")
 
+    def test_resident_graph_requires_parity_and_replay(self):
+        report = json.loads((verifier.HERE / "results/q8-mixed.json").read_text())["x64"]
+        with redirect_stdout(io.StringIO()):
+            self.assertTrue(verifier.validate_report(report, self.pins))
+            for field, value in (("graph_steps", 30), ("graph_recoveries", 1),
+                                 ("expert_cache_evictions", 1), ("expert_cpu_fallbacks", 1),
+                                 ("expert_cuda_peak_bytes", 1)):
+                with self.subTest(field=field):
+                    changed = deepcopy(report)
+                    changed["llama"]["results"][0]["samples"]["tezznative"]["reuse"][0][field] = value
+                    with self.assertRaises(RuntimeError):
+                        verifier.validate_report(changed, self.pins)
+            for flag in ("cpu_q8_dot", "cuda_integer"):
+                changed = deepcopy(report)
+                changed[flag] = True
+                with self.assertRaises(RuntimeError):
+                    verifier.validate_report(changed, self.pins)
+            report["qwen2"]["results"][0]["generated_ids"][13] = 304
+            with self.assertRaises(RuntimeError):
+                verifier.validate_report(report, self.pins)
+
     def test_wrong_profile_and_duplicate_counter(self):
         with self.assertRaisesRegex(RuntimeError, "published profile"):
             verifier.validate_report(self.cuda, self.pins, record="integer")

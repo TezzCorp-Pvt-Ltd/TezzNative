@@ -265,7 +265,7 @@ bind. It passed in all three execution modes on all five targets.
 | Windows ARM64 QNN recovery | The [isolated provider](RUNTIME_DEVICE_CHECKS.md#windows-qnn-recovery) rejected stale handles and preserved output after injected error 1003, worker exit, blocked inference and blocked shutdown. Each explicit reload completed 32 new inferences on HTP. |
 | Freestanding targets | [Four reference images](TEZZOS_GUI.md#verified-virtual-boards) passed before and after firmware handoff. The [x64 kernel](#tezzos-boot-and-recovery) passed BIOS, UEFI, Secure Boot and TEZZFS cold boots. |
 | Tensor placement and training | [Independent reference and hardware checks](RUNTIME_DEVICE_CHECKS.md#tensor-placement-and-recovery) passed on CPU and RTX 3060 CUDA. Native and bytecode runs from each Windows ARM64 and x64 SDK exercised Direct3D 12 and DirectML. |
-| Local decoder | [Pinned Q8 runs](LOCAL_AI_VERIFICATION.md#pinned-decoder-checks) reproduced the Qwen archive byte for byte. Four ARM64 CPU sequences matched llama.cpp. Each CUDA profile matched three of four sequences. The ARM64 MSI example and a separate Intel CUDA build repeated the primary results. |
+| Local decoder | [Pinned Q8 runs](LOCAL_AI_VERIFICATION.md#pinned-decoder-checks) reproduced the Qwen archive byte for byte. Four ARM64 CPU sequences matched llama.cpp. Each original CUDA profile matched three of four sequences. The [mixed profile](LOCAL_AI_VERIFICATION.md#mixed-q8-verification) matched all four. The MSI tests covered the earlier build. |
 | CUDA on RTX 3060, previous compiler verification | 86 device checks passed with a freshly compiled SM 8.6 library. The test scanned included headers and called 185 exports. Ten had validation-only coverage, including decoder graph entry points. Numerical checks include packed weights, sparse gradients, graph replay, sampling and paged attention. The CUDA API remains experimental. |
 
 ## Local model checks
@@ -285,13 +285,10 @@ An exact-fit nine-token CUDA request replayed three graph steps and used
 196,608 KV bytes. An eight-token limit stopped both devices before allocation. A tight host
 budget returned a memory error before emitting output. An automatic run
 with a one-byte CUDA budget retried on CPU without duplicating tokens.
-The two tested GPU profiles diverged from llama.cpp on different prompts.
-The original Phase 5 rates trailed llama.cpp on both machines. The
-[updated CUDA decoder](LOCAL_AI_VERIFICATION.md#rtx-3060-q8-decoder-update)
-exceeded llama.cpp on the matched Qwen3 cases and the Qwen2.5 Sky prompt.
-The [ARM64 and CUDA follow-up](LOCAL_AI_VERIFICATION.md#arm64-and-cuda-decoder-update)
-matched llama.cpp on ten of twelve sequences. TinyMoE throughput, long
-prompt latency and two CUDA Qwen2.5 continuations remain open.
+The [mixed Q8 update](LOCAL_AI_VERIFICATION.md#mixed-q8-verification)
+resolved both earlier Qwen2.5 differences and accelerated TinyMoE on CPU
+and CUDA. 13 of 14 cases matched all 32 generated token IDs. TezzNative decoded faster in 12 of those 13 cases.
+GPU first-token latency and the new 766-token Qwen2.5 divergence remain open.
 
 ## TEZZOS boot and recovery
 

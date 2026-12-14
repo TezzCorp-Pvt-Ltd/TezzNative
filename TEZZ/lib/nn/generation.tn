@@ -9,6 +9,7 @@ import "tztensor"
 import "time"
 import "../vector.tn"
 
+extern fn tn_dyn_tensor_cuda_zeros_f32(rank:int, dims:*int, ordinal:int) -> *char
 extern fn tn_dyn_tensor_create(dtype:int, rank:int, dims:*int, source:*char) -> *char
 extern fn tn_dyn_tensor_read_shape(value:*char, dims:*int) -> int
 extern fn tn_dyn_tensor_slice(value:*char, axis:int, from:int, to:int, step:int) -> *char
@@ -66,6 +67,7 @@ struct DecoderCache:
   pool:*CachePool
   sampling:SamplingOptions
   fast_prefill:bool
+  direct_decode:bool
 
 struct GenerationOptions:
   context:int
@@ -85,6 +87,7 @@ struct GenerationOptions:
   profile_prefill:bool
   trace_prefill:bool
   fast_prefill:bool
+  direct_decode:bool
 
 struct GenerationReport:
   status:int
@@ -175,6 +178,8 @@ fn _cache_tensor(block:*Module, rows:int, format:int) -> *char:
   let none = 0 as *char
   let host:*char
   unsafe:
+    let ordinal = nn.model.device(block)
+    if ordinal >= 0 && dtype == nn.model.fp32(): ret tn_dyn_tensor_cuda_zeros_f32(4,&shape[0],ordinal)
     host = tn_dyn_tensor_create(dtype,4,&shape[0],none)
   defer tn_dyn_tensor_free(host)
   ret nn.model._device(host,nn.model.device(block))
@@ -290,7 +295,9 @@ fn _cached_attention(block:*Module, cache:*DecoderCache, index:int, projected:De
     let first = vector.vector_get<CacheLayer>(cache.layers,index)
     ret tn_dyn_tensor_paged_attention(projected.query,first as *char,cache.layers.len/cache.layer_count,cache.layer_count,offset,cache.format)
   if cache.format == _KV_INT8: ret tn_dyn_tensor_kv8_attention(projected.query,pair.key,pair.value,offset)
-  if cache.fast_prefill && rows > 1 && nn.model.device(block) >= 0:
+  // The single-token path can read the active prefix with the original
+  // cache pitch. Avoid compacting both K and V at every layer.
+  if (cache.direct_decode && rows == 1) || (cache.fast_prefill && rows > 1 && nn.model.device(block) >= 0):
     let attention = tn_dyn_tensor_paged_attention(projected.query,pair as *char,1,1,offset,cache.format)
     if attention != 0: ret attention
   let keys = tn_dyn_tensor_slice(pair.key,2,0,offset+rows,1)
@@ -502,6 +509,7 @@ fn _decode(model:*Module, spec:DecoderLayout, prompt:*i32, count:int, options:Ge
   let cache = _new_cache(spec,options.page_rows,format)
   cache.sampling = options.sampling
   cache.fast_prefill = options.fast_prefill
+  cache.direct_decode = options.direct_decode
   defer _free_cache(cache.layers)
   let token = -1
   let profile:*PrefillProfile

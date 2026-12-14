@@ -388,6 +388,43 @@ fn _evaluate(group:*ExpertGroup, rows:*char, weights:ExpertMatrices, ordinal:int
   defer tn_dyn_tensor_free(hidden)
   ret _product(ops,hidden,weights.down,bias.output,group.hidden)
 
+// The cache lends contiguous Q8 matrices until the next lookup. Run both
+// projections and the activation before releasing the borrowed handles.
+fn _single_cuda(group:*ExpertGroup, row:*char, weights:ExpertMatrices, ordinal:int) -> *char:
+  let none = 0 as *char
+  let shape:[int;2] = [1,group.width]
+  unsafe:
+    if tn_dyn_tensor_check_shape(row,3,2,&shape[0]) != 0: ret none
+  let previous = tzgpu.tz_cuda_current_device()
+  if previous < 0 || (previous != ordinal && tzgpu.tz_cuda_set_device(ordinal) != 0): ret none
+  defer tzgpu.tz_cuda_set_device(previous)
+  let ops = nn.tensor_ops.on(false,ordinal)
+  let size:[int;1] = [group.hidden]
+  unsafe:
+    let temporary = nn.tensor_ops.zeros(ops,1,&size[0])
+    defer tn_dyn_tensor_free(temporary)
+    let result = nn.tensor_ops.zeros(ops,2,&shape[0])
+    defer tn_dyn_tensor_free(result)
+    if temporary == 0 || result == 0: ret none
+    let x = tn_dyn_tensor_tape_values(row)
+    let g = tn_dyn_tensor_tape_values(weights.gate)
+    let u = tn_dyn_tensor_tape_values(weights.up)
+    let d = tn_dyn_tensor_tape_values(weights.down)
+    let h = tn_dyn_tensor_tape_values(temporary)
+    let y = tn_dyn_tensor_tape_values(result)
+    let z = tn_dyn_tensor_tape_values(group.gpu_bias.output)
+    defer tn_tensor_storage_release(x)
+    defer tn_tensor_storage_release(g)
+    defer tn_tensor_storage_release(u)
+    defer tn_tensor_storage_release(d)
+    defer tn_tensor_storage_release(h)
+    defer tn_tensor_storage_release(y)
+    defer tn_tensor_storage_release(z)
+    if x == 0 || g == 0 || u == 0 || d == 0 || h == 0 || y == 0 || z == 0: ret none
+    let status = tzgpu.tz_gpu_q8_expert(tn_tensor_storage_data(x) as int,tn_tensor_storage_data(g) as int,tn_tensor_storage_data(u) as int,tn_tensor_storage_data(d) as int,tn_tensor_storage_data(h) as int,tn_tensor_storage_data(y) as int,tn_tensor_storage_data(z) as int,group.width,group.hidden)
+    if status == 0: ret tn_dyn_tensor_retain(result)
+  ret none
+
 // Return expert output on its execution device. A failed cache admission can
 // use the host copy and leaves the cache usable by subsequent experts.
 fn _expert(group:*ExpertGroup, rows:*char, expert:int) -> *char:
@@ -397,6 +434,9 @@ fn _expert(group:*ExpertGroup, rows:*char, expert:int) -> *char:
     if _valid(weights):
       let moved = _transfer(rows,ordinal)
       defer tn_dyn_tensor_free(moved)
+      if group.packed && moved != 0 && group.width%64 == 0 && group.hidden >= 512:
+        let fused = _single_cuda(group,moved,weights,ordinal)
+        if fused != 0: ret fused
       let output = _evaluate(group,moved,weights,ordinal)
       if output != 0: ret output
     group.cache.stats.cpu_fallbacks = group.cache.stats.cpu_fallbacks+1
@@ -604,3 +644,25 @@ fn forward(group:*ExpertGroup, input:*char) -> *char:
       else if tzcpu.tz_cpu_memcpy(destination+r*bytes,source,bytes) != 0: ret none
     ret tn_dyn_tensor_retain(result)
   ret none
+
+// The decoder owns the cache exclusively until replay ends. Only warm
+// groups whose missing matrices fit without evicting any earlier layer.
+fn _resident_width(group:*ExpertGroup, ordinal:int) -> int:
+  if group == 0 || !group.packed || group.active != 2 || group.experts > 16: ret 0
+  if group.width%64 != 0 || group.hidden%64 != 0 || group.cache.ordinal != ordinal || ordinal < 0: ret 0
+  let cache = group.cache
+  let missing = group.experts
+  for i = 0; i < cache.entries.len; i++:
+    if vector.vector_get<CachedExpert>(cache.entries,i).owner == group: missing = missing-1
+  if missing > (cache.capacity-cache.stats.resident_bytes)/group.bytes: ret 0
+  ret group.hidden
+
+fn _resident_count(group:*ExpertGroup) -> int:
+  ret group.experts
+
+fn _resident_router(group:*ExpertGroup) -> *char:
+  ret group.router
+
+fn _resident_expert(group:*ExpertGroup, index:int) -> ExpertMatrices:
+  if group == 0 || index < 0 || index >= group.experts: ret ExpertMatrices{}
+  ret _cached(group,index)

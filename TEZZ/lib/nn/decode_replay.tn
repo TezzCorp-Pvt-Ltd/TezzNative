@@ -1,5 +1,7 @@
 // Capture, own and release a single decoder graph on its CUDA device.
 import "nn.model"
+import "nn.model_state"
+import "nn.moe"
 import "nn.sampling"
 import "tzgpu"
 import "tztensor"
@@ -78,6 +80,14 @@ struct DecodeGraphLayerV2:
   query_epsilon:float
   key_epsilon:float
 
+struct DecodeGraphLayerV3:
+  base:DecodeGraphLayerV2
+  router:int
+  count:int
+  gate:[int;16]
+  up:[int;16]
+  down:[int;16]
+
 struct DecodeReplay:
   handle:int
   scratch:*char
@@ -132,10 +142,17 @@ fn _replay_layer(block:*Module, cache:*CacheLayer, width:int, ordinal:int, weigh
   let attention_norm = nn.model._child(block,"attention_norm")
   let feedforward_norm = nn.model._child(block,"feedforward_norm")
   let gate = nn.model._child(block,"gate")
-  let dims:[int;8]
-  unsafe:
-    if layout.dtype != nn.model.fp32() || !nn.model._decoder_projection_shape(gate,&dims[0]) || dims[0] != width: ret DecodeGraphLayer{}
-  let hidden = dims[1]
+  if layout.dtype != nn.model.fp32(): ret DecodeGraphLayer{}
+  let group = nn.model_state._experts(block)
+  let hidden = 0
+  if group != 0:
+    hidden = nn.moe._resident_width(group,ordinal)
+    if hidden == 0 || nn.moe.width(group) != width: ret DecodeGraphLayer{}
+  else:
+    let dims:[int;8]
+    unsafe:
+      if !nn.model._decoder_projection_shape(gate,&dims[0]) || dims[0] != width: ret DecodeGraphLayer{}
+    hidden = dims[1]
   let kv = layout.p1*layout.p2
   let projected = layout.p0*layout.p2
   let result = DecodeGraphLayer{heads:layout.p0,kv_heads:layout.p1,head_width:layout.p2,hidden:hidden,rope:layout.epsilon}
@@ -149,13 +166,14 @@ fn _replay_layer(block:*Module, cache:*CacheLayer, width:int, ordinal:int, weigh
   result.key = _replay_affine(nn.model._child(block,"key"),ordinal,width,kv,weights)
   result.value = _replay_affine(nn.model._child(block,"value"),ordinal,width,kv,weights)
   result.projection = _replay_affine(nn.model._child(block,"projection"),ordinal,projected,width,weights)
+  if group != 0: ret result
   result.gate = _replay_affine(gate,ordinal,width,hidden,weights)
   result.up = _replay_affine(nn.model._child(block,"up"),ordinal,width,hidden,weights)
   result.down = _replay_affine(nn.model._child(block,"down"),ordinal,hidden,width,weights)
   ret result
 
 fn _capture_replay(model:*Module, spec:DecoderLayout, cache:*Vector<CacheLayer>, capacity:int, format:int, position:int, token:int, weights:*Vector<ReplayWeight>, options:SamplingOptions) -> DecodeReplay:
-  if nn.model.uses_routed_experts(model): ret DecodeReplay{}
+  let routed = nn.model.uses_routed_experts(model)
   let ordinal = nn.model.device(model)
   let previous = tzgpu.tz_cuda_current_device()
   if previous < 0 || (previous != ordinal && tzgpu.tz_cuda_set_device(ordinal) != 0): ret DecodeReplay{}
@@ -179,7 +197,9 @@ fn _capture_replay(model:*Module, spec:DecoderLayout, cache:*Vector<CacheLayer>,
     let layer = nn.model._inference_layout(block)
     if layer.p0*layer.p2 != spec.width || nn.model._child(block,"query_norm") != 0: extended = true
   let layer_bytes = sizeof(DecodeGraphLayer)
+  if routed: extended = true
   if extended: layer_bytes = sizeof(DecodeGraphLayerV2)
+  if routed: layer_bytes = sizeof(DecodeGraphLayerV3)
   let layers = malloc(spec.layers*layer_bytes)
   if layers == 0: ret DecodeReplay{}
   defer free(layers)
@@ -197,13 +217,28 @@ fn _capture_replay(model:*Module, spec:DecoderLayout, cache:*Vector<CacheLayer>,
           if extended_layer.query_norm == 0 || extended_layer.key_norm == 0: ret DecodeReplay{}
           extended_layer.query_epsilon = nn.model._inference_layout(query).epsilon
           extended_layer.key_epsilon = nn.model._inference_layout(key).epsilon
-        (layers as *DecodeGraphLayerV2)[i] = extended_layer
+        if routed:
+          if layer.hidden == 0: ret DecodeReplay{}
+          let resident = (layers as *DecodeGraphLayerV3)+i
+          resident[0] = DecodeGraphLayerV3{base:extended_layer}
+          let group = nn.model_state._experts(child)
+          if group != 0:
+            resident.router = _replay_address(nn.moe._resident_router(group),ordinal,false)
+            resident.count = nn.moe._resident_count(group)
+            for j = 0; j < resident.count; j++:
+              let matrices = nn.moe._resident_expert(group,j)
+              if matrices.gate == 0 || matrices.up == 0 || matrices.down == 0: ret DecodeReplay{}
+              resident.gate[j] = _replay_address(matrices.gate,ordinal,true)
+              resident.up[j] = _replay_address(matrices.up,ordinal,true)
+              resident.down[j] = _replay_address(matrices.down,ordinal,true)
+        else: (layers as *DecodeGraphLayerV2)[i] = extended_layer
       else: (layers as *DecodeGraphLayer)[i] = layer
     let sampling = CudaSampling{temperature:options.temperature,top_p:options.top_p,top_k:options.top_k,seed:options.seed}
     let sample_address = 0
     if options.temperature > 0.0: sample_address = (&sampling) as int
     let words = 0
-    if extended: words = tzgpu.tz_gpu_decoder_graph_words_v2((&settings) as int,layers as int,spec.layers,sample_address)
+    if routed: words = tzgpu.tz_gpu_decoder_graph_words_v3((&settings) as int,layers as int,spec.layers,sample_address)
+    else if extended: words = tzgpu.tz_gpu_decoder_graph_words_v2((&settings) as int,layers as int,spec.layers,sample_address)
     else if sample_address != 0: words = tzgpu.tz_gpu_decoder_sample_words((&settings) as int,layers as int,spec.layers,sample_address)
     else: words = tzgpu.tz_gpu_decoder_graph_words((&settings) as int,layers as int,spec.layers)
     if words < 1: ret DecodeReplay{}
@@ -211,7 +246,8 @@ fn _capture_replay(model:*Module, spec:DecoderLayout, cache:*Vector<CacheLayer>,
     if scratch == 0: ret DecodeReplay{}
     let address = tn_tensor_storage_data(scratch) as int
     let graph = 0
-    if extended: graph = tzgpu.tz_gpu_decoder_graph_create_v2((&settings) as int,layers as int,spec.layers,address,words,position,token,sample_address)
+    if routed: graph = tzgpu.tz_gpu_decoder_graph_create_v3((&settings) as int,layers as int,spec.layers,address,words,position,token,sample_address)
+    else if extended: graph = tzgpu.tz_gpu_decoder_graph_create_v2((&settings) as int,layers as int,spec.layers,address,words,position,token,sample_address)
     else if sample_address != 0: graph = tzgpu.tz_gpu_decoder_sample_graph_create((&settings) as int,layers as int,spec.layers,address,words,position,token,sample_address)
     else: graph = tzgpu.tz_gpu_decoder_graph_create((&settings) as int,layers as int,spec.layers,address,words,position,token)
     if graph <= 0:

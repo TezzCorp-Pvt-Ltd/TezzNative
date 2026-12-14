@@ -234,8 +234,8 @@ def main():
         parser.error("compare two distinct expert policies on a CUDA GGUF run")
     if args.weight_int8 and args.archive is None:
         parser.error("integer dot products require a packed dense archive")
-    if args.require_cuda_graph and (args.device != "cuda" or args.archive is None or args.lookup):
-        parser.error("CUDA Graph verification requires a dense CUDA archive without prompt lookup")
+    if args.require_cuda_graph and (args.device != "cuda" or (args.archive is None and not args.moe_source_q8) or args.lookup):
+        parser.error("CUDA Graph verification requires a CUDA archive or packed MoE without prompt lookup")
     if (args.moe_source_q8 and args.archive is not None) or (args.against_expanded_q8 and not args.moe_source_q8):
         parser.error("compare resident and expanded Q8 using --moe-source-q8 and its GGUF")
     with socket.socket() as sock:

@@ -150,7 +150,13 @@ def validate_report(report, pins, *, record=None):
     cuda = report["profile"] == "x64"
     require(type(report["cuda_integer"]) is bool and (not report["cuda_integer"] or cuda),
             "wrong integer profile")
+    mixed = report.get("cuda_mixed", False)
+    dot = report.get("cpu_q8_dot", False)
+    require(type(mixed) is bool and type(dot) is bool and
+            (not mixed or (cuda and not report["cuda_integer"])) and (not dot or not cuda),
+            "incompatible Q8 profile")
     if record is not None:
+        require(not mixed and not dot, "historical report cannot change precision")
         require(record == ("integer" if report["cuda_integer"] else report["profile"]),
                 "report does not match published profile")
         require(report["runtime"] == pins["published_runtime"][report["profile"]], "wrong runtime hashes")
@@ -173,7 +179,7 @@ def validate_report(report, pins, *, record=None):
         build = 1 if cuda else 187
         require(f'build {build}, commit {pins["reference"]})' in result["llama_cpp_version"],
                 "unrecognized llama.cpp revision")
-        require(result["require_cuda_graph"] is (cuda and dense) and
+        require(result["require_cuda_graph"] is (cuda and (dense or mixed)) and
                 result["reference_flash_attention"] is cuda and result["reference_cpu_experts"] is False and
                 result["tezznative_cuda_vram_percent"] == (95 if cuda else None) and
                 result["expert_cache_policy"] == (None if dense else "reuse") and
@@ -188,6 +194,8 @@ def validate_report(report, pins, *, record=None):
         for case, row in zip(model["cases"], result["results"], strict=True):
             reference = case.get("expected_cuda", case["expected"]) if cuda else case["expected"]
             target = case.get("tezz_integer", reference) if report["cuda_integer"] else case["expected"]
+            if mixed:
+                target = reference
             for key in ("reference_generated_ids", "generated_ids", "prompt_ids"):
                 tokens = row[key]
                 require(len(tokens) == (len(case["ids"]) if key == "prompt_ids" else 32) and
@@ -223,6 +231,11 @@ def validate_report(report, pins, *, record=None):
                     if arch == "qwen2":
                         validate_graph(sample, 31)
                     else:
+                        if mixed:
+                            validate_graph(sample, 31)
+                            require(sample["expert_cache_evictions"] == sample["expert_cache_bypasses"] == 0
+                                    and sample["expert_cuda_peak_bytes"] == sample["expert_host_bytes"],
+                                    "expected a fully resident packed expert bank")
                         require(sample["expert_cache_hits"] > 0 and sample["expert_cpu_fallbacks"] == 0
                                 and 0 < sample["expert_cuda_peak_bytes"] <= 283115520,
                                 "expected bounded CUDA expert reuse without CPU fallback")
@@ -249,7 +262,15 @@ def main():
     parser.add_argument("--runs", type=int)
     parser.add_argument("--cuda-integer", action="store_true",
                         help="use CUDA Q8 integer products and default attention for dense Qwen")
+    parser.add_argument("--cuda-mixed", action="store_true",
+                        help="quantize short prompts and feed-forward activations for CUDA Qwen")
+    parser.add_argument("--cpu-q8-dot", action="store_true",
+                        help="enable ARM64 Q8_0 activation dot products for CPU inference")
     args = parser.parse_args()
+    if args.cuda_mixed and (args.device != "cuda" or args.cuda_integer):
+        parser.error("--cuda-mixed requires CUDA without --cuda-integer")
+    if args.cpu_q8_dot and args.device != "cpu":
+        parser.error("--cpu-q8-dot requires --device cpu")
     supplied = {name for name in (*paths, "device", "runs")
                 if getattr(args, name.replace("-", "_")) is not None}
     if args.check_records:
@@ -305,6 +326,9 @@ def main():
                                                        args.generate.with_name("tnrt.dll")]}}
     print("PASS pins, metadata, tokenizer IDs, malformed headers, limits and fallback", flush=True)
     report["cuda_integer"] = args.cuda_integer
+    report["cuda_mixed"] = args.cuda_mixed
+    report["cpu_q8_dot"] = args.cpu_q8_dot
+    os.environ["TEZZ_CPU_Q8_DOT"] = "1" if args.cpu_q8_dot else "0"
     for arch, path in (("qwen2", args.qwen2), ("llama", args.tinymoe)):
         command = [sys.executable, HERE / "compare_moe.py", "--generate", args.generate,
                    "--llama-server", args.llama_server, "--device", args.device, "--model", path,
@@ -312,13 +336,16 @@ def main():
                    "--stream", "--report-reference-divergence"]
         if cuda:
             integer = args.cuda_integer and arch == "qwen2"
-            os.environ.update(TEZZ_CUDA_Q8_INT8="1" if integer else "0",
+            os.environ.update(TEZZ_CUDA_Q8_MIXED="1" if args.cuda_mixed and arch == "qwen2" else "0",
+                              TEZZ_CUDA_Q8_INT8="1" if integer else "0",
                               TEZZ_CUDA_FAST_ATTENTION="0" if integer else "1",
                               TEZZ_CUDA_Q8_FP16="1", NVIDIA_TF32_OVERRIDE="0")
             command += ["--reference-flash-attention"]
         if arch == "qwen2":
             command += ["--archive", args.archive, "--require-cuda-graph" if cuda else "--weight-int8"]
         else:
+            if args.cuda_mixed:
+                command += ["--require-cuda-graph"]
             command += ["--moe-source-q8", "--expert-cache-policy", "reuse",
                         "--expert-cache-bytes", 283115520]
         for case in models[arch]["cases"]:

@@ -1,10 +1,79 @@
 # Local AI verification
 
-Keeping Q8 weights packed is the largest measured improvement in this run.
-It accelerates the CPU path with no GPU, and it reduces the number of bytes a
-GPU expert cache must keep and transfer. A separate cache policy uses recent
-expert reuse to decide whether a miss should replace resident weights or run
-on CPU.
+## Mixed Q8 verification
+
+Windows, December 14, 2026. 13 of 14 cases matched all 32 generated token IDs. TezzNative decoded faster in 12 of those 13 cases.
+The two previous Qwen2.5 differences on the RTX 3060 (France and the
+250-token prompt) both cleared. Extending the prompt to 766 tokens exposed
+another difference at output token 28. We exclude that case from speed wins.
+On the GPU the first token still arrives later in most cases.
+
+| Device | Model | Prompt | TezzNative tok/s | llama.cpp tok/s | Matching prefix | First token ms, TezzNative / llama.cpp |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| X Elite | Qwen2.5 | France | 87.1 | 85.1 | 32/32 | 45.4 / 53.5 |
+| X Elite | Qwen2.5 | Sky | 85.2 | 85.7 | 32/32 | 58.7 / 45.2 |
+| X Elite | TinyMoE | Rabbit | 660.6 | 614.0 | 32/32 | 14.9 / 17.6 |
+| X Elite | TinyMoE | Lily | 633.4 | 623.5 | 32/32 | 14.3 / 14.7 |
+| RTX 3060 | TinyMoE | Rabbit | 1075.8 | 478.8 | 32/32 | 33.8 / 34.6 |
+| RTX 3060 | TinyMoE | Lily | 1046.1 | 478.1 | 32/32 | 33.4 / 23.9 |
+| RTX 3060 | Qwen2.5 | France | 349.8 | 314.9 | 32/32 | 18.6 / 14.6 |
+| RTX 3060 | Qwen2.5 | Sky | 350.2 | 314.5 | 32/32 | 21.5 / 21.1 |
+| RTX 3060 | Qwen2.5 | 250 | 320.5 | 298.3 | 32/32 | 63.8 / 20.2 |
+| RTX 3060 | Qwen2.5 | 766 | 291.4 | 283.9 | 27/32 | 235.7 / 42.6 |
+| RTX 3060 | Qwen3 | France | 264.3 | 222.0 | 32/32 | 24.0 / 18.2 |
+| RTX 3060 | Qwen3 | Sky | 265.1 | 223.1 | 32/32 | 28.4 / 18.7 |
+| RTX 3060 | Qwen3 | 250 | 229.4 | 187.1 | 32/32 | 115.9 / 27.1 |
+| RTX 3060 | Qwen3 | 766 | 192.5 | 138.9 | 32/32 | 419.0 / 74.3 |
+
+Each row uses four alternating runs, greedy decoding, six CPU threads,
+1,024 context slots and the same source Q8_0 checkpoint as llama.cpp
+`4c0ad42`. The models are TinyMoE-100M, Qwen2.5-0.5B-Instruct and Qwen3-0.6B.
+The longer prompts repeat the word ` blue` before the France question.
+For the two short CUDA Qwen2.5 prompts the table uses the dense sweep.
+The separate pinned run repeats those prompts and also checks the tokenizer,
+archive, malformed files, context bounds and memory fallback.
+
+The decode rates use 31 tokens after the first output. TezzNative includes
+graph setup after the first token. The baseline uses the server's predicted
+time. First-token measurements start inside the TezzNative generator and
+include loopback HTTP for llama.cpp. Neither number measures cold model load.
+This is a narrow greedy comparison. Other prompts, devices and longer output
+sequences can diverge with reduced precision.
+
+- ARM64 uses the existing INT8 weight conversion for dense Qwen2.5. A new
+  strided attention path avoids copying partially filled cache rows. Packed
+  TinyMoE uses `TEZZ_CPU_Q8_DOT=1` to quantize activations once per row on
+  ARM dot-product hardware with an uncapped host tensor budget. Leave the
+  flag unset for the original precision.
+- On CUDA the decoder initializes FP32 cache pages on the device and can
+  process dense prompts in chunks of 256 rows. Specify `--prefill-rows 128`
+  to reduce temporary storage. Fast attention splits longer score calculations
+  into strips. The mixed profile quantizes short prompt activations and
+  feed-forward projections while retaining floating-point inputs to the
+  decode attention projections and output head.
+- The CUDA graph can route two experts per layer on device when the packed
+  bank fits without eviction. It supports up to 16 experts with widths and
+  hidden sizes divisible by 64. The test bank occupies 75,202,560 bytes.
+  A smaller cache uses eager execution with the selected admission policy.
+  With a 1,880,064-byte cache, automatic and eager execution matched eight
+  IDs despite evictions. Explicit `--cuda-graph 1` stopped with status -5
+  after emitting the prefill token because replay could not start. The VRAM
+  percentage is an upper bound. The decoder leaves unused memory free.
+
+Download the standalone decoder for
+[Windows ARM64](https://tezznative.org/download/language-stability/mixed-q8-20261214/tezznative-q8-win-arm64.zip)
+or [Windows x64 CUDA](https://tezznative.org/download/language-stability/mixed-q8-20261214/tezznative-q8-win-x64.zip)
+and check the [SHA-256 manifest](https://tezznative.org/download/language-stability/mixed-q8-20261214/release.json).
+The ZIP files include commands and exclude model weights. Source builds need
+the matching TEZZC runtime and CUDA library. For the [pinned commands](#reproduce-the-pinned-runs),
+add `--cpu-q8-dot --require-parity` on ARM64 or `--cuda-mixed --require-parity`
+on CUDA. For the dense CUDA sweep set `TEZZ_CUDA_Q8_MIXED=1`,
+`TEZZ_CUDA_Q8_FP16=1`, `TEZZ_CUDA_FAST_ATTENTION=1`, `TEZZ_CUDA_Q8_INT8=0`
+and `NVIDIA_TF32_OVERRIDE=0`. Set `TEZZ_CUDA_Q8_MIXED=0` for TinyMoE.
+
+[Recorded IDs, samples and binary hashes](../benchmarks/references/results/q8-mixed.json)
+can be checked offline with `python benchmarks/references/check_cuda_q8.py`.
+The checks below describe earlier builds.
 
 ## ARM64 and CUDA decoder update
 

@@ -1,8 +1,9 @@
 """Check the published paired CPU and CUDA decoder trials without a GPU or model downloads."""
 
+import hashlib
 import json
 
-from verify_pinned_decode import HERE, require, validate_graph, validate_medians, validate_report
+from verify_pinned_decode import HERE, counters, require, validate_graph, validate_medians, validate_report
 
 
 def check_pair(model, result, prompts, tokens, rounds):
@@ -88,6 +89,78 @@ def check_decoder_update(folder, pins, previous):
                     validate_medians(row, native, ref, summary=summary)
 
 
+def check_mixed(folder, pins, previous):
+    """Recompute all rates and compare IDs to the earlier reference independently."""
+    update = json.loads((folder / "q8-mixed.json").read_text())
+    binaries = {
+        "arm64": {
+            "generate.exe": "777ba2e2900dfa4a0c29578c6678f44861963249d9eb132c185cb4fa8f59fb0c",
+            "tzcpu.dll": "171d58bb58320241c63df938b5d786ae8a0179fb4a0ca665df1b5ac97a40e660",
+            "tnrt.dll": "14330d061ee87a2f26e03d556df90fde67aa11bf32c8a5454adbfca06db3dc14",
+        },
+        "x64": {
+            "generate.exe": "483389b8ec477b3e36f73b7a25c07b59952fe13426f629daba3f7fd3e78913bc",
+            "tzcpu.dll": "9392549b2219959da339f6b36ab8daf90747882503ac049a23d1d7bd48033271",
+            "tzgpu.dll": "25e4afc91dc14199c8a1ef505e6e32d965685e23839a2a0dce356e458a623cca",
+            "tnrt.dll": "de4ee963e83852bb12c16a9c6c96afd180848a4836d3a0723cec62a386ff43ba",
+        },
+    }
+    for platform in ("arm64", "x64"):
+        report = update[platform]
+        require(report["runtime"] == binaries[platform], "wrong decoder binaries")
+        require(report["profile"] == platform and report["cpu_q8_dot"] is (platform == "arm64")
+                and report["cuda_mixed"] is (platform == "x64") and not report["cuda_integer"]
+                and report["qwen2"]["runs"] == report["llama"]["runs"] == 4, "wrong mixed profile")
+        require(validate_report(report, pins), "mixed profile pinned drift")
+
+    reference = update["x64"]["llama"]["results"][0]["reference_generated_ids"]
+    for run, mode in zip(update["small_cache"], ("auto", "required", "off"), strict=True):
+        size = 1 if mode == "required" else 8
+        require(run["mode"] == mode and run["code"] == (4 if size == 1 else 0), "wrong cache policy")
+        require(run["data"][:size] == list(map(str, reference[:size])), "small cache token drift")
+        stats = counters("\n".join(run["data"][size:]))
+        require(stats["generated"] == size and stats["status"] == (-5 if size == 1 else 0)
+                and stats["expert_cuda_peak_bytes"] == 1880064 and stats["expert_cache_evictions"] > 0
+                and stats.get("graph_steps", 0) == 0, "unexpected small cache replay")
+
+    # Prompt and llama.cpp continuation from the first 766-token trial.
+    long_pins = ("72a960601e1de7c14087d9307cdef21a70e73d0d0d43df507b2b080fc9dc1918",
+                 "b1c9a7877a5bb7d284cd5d9ea1cb0bb32b6d2cd3eb6c985e477a359ed2b936d6")
+    for trial, prior, pin in zip(update["dense"], previous, long_pins, strict=True):
+        for key in ("model_sha256", "llama_cpp_version", "context", "device", "threads",
+                    "tezznative_cuda_vram_percent", "reference_flash_attention", "require_cuda_graph"):
+            require(trial[key] == prior[key], f"mixed configuration drift: {key}")
+        require(trial["alternate_profile"] is None and trial["runs"] == 4, "expected four samples")
+        for i, (row, size) in enumerate(zip(trial["results"], (5, 8, 250, 766), strict=True)):
+            if i < 3:
+                for key in ("prompt", "prompt_ids", "reference_generated_ids"):
+                    require(row[key] == prior["results"][i][key], f"reference changed: {key}")
+            else:
+                source = json.dumps([row["prompt_ids"], row["reference_generated_ids"]]).encode()
+                require(row["prompt"] == " blue" * 761 + " The capital of France is" and
+                        hashlib.sha256(source).hexdigest() == pin, "long reference drift")
+            actual, expected = row["generated_ids"], row["reference_generated_ids"]
+            require(len(row["prompt_ids"]) == size and len(actual) == len(expected) == 32, "bad ID count")
+            prefix = next((n for n in range(32) if actual[n] != expected[n]), 32)
+            require(row["reference_matching_prefix"] == prefix and (prefix == 32 or
+                    (size == 766 and pin == long_pins[0] and prefix == 27 and
+                     actual[27:] == [1008, 3108, 315, 279, 829])), "unexpected token drift")
+            native = row["samples"]["tezznative"]["lru"]
+            reference = row["samples"]["llama_cpp"]
+            require(len(native) == len(reference) == 4, "missing round")
+            for t, ref in zip(native, reference):
+                validate_graph(t, 31)
+                require(t["status"] == t["device"] == t["fallback"] == 0 and
+                        t["generated"] == ref["predicted_n"] == 32 and
+                        t["prompt_tokens"] == ref["prompt_n"] == size and
+                        t["prefill_chunks"] == (size + 255) // 256 and
+                        0 < t["first_token_ns"] < t["elapsed_ns"] and
+                        0 < t["cuda_tensor_peak"] <= t["cuda_tensor_limit"] and
+                        ref["loopback_first_token_ns"] > 0 and ref["predicted_ms"] > 0,
+                        "invalid mixed sample")
+            validate_medians(row, native, reference)
+
+
 def main():
     pins = json.loads((HERE / "gguf-pins.json").read_text())
     folder = HERE / "results"
@@ -109,6 +182,7 @@ def main():
         check_pair(model, result, prompts + [" blue" * 245 + " The capital of France is"], 32, 3)
         require(len(result["results"][2]["prompt_ids"]) == 250, "missing scratch boundary transition")
     check_decoder_update(folder, pins, dense)
+    check_mixed(folder, pins, dense)
     longer = json.loads((folder / "cuda-q8-128.json").read_text())
     check_pair(qwen["sha256"], longer, prompts, 128, 5)
     for short, long, right in zip(dense[0]["results"][:2], longer["results"], current["qwen2"]["results"],

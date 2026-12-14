@@ -243,10 +243,9 @@ fn _run() -> int:
   let bundle:InferenceBundle
   let experts:MoeBundle
   if routed:
-    if weight_int8 || chat || options.cuda_graph || len(draft_path) > 0:
-      io.file_write_line(io.stderr_file(),"Llama MoE GGUF supports FP32 inference, plain prompts and eager decoding.")
+    if weight_int8 || chat || len(draft_path) > 0:
+      io.file_write_line(io.stderr_file(),"Llama MoE GGUF supports plain prompts without draft models or INT8 conversion.")
       ret 1
-    options.prefer_cuda_graph = false
     if cache_budget < 0: cache_budget = 268435456
     let moe_options = MoeOptions{cache_bytes:cache_budget,reuse:str.str_eq(cache_policy,"reuse") != 0,source_q8:source_q8,cuda_vram_percent:options.cuda_vram_percent}
     experts = nn.moe_gguf.load_options(arg(0),device,moe_options)
@@ -265,7 +264,9 @@ fn _run() -> int:
       device = nn.model.device(bundle.model)
   defer nn.moe.free_cache(experts.cache)
   defer nn.inference.free_bundle(bundle)
-  if !prefill_explicit && device >= 0 && options.cuda_limit < 0: options.prefill_rows = 128
+  if !prefill_explicit && device >= 0 && options.cuda_limit < 0:
+    options.prefill_rows = 128
+    if !routed: options.prefill_rows = 256
   if bundle.model == 0 || bundle.tokenizer == 0:
     if routed: io.file_write_line(io.stderr_file(),"Could not load a supported Llama MoE GGUF checkpoint on the selected device.")
     else if weight_int8: io.file_write_line(io.stderr_file(),"Integer weight execution requires a Q8 decoder archive with eligible affine weights on the selected device.")
@@ -303,6 +304,7 @@ fn _run() -> int:
     if count < 1:
       io.file_write_line(io.stderr_file(),"The prompt is empty, exceeds the tokenizer or model limit, or is incompatible with the chat format.")
       ret 3
+    options.direct_decode = routed
     if !prefill_attention_explicit && device >= 0 && !routed && count >= 128:
       options.fast_prefill = true
     let result:GenerationReport
