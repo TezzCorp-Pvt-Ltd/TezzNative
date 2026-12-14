@@ -1,4 +1,4 @@
-"""Check the published paired CUDA decoder trials without a GPU or model downloads."""
+"""Check the published paired CPU and CUDA decoder trials without a GPU or model downloads."""
 
 import json
 
@@ -37,6 +37,57 @@ def check_pair(model, result, prompts, tokens, rounds):
               f"llama.cpp {llama:.1f} tok/s. Matching prefix {prefix}/{tokens}.")
 
 
+def check_decoder_update(folder, pins, previous):
+    update = json.loads((folder / "q8-decoder-update.json").read_text())
+    for profile in ("arm64", "x64"):
+        report = update["reports"][profile]
+        cuda = profile == "x64"
+        require(report["profile"] == profile and not report["cuda_integer"], "wrong decoder profile")
+        validate_report(report, pins)
+        trials = update["trials"][profile]
+        require(len(trials) == (3 if cuda else 2), "missing paired comparison")
+        if cuda:
+            # Compare even the divergent continuations with the archived runs.
+            for trial, old in zip(trials[:2], previous, strict=True):
+                check_pair(old["model_sha256"], trial, [r["prompt"] for r in old["results"]], 32, 3)
+                for row, original in zip(trial["results"], old["results"], strict=True):
+                    for key in ("prompt_ids", "generated_ids", "reference_generated_ids"):
+                        require(row[key] == original[key], f"changed CUDA sequence: {key}")
+        for arch, trial in (("qwen2", trials[0]), ("llama", trials[-1])):
+            pinned = report[arch]
+            require(pinned["runs"] == 4 and trial["alternate_profile"] == "control", "missing control")
+            for key in ("model_sha256", "context", "device", "threads", "expert_cache_bytes",
+                        "expert_cache_policy", "moe_source_q8", "reference_flash_attention",
+                        "reference_cpu_experts", "require_cuda_graph", "tezznative_cuda_vram_percent",
+                        "lookup_tokens", "llama_cpp_version"):
+                require(trial[key] == pinned[key], f"paired benchmark mismatch: {key}")
+            if cuda and arch == "qwen2":
+                continue
+            require(trial["runs"] == 4, "wrong trial count")
+            policy = trial["expert_cache_policy"] or "lru"
+            for row, original in zip(trial["results"], pinned["results"], strict=True):
+                for key in ("prompt", "prompt_ids", "generated_ids", "reference_generated_ids",
+                            "reference_matching_prefix"):
+                    require(row[key] == original[key], f"paired token drift: {key}")
+                samples = row["samples"]
+                ref = samples["llama_cpp"]
+                require(len(ref) == 4 and all(t["predicted_n"] == 32 and t["predicted_ms"] > 0
+                        and t["prompt_n"] == len(row["prompt_ids"]) for t in ref), "bad reference run")
+                for name, summary in ((policy, "tezznative"), ("control", "tezznative_alternate")):
+                    native = samples["tezznative"][name]
+                    require(len(native) == 4, "missing paired samples")
+                    for t in native:
+                        require(t["device"] == (0 if cuda else -1) and t["status"] == t["fallback"] == 0
+                                and t["generated"] == 32 and t["prompt_tokens"] == len(row["prompt_ids"])
+                                and t["context"] == 1024 and 0 < t["first_token_ns"] < t["elapsed_ns"],
+                                "invalid paired sample")
+                        if cuda:
+                            require(t["expert_cpu_fallbacks"] == 0 and t["expert_cache_hits"] > 0 and
+                                    0 < t["expert_cuda_peak_bytes"] <= trial["expert_cache_bytes"],
+                                    "invalid expert placement")
+                    validate_medians(row, native, ref, summary=summary)
+
+
 def main():
     pins = json.loads((HERE / "gguf-pins.json").read_text())
     folder = HERE / "results"
@@ -57,6 +108,7 @@ def main():
                              strict=True):
         check_pair(model, result, prompts + [" blue" * 245 + " The capital of France is"], 32, 3)
         require(len(result["results"][2]["prompt_ids"]) == 250, "missing scratch boundary transition")
+    check_decoder_update(folder, pins, dense)
     longer = json.loads((folder / "cuda-q8-128.json").read_text())
     check_pair(qwen["sha256"], longer, prompts, 128, 5)
     for short, long, right in zip(dense[0]["results"][:2], longer["results"], current["qwen2"]["results"],

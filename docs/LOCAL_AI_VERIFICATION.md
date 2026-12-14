@@ -6,6 +6,56 @@ GPU expert cache must keep and transfer. A separate cache policy uses recent
 expert reuse to decide whether a miss should replace resident weights or run
 on CPU.
 
+## ARM64 and CUDA decoder update
+
+On 14 December 2026 we compared the new Windows decoders to the previous
+TezzNative packages and llama.cpp `4c0ad42`. Ten of twelve cases matched
+llama.cpp on every generated ID. TezzNative decoded faster in five of those
+ten. Both TezzNative versions produced identical sequences in all twelve.
+
+Download the [Snapdragon ARM64 CPU decoder](https://tezznative.org/download/language-stability/decode6-20261214/tezznative-q8-win-arm64.zip)
+or the [RTX 3060 Windows x64 decoder](https://tezznative.org/download/language-stability/decode6-20261214/tezznative-q8-win-x64.zip).
+Check the [SHA-256 manifest](https://tezznative.org/download/language-stability/decode6-20261214/release.json).
+These are standalone importers and generators. Each ZIP has a README with
+the exact flags. Supply the model separately.
+
+| Device and model | Prompt | Previous tok/s | Current tok/s | llama.cpp tok/s | Matching prefix | First token ms, previous / current / llama.cpp |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| X Elite Qwen2.5 | France | 75.2 | 86.3 | 84.4 | 32/32 | 47.5 / 39.5 / 51.6 |
+| X Elite Qwen2.5 | Sky | 73.3 | 85.2 | 85.9 | 32/32 | 69.3 / 54.2 / 37.0 |
+| X Elite TinyMoE | Rabbit | 109.9 | 202.9 | 611.6 | 32/32 | 55.8 / 26.5 / 16.3 |
+| X Elite TinyMoE | Lily | 110.1 | 197.4 | 624.5 | 32/32 | 53.1 / 25.8 / 10.1 |
+| RTX 3060 Qwen2.5 | France | 350.5 | 350.6 | 312.6 | 13/32 | 31.1 / 25.5 / 22.9 |
+| RTX 3060 Qwen2.5 | Sky | 348.3 | 348.7 | 314.9 | 32/32 | 32.7 / 24.6 / 17.5 |
+| RTX 3060 Qwen2.5 | 250 tokens | 296.4 | 297.7 | 294.9 | 10/32 | 106.2 / 106.2 / 21.6 |
+| RTX 3060 Qwen3 | France | 263.8 | 264.3 | 223.2 | 32/32 | 39.6 / 38.6 / 11.8 |
+| RTX 3060 Qwen3 | Sky | 264.2 | 264.1 | 223.3 | 32/32 | 41.2 / 35.9 / 12.6 |
+| RTX 3060 Qwen3 | 250 tokens | 215.1 | 215.1 | 188.2 | 32/32 | 171.6 / 185.1 / 29.1 |
+| RTX 3060 TinyMoE | Rabbit | 196.8 | 223.6 | 448.0 | 32/32 | 35.3 / 34.9 / 26.4 |
+| RTX 3060 TinyMoE | Lily | 207.3 | 213.7 | 435.0 | 32/32 | 32.9 / 32.4 / 25.0 |
+
+The [raw paired trials and separate pinned checks](../benchmarks/references/results/q8-decoder-update.json)
+use six CPU threads, 1,024 context slots, greedy generation, one warmup and
+four timed rounds per prompt (three for CUDA Qwen). The harness alternated
+run order. The previous packages are the Phase 5 ARM64 decoder and the
+earlier RTX 3060 package below. Rates are medians for the 31 tokens after
+the first. Timings exclude loading. TezzNative measures the first token
+inside the generator. The llama.cpp first-token time includes HTTP loopback.
+Small differences vary between runs. The separate ARM64 check measured
+82.2 tok/s on Sky and 85.2 on France. The 250-token Qwen3 prompt was slower
+to start in this comparison. Long prompt processing and TinyMoE remain open.
+
+The [runtime change](https://github.com/TezzCorp-Pvt-Ltd/TEZZC/commit/600a2f4b21fd7c237038e80d7fe8a2a1989eaf12)
+uses NEON for contiguous 32-value activation blocks, keeps double scaling
+and rounds ties away from zero. Smaller Q8 and INT8 projections can use the
+existing CPU thread budget. The opt-in CUDA Q8 prefill path reuses a warp's
+weights over up to eight prompt rows for eligible 5?16 row projections.
+This changes FP32 reduction order, so other prompts can change token choices.
+The single-token expert path reuses its private output and scales CUDA rows
+in place. The CUDA expert cache cap was 270 MiB. The VRAM limit was 95%.
+Run `python benchmarks/references/check_cuda_q8.py` to verify the stored
+IDs, matching prefixes and medians without hardware or model downloads.
+
 ## RTX 3060 Q8 decoder update
 
 On 14 December 2026 the [updated CUDA runtime](https://github.com/TezzCorp-Pvt-Ltd/TEZZC/commit/f08848d49bdc6598340d457dfbf068c6692bc904)
@@ -43,7 +93,7 @@ to exercise the transition from shared to global score storage.
 - [Six-round verification](../benchmarks/references/results/cuda-q8-pinned.json)
   repeated the two short Qwen2.5 checks and both TinyMoE cases. Qwen2.5
   reached 348.1 and 349.2 tokens/s. TinyMoE still trails llama.cpp at
-  197.9?200.2 versus 445.0?447.3 tokens/s. Both TinyMoE sequences matched.
+  197.9 to 200.2 versus 445.0 to 447.3 tokens/s. Both TinyMoE sequences matched.
 - The [alternate integer profile](../benchmarks/references/results/cuda-q8-integer.json)
   matched France at 274.3 versus 313.3 tokens/s. Its Sky sequence still
   diverged at token 20. We used the same fast attention profile across the

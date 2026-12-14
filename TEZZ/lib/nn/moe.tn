@@ -428,6 +428,25 @@ fn _routes(scores:*f32, count:int, active:int, ids:*int, factors:*float) -> bool
     for i = 0; i < active; i++: factors[i] = factors[i]/total
   ret true
 
+// _evaluate produces a private, contiguous [1, width] projection. Scale
+// that buffer before accumulation, avoiding a scalar host upload per route.
+fn _weighted_row(value:*char, width:int, ordinal:int, weight:f32) -> *char:
+  let none = 0 as *char
+  if value == 0: ret none
+  if ordinal < 0:
+    let ops = nn.tensor_ops.on(false,ordinal)
+    let factor = nn.tensor_ops.scalar(ops,weight)
+    defer tn_dyn_tensor_free(factor)
+    ret nn.tensor_ops.mul(ops,value,factor)
+  let previous = tzgpu.tz_cuda_current_device()
+  if previous < 0 || (previous != ordinal && tzgpu.tz_cuda_set_device(ordinal) != 0): ret none
+  defer tzgpu.tz_cuda_set_device(previous)
+  let storage = tn_dyn_tensor_tape_values(value)
+  defer tn_tensor_storage_release(storage)
+  let address = tn_tensor_storage_data(storage) as int
+  if address == 0 || tzgpu.tz_gpu_scale_f32(address,address,width,weight as float) != 0: ret none
+  ret tn_dyn_tensor_retain(value)
+
 fn _row(group:*ExpertGroup, row:*char, scores:*f32) -> *char:
   let ids:[int;64]
   let factors:[float;64]
@@ -441,9 +460,7 @@ fn _row(group:*ExpertGroup, row:*char, scores:*f32) -> *char:
     defer tn_dyn_tensor_free(raw)
     let moved = _transfer(raw,ordinal)
     defer tn_dyn_tensor_free(moved)
-    let factor = nn.tensor_ops.scalar(ops,factors[i] as f32)
-    defer tn_dyn_tensor_free(factor)
-    let value = nn.tensor_ops.mul(ops,moved,factor)
+    let value = _weighted_row(moved,group.width,ordinal,factors[i] as f32)
     if value == 0:
       tn_dyn_tensor_free(result)
       ret value
@@ -556,6 +573,13 @@ fn forward(group:*ExpertGroup, input:*char) -> *char:
     defer tn_tensor_storage_release(route_storage)
     let route_values = tn_tensor_storage_data(route_storage) as *f32
     if route_values == 0: ret none
+    // A single token already has the final storage layout. Keep rank 3
+    // callers intact without a zero fill, row view and device copy.
+    if rows == 1:
+      let single = _row(group,packed,route_values)
+      if single == 0 || rank == 2: ret single
+      defer tn_dyn_tensor_free(single)
+      ret nn.tensor_ops.reshape(ops,single,rank,&shape[0])
     if rows >= 4 && rows <= 256:
       let batched = _batch(group,packed,route_values,rows,rank,&shape[0])
       if batched != 0: ret batched

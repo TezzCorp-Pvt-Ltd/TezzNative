@@ -282,6 +282,11 @@ provider execution. The provider does not expose a VRAM residency counter.
 
 ### 12. Local model inference
 
+The [paired decoder update](LOCAL_AI_VERIFICATION.md#arm64-and-cuda-decoder-update)
+preserved all twelve previous TezzNative sequences. Ten matched llama.cpp
+and five of those decoded faster. Remaining performance work includes long
+prompts, TinyMoE and two CUDA Qwen2.5 token differences.
+
 The [pinned comparisons](LOCAL_AI_VERIFICATION.md#pinned-decoder-checks)
 cover both GGUF tokenizers, the Qwen archive and the metadata for each model.
 The nine-token Qwen context passed graph replay on CUDA. With eight slots

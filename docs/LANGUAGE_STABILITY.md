@@ -289,7 +289,9 @@ The two tested GPU profiles diverged from llama.cpp on different prompts.
 The original Phase 5 rates trailed llama.cpp on both machines. The
 [updated CUDA decoder](LOCAL_AI_VERIFICATION.md#rtx-3060-q8-decoder-update)
 exceeded llama.cpp on the matched Qwen3 cases and the Qwen2.5 Sky prompt.
-TinyMoE and first-token latency remain behind.
+The [ARM64 and CUDA follow-up](LOCAL_AI_VERIFICATION.md#arm64-and-cuda-decoder-update)
+matched llama.cpp on ten of twelve sequences. TinyMoE throughput, long
+prompt latency and two CUDA Qwen2.5 continuations remain open.
 
 ## TEZZOS boot and recovery
 

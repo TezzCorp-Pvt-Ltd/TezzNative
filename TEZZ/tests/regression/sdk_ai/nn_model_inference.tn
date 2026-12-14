@@ -563,7 +563,46 @@ fn test_plan(device:int, input:int, expected:int) -> int:
     if nn.training.mean_squared_error(first,second,&difference) != 0 || difference <= 0.000000000001: ret 58
   ret 0
 
+// Exactly representable scales make rounding, sign and tail errors visible.
+fn test_int8_rounding() -> bool:
+  let ops = nn.tensor_ops.on(false,-1)
+  let data:[f32;66]
+  let weights:[f32;33]
+  let inputs:[int;2] = [2,33]
+  let matrix:[int;2] = [33,1]
+  let offset:[int;1] = [1]
+  // 127 fixes the block scale at 1 without contributing to the dot.
+  data[0] = 127.0
+  data[1] = 0.5
+  data[15] = -1.5
+  data[16] = 2.5
+  data[31] = -0.5
+  data[32] = 127.0
+  weights[0] = 0.0
+  weights[1] = 1.0
+  weights[15] = 10.0
+  weights[16] = 100.0
+  weights[31] = 127.0
+  weights[32] = 127.0
+  unsafe:
+    let input = nn.tensor_ops.from_host(ops,3,2,&inputs[0],(&data[0]) as *char)
+    let dense = nn.tensor_ops.from_host(ops,3,2,&matrix[0],(&weights[0]) as *char)
+    let bias = nn.tensor_ops.zeros(ops,1,&offset[0])
+    defer tn_dyn_tensor_free(input)
+    defer tn_dyn_tensor_free(dense)
+    defer tn_dyn_tensor_free(bias)
+    let packed = tn_dyn_tensor_int8_pack(dense)
+    defer tn_dyn_tensor_free(packed)
+    let output = tn_dyn_tensor_int8_linear(input,packed,bias,33,0)
+    defer tn_dyn_tensor_free(output)
+    let storage = tn_dyn_tensor_tape_values(output)
+    defer tn_tensor_storage_release(storage)
+    let values = tn_tensor_storage_data(storage) as *f32
+    ret values != 0 && values[0] == 16283.0 && values[1] == 0.0
+  ret false
+
 fn main() -> int:
+  if !test_int8_rounding(): ret 170
   let device = -1
   if str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"),"1") != 0:
     if tensor_cuda_count() < 1: ret 1
