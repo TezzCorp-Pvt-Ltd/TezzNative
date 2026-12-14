@@ -1,0 +1,67 @@
+// Free Spoken Digit Dataset v1.0.10, filenames <digit>_<speaker>_<take>.wav.
+// One CTC character represents one digit. Never train on takes 0 through 4.
+import "stt"
+import "str"
+import "time"
+
+fn clip(digit:int, speaker:int, take:int) -> str:
+    names:[str;6] = ["george", "jackson", "lucas", "nicolas", "theo", "yweweler"]
+    let first = to_str(digit)
+    let last = to_str(take)
+    let stem = str.str_cat3(first, "_", names[speaker])
+    let tail = str.str_cat3("_", last, ".wav")
+    let file = str.str_cat(stem, tail)
+    let path = path_join(arg(0), file)
+    unsafe:
+        free(first)
+        free(last)
+        free(stem)
+        free(tail)
+        free(file)
+    ret path
+
+fn main() -> int:
+    if args_count() != 2: ret 1
+    let engine = stt.stt_new()
+    if engine == 0: ret 2
+    defer stt.stt_free(engine)
+    if stt.stt_create_trainable(engine, 48, 2, 42) != 0: ret 3
+    let loss:float = 0.0
+    let start = time.monotonic_ns()
+    let step = 0
+    while step < 13500:
+        let index = (step * 977 + 121 + (step / 2700) * 131) % 2700
+        let digit = index % 10
+        let path = clip(digit, (index / 10) % 6, 5 + index / 60)
+        let label = 3 + digit
+        unsafe:
+            let result = stt.stt_train_file(engine, path, &label, 1, 1000, &loss)
+            free(path)
+            if result != 0:
+                say "Failed training step ", step
+                ret 4
+        step += 1
+    say "Training ms ", (time.monotonic_ns() - start) / 1000000
+    if stt.stt_training_steps(engine) != 13500: ret 5
+    if stt.stt_save_model(engine, arg(1)) != 0: ret 6
+    let reader = stt.stt_new()
+    if reader == 0: ret 7
+    defer stt.stt_free(reader)
+    if stt.stt_load_model(reader, arg(1)) != 0: ret 8
+    let correct = 0
+    let empty = 0
+    let begin = time.monotonic_ns()
+    let test = 0
+    while test < 300:
+        let expected = test % 10
+        let path = clip(expected, (test / 10) % 6, test / 60)
+        let text = stt.stt_from_file(reader, path)
+        unsafe:
+            free(path)
+            if text == 0: ret 9
+            if len(text) == 0: empty += 1
+            if len(text) == 1 && text[0] as int == 97 + expected: correct += 1
+        test += 1
+    say "Decode ms ", (time.monotonic_ns() - begin) / 1000000
+    say "Correct ", correct, " of ", test, ", empty ", empty
+    ret 0

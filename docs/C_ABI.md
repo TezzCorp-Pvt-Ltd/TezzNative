@@ -7,11 +7,11 @@ lists the tested compiler and platform combinations.
 ## Pointer layout on Windows x86
 
 The current compiler uses eight-byte TezzNative pointer slots on x86, x64
-and ARM64. The Windows x86 runtime import table converts individual pointer
-arguments to four-byte C pointers at the call boundary. It does not convert
-pointer fields inside an aggregate. Do not pass a pointer-bearing TezzNative
-record to x86 C by value or reinterpret one as the other. Marshal individual
-fields through a typed adapter. A record with a byte tag, pointer and i32
+and ARM64. Direct `--link` calls and generated C adapters repack the
+supported by-value record fields for Windows x86. Raw runtime imports
+convert individual pointer arguments only. Do not reinterpret a
+pointer-bearing TezzNative record as a C record in memory. A record with
+a byte tag, pointer and i32
 count occupied 24 bytes in all three tested TezzNative backends on x86.
 
 ## Passing records by value
@@ -71,11 +71,14 @@ twice. The record is copied in each direction. Both copies still point to
 the same caller-owned bytes. The host compiler chooses how to pass and
 return the C record, including on Windows x86.
 
-Pass a named exported function directly for a callback. Its parameters must
-be scalar and its result scalar or `void`. C can retain this function address
-after the call returns. Unregister it and wait for all calls to finish before
-unloading the library. Captured state, pointers to temporary storage and
-record-valued callbacks are outside this contract.
+Pass a named exported function directly for a callback. Parameters can be
+scalars, borrowed scalar pointers or plain records. Results can be scalar,
+a plain record or `void`. For example, `link_install` accepts a
+`fn(LinkPacket)->LinkPacket` callback. C stores the typed adapter address
+and invokes it after registration returns. Each call gets a fresh record
+copy. The pointer fields still borrow the original buffers. Keep those
+buffers alive and unregister the function before unloading the library.
+Closures and callbacks returning a pointer directly are unsupported.
 
 This path uses the host C linker for `cheader --emit-native` and
 `pyext --emit-native`. To import an existing shared library from a native
@@ -146,12 +149,18 @@ select native execution and require bytecode fallback to be off.
 - Use fixed-width integers, `bool`, `f32`, `f64`, borrowed pointers or a
   `void` result. Keep the pointee alive for the entire synchronous call.
   Memory allocated by a library must be freed with its matching allocator.
-- By-value integer records may include nested records and fixed arrays.
-  Use the default C layout with matching field widths and offsets. The
-  record size must be 1, 2 or a multiple of 4 bytes through 256 bytes.
-  Mutations affect the copy. Use a generated C adapter for records with
-  floating-point or pointer fields and for scalar callbacks. Wrap variadic
-  functions in fixed-signature C functions.
+- Plain records may contain integers, booleans, `f32`, `f64`, scalar
+  pointers, nested records and fixed arrays. Use the default C layout.
+  The TezzNative record size must be 1, 2 or a multiple of 4 bytes through
+  256 bytes. On Windows x86 the compiler repacks eight-byte pointer slots
+  into four-byte C addresses, including pointers inside arrays. Copying a
+  record leaves the pointed-to storage shared. Pointers to records,
+  pointer-to-pointer fields, packed C layouts and unions are unsupported.
+- On ARM64 homogeneous floating-point records of up to four members use
+  floating-point registers when available. Linux x64 classifies each
+  eight-byte part separately and spills the whole record when either
+  register bank lacks room. Use the generated library path above for
+  callbacks. Wrap variadic functions in fixed-signature C functions.
 - Each binding must name a reachable extern. SDK symbols are reserved.
   Up to eight distinct providers share the 256-import budget with the
   runtime. Each call supports up to 126 lowered argument slots, including

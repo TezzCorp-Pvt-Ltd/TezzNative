@@ -23,3 +23,13 @@ retained GPU drawing and active hardware presentation.
 The original scroll benchmark keeps the native editors. Use
 `--present software` or `--present hardware` to request a Windows
 presenter and read `active_present` for the mode that ran.
+
+The harness samples the process working set every 32 scroll frames.
+Each launch reports the samples in MiB and the difference between the
+last and first sample. The difference is null with fewer than two samples.
+Use at least 64 frames and repeat launches to distinguish startup effects
+from a persistent trend. GPU memory is outside this measurement.
+
+Run `python benchmarks/gui/desktop_contracts.py SDK report.json` to repeat
+the viewport, retained input, focus, widget rendering, inspection, printing
+and component preview tests. See [the measurements](../../docs/DESKTOP_SPEECH_CHECKS.md).

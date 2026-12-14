@@ -52,6 +52,37 @@ API Packet c_packet(Packet packet, int n) {
 API long long c_stack(int a,int b,int c,int d,int e,int f,int g,Segment line,int h) {
     return a+b+c+d+e+f+g+line.start.x+line.end.y+h;
 }
+typedef struct { int *value; double score; } RefScore;
+typedef struct { double score; int *value; } ScoreRef;
+typedef struct { float values[2]; } PairF;
+typedef struct { PairF left, right; } QuadF;
+typedef struct { double values[3]; } TripleD;
+typedef struct { unsigned char tag; int *points[2]; int count; } PointList;
+API ScoreRef c_swap(RefScore item, double delta) {
+    ScoreRef out = {item.score + delta, item.value};
+    if (item.value) *item.value += 3;
+    return out;
+}
+API RefScore c_back(ScoreRef item) {
+    RefScore out = {item.value, item.score - 2.0};
+    return out;
+}
+API QuadF c_quad(QuadF q, PairF pair) {
+    q.left.values[1] += pair.values[0];
+    q.right.values[0] += pair.values[1];
+    return q;
+}
+API TripleD c_large(TripleD t) { t.values[2] += t.values[1]; return t; }
+API double c_fp_stack(double a,double b,double c,double d,double e,double f,double g,
+                      QuadF q,double h) {
+    return a+b+c+d+e+f+g+q.left.values[1]+q.right.values[0]+h;
+}
+API PointList c_list(PointList in) {
+    if (in.points[0]) in.count += *in.points[0];
+    in.points[0] = in.points[1];
+    in.tag++;
+    return in;
+}
 API int c_data = 123;
 API double c_spill(long long a,double b,int c,float d,long long e,double f,
                    long long g,double h,long long i,double j,long long k,double l,
@@ -65,7 +96,24 @@ SECOND = """
 API long long c_reverse(long long n) { return -n; }
 API void c_write(int* value) { *value = 42; }
 """
-PROGRAM = """struct Flag:
+PROGRAM = """struct RefScore:
+    value:*i32
+    score:f64
+struct ScoreRef:
+    score:f64
+    value:*i32
+struct PairF:
+    values:[f32;2]
+struct QuadF:
+    left:PairF
+    right:PairF
+struct TripleD:
+    values:[f64;3]
+struct PointList:
+    tag:u8
+    points:[*i32;2]
+    count:i32
+struct Flag:
     flag:u8
 struct Offset:
     delta:i16
@@ -83,6 +131,18 @@ struct Packet:
     values:[i32;2]
 struct Triple:
     values:[i32;3]
+@abi("c")
+extern fn c_swap(item:RefScore, delta:f64) -> ScoreRef
+@abi("c")
+extern fn c_back(item:ScoreRef) -> RefScore
+@abi("c")
+extern fn c_quad(q:QuadF, pair:PairF) -> QuadF
+@abi("c")
+extern fn c_large(t:TripleD) -> TripleD
+@abi("c")
+extern fn c_fp_stack(a:f64,b:f64,c:f64,d:f64,e:f64,f:f64,g:f64,q:QuadF,h:f64) -> f64
+@abi("c")
+extern fn c_list(input:PointList) -> PointList
 @abi("c")
 extern fn c_flag(flag:Flag) -> Flag
 @abi("c")
@@ -155,6 +215,23 @@ fn main() -> int:
         let returned = c_block(block, 5 as i32)
         if returned.values[0] != -11 || returned.values[63] != 57: ret 18
         if block.values[0] != 44 || block.values[63] != 8: ret 19
+        let item = RefScore{value:&saved, score:1.25}
+        let swapped = c_swap(item, 0.5)
+        if saved != 45 || swapped.value != &saved || swapped.score != 1.75: ret 20
+        let back = c_back(swapped)
+        if back.value != &saved || back.score != -0.25: ret 21
+        let pair = PairF{values:[1.5 as f32, 2.5 as f32]}
+        let quad = QuadF{left:pair, right:pair}
+        let moved4 = c_quad(quad, pair)
+        if moved4.left.values[1] != 4.0 as f32 || moved4.right.values[0] != 4.0 as f32: ret 22
+        if c_fp_stack(1.0,2.0,3.0,4.0,5.0,6.0,7.0,quad,8.0) != 40.0: ret 23
+        let td = TripleD{values:[1.0, 3.5, 4.5]}
+        let result = c_large(td)
+        if result.values[2] != 8.0 || td.values[2] != 4.5: ret 24
+        let list = PointList{tag:7, points:[&saved, 0 as *i32], count:9}
+        let next = c_list(list)
+        if next.tag != 8 || next.count != 54 || next.points[0] != 0: ret 25
+        if list.points[0] != &saved: ret 26
     ret 0
 """
 
@@ -185,7 +262,7 @@ def check(compiler, arch, folder, sdk):
     exe = output / ("sample.exe" if os.name == "nt" else "sample")
     source = folder / "sample.tn"
     source.write_text(PROGRAM, encoding="utf8")
-    options = ["--link", "c_next,c_store,c_base,c_short,c_unsigned,c_spill,c_point,c_line,c_packet,c_triple,c_stack,c_flag,c_shift,c_block=" + str(first),
+    options = ["--link", "c_next,c_store,c_base,c_short,c_unsigned,c_spill,c_point,c_line,c_packet,c_triple,c_stack,c_flag,c_shift,c_block,c_swap,c_back,c_quad,c_large,c_fp_stack,c_list=" + str(first),
                "--link", "c_reverse,c_write=" + str(second)]
 
     def call(args, error=None):
@@ -250,17 +327,17 @@ def check(compiler, arch, folder, sdk):
     invalid.write_bytes(b"invalid library")
     call(build + ["--link", "c_point=" + str(invalid)], "cannot link provider")
     source.write_text("""struct Invalid:
-    value:f64
+    value:**i32
 @abi("c")
 extern fn c_point(value:Invalid) -> Invalid
 fn main() -> int:
     unsafe:
-        let v = Invalid{value:1.0}
+        v:Invalid
         let r = c_point(v)
-        if r.value == 0.0: ret 1
+        if r.value == 0: ret 1
     ret 0
 """, encoding="utf8")
-    call(build + ["--link", "c_point=" + str(first)], "plain integer record")
+    call(build + ["--link", "c_point=" + str(first)], "plain scalar record")
     source.write_text('@abi("c")\nextern fn c_data() -> int\nfn main() -> int:\n    unsafe:\n        ret c_data()\n', encoding="utf8")
     call(build + ["--link", "c_data=" + str(first)], "does not export")
     source.write_text(PROGRAM, encoding="utf8")

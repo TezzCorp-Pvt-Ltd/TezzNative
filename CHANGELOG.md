@@ -8,6 +8,19 @@ support notes.
 
 **Current SDK release.** Release channel `release`, SDK API `v1`.
 
+### Desktop, runtime and bootstrap checks
+
+- Direct shared-library calls now exchange records with floating-point
+  fields and borrowed pointers. Generated adapters can register named
+  callbacks that accept and return records.
+- Linux audio uses the system ALSA library on demand. The default PCM
+  device handles mono playback and capture. No audio library is loaded
+  during compiler startup.
+- The bootstrap compiler gained an experimental [C emitter](TEZZ/compiler/README.md)
+  for a single integer-returning entry point.
+- Machine-wide Windows rollback passed on ARM64. The [desktop test record](docs/DESKTOP_SPEECH_CHECKS.md)
+  covers Windows, X11 and Wayland and documents speech limitations.
+
 ### Direct C library imports
 
 - `tezzc run --native` and `tezzc buildexe` accept

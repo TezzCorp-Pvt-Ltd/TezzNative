@@ -21,10 +21,9 @@ API list. Preserve the old behavior or provide a migration for breaking changes.
 
 ## Current work
 
-Phase 1 has one remaining check, a machine-wide rollback on Windows ARM64.
-The available ARM64 account supports per-user installation. The Intel PC
-covers machine-wide rollback for x86 and x64. The [verification record](LANGUAGE_STABILITY.md)
-tracks the separate results.
+Phase 1 passed all listed checks. The elevated ARM64 rollback test verified
+444 SDK files after a deliberately failed replacement. The Intel PC passed
+the equivalent x86 and x64 transactions. See the [verification record](LANGUAGE_STABILITY.md).
 
 Phase 2 covers scoped trait dispatch, invalid borrows and cleanup on return,
 construction failure and cancellation. The 33 runtime checks passed on
@@ -35,9 +34,9 @@ wheel ran unchanged on CPython 3.11 through 3.15.
 The [runtime inventory](NETWORK_RUNTIME_CHECKS.md) checks 525 fixed mappings
 and 245 standard-library externs that use prefix-based resolution.
 [Direct shared-library imports](C_ABI.md#direct-shared-libraries) passed on
-all five hosted targets with scalar, pointer and integer-record signatures.
-Mixed-field records and additional target and provider combinations still
-need coverage. Audited Linux wheels built on Ubuntu passed offline
+all five hosted targets with mixed scalar fields, borrowed pointers and
+nested records. Generated libraries also passed retained record callbacks.
+Additional Windows x86 network providers remain open. Audited Linux wheels built on Ubuntu passed offline
 installation and execution in clean Debian 12 and 13 userlands on ARM64
 and x64.
 
@@ -72,9 +71,12 @@ The measurements still show a CUDA token difference and slower decoding.
 Phase 6 passed the [four GUI image checks](TEZZOS_GUI.md#verified-virtual-boards)
 and [x64 boot and recovery tests](LANGUAGE_STABILITY.md#tezzos-boot-and-recovery).
 The reference images reproduced byte for byte across two builds each.
-Physical boot and the self-hosted stages beyond the lexer remain open.
+Physical boot and a full self-hosted compiler remain open. The bootstrap
+now lowers a checked subset of single-function programs to C.
 
 ## Phase 1 · Small library and tooling fixes
+
+All listed checks passed, including elevated ARM64 rollback.
 
 ### 1. Core language
 
@@ -110,9 +112,11 @@ Physical boot and the self-hosted stages beyond the lexer remain open.
   from lint and the LSP and clear them on correction and close.
 - [x] Check incomplete edits, project creation and builds outside the SDK.
 - [x] Match all three compiler version commands to the installed SDK version.
-- [ ] Verify machine-wide ARM64 rollback with an elevated test installation.
+- [x] Verify machine-wide ARM64 rollback with an elevated test installation.
 
 ## Phase 2 · Type system, execution and interop
+
+The C record and callback checks passed. Additional x86 providers are open.
 
 ### 4. Type system
 
@@ -173,7 +177,7 @@ Physical boot and the self-hosted stages beyond the lexer remain open.
 - [x] Extend the direct PE and ELF writers to user-supplied shared libraries.
   Test by-value integer record arguments and results independently of the
   host C linker, including nested arrays and register and stack boundaries.
-- [ ] Extend direct calls to by-value records containing floating-point or
+- [x] Extend direct calls to by-value records containing floating-point or
   pointer fields and test callbacks with aggregate signatures.
 - [x] Generate native CPython implementations without an external object.
   Build and import on Windows x64 Python 3.11 and 3.14 and Linux ARM64
@@ -190,6 +194,8 @@ Physical boot and the self-hosted stages beyond the lexer remain open.
   Cover standalone and bundled libraries on ARM64 and x64.
 
 ## Phase 3 · Concurrency and networking
+
+The published five-target matrix passed within the documented provider limits. The new ARM64 Windows SDK repeated 309 peer checks.
 
 ### 7. Concurrency
 
@@ -222,13 +228,15 @@ Physical boot and the self-hosted stages beyond the lexer remain open.
 
 ## Phase 4 · Desktop and device workflows
 
+The [desktop checks](DESKTOP_SPEECH_CHECKS.md) passed. The listener could not understand the default voice. Recognition reached 155 of 300 held-out digits.
+
 ### 9. Desktop GUI
 
 - [x] Run desktop layout, input and virtualization fixtures in both Windows
   backends. Repeat the X11 menu test and record which assertion fails.
 - [x] Reproduce X11 connection resets on rapid reopen. Verify window, overlay
   and menu lifecycles on both resetting and persistent Xvfb displays.
-- [ ] Stress resize, focus, IME, accessibility, live preview, rendering fallback and print/PDF
+- [x] Stress resize, focus, IME, accessibility, live preview, rendering fallback and print/PDF
   workflows on Win32, X11 and Wayland. Check frame times and memory growth.
 
 ### 10. NPU and speech
@@ -241,10 +249,14 @@ Physical boot and the self-hosted stages beyond the lexer remain open.
 - [x] Verify Windows ARM64 caller recovery after injected QNN system error
   1003, worker exit and stalled execution or shutdown. Check raw f32 agreement
   on a second provider. DirectML matched the CPU for all three test graphs.
-- [ ] Check audio output, rate, pronunciation, recognition and missing devices
-  with recorded samples and listening tests. Report latency and accuracy.
+- [x] Measure audio output, rate, pronunciation, recognition and missing devices
+  with recorded samples and listening tests. [Report latency and accuracy](DESKTOP_SPEECH_CHECKS.md#speech).
+- [ ] Resolve the failed human intelligibility test and improve recognition.
+  Repeat blind listening and evaluate fresh phrases and speakers.
 
 ## Phase 5 · Numerical correctness and local inference
+
+Existing CPU and GPU checks remain recorded. Token parity and throughput still vary by backend.
 
 ### 11. Tensors and neural networks
 
@@ -277,6 +289,8 @@ matched llama.cpp. Cross-device parity and throughput remain separate goals.
 
 ## Phase 6 · Freestanding systems and self-hosting
 
+The bootstrap can emit C for a limited subset. Full self-compilation and physical boot are open.
+
 ### 13. TEZZOS GUI reference
 
 - [x] Rebuild x64 and ARM64 images. Run UEFI and post-handoff input, display,
@@ -293,6 +307,9 @@ matched llama.cpp. Cross-device parity and throughput remain separate goals.
 
 - [x] Compare bootstrap lexer tokens and diagnostics to the C compiler for
   normal sources, malformed literals, nested blocks and end-of-file cases.
+- [x] Build and compare the [single-function C emitter](../TEZZ/compiler/README.md)
+  in native and bytecode modes on Windows and Linux ARM64. Compare seven
+  programs with the host compiler and check ten invalid cases in both modes.
 - [ ] Build the parser, resolver, type checker, lowering and code generator in
   TezzNative. Run each stage against a shared conformance corpus.
 - [ ] Rebuild the compiler with itself twice, compare reproducible artifacts

@@ -3,6 +3,11 @@
 
 static double (*saved)(double);
 static unsigned calls;
+static LinkPacket (*transform)(LinkPacket);
+int64_t link_install(LinkPacket (*callback)(LinkPacket)) {
+    transform = callback;
+    return 37;
+}
 
 LinkPacket link_modify(LinkPacket packet, double factor, double (*callback)(double)) {
     saved = callback;
@@ -27,9 +32,14 @@ int main(void) {
     if (input.tag != 7 || input.counts[1] != -2 || input.score != 1.25) return 3;
     if (calls != 2 || !saved || saved(-3.25) != -6.5) return 4;
     if (link_scalars(UINT64_MAX) != INT64_MAX || link_scalars(0) != (UINT64_C(1) << 63)) return 5;
+    if (link_register() != 37 || !transform) return 7;
+    LinkPacket transformed = transform(input);
+    if (transformed.counts[2] != 12 || transformed.score != 1.5 ||
+        transformed.bytes != &byte || input.counts[2] != 3) return 8;
     input.bytes = NULL;
+    if (transform(input).bytes != NULL) return 9;
     output = link_roundtrip(input);
     if (output.bytes || calls != 4 || saved(21.0) != 42.0) return 6;
-    puts("PASS C to TezzNative to C records, scalar conversions and retained callback");
+    puts("PASS C to TezzNative to C records, scalar conversions and retained scalar and record callbacks");
     return 0;
 }

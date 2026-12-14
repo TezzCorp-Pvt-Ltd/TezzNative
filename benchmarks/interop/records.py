@@ -18,10 +18,10 @@ def check(compiler, cc, out):
              "plain records by value"),
             ("struct Item:\n    volatile:int\n\nfn bad(p:Item) -> int:\n    ret 0\n",
              "reserved C identifier"),
-            ('struct Item:\n    x:int\n\n@abi("c")\nextern fn use_cb(cb:fn(Item)->int) -> int\n'
-             'fn entry() -> int:\n    ret 0\n', "C callbacks require scalar parameters"),
-            ('struct Item:\n    x:int\n\n@abi("c")\nextern fn use_cb(cb:fn(int)->Item) -> int\n'
-             'fn entry() -> int:\n    ret 0\n', "C callbacks require scalar or void results"),
+            ('struct Item:\n    x:int\n\n@abi("c")\nextern fn use_cb(cb:fn(*Item)->int) -> int\n'
+             'fn entry() -> int:\n    ret 0\n', "plain records by value"),
+            ('struct Item:\n    x:int\n\n@abi("c")\nextern fn use_cb(cb:fn(int)->*Item) -> int\n'
+             'fn entry() -> int:\n    ret 0\n', "C callbacks cannot return pointers"),
         ):
             (folder / "bad.tn").write_text(source, encoding="utf8")
             run = subprocess.run([compiler, "cheader", "bad.tn", "bad.h", "--emit-native",

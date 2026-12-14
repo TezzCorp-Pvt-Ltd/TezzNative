@@ -122,6 +122,8 @@ def profile_run(target, output, env, arguments=()):
     started = perf_counter_ns()
     lines = []
     sample = None
+    frames = 0
+    resident = []
     with subprocess.Popen([target, *arguments], cwd=output, env=env, text=True, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as run:
         queue = Queue()
@@ -132,6 +134,10 @@ def profile_run(target, output, env, arguments=()):
                 line = queue.get(timeout=120)
                 if line is None:
                     break
+                if line.startswith("RENDER_FRAME "):
+                    frames += 1
+                    if frames % 32 == 0:
+                        resident.append(round(process_sample(run.pid)[1], 3))
                 if line.startswith("RENDER_DONE"):
                     sample = process_sample(run.pid, include_peak=True)
                 lines.append(line)
@@ -141,7 +147,12 @@ def profile_run(target, output, env, arguments=()):
         finally:
             if run.poll() is None:
                 run.kill()
-    return started, lines, sample
+    if not resident:
+        raise RuntimeError("No working set samples during scrolling")
+    return started, lines, sample, {
+        "interval_frames": 32, "samples_mib": resident,
+        "delta_mib": round(resident[-1] - resident[0], 3) if len(resident) > 1 else None,
+    }
 
 
 def profile_comparison(target, output, env, args):
@@ -154,7 +165,7 @@ def profile_comparison(target, output, env, args):
     timings = {name: {operation: [] for operation in operations} for name in modes}
     for run in range(args.runs):
         for name in modes if run % 2 == 0 else reversed(modes):
-            started, lines, (cpu, _, peak) = profile_run(target, output, env, (name,))
+            started, lines, (cpu, _, peak), growth = profile_run(target, output, env, (name,))
             ready = next(line.split()[1:] for line in lines if line.startswith("RENDER_READY "))
             timestamp, width, height, active, dpi, rows = map(int, ready)
             finished = int(next(line.split()[1] for line in lines if line.startswith("RENDER_DONE ")))
@@ -164,7 +175,7 @@ def profile_comparison(target, output, env, args):
                 raise RuntimeError("Workspace profile differs from the requested scene")
             launches[name].append({"startup_ms": round(startup, 3), "elapsed_ms": round(elapsed, 3),
                                    "cpu_ms": round(1000 * cpu, 3), "peak_working_set_mib": round(peak, 3),
-                                   "first_present_mode": active})
+                                   "first_present_mode": active, "scroll_working_set": growth})
             configurations.add((width, height, dpi, rows))
             for operation, (marker, count) in operations.items():
                 sample = [list(map(int, line.split()[1:])) for line in lines if line.startswith(marker)]
@@ -245,14 +256,15 @@ def main():
         }
         write_report(args.output, result)
         return
-    first_frames, timings, memory = [], [], []
+    first_frames, timings, memory, growths = [], [], [], []
     configurations = set()
     for _ in range(args.runs):
-        started, lines, (_, _, peak) = profile_run(target, args.output, env)
+        started, lines, (_, _, peak), growth = profile_run(target, args.output, env)
         ready = next(line.split()[1:] for line in lines if line.startswith("RENDER_READY "))
         timestamp, width, height, active_mode = map(int, ready)
         configurations.add((width, height, active_mode))
         memory.append(peak)
+        growths.append(growth)
         first_frames.append(round((timestamp * 1000 - started) / 1e6, 3))
         sample = [list(map(int, line.split()[1:])) for line in lines
                   if line.startswith("RENDER_FRAME ")]
@@ -264,7 +276,7 @@ def main():
     result = {"platform": platform.platform(), "machine": platform.machine(),
               "width": width, "height": height, "requested_present": args.present, "active_present": active_mode,
               "first_launch_ms": first_frames[0], "subsequent_launches_ms": summarize(first_frames[1:]),
-              "peak_working_set_mib": round(max(memory), 3),
+              "peak_working_set_mib": round(max(memory), 3), "scroll_working_sets": growths,
               "scroll_frames": len(timings), "scroll": dict(zip(TIMING_FIELDS, map(summarize, zip(*timings))))}
     write_report(args.output, result)
 

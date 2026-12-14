@@ -180,9 +180,11 @@ produce an ambiguity error.
   copies. It checks 18 mixed scalar arguments, a borrowed output pointer,
   narrow signed returns, unsigned high bits and 1, 2, 8, 12, 16, 32 and
   256-byte integer records. Nested arrays, register exhaustion and copy
-  isolation have explicit expected values.
+  isolation have explicit expected values. The extended matrix also covers
+  pointer arrays, integer and floating-point fields in either order, nested
+  four-float records, three doubles and floating-point register exhaustion.
   Invalid images, data exports, missing or conflicting bindings, an
-  unsupported floating-point record and bytecode mode must fail. An
+  unsupported pointer-to-pointer record and bytecode mode must fail. An
   immediate rebuild on Windows x64 under ARM64 emulation exposed a
   locked runtime DLL. A deterministic sharing test reproduced the failure
   on ARM64. The corrected compiler accepts identical locked bytes, rejects
@@ -203,8 +205,10 @@ produce an ambiguity error.
   two record copies, wrote through a borrowed pointer and called a saved
   TezzNative function after the original call returned. Checks covered a
   null pointer, f32 and f64, unsigned high bits and a void return. Windows
-  ARM64 Clang also passed, including rejection of callbacks taking or
-  returning records. This tests the generated library with a host C linker.
+  The updated fixture registered and invoked a retained callback that
+  accepts and returns a record containing a pointer, an array and a double.
+  It passed at two optimization levels on all five targets. This tests the
+  generated library with a host C linker.
 - **Native precision.** The Windows x86 native backend used double-precision
   arithmetic for single-precision registers and omitted width conversions.
   The first addition in `f32_arithmetic.tn` failed. After the fix, x86 and
@@ -244,6 +248,8 @@ bind. It passed in all three execution modes on all five targets.
 | Windows ARM64 | 964 passed, 8 skipped, 0 failed in the general runner with the rebuilt compiler. 18 additional IR iteration checks passed. |
 | Linux ARM64 under WSL | 966 passed, 6 skipped, 0 failed in the general runner. This used a rebuilt Linux compiler and the updated library sources. |
 | Direct C imports | [Two providers](C_ABI.md#direct-shared-libraries) passed on the three extracted Windows SDKs and both Linux targets. Each Windows SDK rejected DLLs for the other two architectures, preserving the old executable in all six cases. |
+| Desktop and speech | [Repeated GUI contracts and speech](DESKTOP_SPEECH_CHECKS.md) include rendering timings, external accessibility, audio device simulation and a failed human clarity check. |
+| Bootstrap C emission | Seven programs matched native output and exit codes and ten diagnostics passed in both bootstrap modes on Windows and Linux ARM64. |
 | Network peers | [1,320 reports across five targets](NETWORK_RUNTIME_CHECKS.md#interoperability-and-packaging) include 72 HTTP/2 and HTTP/3 session recovery checks. Windows x86 coverage excludes external providers. |
 | Native networking and async | [Five targets](NETWORK_RUNTIME_CHECKS.md) passed the import inventory, the original 3,000 stress launches and a further 2,250 after the listener change. All three Windows installers passed extraction and external-project checks. |
 | Windows ARM64 conformance, cumulative | 39 core checks, 3 ABI fixtures, 8 Python bridge checks, 48 developer tooling checks and 12 package trust checks passed. The developer tooling suite includes an LSP source check. |
@@ -252,7 +258,7 @@ bind. It passed in all three execution modes on all five targets.
 | Formatter and editor | 12 checks passed on Windows ARM64, x64 and x86 and Linux ARM64. Both ARM64 platforms also passed 48 developer tooling checks. |
 | Bootstrap lexer comparison | Windows and Linux ARM64 each matched 43 token streams and rejected nine bad inputs in both modes. Intel x86 and x64 each matched 43 token streams and nine rejections in native mode. |
 | Windows SDKs | Each of the ARM64, x64 and x86 installers contained all 312 matching library sources and built both desktop examples. Each extracted SDK created two external projects and passed import overrides, cache invalidation, runtime repair, standalone execution and package checksum tests. |
-| Same-version MSI transactions | Private test installations passed replacement, missing-file repair and removal on all three architectures. Intel x86 and x64 also passed forced rollback. ARM64 ran per-user. Machine-wide ARM64 rollback remains unverified. |
+| Same-version MSI transactions | Private test installations passed replacement, missing-file repair and removal on all three architectures. Machine-wide forced rollback passed on Intel x86 and x64 and on ARM64. The elevated ARM64 test used the two preceding SDK packages and verified all 444 files after a missing-cabinet failure. The current ARM64 package passed per-user replacement and repair. |
 | Desktop and freestanding GUI | Windows passed 60 checks across native and bytecode. Linux passed the X11 and freestanding surface, managed GUI and editor checks. [X11 reset testing](RUNTIME_DEVICE_CHECKS.md#x11-window-lifetime) reproduced failed connections on rapid reopen. After the fix, 1,200 direct opens and 800 TezzNative window lifecycles passed on Linux ARM64. |
 | ELF imports and deployment | Both Linux targets passed [18 export cases each](RUNTIME_DEVICE_CHECKS.md#native-imports). The inventory found 525 fixed mappings, 154 dynamically named runtime externs and 91 CPU externs on each of five targets. |
 | Snapdragon HTP | [Three QDQ graphs](RUNTIME_DEVICE_CHECKS.md#snapdragon-htp-inference) matched 3,864 prepared values and 3,671 raw values per run. The maximum difference was 0.25. DirectML on Adreno matched all 3,864 raw values. |
@@ -373,15 +379,15 @@ close markers, mapped bytes and successful release. See the
 | Concurrency | Futures, await, cancellation, contended shutdown, restart limits, acknowledged actor frames and compiled handler migration | Check network partitions between machines, authenticated transports, durable recovery and dynamic module loading. |
 | Standard library | Import every module, check error paths and isolated installs | Expand error cases to concurrent file changes and hard-link aliases. Legacy `arduino`, `kernel` and `raspi` entry points report unsupported diagnostics. |
 | Networking | HTTP status parsing, loopback, timeouts, framing and connection reuse | Keep long-duration soak tests and additional x86 providers separate from the verified peer matrix. |
-| C and Python interop | Direct scalar and integer-record calls, two-way record adapters, retained scalar callbacks and CPython wheels with bundled providers | Verify direct calls with mixed-field records, record-valued callbacks and additional Linux targets beyond the tested Debian userlands. |
-| Packages and tooling | Lock parity, package repair, offline installation, CLI, formatter and LSP | Verify machine-wide rollback on Windows ARM64. Keep versioned artifacts separate from older package pins. |
+| C and Python interop | Direct mixed-record calls, two-way record adapters, retained scalar and record callbacks and CPython wheels with bundled providers | Verify direct callbacks, packed record layouts and additional Linux targets beyond the tested Debian userlands. |
+| Packages and tooling | Lock parity, package repair, offline installation, CLI, formatter and LSP | Keep versioned artifacts separate from older package pins. |
 | Tensors and neural networks | CPU shape checks, gradients, optimizers, layer fixtures and isolated imports | Compare device results and memory use on representative training runs. A passing fallback path does not verify a GPU kernel. |
 | Local inference | Tokenization, quantization, cache limits and decoder fixtures | Verify real model and tokenizer combinations against a pinned llama.cpp build with matching prompts and output IDs. |
 | Desktop GUI | Retained controls, layouts, input, virtualization and X11 | Repeat long-running resize, editor and accessibility sessions on each supported display backend. |
 | TEZZOS GUI | Freestanding surfaces, managed widgets and text editing | Validate physical display and input drivers when hardware access is available. |
-| Self-hosting | Bootstrap token streams, errors and source spans | Add a parser, semantic checks, code generation and a reproducible compiler rebuild. |
+| Self-hosting | Bootstrap token streams and [bounded C emission](../TEZZ/compiler/README.md) | Expand beyond a single function, compile the compiler and reproduce a full SDK. |
 | TEZZOS | QEMU boot, storage persistence and restart recovery | Physical boot is pending access. The hosted regression suite does not establish firmware or disk compatibility. |
-| NPU and speech | Speech fixtures and dedicated HTP inference | Check additional hardware and models, including raw HTP rounding near midpoints. Measure speech latency, intelligibility and recognition quality. |
+| NPU and speech | Speech fixtures and dedicated HTP inference | Check additional hardware and models, including raw HTP rounding near midpoints. Improve the [failed listening test and recognition results](DESKTOP_SPEECH_CHECKS.md#speech). |
 
 ## Package structure and fault tests
 
