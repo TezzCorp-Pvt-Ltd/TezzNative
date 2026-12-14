@@ -66,7 +66,8 @@ Phase 6 passed the [four GUI image checks](TEZZOS_GUI.md#verified-virtual-boards
 and [x64 boot and recovery tests](LANGUAGE_STABILITY.md#tezzos-boot-and-recovery).
 The reference images reproduced byte for byte across two builds each.
 The bootstrap now compiles its own sources through C11 on all five hosted
-targets. Physical boot and a self-hosted production SDK remain open.
+targets. A physical UEFI boot reached the 0.1.0 desktop. Restart, storage,
+network hardware and a self-hosted production SDK still need verification.
 
 ## Phase 1 · Small library and tooling fixes
 
@@ -225,8 +226,9 @@ all 309 reports under ARM64 emulation, outside that total.
 
 The [desktop checks](DESKTOP_SPEECH_CHECKS.md) passed. The listener could not understand the default voice.
 The default recognizer matched 155 of 300 digits. An isolated-digit model
-matched 286 of 300 on the same split and 1,976 of 3,000 with each speaker
-held out in turn. General speech remains open.
+with a per-recording range limit matched 288 of 300 on the same split,
+2,013 of 3,000 with each speaker held out in turn, and 78 of 100 on a
+separate set of ten speakers. General speech remains open.
 
 ### 9. Desktop GUI
 
@@ -249,8 +251,10 @@ held out in turn. General speech remains open.
   on a second provider. DirectML matched the CPU for all three test graphs.
 - [x] Measure audio output, rate, pronunciation, recognition and missing devices
   with recorded samples and listening tests. [Report latency and accuracy](DESKTOP_SPEECH_CHECKS.md#speech).
-- [ ] Resolve the failed human intelligibility test and improve recognition.
-  Repeat blind listening and evaluate fresh phrases and speakers.
+- [x] Compare synthesis settings on 16 additional phrases and test the
+  [digit profiles](DESKTOP_SPEECH_CHECKS.md#independent-recordings) on ten AudioMNIST speakers.
+- [ ] Resolve the failed human intelligibility test. Repeat blind listening
+  with a listener and record what was actually understood.
 
 ## Phase 5 · Numerical correctness and local inference
 
@@ -289,8 +293,8 @@ matched llama.cpp. Cross-device parity and throughput remain separate goals.
 
 The [bootstrap compiler](../TEZZ/compiler/README.md) rebuilt itself twice.
 All five targets produced the same C. Each target reproduced its own
-executable bytes. The production compiler, full SDK and physical boot
-still need verification beyond the bootstrap subset.
+executable bytes. The production compiler and full SDK still need verification beyond
+the bootstrap subset. The latest desktop needs a physical retest.
 
 ### 13. TEZZOS GUI reference
 
@@ -302,9 +306,11 @@ still need verification beyond the bootstrap subset.
 - [x] Repeat x64 QEMU UEFI and legacy BIOS boot, owner-enrolled Secure Boot,
   TEZZFS persistence and interrupted-write recovery with disposable volumes.
 - [ ] Verify hardware boot, input, display, storage and restart on a spare
-  machine using the [physical test report](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/blob/728c7a3020e6e5b0f6a87a0d099ee890f48588d7/README.md#usb-boot-and-physical-test-report).
+  machine using the [physical test report](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/blob/47d93c6416460a463265739882a685d7d007a605/README.md#usb-boot-and-physical-test-report).
   USB mass-storage boot passed in QEMU under UEFI and BIOS. The physical
-  PC result is pending.
+  i5-6300U laptop reached the 0.1.0 desktop and accepted input. Restart failed
+  and the note was RAM-backed. The 0.1.1 QEMU rerun passed, including
+  menu and shell restart. A physical 0.1.1 retest remains open.
 
 ### 15. Self-hosting
 
@@ -325,5 +331,5 @@ still need verification beyond the bootstrap subset.
 
 Keep macOS testing, physical touchscreen input, mixed-DPI monitor moves,
 same-host multi-CUDA verification and NPU training deferred by request.
-Physical boot needs access to a spare machine. Do not infer those results
+Use a spare machine for physical retests. Do not infer those results
 from the hosted or virtual-machine tests.

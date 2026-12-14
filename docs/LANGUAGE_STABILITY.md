@@ -285,6 +285,24 @@ The measured decode rates were lower than the reference on both machines.
 
 ## TEZZOS boot and recovery
 
+A user booted the 0.1.0 x64 image via UEFI on an Intel i5-6300U laptop.
+The photos show a 1366 by 768 framebuffer, PS/2 detection, shell input
+and a saved session note. The user reported jerky scrolling, duplicate
+prompts after clear and a failed reboot. The home directory was in RAM.
+
+[TEZZOS 0.1.1](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/commit/47d93c6416460a463265739882a685d7d007a605)
+starts the GUI directly. The [release tests](https://tezznative.org/download/tezzos/0.1.1/release.json)
+cover x64 Q35 BIOS and UEFI, xHCI USB boot and input hotplug, repeated
+clear in Terminal, PS/2 wheel return, keyboard scroll, DHCP reconnect
+with an emulated 82540EM, reporting the unsupported 82574L PCI ID,
+two-click menu restart, shell reboot, and a second desktop after reset.
+The recovery suite read the saved note on a separate cold boot and
+tested interrupted writes. This image is unsigned. Physical restart,
+wheel feel, driver compatibility and persistent storage need a retest.
+Wi-Fi connections are unavailable.
+
+### Previous 0.1.0 results
+
 [TEZZOS 12eaf66](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/commit/12eaf6695266034fc8d955dac0f801e4250f1d8b)
 ran on x64 QEMU Q35 with 512 MiB RAM. The standard ISO passed Limine
 BIOS and UEFI boot. The release-signed ISO passed owner-enrolled Secure
@@ -392,7 +410,7 @@ close markers, mapped bytes and successful release. See the
 | Desktop GUI | Retained controls, layouts, input, virtualization and X11 | Repeat long-running resize, editor and accessibility sessions on each supported display backend. |
 | TEZZOS GUI | Freestanding surfaces, managed widgets and text editing | Validate physical display and input drivers when hardware access is available. |
 | Self-hosting | Bootstrap token streams and [bounded C emission](../TEZZ/compiler/README.md) | The bootstrap rebuilds itself through C11. Full language parity, production conformance and clean SDK rebuilds remain open. |
-| TEZZOS | QEMU boot, storage persistence and restart recovery | Physical boot is pending access. The hosted regression suite does not establish firmware or disk compatibility. |
+| TEZZOS | QEMU boot, storage persistence and restart recovery | Physical UEFI boot reached the 0.1.0 desktop. Verify restart, scrolling, storage and network devices on the 0.1.1 image. |
 | NPU and speech | Speech fixtures and dedicated HTP inference | Check additional hardware and models, including raw HTP rounding near midpoints. Improve the [failed listening test and recognition results](DESKTOP_SPEECH_CHECKS.md#speech). |
 
 ## Package structure and fault tests

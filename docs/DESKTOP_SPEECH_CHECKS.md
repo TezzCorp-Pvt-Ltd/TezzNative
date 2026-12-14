@@ -75,6 +75,12 @@ The lowest result was 21 edits at rate 0.91 and pitch 1.12. This was a
 tuning set, so the default voice remains unchanged. The listening
 failure takes precedence over automated transcription of the same phrase.
 
+On a second set of 16 English phrases (118 reference words), the same
+transcription probe measured 20 word edits at default settings, 33 at
+rate 0.91 and pitch 1.12, and 22 at rate 0.87 and pitch 1.00. The tuning
+result did not repeat. The default voice is unchanged. A new blind
+listening result remains open.
+
 ### Native recognition
 
 The [digit benchmark](../benchmarks/speech/digits.tn) uses the
@@ -129,8 +135,29 @@ from that speaker contribute to training.
 
 Both runs reproduced the six scores. A separate experiment that also
 centered each frequency band scored 279 of 300 and 2,054 of 3,000.
-These are development comparisons on one dataset. Further evaluation
-needs fresh voices. The classifier assumes one spoken digit per file
+These are development comparisons on one dataset.
+
+### Independent recordings
+
+The optional range profile floors each recording's log mel values at
+its maximum minus 12 before pooling. Use the same profile at training and
+inference. The saved weights do not identify this preprocessing choice.
+
+| Test | Original pooling | Range limit |
+| --- | ---: | ---: |
+| FSDD test split | 286/300 | 288/300 |
+| Six held-out speaker folds | 1,976/3,000 | 2,013/3,000 |
+| AudioMNIST, ten other speakers | 76/100 | 78/100 |
+
+The range profile scored 210, 411, 233, 299, 425 and 435 of 500 in the
+speaker order above. Some speakers scored lower. The independent test
+uses [AudioMNIST](https://github.com/soerenab/AudioMNIST/tree/630d7dab4c040882834de6fa21baf9a60372accd/data)
+by [Becker et al.](https://doi.org/10.1016/j.jfranklin.2023.11.038),
+speakers 01 through 10 and take 0 for every digit. Both models trained
+on FSDD only. A difference of two test clips gives limited evidence.
+Keep the external recordings outside the repository.
+
+The classifier assumes one spoken digit per file
 and can assign a digit to unrelated audio. It cannot transcribe sentences
 or reliably reject noise. Neither recognition experiment changes TezzVoice.
 
@@ -155,6 +182,11 @@ tezzc buildexe "$repo/benchmarks/speech/digits.tn" digits --verify
 ./digits "$dataset/recordings" pooled.tns --replay
 ./digits "$dataset/recordings/2_theo_1.wav" pooled.tns --predict
 ./digits "$dataset/recordings" --holdout
+./digits "$dataset/recordings" range.tns --range-pooled
+./digits "$dataset/recordings" range.tns --range-replay
+./digits "$dataset/recordings" --range-holdout
+./digits "$audio_mnist/data" pooled.tns --external
+./digits "$audio_mnist/data" range.tns --range-external
 sh "$repo/benchmarks/speech/linux_audio.sh" "$(command -v tezzc)"
 ```
 

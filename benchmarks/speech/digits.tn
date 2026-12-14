@@ -4,6 +4,14 @@ import "stt"
 import "str"
 import "time"
 
+// Keep the original feature profile selectable for existing models.
+// Use matching range flags at training and inference.
+fn use_range() -> bool:
+    if args_count() == 2: ret strcmp(arg(1), "--range-holdout") == 0
+    if args_count() != 3: ret false
+    if strcmp(arg(2), "--range-external") == 0: ret true
+    ret strcmp(arg(2), "--range-pooled") == 0 || strcmp(arg(2), "--range-replay") == 0 || strcmp(arg(2), "--range-predict") == 0
+
 fn clip(digit:int, speaker:int, take:int) -> str:
     names:[str;6] = ["george", "jackson", "lucas", "nicolas", "theo", "yweweler"]
     let first = to_str(digit)
@@ -30,6 +38,18 @@ fn profile(engine:*SttEngine, path:str, dest:*float) -> int:
         let frames = (*engine).mel_frames
         if frames < 5: ret 3
         let mel = (*engine).mel_buf
+        if use_range():
+            // Limit the effect of quiet recording noise relative to this clip.
+            let peak = mel[0]
+            let j = 0
+            while j < frames * 80:
+                if mel[j] > peak: peak = mel[j]
+                j += 1
+            let floor = peak - 12.0
+            j = 0
+            while j < frames * 80:
+                if mel[j] < floor: mel[j] = floor
+                j += 1
         let mean = 0.0
         let bin = 0
         while bin < 80:
@@ -132,6 +152,34 @@ fn classify(engine:*SttEngine, path:str) -> int:
         if digit < 0 || digit > 9: ret -1
         ret digit
 
+// Independent AudioMNIST test. Use the original data/01 through data/10
+// directories. Each speaker contributes take zero for every digit.
+fn external_test(engine:*SttEngine) -> int:
+    if stt.stt_load_model(engine, arg(1)) != 0: ret 20
+    if stt.stt_training_steps(engine) != 54000: ret 21
+    ids:[str;10] = ["01","02","03","04","05","06","07","08","09","10"]
+    let i = 0
+    let correct = 0
+    while i < 100:
+        let speaker = ids[i / 10]
+        let dir = path_join(arg(0), speaker)
+        let expected = to_str(i % 10)
+        let prefix = str.str_cat3(expected, "_", speaker)
+        let name = str.str_cat(prefix, "_0.wav")
+        let path = path_join(dir, name)
+        let predicted = classify(engine, path)
+        unsafe:
+            free(path)
+            free(name)
+            free(prefix)
+            free(expected)
+            free(dir)
+        if predicted < 0: ret 23
+        if predicted == i % 10: correct += 1
+        i += 1
+    say "AudioMNIST correct ", correct, " of ", i
+    ret 0
+
 fn replay(engine:*SttEngine, single:bool) -> int:
     if stt.stt_load_model(engine, arg(1)) != 0: ret 20
     if stt.stt_training_steps(engine) != 54000: ret 21
@@ -160,11 +208,12 @@ fn main() -> int:
     let engine = stt.stt_new()
     if engine == 0: ret 2
     defer stt.stt_free(engine)
-    if args_count() == 2 && strcmp(arg(1), "--holdout") == 0: ret pooled(engine, true)
+    if args_count() == 2 && (strcmp(arg(1), "--holdout") == 0 || use_range()): ret pooled(engine, true)
     if args_count() == 3:
-        if strcmp(arg(2), "--predict") == 0: ret replay(engine, true)
-        if strcmp(arg(2), "--replay") == 0: ret replay(engine, false)
-        if strcmp(arg(2), "--pooled") != 0: ret 1
+        if strcmp(arg(2), "--external") == 0 || strcmp(arg(2), "--range-external") == 0: ret external_test(engine)
+        if strcmp(arg(2), "--predict") == 0 || strcmp(arg(2), "--range-predict") == 0: ret replay(engine, true)
+        if strcmp(arg(2), "--replay") == 0 || strcmp(arg(2), "--range-replay") == 0: ret replay(engine, false)
+        if strcmp(arg(2), "--pooled") != 0 && strcmp(arg(2), "--range-pooled") != 0: ret 1
         ret pooled(engine, false)
     if stt.stt_create_trainable(engine, 48, 2, 42) != 0: ret 3
     let loss:float = 0.0
