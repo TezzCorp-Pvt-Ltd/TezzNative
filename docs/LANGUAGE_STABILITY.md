@@ -270,14 +270,19 @@ bind. It passed in all three execution modes on all five targets.
 
 ## Local model checks
 
-The GGUF reader rejects duplicate metadata keys before a later entry can
-replace a dimension. The [standalone test](../TEZZ/tests/regression/sdk_ai/nn_gguf_metadata.tn)
-passed native and bytecode on Windows and Linux ARM64 and IR on Windows ARM64.
-It checks both acceptance and rejection without model downloads.
+The GGUF reader rejects duplicate metadata keys, mistyped supported fields,
+explicit zero attention dimensions and inconsistent expert counts.
+Omitting optional dimensions still selects model defaults. Unrelated
+extension keys remain readable. The [20-case metadata fixture](../TEZZ/tests/regression/sdk_ai/nn_gguf_metadata.tn)
+runs without downloads. It passed alongside model inference, model budget,
+MoE and graph tests on native, bytecode and IR on both Windows ARM64
+and Linux ARM64 under WSL (30 passes).
 
 The [pinned comparison](LOCAL_AI_VERIFICATION.md#pinned-decoder-checks)
 covers Qwen2.5-0.5B-Instruct and TinyMoE-100M with 1,024-token contexts.
-Every measured dense CUDA decode replayed 31 graph steps. A tight host
+Every measured dense CUDA decode replayed 31 graph steps without recovery.
+An exact-fit nine-token CUDA request replayed three graph steps and used
+196,608 KV bytes. An eight-token limit stopped both devices before allocation. A tight host
 budget returned a memory error before emitting output. An automatic run
 with a one-byte CUDA budget retried on CPU without duplicating tokens.
 The two tested GPU profiles diverged from llama.cpp on different prompts.
@@ -406,7 +411,7 @@ close markers, mapped bytes and successful release. See the
 | C and Python interop | Direct mixed-record calls, two-way record adapters, retained scalar and record callbacks and CPython wheels with bundled providers | Verify direct callbacks, packed record layouts and additional Linux targets beyond the tested Debian userlands. |
 | Packages and tooling | Lock parity, package repair, offline installation, CLI, formatter and LSP | Keep versioned artifacts separate from older package pins. |
 | Tensors and neural networks | CPU shape checks, gradients, optimizers, layer fixtures and isolated imports | Compare device results and memory use on representative training runs. A passing fallback path does not verify a GPU kernel. |
-| Local inference | Tokenization, quantization, cache limits and decoder fixtures | Verify real model and tokenizer combinations against a pinned llama.cpp build with matching prompts and output IDs. |
+| Local inference | Tokenization, quantization, cache limits and decoder fixtures | The [pinned runs](LOCAL_AI_VERIFICATION.md#pinned-decoder-checks) cover two Q8 models. Track the two CUDA differences with the strict parity check and extend coverage to more models. |
 | Desktop GUI | Retained controls, layouts, input, virtualization and X11 | Repeat long-running resize, editor and accessibility sessions on each supported display backend. |
 | TEZZOS GUI | Freestanding surfaces, managed widgets and text editing | Validate physical display and input drivers when hardware access is available. |
 | Self-hosting | Bootstrap token streams and [bounded C emission](../TEZZ/compiler/README.md) | The bootstrap rebuilds itself through C11. Full language parity, production conformance and clean SDK rebuilds remain open. |

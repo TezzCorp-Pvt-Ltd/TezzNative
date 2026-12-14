@@ -288,6 +288,23 @@ struct GGUFTokenizer:
   merges:int
   decoder:LlamaGGUFSpec
 
+// Missing optional fields use defaults. A field present with the wrong wire
+// type must never silently select those defaults. Skip unknown extensions.
+fn _metadata_kind(key:str, field:str, kind:int) -> bool:
+  if str.str_eq(key,"tokenizer.ggml.add_bos_token") != 0 || str.str_eq(key,"tokenizer.ggml.add_space_prefix") != 0: ret kind == 7
+  if str.str_eq(key,"tokenizer.ggml.bos_token_id") != 0 || str.str_eq(key,"tokenizer.ggml.eos_token_id") != 0 || str.str_eq(key,"tokenizer.ggml.unknown_token_id") != 0: ret kind == 4
+  if str.str_eq(key,"tokenizer.ggml.tokens") != 0 || str.str_eq(key,"tokenizer.ggml.token_type") != 0 || str.str_eq(key,"tokenizer.ggml.scores") != 0 || str.str_eq(key,"tokenizer.ggml.merges") != 0: ret kind == 9
+  if str.str_eq(key,"general.architecture") != 0 || str.str_eq(key,"tokenizer.ggml.model") != 0 || str.str_eq(key,"tokenizer.ggml.pre") != 0: ret kind == 8
+  if len(field) == 0: ret true
+  if str.str_eq(field,"rope.scaling.type") != 0: ret kind == 8
+  if str.str_eq(field,"rope.freq_base") != 0 || str.str_eq(field,"attention.layer_norm_rms_epsilon") != 0: ret kind == 6
+  if str.str_eq(field,"rope.scale_linear") != 0 || str.str_eq(field,"rope.scaling.factor") != 0: ret kind == 6
+  if str.str_eq(field,"expert_weights_scale") != 0 || str.str_eq(field,"expert_weights_norm_eps") != 0: ret kind == 6
+  if str.str_eq(field,"attention.head_count_kv") != 0 || str.str_eq(field,"rope.dimension_count") != 0: ret kind == 4
+  if str.str_eq(field,"attention.key_length") != 0 || str.str_eq(field,"attention.value_length") != 0 || str.str_eq(field,"attention.sliding_window") != 0: ret kind == 4
+  if str.str_eq(field,"expert_count") != 0 || str.str_eq(field,"expert_used_count") != 0 || str.str_eq(field,"expert_group_count") != 0 || str.str_eq(field,"expert_gating_func") != 0: ret kind == 4
+  ret true
+
 fn _metadata(archive:*Archive, entries:int, info:*GGUFTokenizer, keys:*TextHashMap<int>) -> bool:
   for _ = 0; _ < entries; _++:
     let key = _read_text(archive,_gguf_int(archive,info.length_width),true,0 as *SentencePiece)
@@ -309,6 +326,7 @@ fn _metadata(archive:*Archive, entries:int, info:*GGUFTokenizer, keys:*TextHashM
     else if str.str_starts_with(key,"qwen3.") != 0:
       info.qwen3_fields = true
       unsafe: field = ((key as *char)+6) as str
+    if !_metadata_kind(key,field,kind): ret false
     if str.str_eq(key,"tokenizer.ggml.model") != 0 && kind == 8:
       let model = _read_text(archive,_gguf_int(archive,info.length_width),true,0 as *SentencePiece)
       if model == 0: ret false
@@ -340,10 +358,18 @@ fn _metadata(archive:*Archive, entries:int, info:*GGUFTokenizer, keys:*TextHashM
       else if str.str_eq(field,"expert_used_count") != 0: info.decoder.active_experts = value
       else if (str.str_eq(field,"expert_gating_func") != 0 && value > 1) || (str.str_eq(field,"expert_group_count") != 0 && value > 1): info.decoder.expert_variant = true
       else if str.str_eq(field,"attention.head_count") != 0: info.decoder.heads = value
-      else if str.str_eq(field,"attention.head_count_kv") != 0: info.decoder.kv_heads = value
-      else if str.str_eq(field,"rope.dimension_count") != 0: info.decoder.rope_width = value
-      else if str.str_eq(field,"attention.key_length") != 0: info.decoder.key_width = value
-      else if str.str_eq(field,"attention.value_length") != 0: info.decoder.value_width = value
+      else if str.str_eq(field,"attention.head_count_kv") != 0:
+        if value == 0: ret false
+        info.decoder.kv_heads = value
+      else if str.str_eq(field,"rope.dimension_count") != 0:
+        if value == 0: ret false
+        info.decoder.rope_width = value
+      else if str.str_eq(field,"attention.key_length") != 0:
+        if value == 0: ret false
+        info.decoder.key_width = value
+      else if str.str_eq(field,"attention.value_length") != 0:
+        if value == 0: ret false
+        info.decoder.value_width = value
       else if str.str_eq(field,"attention.sliding_window") != 0: info.sliding_window = value
       continue
     if kind == 6:
@@ -371,7 +397,9 @@ fn _metadata(archive:*Archive, entries:int, info:*GGUFTokenizer, keys:*TextHashM
       let count = _gguf_int(archive,info.length_width)
       let slot = -1
       if str.str_eq(key,"tokenizer.ggml.tokens") != 0 && item == 8: slot = 0
-      if str.str_eq(key,"tokenizer.ggml.scores") != 0 && item == 6: slot = 1
+      if str.str_eq(key,"tokenizer.ggml.scores") != 0:
+        if item != 6: ret false
+        slot = 1
       if str.str_eq(key,"tokenizer.ggml.token_type") != 0 && item == 5: slot = 2
       if str.str_eq(key,"tokenizer.ggml.merges") != 0 && item == 8:
         if count < 1 || count > _MERGE_LIMIT || info.fields[3] != 0: ret false
@@ -527,6 +555,7 @@ fn _decoder_gguf_spec(path:str, architecture:int) -> LlamaGGUFSpec:
   let result = info.decoder
   result.vocabulary = info.size
   result.context = info.context
+  if result.active_experts > result.experts || (result.experts > 0 && result.active_experts == 0): ret invalid
   if result.kv_heads == 0: result.kv_heads = result.heads
   if result.heads < 1 || result.kv_heads < 1 || result.heads%result.kv_heads != 0 || result.width < 1: ret invalid
   let head_width = result.width/result.heads

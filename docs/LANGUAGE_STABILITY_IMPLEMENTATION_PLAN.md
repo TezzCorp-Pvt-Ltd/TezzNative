@@ -62,6 +62,10 @@ The [Windows QNN worker](RUNTIME_DEVICE_CHECKS.md#windows-qnn-recovery)
 kept the caller alive through four injected failures. Adreno DirectML
 matched all 3,864 raw values across the same three graphs.
 
+Phase 5 completed all five checks. [Pinned decoder results](LOCAL_AI_VERIFICATION.md#pinned-decoder-checks)
+record full token agreement on ARM64 and one differing Qwen prompt per
+RTX 3060 configuration. Use the strict parity check to track those differences.
+
 Phase 6 passed the [four GUI image checks](TEZZOS_GUI.md#verified-virtual-boards)
 and [x64 boot and recovery tests](LANGUAGE_STABILITY.md#tezzos-boot-and-recovery).
 The reference images reproduced byte for byte across two builds each.
@@ -258,7 +262,7 @@ separate set of ten speakers. General speech remains open.
 
 ## Phase 5 · Numerical correctness and local inference
 
-Existing CPU and GPU checks remain recorded. Token parity and throughput still vary by backend.
+**Stable** for the CPU and device checks below. All five verification tasks are complete.
 
 ### 11. Tensors and neural networks
 
@@ -279,13 +283,15 @@ provider execution. The provider does not expose a VRAM residency counter.
 ### 12. Local model inference
 
 The [pinned comparisons](LOCAL_AI_VERIFICATION.md#pinned-decoder-checks)
-were repeated after the archive changes. Both tokenizer checks passed.
+cover both GGUF tokenizers, the Qwen archive and the metadata for each model.
+The nine-token Qwen context passed graph replay on CUDA. With eight slots
+both CPU and CUDA rejected the same request before allocating a KV cache.
 All four ARM64 CPU sequences and three of four primary RTX 3060 sequences
 matched llama.cpp. Cross-device parity and throughput remain separate goals.
 
-- [ ] Validate tokenizers and model metadata with pinned GGUF files and
+- [x] Validate tokenizers and model metadata with pinned GGUF files and
   expected IDs. Check decoder graph replay with real models and bounded caches.
-- [ ] Compare against a pinned llama.cpp build with identical prompts, models,
+- [x] Compare against a pinned llama.cpp build with identical prompts, models,
   output lengths and sampling. Publish token agreement, time to first token,
   decode rate, peak memory and fallback behavior.
 

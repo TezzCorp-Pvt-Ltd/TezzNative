@@ -79,7 +79,10 @@ def tezz(args, prompt, policy, rss_path, source_q8, executable=None):
             if fields == ["weight_profile", "int8"]:
                 used_int8 = True
                 continue
-            stats.update((key, int(value)) for key, value in zip(fields[::2], fields[1::2]))
+            for key, value in zip(fields[::2], fields[1::2], strict=True):
+                if key in stats:
+                    raise RuntimeError(f"duplicate decoder counter: {key}")
+                stats[key] = int(value)
     if stats["status"] != 0 or stats["generated"] != len(tokens):
         raise RuntimeError(f"invalid TezzNative counters: {stats}")
     if stats["device"] != (-1 if args.device == "cpu" else 0) or used_int8 != args.weight_int8:

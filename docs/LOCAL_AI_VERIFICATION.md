@@ -15,16 +15,16 @@ sequence matched. Neither CUDA configuration led llama.cpp on decode speed.
 
 | Windows device and model | Prompt | Matching prefix / 32 | First token, ms (Tezz / llama) | Decode, tokens/s (Tezz / llama) | Peak process memory, MiB (Tezz / llama) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Snapdragon X Elite, Qwen2.5 | France | 32 | 51.3 / 53.8 | 70.7 / 87.7 | 888 / 614 |
-| Snapdragon X Elite, Qwen2.5 | Sky | 32 | 70.5 / 36.4 | 69.8 / 87.4 | 888 / 614 |
-| Snapdragon X Elite, TinyMoE | Rabbit | 32 | 55.1 / 20.2 | 124.9 / 629.8 | 128 / 129 |
-| Snapdragon X Elite, TinyMoE | Bird | 32 | 49.3 / 24.3 | 124.9 / 644.7 | 128 / 129 |
-| RTX 3060, Qwen2.5 fast attention | France | 13 | 33.4 / 15.7 | 289.7 / 308.5 | 969 / 979 |
-| RTX 3060, Qwen2.5 fast attention | Sky | 32 | 33.5 / 14.8 | 288.9 / 307.4 | 969 / 979 |
-| RTX 3060, Qwen2.5 integer products | France | 32 | 32.1 / 9.3 | 256.3 / 310.2 | 969 / 979 |
-| RTX 3060, Qwen2.5 integer products | Sky | 19 | 33.2 / 15.4 | 255.1 / 317.0 | 969 / 979 |
-| RTX 3060, TinyMoE | Rabbit | 32 | 37.7 / 25.1 | 167.2 / 441.1 | 372 / 622 |
-| RTX 3060, TinyMoE | Bird | 32 | 34.8 / 26.4 | 162.5 / 482.5 | 372 / 622 |
+| Snapdragon X Elite, Qwen2.5 | France | 32 | 47.7 / 48.8 | 72.2 / 86.9 | 888 / 614 |
+| Snapdragon X Elite, Qwen2.5 | Sky | 32 | 71.6 / 36.2 | 70.6 / 87.1 | 888 / 614 |
+| Snapdragon X Elite, TinyMoE | Rabbit | 32 | 55.5 / 11.4 | 125.1 / 575.9 | 128 / 128 |
+| Snapdragon X Elite, TinyMoE | Bird | 32 | 48.7 / 9.2 | 129.7 / 608.1 | 128 / 128 |
+| RTX 3060, Qwen2.5 fast attention | France | 13 | 31.7 / 11.1 | 290.8 / 310.2 | 969 / 979 |
+| RTX 3060, Qwen2.5 fast attention | Sky | 32 | 33.4 / 8.6 | 290.3 / 315.3 | 969 / 979 |
+| RTX 3060, Qwen2.5 integer products | France | 32 | 31.3 / 14.5 | 259.1 / 312.8 | 969 / 979 |
+| RTX 3060, Qwen2.5 integer products | Sky | 19 | 33.4 / 16.1 | 256.7 / 313.7 | 969 / 979 |
+| RTX 3060, TinyMoE | Rabbit | 32 | 34.9 / 23.0 | 194.3 / 474.4 | 372 / 622 |
+| RTX 3060, TinyMoE | Bird | 32 | 34.0 / 23.0 | 188.0 / 457.6 | 372 / 622 |
 
 Read the [ARM64 CPU](../benchmarks/references/results/pinned-gguf-arm64.json),
 [RTX 3060](../benchmarks/references/results/pinned-gguf-x64.json) and
@@ -64,7 +64,8 @@ repeated TinyMoE with unchanged settings. The table shows its first run only.
 
 The [input and binary pins](../benchmarks/references/gguf-pins.json) identify
 the Qwen2.5-0.5B-Instruct and TinyMoE-100M files, Qwen archive, metadata,
-prompts, IDs and Windows llama.cpp build 187 at `4c0ad42`. The default
+prompts and IDs. Both Windows llama.cpp binaries use `4c0ad42`. ARM64
+reports build 187 and x64 reports build 1. The default
 expected sequences are shared. `expected_cuda` records the one distinct CUDA
 reference and `tezz_integer` preserves the alternate Sky result from this run.
 Use Python 3.11 or newer. Verify the saved reports offline with the first
@@ -88,19 +89,36 @@ binaries, metadata, output changes, truncated responses, partial graph
 replay and budget violations. It also exercises the explicit failure and
 automatic CPU paths before measuring speed.
 
+The offline check compares each record to its own pinned sequences, runtime
+hashes, metadata and tokenizer outputs. It checks individual cache and
+fallback probes and recomputes medians from the samples. A successful
+reproduction can include a known token difference. Add `--require-parity`
+to either command to require exact agreement with llama.cpp. The following
+strict check exits 1 on the published CUDA results after reporting both
+differences. The regression tests also exercise deliberately altered records.
+
+```powershell
+python benchmarks/references/verify_pinned_decode.py --check-records --require-parity
+python benchmarks/references/test_pinned_decode.py
+```
+
 ### Context and failure handling
 
 `generate --inspect-gguf llama|qwen2|qwen3 FILE` reads decoder metadata.
 A successful inspection says nothing about the tensor payload. A rejected
 header exits 2. The automated [small header fixture](../TEZZ/tests/regression/sdk_ai/nn_gguf_metadata.tn)
-needs no model files. It checks a valid control, wrong family, duplicate
-dimensions, conflicting families, an empty key, an invalid boolean, an
-invalid EOS ID and truncation.
+needs no model files. Its 20 cases cover omitted and explicit KV head
+counts, zero dimensions, incorrect field types, impossible expert counts,
+duplicate and conflicting keys, invalid flags and token IDs, and truncation.
+Both real model prefixes also pass inspection before seven malformed variants
+per model are rejected.
 
 Omit `--context` to retain the model limit. Specify it once to cap prompt
 plus requested output. A value above the model or draft limit exits 3.
 With five input IDs and four requested IDs, a nine-token context succeeded
-using 196,608 KV bytes. Eight returned status -2 without output. A one-byte
+using 196,608 KV bytes on CPU and CUDA. CUDA replayed all three decode
+steps without recovery. Eight returned status -2 before allocating the KV
+cache or emitting any IDs. A one-byte
 host budget and an explicit one-byte CUDA budget returned -3 without output.
 Both generation errors exit 4.
 
