@@ -64,17 +64,25 @@ def socket_signatures():
     return result
 
 
-def check_x86_rejection(compiler):
-    """Make sure an unmapped hosted ABI fails before writing a PE file."""
+def check_x86_imports(compiler):
+    """Run a registered import and reject an unknown ABI before writing a PE."""
     with TemporaryDirectory(prefix="tezz-x86-import-") as tmp:
-        source = Path(tmp) / "unsupported.tn"
+        source = Path(tmp) / "provider.tn"
         target = source.with_suffix(".exe")
-        source.write_text('import "net"\nfn main() -> int:\n    ret net.http_versions()\n',
+        source.write_text('import "net"\nfn main() -> int:\n    net.http_versions()\n    ret 0\n',
                           encoding="utf8")
         result = subprocess.run([compiler.resolve(), "buildexe", source, target, "--verify"],
                                 cwd=tmp, capture_output=True, text=True, timeout=60)
+        if result.returncode or not target.is_file():
+            raise ValueError(f"expected a registered x86 import to build, got {result}")
+        subprocess.run([target], cwd=tmp, check=True, timeout=15)
+        target = Path(tmp) / "unregistered.exe"
+        source.write_text("extern fn tezz_ai_unregistered() -> int\n"
+                          "fn main() -> int:\n    ret tezz_ai_unregistered()\n", encoding="utf8")
+        result = subprocess.run([compiler.resolve(), "buildexe", source, target, "--verify"],
+                                cwd=tmp, capture_output=True, text=True, timeout=60)
         message = result.stdout + result.stderr
-        diagnostic = "x86 hosted ABI is unavailable for 'tn_http_versions'"
+        diagnostic = "x86 hosted ABI is unavailable for 'tezz_ai_unregistered'"
         if result.returncode != 1 or diagnostic not in message or target.exists():
             raise ValueError(f"expected an x86 ABI diagnostic and no executable, got {message}")
 
@@ -95,7 +103,7 @@ def main():
     if '#include "npu_api.h"' not in table or not npu_symbols:
         raise ValueError("check the generated NPU import table")
     fixed.extend((symbol, symbol) for symbol in npu_symbols)
-    abi = PAIR.findall((SOURCE / "pe_x86_runtime_abi.h").read_text(encoding="utf8"))
+    abi = PAIR.findall((SOURCE / "native_signatures.h").read_text(encoding="utf8"))
     if not fixed or not abi:
         raise ValueError("empty runtime table")
     mapping = dict(fixed)
@@ -108,24 +116,26 @@ def main():
         raise ValueError(f"missing or inconsistent x86 socket signatures: {errors}")
     available = exports(args.library)
     required = set(mapping.values()) | set(sockets)
-    if args.library.suffix.lower() == ".dll":
-        required.update(name for name in signatures if not name.startswith(("tz_gguf_", "tz_cpu_")))
     missing = sorted(required - available)
     dynamic = None
     if args.cpu_library:
         dynamic = dynamic_imports(args.lib)
         cpu_exports = exports(args.cpu_library)
         if args.library.suffix.lower() == ".dll":
-            missing.extend("cpu:" + name for name in signatures
-                           if name.startswith(("tz_gguf_", "tz_cpu_")) and name not in cpu_exports)
+            # The generated inventory also includes CPU-only framebuffer, input
+            # and task exports which have no tz_cpu_ prefix.
+            missing.extend("sdk:" + name for name in sorted(signatures.keys() - available - cpu_exports))
         for kind, found in (("runtime", available), ("cpu", cpu_exports)):
             absent = set(dynamic[kind].values()) - found
             missing.extend(f"{kind}:{entry}" for entry in sorted(absent))
             print(f"{kind} dynamic imports: {len(dynamic[kind])}, missing: {len(absent)}")
+    required_abi = set(mapping.values())
+    if dynamic:
+        for entries in dynamic.values():
+            required_abi.update(entries.values())
+    missing.extend("abi:" + name for name in sorted(required_abi - signatures.keys()))
     if args.x86_compiler:
-        if "tn_http_versions" in signatures:
-            raise ValueError("choose a new unsupported import for the x86 diagnostic test")
-        check_x86_rejection(args.x86_compiler)
+        check_x86_imports(args.x86_compiler)
     report = {"library": args.library.name, "fixed_imports": mapping,
               "dynamic_imports": dynamic,
               "imports_without_x86_signature": sorted(set(mapping.values()) - set(signatures)),

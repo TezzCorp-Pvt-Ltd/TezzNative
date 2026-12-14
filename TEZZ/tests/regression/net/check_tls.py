@@ -14,7 +14,6 @@ import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[3]
-SDK = ROOT
 CLIENT = Path(__file__).resolve().parent / "support/client.tn"
 
 
@@ -113,19 +112,21 @@ def serve(key, cert, maximum, stalled, mode):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", type=Path, required=True)
+    parser.add_argument("--sdk", type=Path, default=ROOT)
     parser.add_argument("--backend", choices=("bc", "ir", "native", "both", "all"), default="all")
     parser.add_argument("--out", type=Path, default=ROOT / "build/verification/tls")
     args = parser.parse_args()
     compiler, out = args.compiler.resolve(), args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
-    env["TEZZ_SDK_ROOT"] = str(SDK)
+    env["TEZZ_SDK_ROOT"] = str(args.sdk.resolve())
+    env.pop("TEZZ_TLS_SELF_SIGNED_SHA256", None)
     env["TN_ASYNC_THREADS"] = "1"
     checked = run([compiler, "check", CLIENT], env, out)
     if checked["exit"] != 0:
         raise RuntimeError("TLS client type check failed:\n" + checked["stdout"] + checked["stderr"])
     key, cert, pin = certificate(out, "localhost")
-    wrong_key, wrong_cert, _ = certificate(out, "wrong.invalid")
+    wrong_key, wrong_cert, wrong_pin = certificate(out, "wrong.invalid")
     empty = out / "empty-trust"
     empty.mkdir(exist_ok=True)
     backends = {"both": ("bc", "native"), "all": ("bc", "ir", "native")}.get(
@@ -158,16 +159,21 @@ def main():
         ("https_timeout", True, "127.0.0.1", 8, 12, 100, "", 0, 0, True),
         ("async_https", True, "localhost", 9, 12, 1500, pin, 1, 0, False),
     ]
+    if os.name == "nt":
+        cases.extend([
+            ("wrong_leaf", True, "localhost", 0, 0, 0, "", 0, 0, False),
+            ("malformed_leaf", True, "localhost", 0, 0, 0, "", 0, 0, False),
+        ])
     results = []
     for backend in backends:
         for name, trusted, host, mode, minimum, timeout, fingerprint, expected, maximum, stalled in cases:
-            if os.name == "nt" and name != "untrusted" and not stalled:
-                results.append({"backend": backend, "case": name, "status": "skip",
-                                "reason": "isolated CA trust is OpenSSL-only; system trust store stays unchanged"})
-                continue
             server_key, server_cert = (wrong_key, wrong_cert) if name == "wrong_dns" else (key, cert)
             port, thread, timing = serve(server_key, server_cert, maximum, stalled, mode)
             config = env.copy()
+            if os.name == "nt" and trusted:
+                config["TEZZ_TLS_SELF_SIGNED_SHA256"] = {
+                    "wrong_dns": wrong_pin, "wrong_leaf": "0" * 64, "malformed_leaf": pin[:-1]
+                }.get(name, pin)
             config.update(SSL_CERT_FILE=str(server_cert if trusted else empty / "missing.pem"),
                           SSL_CERT_DIR=str(empty), TEZZ_TLS_HOST=host, TEZZ_TLS_PORT=str(port),
                           TEZZ_TLS_MODE=str(mode), TEZZ_TLS_MIN=str(minimum),

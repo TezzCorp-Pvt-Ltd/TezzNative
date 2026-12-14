@@ -112,43 +112,72 @@ A zero in the third workload column means that group was omitted.
 
 ## Interoperability and packaging
 
-The [peer tests](../TEZZ/tests/regression/net/) exercise bytecode, IR and
-native programs against independent HTTP and WebSocket peers, including
-Python h2 4.4.1 and aioquic 1.9.3. Counts below are passing cases printed
-by the indicated scripts. The separate TLS row lists skips explicitly.
+The [peer runner](../benchmarks/interop/network_peers.py) exercises bytecode,
+IR and native programs against loopback peers including Python h2 4.4.1 and
+aioquic 1.9.3. Windows tests used extracted MSIs. The Intel PC ran x86 and
+x64 Windows clients and x64 Linux under WSL. The ARM64 PC ran Windows and
+Linux under WSL. Counts are successful test reports, including any successful
+rerun of an affected suite exactly once. A report may exercise several
+exchanges. A dash marks an unavailable provider.
 
-| Check | Windows ARM64 | Windows x64 on ARM64 | Linux ARM64 under WSL |
-| --- | ---: | ---: | ---: |
-| HTTP/1.1 streaming and TLS | 6 | 6 | 6 |
-| HTTP/2 and HTTP/3 clients and sessions | 57 | 57 | 57 |
-| Listeners, request, response and client streaming | 63 | 63 | 63 |
-| WebSocket peers, streaming and versioned clients | 96 | 96 | 102 |
-| Separate TLS policy suite | 18 passed, 39 skipped | Not run | 57 passed |
+| Check | Windows ARM64 | Windows x64 | Windows x86 | Linux ARM64 | Linux x64 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| HTTP/1.1 streaming and HTTPS | 6 | 6 | 6 | 6 | 6 |
+| HTTP/2 and HTTP/3 clients and sessions | 75 | 75 | ? | 75 | 75 |
+| Listeners and request, response and client streaming | 63 | 63 | ? | 63 | 63 |
+| WebSocket peers, streaming and versioned clients | 102 | 102 | 27 | 102 | 102 |
+| TLS policy | 63 | 63 | 63 | 57 | 57 |
+| **Total** | **309** | **309** | **96** | **303** | **303** |
 
-The Windows x64 peer run used the extracted MSI under emulation. The
-WebSocket test initially picked up the checkout's ARM64 runtime. Its
-`--sdk` option now selects the same SDK as the compiler. Windows skips
-the isolated OpenSSL trust cases to leave system trust unchanged. Linux
-x64 under WSL separately passed all 57 TLS policy cases. Linux also ran
-the WebSocket client against a peer with an isolated trusted certificate.
+Windows x86 covers HTTP/1.1, HTTPS clients, ordinary WebSockets, secure
+WebSocket clients and Schannel policy. The x86 MSI lacks the TLS listener,
+compression and versioned HTTP providers. The 27 WebSocket reports exclude
+those features. The HTTPS fixture explicitly uses client-only mode there.
 
-The Windows provider includes curl 8.23.0. Ubuntu's system curl 8.18.0
-reported HTTP/2 only and failed the HTTP/3 client check. Repeating the
-same test with the project's Linux curl 8.23.0, OpenSSL 3.5.5, nghttp2
-1.68.0, ngtcp2 1.16.0 and nghttp3 1.12.0 passed. Check the actual provider
-when deploying. A successful listener test alone cannot verify client support.
+The [Windows trust fixture](TLS.md#one-self-signed-endpoint-on-windows)
+runs all 39 formerly skipped checks and six additional rejection cases.
+The process trusts one generated self-signed endpoint for positive tests.
+It also rejects a wrong name, IP address, certificate or independent pin.
+The untrusted case runs with default system validation.
 
-The export check found all 525 fixed import mappings on all five targets,
-including the 17 generated NPU names. It compares 51 socket and TLS calling
-conventions with C declarations and checks all 355 x86 ABI entries against
-the corresponding runtime and CPU exports. Of the fixed import targets,
-227 lack an x86 signature.
-For example, a native x86 build using `net.http_versions()` produced a
-diagnostic and no executable. An exported symbol alone does not establish
-device support, a matching ABI or working behavior. The
-[follow-up inventory](RUNTIME_DEVICE_CHECKS.md) covers 154 prefix-mapped
-runtime externs and 91 CPU externs from the standard library. Complete
-target and provider rejection coverage remains open.
+The 75 versioned client reports include 18 recovery cases per target.
+After a rejected public key pin, a response beyond the size limit or a
+timeout, the client checks the error, frees the response and submits an
+asynchronous request to a second endpoint using the same session. It
+checks the protocol, status and all four binary payload bytes. This is
+an explicit retry. Applications still decide whether replay is safe.
+
+During concurrent testing an ARM64 Linux HTTP/2 peer saw no streams and a
+Windows ARM64 native WebSocket client timed out. The test listeners now
+allow process startup separately from connected I/O. Both affected suites
+passed on rerun. The underlying cause of those first failures is unconfirmed.
+
+### Provider packaging
+
+The tested Linux bundles used curl 8.23.0, OpenSSL 3.5.5, nghttp2 1.68.0,
+ngtcp2 1.16.0 and nghttp3 1.12.0. Ubuntu's system curl 8.18.0 lacked HTTP/3.
+On Intel Linux, copying the curl build artifact before installation left
+its dependency search path unset. The native client reported no provider.
+Using the installed shared library with `$ORIGIN` and the matching sidecars
+passed all 303 reports. The bundled-client check drops loader overrides and
+compares the deployed curl and QUIC libraries with their source hashes.
+
+### Windows x86 imports and network records
+
+The semantic checker and PE32 emitter share 962 generated C signatures.
+Previously 227 fixed import targets lacked an x86 signature. All 525 fixed
+mappings, 154 dynamic runtime imports and 91 dynamic CPU imports now have
+signatures. The Windows export checks cover all three architectures and
+compare 51 socket signatures with C declarations. The x86 test builds and
+runs `net.http_versions()` and rejects an unknown ABI before writing a PE.
+Calling the capability query does not install a provider.
+
+TezzNative reserves eight bytes per pointer in these records. On x86 the
+C WebSocket options previously read the subprotocol four bytes too early.
+The runtime now aligns HTTP and WebSocket fields and checks record sizes
+during compilation. The peer verifies the origin and subprotocol on the
+wire. A [separate regression](../TEZZ/tests/regression/runtime/abi_double.tn)
+exercises repeated used and discarded floating-point returns on x86.
 
 ## Reproduce
 
@@ -163,12 +192,14 @@ python benchmarks/interop/runtime_exports.py --library TEZZC/bin/tnrt.dll --out 
 ```
 
 The export check uses `llvm-readobj` on Windows and `nm -D` on Linux.
-Add `--x86-compiler <path-to-x86-tezzc.exe>` for the negative PE build.
-For a Windows SDK containing its providers in `bin`, set `$sdk` to the
-installation root and run the following with the Python peer dependencies
-available.
+Use `--cpu-library` for the complete export inventory. The peer runner needs
+OpenSSL for certificate generation and the Python h2, aioquic and websockets
+packages. Set `$sdk` to the extracted SDK root. For the Windows x86 package
+add `--client-tls-only` to the network command. Use `--x86-compiler` only
+for a matching PE32 compiler.
 
 ```powershell
-python TEZZ/tests/regression/net/check_http_versions.py --sdk $sdk --compiler "$sdk/bin/tezzc.exe" --require-bundled --out build/verification/http-versions
-python TEZZ/tests/regression/net/check_websocket.py --sdk $sdk --compiler "$sdk/bin/tezzc.exe" --out build/verification/websocket
+python benchmarks/interop/native_signatures.py
+python benchmarks/interop/runtime_exports.py --library "$sdk/bin/tnrt.dll" --cpu-library "$sdk/bin/tzcpu.dll" --out build/verification/exports.json
+python benchmarks/interop/network_peers.py --sdk $sdk --out build/verification/peers
 ```

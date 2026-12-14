@@ -48,6 +48,41 @@ fn check_session(request:HttpRequest, async_first:bool) -> int:
       ret 54
   ret 0
 
+// A failed transfer must leave the session available for an explicit retry.
+// Use a fresh endpoint and keep the same session and response slot.
+fn check_recovery(request:HttpRequest, mode:str) -> int:
+  session:*HttpClientSession = net.http_session_open()
+  if session == 0: ret 60
+  defer net.http_session_close(session)
+  response:HttpResponse
+  status:int = 0
+  failed:HttpRequest = request
+  failed.url = get_env("TN_FAILED_URL")
+  expected:int = -4
+  if strcmp(mode, "recover-timeout") == 0:
+    failed.timeout_ms = 180
+    expected = -2
+  else if strcmp(mode, "recover-limit") == 0:
+    failed.max_body_bytes = 3
+    expected = -5
+  else:
+    failed.public_key_pin = "sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+  unsafe:
+    result:int = net.http_session_request(session, &failed, &response, &status, 1)
+    if result != 0 || status != expected || response.body != 0:
+      say(result, status, expected, response.transport_error)
+      net.http_response_free(&response)
+      ret 61
+    net.http_response_free(&response)
+    job:Task<int> = net.http_session_request_async(session, &request, &response, &status, 1)
+    joined:Result<int,int> = await job
+    defer net.http_response_free(&response)
+    if !result_is_ok(joined) || result_value(joined) != 0 || status != 0: ret 62
+    if response.status != 201 || response.version != request.version: ret 63
+    if response.body == 0 || response.body_length != 4: ret 64
+    if response.body[0] != 'A' || response.body[1] != 0 as char || response.body[2] != 255 as char || response.body[3] != 'B': ret 65
+  ret 0
+
 fn main() -> int:
   mode:str = get_env("TN_TEST_MODE")
   version:int = 2
@@ -70,6 +105,8 @@ fn main() -> int:
       request.public_key_pin = "sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
     request.body = &binary[0]
     request.body_length = 4
+    if strcmp(mode, "recover-timeout") == 0 || strcmp(mode, "recover-limit") == 0 || strcmp(mode, "recover-pin") == 0:
+      ret check_recovery(request, mode)
     if strcmp(mode, "session") == 0 || strcmp(mode, "session-async") == 0:
       ret check_session(request, strcmp(mode, "session-async") == 0)
     if strcmp(mode, "limit") == 0: request.max_body_bytes = 3

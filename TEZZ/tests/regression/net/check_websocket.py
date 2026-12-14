@@ -157,15 +157,17 @@ def main():
         (compiler.parent / f"libssl-{suffix}.dll").is_file()
         for suffix in ("3", "3-x64", "4-x64", "4", "4-arm64")
     )
+    key, cert, digest = certificate(out, "localhost")
     if tls_support:
-        key, cert, _ = certificate(out, "localhost")
         client_tls = ssl.create_default_context(cafile=cert)
         env.update(TN_TEST_CERT=str(cert), TN_TEST_KEY=str(key))
-    if os.name != "nt":
-        server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        server_tls.load_cert_chain(cert, key)
+    server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_tls.load_cert_chain(cert, key)
+    if os.name == "nt":
+        env["TEZZ_TLS_SELF_SIGNED_SHA256"] = digest
+    else:
         env["SSL_CERT_FILE"] = str(cert)
-        contexts["wss"] = server_tls
+    contexts["wss"] = server_tls
     for backend in ("bc", "ir", "native"):
         command = [executable] if backend == "native" else [compiler, "run", source, f"--{backend}"]
         client_cases = [(scheme, tls, compressed) for scheme, tls in contexts.items()

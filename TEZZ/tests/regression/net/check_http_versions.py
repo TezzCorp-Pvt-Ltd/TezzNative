@@ -24,7 +24,9 @@ def http2(key, cert, delay, cleartext, multiplex):
     tls.load_cert_chain(cert, key)
     tls.set_alpn_protocols(["h2"])
     listener = socket.create_server(("127.0.0.1", 0))
-    listener.settimeout(3)
+    # Allow the compiler or a cold native executable to start. Keep the
+    # shorter, independent deadline for an established connection.
+    listener.settimeout(15)
     port = listener.getsockname()[1]
     completed = []
 
@@ -72,8 +74,8 @@ def http2(key, cert, delay, cleartext, multiplex):
     finally:
         thread.join(timeout=3)
         listener.close()
-        if multiplex:
-            assert len(completed) == len(set(completed)) == 3, completed
+    if multiplex:
+        assert len(completed) == len(set(completed)) == 3, completed
 
 
 @contextlib.asynccontextmanager
@@ -130,9 +132,9 @@ async def http3(key, cert, delay, multiplex):
         yield server._transport.get_extra_info("sockname")[1]
     finally:
         server.close()
-        if multiplex:
-            assert len(completed) == len(set(completed)) == 3, completed
-            assert len({peer for peer, _ in completed}) == 1, completed
+    if multiplex:
+        assert len(completed) == len(set(completed)) == 3, completed
+        assert len({peer for peer, _ in completed}) == 1, completed
 
 
 async def main():
@@ -179,6 +181,7 @@ async def exercise_client(compiler, source, executable, out, env, versions):
         command = [executable] if backend == "native" else [compiler, "run", source, f"--{backend}"]
         for version in versions:
             cases = ["sync", "async", "cancel", "limit", "timeout", "untrusted", "wrong-pin", "session", "session-async"]
+            cases.extend(("recover-pin", "recover-limit", "recover-timeout"))
             if version == 2:
                 cases.append("cleartext")
             for mode in cases:
@@ -193,8 +196,15 @@ async def exercise_client(compiler, source, executable, out, env, versions):
                     url = f"{'https' if tls else 'http'}://localhost:{port}/echo"
                     config = dict(env, TN_TEST_VERSION=str(version), TN_TEST_URL=url,
                                   TN_TEST_MODE=mode, TN_TEST_CA=str(untrusted if mode == "untrusted" else cert))
+                    if mode.startswith("recover-"):
+                        wait = 0.4 if mode == "recover-timeout" else 0
+                        if version == 2:
+                            failed = stack.enter_context(http2(key, cert, wait, False, False))
+                        else:
+                            failed = await stack.enter_async_context(http3(key, cert, wait, False))
+                        config["TN_FAILED_URL"] = f"https://localhost:{failed}/echo"
                     result = await asyncio.to_thread(run, command, config, out)
-                assert result["exit"] == 0, (backend, version, mode, result)
+                    assert result["exit"] == 0, (backend, version, mode, result)
                 print(f"PASS {backend} HTTP/{version} {mode}", flush=True)
 
 

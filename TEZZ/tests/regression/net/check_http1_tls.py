@@ -90,6 +90,7 @@ def main():
     parser.add_argument("--compiler", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--sdk", type=Path, default=ROOT)
+    parser.add_argument("--client-only", action="store_true", help="test SDKs without a TLS listener provider")
     parser.add_argument("--fixture", type=Path, default=Path(__file__).parent / "support/http1_tls.tn")
     args = parser.parse_args()
     compiler, out, source = args.compiler.resolve(), args.out.resolve(), args.fixture.resolve()
@@ -99,6 +100,7 @@ def main():
     trust.mkdir(exist_ok=True)
     env = dict(os.environ, TEZZ_SDK_ROOT=str(args.sdk.resolve()), TN_ASYNC_THREADS="1",
                TN_HTTP1_CERT=str(cert), TN_HTTP1_KEY=str(key), SSL_CERT_DIR=str(trust))
+    env.pop("TEZZ_TLS_SELF_SIGNED_SHA256", None)
     server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server.load_cert_chain(cert, key)
     client = ssl.create_default_context(cafile=str(cert))
@@ -106,15 +108,19 @@ def main():
     subprocess.run([compiler, "buildexe", source, executable, "--verify"], env=env, cwd=out, check=True, timeout=35)
     for backend in ("bc", "ir", "native"):
         command = [executable] if backend == "native" else [compiler, "run", source, f"--{backend}"]
-        for mode in ("server-relay", "server-cancel"):
-            server_case(command, out, env, client, mode)
+        if not args.client_only:
+            for mode in ("server-relay", "server-cancel"):
+                server_case(command, out, env, client, mode)
         client_case(command, out, dict(env, SSL_CERT_FILE=str(trust / "missing.pem"), TN_HTTP1_PIN=""),
                     server, "client-untrusted")
-        if os.name != "nt":
-            for mode in ("client-ok", "client-timeout", "client-pin", "client-name"):
-                selected_pin = "0" * 64 if mode == "client-pin" else pin
-                client_case(command, out, dict(env, SSL_CERT_FILE=str(cert), TN_HTTP1_PIN=selected_pin), server, mode)
-        print(f"PASS {backend} HTTPS streaming and TLS policy", flush=True)
+        trusted = dict(env, SSL_CERT_FILE=str(cert))
+        if os.name == "nt":
+            trusted["TEZZ_TLS_SELF_SIGNED_SHA256"] = pin
+        for mode in ("client-ok", "client-timeout", "client-pin", "client-name"):
+            selected_pin = "0" * 64 if mode == "client-pin" else pin
+            client_case(command, out, dict(trusted, TN_HTTP1_PIN=selected_pin), server, mode)
+        roles = "client" if args.client_only else "client and server"
+        print(f"PASS {backend} HTTPS streaming and TLS policy ({roles})", flush=True)
 
 
 if __name__ == "__main__":

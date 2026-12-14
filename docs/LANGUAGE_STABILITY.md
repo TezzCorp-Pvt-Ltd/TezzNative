@@ -225,15 +225,16 @@ bind. It passed in all three execution modes on all five targets.
 
 | Scope | Result |
 | --- | --- |
-| Windows ARM64 | 958 passed, 8 skipped, 0 failed in the general runner with the rebuilt compiler. 18 additional IR iteration checks passed. |
-| Linux ARM64 under WSL | 960 passed, 6 skipped, 0 failed in the general runner. This used a rebuilt Linux compiler and the updated library sources. |
+| Windows ARM64 | 964 passed, 8 skipped, 0 failed in the general runner with the rebuilt compiler. 18 additional IR iteration checks passed. |
+| Linux ARM64 under WSL | 966 passed, 6 skipped, 0 failed in the general runner. This used a rebuilt Linux compiler and the updated library sources. |
+| Network peers | [1,320 reports across five targets](NETWORK_RUNTIME_CHECKS.md#interoperability-and-packaging) include 72 HTTP/2 and HTTP/3 session recovery checks. Windows x86 coverage excludes external providers. |
 | Native networking and async | [Five targets](NETWORK_RUNTIME_CHECKS.md) passed the import inventory, the original 3,000 stress launches and a further 2,250 after the listener change. All three Windows installers passed extraction and external-project checks. |
 | Windows ARM64 conformance, cumulative | 39 core checks, 3 ABI fixtures, 8 Python bridge checks, 48 developer tooling checks and 12 package trust checks passed. The developer tooling suite includes an LSP source check. |
 | Library installation | 124 public imports passed. Three legacy imports produced the expected unsupported diagnostics. Eight offline package cases passed. Windows ARM64 passed 26 package checks. Linux ARM64 passed the same 26 and a write-failure test using `/dev/full`. Both passed the 1,000-line audit. |
 | Windows x86 and x64 | The Intel PC passed arena, vector growth, checked slice, generic vector, JSON limits, file errors, time/process, scoped dispatch and cancellation cleanup tests in native and bytecode modes on both architectures. |
 | Formatter and editor | 12 checks passed on Windows ARM64, x64 and x86 and Linux ARM64. Both ARM64 platforms also passed 48 developer tooling checks. |
 | Bootstrap lexer comparison | Windows and Linux ARM64 each matched 43 token streams and rejected nine bad inputs in both modes. Intel x86 and x64 each matched 43 token streams and nine rejections in native mode. |
-| Windows SDKs | Each of the ARM64, x64 and x86 installers contained all 311 matching library sources and built both desktop examples. Each extracted SDK created two external projects and passed import overrides, cache invalidation, runtime repair, standalone execution and package checksum tests. |
+| Windows SDKs | Each of the ARM64, x64 and x86 installers contained all 312 matching library sources and built both desktop examples. Each extracted SDK created two external projects and passed import overrides, cache invalidation, runtime repair, standalone execution and package checksum tests. |
 | Same-version MSI transactions | Private test installations passed replacement, missing-file repair and removal on all three architectures. Intel x86 and x64 also passed forced rollback. ARM64 ran per-user. Machine-wide ARM64 rollback remains unverified. |
 | Desktop and freestanding GUI | Windows passed 60 checks across native and bytecode. Linux passed the X11 and freestanding surface, managed GUI and editor checks. [X11 reset testing](RUNTIME_DEVICE_CHECKS.md#x11-window-lifetime) reproduced failed connections on rapid reopen. After the fix, 1,200 direct opens and 800 TezzNative window lifecycles passed on Linux ARM64. |
 | ELF imports and deployment | Both Linux targets passed [18 export cases each](RUNTIME_DEVICE_CHECKS.md#native-imports). The inventory found 525 fixed mappings, 154 dynamically named runtime externs and 91 CPU externs on each of five targets. |
@@ -332,7 +333,9 @@ The [declaration test](../benchmarks/interop/check_runtime_abi.py) now
 rejects 14 incorrect signatures in both `check` and `buildexe`, preserves
 existing output and accepts both C convention spellings. All five targets
 passed. The [inventory generator](../benchmarks/interop/native_signatures.py)
-compares 962 source declarations and checks the 355 Windows x86 entries.
+checks 962 C declarations shared by semantic analysis and the x86 emitter.
+The [PE32 record and result checks](NETWORK_RUNTIME_CHECKS.md#windows-x86-imports-and-network-records)
+cover WebSocket subprotocols and repeated double returns on the x87 stack.
 These counts include internal functions. Export availability is checked
 separately.
 
@@ -349,10 +352,10 @@ close markers, mapped bytes and successful release. See the
 | --- | --- | --- |
 | Core language | Parser, diagnostics, casts, arrays, integer edges, Unicode and unsafe checks | Keep boundary cases in every target matrix and compare optimized output with bytecode. |
 | Type system | Generic constraints, inheritance, dispatch, lifetimes and expected rejections | Expand combinations of generic methods, ownership and async cleanup across targets. |
-| Execution | Bytecode, IR and native output with identical results | Expand x86 beyond selected imports and casts. Check reduced-precision arithmetic and native ABI combinations separately. |
+| Execution | Bytecode, IR and native output with identical results | Verify remaining third-party providers and reduced-precision operations separately. |
 | Concurrency | Futures, await, cancellation, contended shutdown, restart limits, acknowledged actor frames and compiled handler migration | Check network partitions between machines, authenticated transports, durable recovery and dynamic module loading. |
 | Standard library | Import every module, check error paths and isolated installs | Expand error cases to concurrent file changes and hard-link aliases. Legacy `arduino`, `kernel` and `raspi` entry points report unsupported diagnostics. |
-| Networking | HTTP status parsing, loopback, timeouts, framing and connection reuse | Repeat provider-specific TLS, HTTP/2, HTTP/3 and WebSocket interoperability and soak tests for each shipped platform. |
+| Networking | HTTP status parsing, loopback, timeouts, framing and connection reuse | Keep long-duration soak tests and additional x86 providers separate from the verified peer matrix. |
 | C and Python interop | Two-way record adapters, retained scalar callbacks and CPython wheels with bundled providers | Verify direct PE and ELF aggregate calls, record-valued callbacks and additional Linux targets beyond the tested Debian userlands. |
 | Packages and tooling | Lock parity, package repair, offline installation, CLI, formatter and LSP | Verify machine-wide rollback on Windows ARM64. Keep versioned artifacts separate from older package pins. |
 | Tensors and neural networks | CPU shape checks, gradients, optimizers, layer fixtures and isolated imports | Compare device results and memory use on representative training runs. A passing fallback path does not verify a GPU kernel. |

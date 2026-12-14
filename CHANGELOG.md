@@ -8,6 +8,17 @@ support notes.
 
 **Current SDK release.** Release channel `release`, SDK API `v1`.
 
+### Windows networking and native calls
+
+- The x86 compiler uses the shared C signature inventory and consumes
+  floating-point results from the x87 stack. HTTP and WebSocket records
+  preserve TezzNative field offsets on 32-bit Windows.
+- Schannel clients can restrict trust to one self-signed endpoint for a
+  dedicated process. See [TLS setup](docs/TLS.md) and the
+  [platform checks](docs/NETWORK_RUNTIME_CHECKS.md#interoperability-and-packaging).
+- Added HTTP/2 and HTTP/3 session recovery tests after a timeout,
+  response limit or rejected pin.
+
 ### TCSS Designer and Nova desktop
 
 - The Designer palette includes toggles, checkboxes, radio options,

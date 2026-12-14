@@ -43,7 +43,12 @@ Phase 3 covers contention, shutdown and bounded HTTP request reads.
 replay an identical request after reconnect and check handler versions.
 A compiled handler can replace another between messages with explicit
 state migration. All five hosted targets passed the focused checks.
-The remaining phase gate is the broader transport and provider matrix.
+The [transport matrix](NETWORK_RUNTIME_CHECKS.md#interoperability-and-packaging)
+now covers all five targets within their shipped provider limits. It checks
+TLS client identity on each target and session recovery on the four with
+HTTP/2 and HTTP/3 providers. Windows x86 includes Schannel clients and
+ordinary WebSockets. Additional x86 providers and long-duration soak
+testing remain outside this release commitment.
 
 A duplicate Windows listener reproduced the old server error. The runtime
 now rejects the second bind. The [network test record](NETWORK_RUNTIME_CHECKS.md#listener-ownership)
@@ -132,7 +137,10 @@ Physical boot and the self-hosted stages beyond the lexer remain open.
   for Windows x86, x64 and ARM64 and Linux x64 and ARM64.
 - [x] Compare fixed imports, including generated NPU names, to runtime
   exports on all five targets. Check Windows x86 socket declarations
-  and reject a missing HTTP ABI before emitting an executable.
+  and reject an unregistered ABI before emitting an executable.
+- [x] Share the 962-entry signature table with PE32 and verify all 525 fixed
+  mappings. Run the provider query and exercise x87 double returns and
+  eight-byte network record slots on 32-bit Windows.
 - [x] Inventory prefix-mapped externs declared by the standard library on
   five targets. Reject missing, hidden, undefined and data-only ELF imports
   before writing an executable. Check both Linux targets with sectionless libraries.
@@ -198,8 +206,10 @@ Physical boot and the self-hosted stages beyond the lexer remain open.
   nonblocking request deadline. Exercise HTTP connection reuse and cancellation.
 - [x] Test TLS, HTTP/1.1, HTTP/2, HTTP/3 and WebSocket clients and listeners
   against independent peers on Windows and Linux ARM64. Record provider limits.
-- [ ] Repeat the peer matrix on remaining supported targets, including
-  Windows trust-store cases and provider-specific connection recovery.
+- [x] Repeat the applicable peer tests on Windows x86 and x64 and Linux x64.
+  Verify default trust rejection and process-local trust on all three Windows
+  targets without installing a root. Check HTTP/2 and HTTP/3 session reuse
+  after failed pins, response limits and timeouts on all four provider builds.
 
 ## Phase 4 · Desktop and device workflows
 

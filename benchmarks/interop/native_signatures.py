@@ -50,10 +50,8 @@ def inventory():
     for name in re.findall(r'\{\s*"\w+"\s*,\s*"(\w+)"', fixed):
         if name not in entries:
             raise ValueError(f"no C signature for {name}")
-    x86 = (ROOT / "src/pe_x86_runtime_abi.h").read_text(encoding="utf8")
-    for name, signature in re.findall(r'\{\s*"(\w+)"\s*,\s*"(\w+)"', x86):
-        if entries.get(name) != signature:
-            raise ValueError(f"x86 ABI mismatch for {name}")
+    # This optional discovery export is never a language import.
+    entries.pop("tn_npu_worker_protocol", None)
     return entries
 
 
@@ -70,4 +68,4 @@ if __name__ == "__main__":
         HEADER.write_bytes(output.encode("ascii"))
     elif HEADER.read_text(encoding="ascii") != output:
         raise SystemExit("stale native_signatures.h, regenerate with --write")
-    print(f"Verified {len(entries)} runtime declarations and the Windows x86 ABI subset")
+    print(f"Verified {len(entries)} runtime declarations shared by semantic checking and the Windows x86 emitter")

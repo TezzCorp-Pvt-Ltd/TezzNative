@@ -63,7 +63,8 @@ def http2(key, cert, mode, result):
     tls.load_cert_chain(cert, key)
     tls.set_alpn_protocols(["h2"])
     listener = socket.create_server(("127.0.0.1", 0))
-    listener.settimeout(5)
+    # Process startup is separate from the five-second peer I/O timeout.
+    listener.settimeout(15)
     port = listener.getsockname()[1]
 
     def serve_one():
