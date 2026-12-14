@@ -78,8 +78,92 @@ unloading the library. Captured state, pointers to temporary storage and
 record-valued callbacks are outside this contract.
 
 This path uses the host C linker for `cheader --emit-native` and
-`pyext --emit-native`. The direct PE and ELF executable writers still
-have their own supported import lists.
+`pyext --emit-native`. To import an existing shared library from a native
+executable, use the direct linker below.
+
+## Direct shared libraries
+
+Use `--link` with `tezzc buildexe` or `tezzc run` to bind a reachable C
+function to a specific DLL or Linux shared object. The compiler writes the
+executable imports itself. You need a C compiler only to build the provider
+if you do not already have one.
+
+For example, save this provider as `values.c`.
+
+```c
+#ifdef _WIN32
+__declspec(dllexport)
+#endif
+int add_pair(int left, int right) {
+    return left + right;
+}
+```
+
+Save the caller as `sample.tn`. Here C `int` corresponds to TezzNative
+`i32`. TezzNative `int` is 64 bits.
+
+```tn
+@abi("c")
+extern fn add_pair(left:i32, right:i32) -> i32
+
+fn main() -> int:
+    unsafe:
+        let sum = add_pair(40 as i32, 2 as i32)
+        say(sum as int)
+    ret 0
+```
+
+In a Windows developer shell for the same architecture as the SDK, run
+
+```powershell
+cl /LD values.c /Fe:values.dll
+tezzc run --native --link add_pair=values.dll sample.tn
+tezzc buildexe sample.tn sample.exe --verify --link add_pair=values.dll
+.\sample.exe
+```
+
+On Linux, run
+
+```sh
+cc -O2 -fPIC -shared values.c -o libvalues.so
+tezzc run --native --link add_pair=./libvalues.so sample.tn
+tezzc buildexe sample.tn sample --verify --link add_pair=./libvalues.so
+./sample
+```
+
+Both the development run and the built executable print `42`. Use
+`--link first,second=path` for multiple symbols from one provider. Repeat
+the option for other libraries. Quote the whole binding when a path
+contains spaces. Place program arguments after `--`. Explicit bindings
+select native execution and require bytecode fallback to be off.
+
+### Calling and deployment rules
+
+- The tested targets are Windows x86 (cdecl), x64 and ARM64, plus Linux
+  x64 and ARM64. Match the target architecture, calling convention and
+  exact exported C names. The compiler checks that the exports are
+  callable. It cannot infer parameter types or ownership from the binary.
+- Use fixed-width integers, `bool`, `f32`, `f64`, borrowed pointers or a
+  `void` result. Keep the pointee alive for the entire synchronous call.
+  Memory allocated by a library must be freed with its matching allocator.
+- By-value integer records may include nested records and fixed arrays.
+  Use the default C layout with matching field widths and offsets. The
+  record size must be 1, 2 or a multiple of 4 bytes through 256 bytes.
+  Mutations affect the copy. Use a generated C adapter for records with
+  floating-point or pointer fields and for scalar callbacks. Wrap variadic
+  functions in fixed-signature C functions.
+- Each binding must name a reachable extern. SDK symbols are reserved.
+  Up to eight distinct providers share the 256-import budget with the
+  runtime. Each call supports up to 126 lowered argument slots, including
+  any result address and x86 record expansion.
+- The compiler places the named providers beside the executable. Keep
+  those files and the SDK runtime files together when deploying. Supply
+  any transitive dependencies separately. Use a fresh output directory
+  when changing a provider with the same filename. A conflicting file
+  causes an error. Explicit links recheck providers on every build.
+- The [direct-link test](../benchmarks/interop/direct_link.py) builds two
+  providers, checks arguments and return values, verifies failed builds
+  leave an existing executable intact and tests immediate rebuilds.
 
 ## Hosted runtime declarations
 

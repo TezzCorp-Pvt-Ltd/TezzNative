@@ -170,8 +170,24 @@ produce an ambiguity error.
   the hosted C program and C helper with optimization. C called a TezzNative
   function pointer and typed exports. TezzNative consumed and returned
   ownership of a three-byte allocation with an embedded zero to its C
-  allocator. This checks the hosted C path. Direct native aggregate calls
-  remain open.
+  allocator. This checks the hosted C path.
+- **Direct shared libraries.** The [two-provider test](../benchmarks/interop/direct_link.py)
+  built separate DLLs with Clang and LLD for Windows x86, x64 and ARM64,
+  and shared objects with the system C compiler for Linux x64 and ARM64
+  under WSL. TezzNative wrote the PE or ELF executable directly. Both Intel
+  Windows targets also ran the tests using the extracted SDKs. The test
+  covers native run, standalone execution, relinking and exact provider
+  copies. It checks 18 mixed scalar arguments, a borrowed output pointer,
+  narrow signed returns, unsigned high bits and 1, 2, 8, 12, 16, 32 and
+  256-byte integer records. Nested arrays, register exhaustion and copy
+  isolation have explicit expected values.
+  Invalid images, data exports, missing or conflicting bindings, an
+  unsupported floating-point record and bytecode mode must fail. An
+  immediate rebuild on Windows x64 under ARM64 emulation exposed a
+  locked runtime DLL. A deterministic sharing test reproduced the failure
+  on ARM64. The corrected compiler accepts identical locked bytes, rejects
+  a locked one-byte mismatch and repairs the file after unlock. See
+  [calling and deployment rules](C_ABI.md#calling-and-deployment-rules).
 - **Records by value.** The [C caller](../TEZZ/tests/conformance/abi/support/by_value.c)
   passed on Windows x86, x64 and ARM64 with MSVC and on Linux x64 and ARM64
   with GCC, with optimization off and on. The Intel PC executed both Windows
@@ -227,6 +243,7 @@ bind. It passed in all three execution modes on all five targets.
 | --- | --- |
 | Windows ARM64 | 964 passed, 8 skipped, 0 failed in the general runner with the rebuilt compiler. 18 additional IR iteration checks passed. |
 | Linux ARM64 under WSL | 966 passed, 6 skipped, 0 failed in the general runner. This used a rebuilt Linux compiler and the updated library sources. |
+| Direct C imports | [Two providers](C_ABI.md#direct-shared-libraries) passed on the three extracted Windows SDKs and both Linux targets. Each Windows SDK rejected DLLs for the other two architectures, preserving the old executable in all six cases. |
 | Network peers | [1,320 reports across five targets](NETWORK_RUNTIME_CHECKS.md#interoperability-and-packaging) include 72 HTTP/2 and HTTP/3 session recovery checks. Windows x86 coverage excludes external providers. |
 | Native networking and async | [Five targets](NETWORK_RUNTIME_CHECKS.md) passed the import inventory, the original 3,000 stress launches and a further 2,250 after the listener change. All three Windows installers passed extraction and external-project checks. |
 | Windows ARM64 conformance, cumulative | 39 core checks, 3 ABI fixtures, 8 Python bridge checks, 48 developer tooling checks and 12 package trust checks passed. The developer tooling suite includes an LSP source check. |
@@ -356,7 +373,7 @@ close markers, mapped bytes and successful release. See the
 | Concurrency | Futures, await, cancellation, contended shutdown, restart limits, acknowledged actor frames and compiled handler migration | Check network partitions between machines, authenticated transports, durable recovery and dynamic module loading. |
 | Standard library | Import every module, check error paths and isolated installs | Expand error cases to concurrent file changes and hard-link aliases. Legacy `arduino`, `kernel` and `raspi` entry points report unsupported diagnostics. |
 | Networking | HTTP status parsing, loopback, timeouts, framing and connection reuse | Keep long-duration soak tests and additional x86 providers separate from the verified peer matrix. |
-| C and Python interop | Two-way record adapters, retained scalar callbacks and CPython wheels with bundled providers | Verify direct PE and ELF aggregate calls, record-valued callbacks and additional Linux targets beyond the tested Debian userlands. |
+| C and Python interop | Direct scalar and integer-record calls, two-way record adapters, retained scalar callbacks and CPython wheels with bundled providers | Verify direct calls with mixed-field records, record-valued callbacks and additional Linux targets beyond the tested Debian userlands. |
 | Packages and tooling | Lock parity, package repair, offline installation, CLI, formatter and LSP | Verify machine-wide rollback on Windows ARM64. Keep versioned artifacts separate from older package pins. |
 | Tensors and neural networks | CPU shape checks, gradients, optimizers, layer fixtures and isolated imports | Compare device results and memory use on representative training runs. A passing fallback path does not verify a GPU kernel. |
 | Local inference | Tokenization, quantization, cache limits and decoder fixtures | Verify real model and tokenizer combinations against a pinned llama.cpp build with matching prompts and output IDs. |
@@ -412,6 +429,7 @@ python TEZZ/tests/run.py --compiler $compiler --suite runtime-matrix --out build
 python benchmarks/interop/records.py --compiler $compiler --out build/verification/records --cc clang
 python benchmarks/interop/native_signatures.py
 python benchmarks/interop/check_runtime_abi.py --compiler $compiler
+python benchmarks/interop/direct_link.py --compiler $compiler --sdk TEZZ --arch arm64
 python benchmarks/interop/pyext.py --compiler $compiler --out build/verification/pyext --cc clang --wheel
 python benchmarks/interop/external_wheel.py --compiler $compiler --out build/verification/external
 python benchmarks/interop/external_wheel.py --compiler $compiler --out build/verification/limited --abi3 --keep-wheel

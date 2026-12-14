@@ -8,6 +8,16 @@ support notes.
 
 **Current SDK release.** Release channel `release`, SDK API `v1`.
 
+### Direct C library imports
+
+- `tezzc run --native` and `tezzc buildexe` accept
+  [`--link symbol=library`](docs/C_ABI.md#direct-shared-libraries) on Windows
+  x86, x64 and ARM64 and Linux x64 and ARM64. Native executables can call
+  shared libraries with scalars, borrowed pointers and plain integer records.
+- The compiler checks exports and provider conflicts on every linked build.
+  Windows rebuilds can reuse a locked runtime DLL when its contents match
+  the SDK. A different locked DLL still fails the build.
+
 ### Windows networking and native calls
 
 - The x86 compiler uses the shared C signature inventory and consumes

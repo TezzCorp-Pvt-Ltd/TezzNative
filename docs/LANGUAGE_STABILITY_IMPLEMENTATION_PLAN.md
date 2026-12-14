@@ -33,10 +33,13 @@ directions on all five. Eight interpreter and platform combinations passed
 both standalone and externally linked CPython wheel tests. One Windows x64
 wheel ran unchanged on CPython 3.11 through 3.15.
 The [runtime inventory](NETWORK_RUNTIME_CHECKS.md) checks 525 fixed mappings
-and 245 standard-library externs that use prefix-based resolution. Direct
-executable linking and provider availability still need coverage. Audited
-Linux wheels built on Ubuntu passed offline installation and execution in
-clean Debian 12 and 13 userlands on ARM64 and x64.
+and 245 standard-library externs that use prefix-based resolution.
+[Direct shared-library imports](C_ABI.md#direct-shared-libraries) passed on
+all five hosted targets with scalar, pointer and integer-record signatures.
+Mixed-field records and additional target and provider combinations still
+need coverage. Audited Linux wheels built on Ubuntu passed offline
+installation and execution in clean Debian 12 and 13 userlands on ARM64
+and x64.
 
 Phase 3 covers contention, shutdown and bounded HTTP request reads.
 [Actor sessions](ACTOR_RUNTIME.md) now acknowledge mailbox admission,
@@ -150,8 +153,11 @@ Physical boot and the self-hosted stages beyond the lexer remain open.
 - [x] Exercise packed f32 buffers, binary64 matrix multiplication and RMS
   normalization, signed i32 returns and three-argument file mappings in all
   three modes on five targets.
+- [x] Bind user-supplied shared libraries outside the built-in signature
+  inventory. Check named exports, conflicts and missing providers on all
+  five hosted targets. Rebuild with an identical or changed locked Windows DLL.
 - [ ] Cover remaining unsupported target and provider combinations, including
-  user-supplied libraries outside the built-in signature inventory.
+  additional Windows x86 providers.
 
 ### 6. C and Python interop
 
@@ -164,8 +170,11 @@ Physical boot and the self-hosted stages beyond the lexer remain open.
 - [x] Link a generated native library to a separate C translation unit.
   Exercise aggregate returns in both directions and call a retained scalar
   callback after the exporting function returns on all five targets.
-- [ ] Extend the direct PE and ELF writers to arbitrary external libraries.
-  Test record arguments and results independently of the host C linker.
+- [x] Extend the direct PE and ELF writers to user-supplied shared libraries.
+  Test by-value integer record arguments and results independently of the
+  host C linker, including nested arrays and register and stack boundaries.
+- [ ] Extend direct calls to by-value records containing floating-point or
+  pointer fields and test callbacks with aggregate signatures.
 - [x] Generate native CPython implementations without an external object.
   Build and import on Windows x64 Python 3.11 and 3.14 and Linux ARM64
   Python 3.14. Check conversion errors, references, buffer release and teardown.

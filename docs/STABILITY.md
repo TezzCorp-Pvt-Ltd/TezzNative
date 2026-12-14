@@ -42,6 +42,7 @@ for the platforms exercised.
 | --- | --- | --- |
 | Imports | A named import and a relative import resolving to the same normalized file share one module, in either order. Distinct files with the same module name produce a diagnostic. | Path comparison preserves case. Filesystem aliases such as symlinks are outside this guarantee. |
 | Casts | Signed 64-bit integers convert to binary64. Finite, in-range conversions back to integers truncate toward zero. | Binary64 can round large integers. Out-of-range inputs are outside this guarantee. |
+| Direct C imports | [Explicit DLL and Linux shared-object bindings](C_ABI.md#direct-shared-libraries) support fixed signatures, borrowed pointers and by-value integer records. Missing exports and conflicting files fail the build. | Match the C layout and allocator. Windows x86, x64 and ARM64 and Linux x64 and ARM64 only. See the size and argument limits in the guide. |
 | Runtime calls | [Known hosted imports](C_ABI.md#hosted-runtime-declarations) check argument count and ABI types. The tested GGUF functions preserve negative `i32` status codes when widened. | Use the matching SDK. Checking a pointer argument generally establishes its ABI class only. Providers, buffer validity and external library versions need separate checks. |
 | Model training | [Dense training fixture](RUNTIME_DEVICE_CHECKS.md#tensor-placement-and-recovery) checks rejected CUDA placement, nonfinite FP16 update rejection before commit, and loading the v1 AdamW checkpoint after a failed allocation. | Preserve the model layout and dtype. This covers the tested CPU and CUDA paths. The DirectML fixed-shape inference adapter has separate storage rules. |
 | Local inference | The [tested Qwen2 and Llama GGUF readers](LOCAL_AI_VERIFICATION.md#context-and-failure-handling) reject duplicate and empty keys, conflicting decoder namespaces, invalid scalar booleans and out-of-range EOS IDs. The generation example bounds prompt plus output with `--context` and reports CPU fallback with `--stats 1`. | Metadata inspection does not validate tensor payloads. The context cannot exceed the model or draft limit. Token equivalence across devices, GPU availability and throughput are outside this commitment. |
@@ -80,7 +81,7 @@ These surfaces are useful today but need more conformance tests:
   pointers, by-value structs, nested structs, fixed-width integer C mappings,
   and extern signatures
 - Additional Linux distributions, interpreters and architectures,
-  direct executable linking of user libraries and aggregate callback signatures
+  direct calls with mixed-field records and aggregate callback signatures
 - Borrow/mutability diagnostics
 - `fmt`, `lint`, LSP source, VS Code snippets, and curated examples are
   checked by the public developer-experience suite. Broader formatting and
