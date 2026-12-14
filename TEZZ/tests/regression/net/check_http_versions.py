@@ -166,6 +166,11 @@ async def main():
             sidecars = (provider_name,) if os.name == "nt" else (
                 provider_name, "libngtcp2.so.16", "libngtcp2_crypto_ossl.so.0",
             )
+            if os.name == "nt" and (provider.parent / "libngtcp2-16.dll").exists():
+                sidecars += ("libngtcp2-16.dll", "libngtcp2_crypto_ossl-0.dll",
+                             "libnghttp2-14.dll", "libnghttp3-9.dll",
+                             "libssl-4.dll", "libcrypto-4.dll", "libgcc_s_dw2-1.dll",
+                             "libwinpthread-1.dll")
             for name in sidecars:
                 deployed = native / name
                 assert deployed.is_file(), f"buildexe did not deploy {name}"

@@ -36,7 +36,8 @@ and 245 standard-library externs that use prefix-based resolution.
 [Direct shared-library imports](C_ABI.md#direct-shared-libraries) passed on
 all five hosted targets with mixed scalar fields, borrowed pointers and
 nested records. Generated libraries also passed retained record callbacks.
-Additional Windows x86 network providers remain open. Audited Linux wheels built on Ubuntu passed offline
+The Windows x86 network SDK passed the full peer suite on Intel.
+Audited Linux wheels built on Ubuntu passed offline
 installation and execution in clean Debian 12 and 13 userlands on ARM64
 and x64.
 
@@ -46,11 +47,8 @@ replay an identical request after reconnect and check handler versions.
 A compiled handler can replace another between messages with explicit
 state migration. All five hosted targets passed the focused checks.
 The [transport matrix](NETWORK_RUNTIME_CHECKS.md#interoperability-and-packaging)
-now covers all five targets within their shipped provider limits. It checks
-TLS client identity on each target and session recovery on the four with
-HTTP/2 and HTTP/3 providers. Windows x86 includes Schannel clients and
-ordinary WebSockets. Additional x86 providers and long-duration soak
-testing remain outside this release commitment.
+covers TLS client identity and HTTP/2 and HTTP/3 session recovery on all
+five targets. Long-duration soak testing remains outside the release scope.
 
 A duplicate Windows listener reproduced the old server error. The runtime
 now rejects the second bind. The [network test record](NETWORK_RUNTIME_CHECKS.md#listener-ownership)
@@ -116,7 +114,8 @@ All listed checks passed, including elevated ARM64 rollback.
 
 ## Phase 2 · Type system, execution and interop
 
-The C record and callback checks passed. Additional x86 providers are open.
+All listed Phase 2 checks passed. The x86 MSI includes the client and listener
+providers and passed 309 [peer reports](NETWORK_RUNTIME_CHECKS.md#interoperability-and-packaging).
 
 ### 4. Type system
 
@@ -160,8 +159,9 @@ The C record and callback checks passed. Additional x86 providers are open.
 - [x] Bind user-supplied shared libraries outside the built-in signature
   inventory. Check named exports, conflicts and missing providers on all
   five hosted targets. Rebuild with an identical or changed locked Windows DLL.
-- [ ] Cover remaining unsupported target and provider combinations, including
-  additional Windows x86 providers.
+- [x] Complete the five-target provider matrix. Exercise the Windows x86 TLS
+  listener, WebSocket compression, HTTP/2 and HTTP/3 clients and listeners.
+  Check native deployment and reject missing DLLs and notices.
 
 ### 6. C and Python interop
 
@@ -195,7 +195,8 @@ The C record and callback checks passed. Additional x86 providers are open.
 
 ## Phase 3 · Concurrency and networking
 
-The published five-target matrix passed within the documented provider limits. The new ARM64 Windows SDK repeated 309 peer checks.
+The five-target matrix passed 1,533 reports. The Windows x86 SDK repeated
+all 309 reports under ARM64 emulation, outside that total.
 
 ### 7. Concurrency
 
@@ -224,7 +225,7 @@ The published five-target matrix passed within the documented provider limits. T
 - [x] Repeat the applicable peer tests on Windows x86 and x64 and Linux x64.
   Verify default trust rejection and process-local trust on all three Windows
   targets without installing a root. Check HTTP/2 and HTTP/3 session reuse
-  after failed pins, response limits and timeouts on all four provider builds.
+  after failed pins, response limits and timeouts on all five provider builds.
 
 ## Phase 4 · Desktop and device workflows
 

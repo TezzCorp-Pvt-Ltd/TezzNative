@@ -118,21 +118,21 @@ aioquic 1.9.3. Windows tests used extracted MSIs. The Intel PC ran x86 and
 x64 Windows clients and x64 Linux under WSL. The ARM64 PC ran Windows and
 Linux under WSL. Counts are successful test reports, including any successful
 rerun of an affected suite exactly once. A report may exercise several
-exchanges. A dash marks an unavailable provider.
+exchanges. The five targets account for 1,533 reports.
 
 | Check | Windows ARM64 | Windows x64 | Windows x86 | Linux ARM64 | Linux x64 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | HTTP/1.1 streaming and HTTPS | 6 | 6 | 6 | 6 | 6 |
-| HTTP/2 and HTTP/3 clients and sessions | 75 | 75 | ? | 75 | 75 |
-| Listeners and request, response and client streaming | 63 | 63 | ? | 63 | 63 |
-| WebSocket peers, streaming and versioned clients | 102 | 102 | 27 | 102 | 102 |
+| HTTP/2 and HTTP/3 clients and sessions | 75 | 75 | 75 | 75 | 75 |
+| Listeners and request, response and client streaming | 63 | 63 | 63 | 63 | 63 |
+| WebSocket peers, streaming and versioned clients | 102 | 102 | 102 | 102 | 102 |
 | TLS policy | 63 | 63 | 63 | 57 | 57 |
-| **Total** | **309** | **309** | **96** | **303** | **303** |
+| **Total** | **309** | **309** | **309** | **303** | **303** |
 
-Windows x86 covers HTTP/1.1, HTTPS clients, ordinary WebSockets, secure
-WebSocket clients and Schannel policy. The x86 MSI lacks the TLS listener,
-compression and versioned HTTP providers. The 27 WebSocket reports exclude
-those features. The HTTPS fixture explicitly uses client-only mode there.
+The new Windows x86 installer passed 309 reports on the Intel PC. This
+replaces the previous 96-report client subset. The same x86 binaries
+also ran under Windows ARM64 emulation. That repeat is excluded from
+the total. The other four columns retain their earlier measurements.
 
 The [Windows trust fixture](TLS.md#one-self-signed-endpoint-on-windows)
 runs all 39 formerly skipped checks and six additional rejection cases.
@@ -153,6 +153,35 @@ allow process startup separately from connected I/O. Both affected suites
 passed on rerun. The underlying cause of those first failures is unconfirmed.
 
 ### Provider packaging
+
+The Windows x86 release uses curl 8.24.0, OpenSSL 4.1.1, nghttp2 1.71.0,
+ngtcp2 1.26.0, nghttp3 1.19.0 and zlib 1.4. It includes TLS listeners,
+WebSocket compression and HTTP/2 and HTTP/3 clients and listeners.
+Deploy the DLLs that `buildexe` places beside the application. The native
+client tests compare the deployed DLL hashes with the SDK copies.
+
+The [x86 release script](../tools/release/build_windows_x86_network.ps1)
+verifies each source archive and provider package against a pinned SHA-256.
+Use an x86-targeted Visual Studio developer shell with CMake, Ninja, LLVM,
+curl, a tar supporting zstd and xz, and the MSI toolchain. Supply a fresh
+work directory and an x86 build of `tezzc.exe`, `tnrt.dll` and `tzcpu.dll`.
+Use `-Offline` with a populated archive cache and WiX already installed.
+
+```powershell
+./tools/release/build_windows_x86_network.ps1 -NativeDir TEZZC/bin -WorkDir build/win32-release
+```
+
+After extracting the MSI, run the payload test below with `$sdk` pointing
+to the directory containing `sdk-manifest.json`. Use `--previous` with an
+older extracted SDK for a compatibility check. The test verified the
+416-file and 436-file packages, detected both protocols with only Windows
+on PATH, and rejected 19 incomplete copies with updated checksum lists.
+Intel also passed same-version replacement, forced rollback, missing-file
+repair and uninstall.
+
+```powershell
+python benchmarks/interop/windows_network_payload.py --sdk $sdk
+```
 
 The tested Linux bundles used curl 8.23.0, OpenSSL 3.5.5, nghttp2 1.68.0,
 ngtcp2 1.16.0 and nghttp3 1.12.0. Ubuntu's system curl 8.18.0 lacked HTTP/3.
@@ -179,6 +208,13 @@ during compilation. The peer verifies the origin and subprotocol on the
 wire. A [separate regression](../TEZZ/tests/regression/runtime/abi_double.tn)
 exercises repeated used and discarded floating-point returns on x86.
 
+A native x86 streaming upload failed on both PCs. The listener supplied
+a null body and length -1, but the high four bytes of the pointer slot
+contained unspecified data. The provider now clears the whole record
+before assigning fields. The [upload fixture](../TEZZ/tests/regression/net/support/http_request_stream.tn)
+checks the null body, relays 98,308 binary bytes and exercises cancellation
+over both protocols in bytecode, IR and native modes.
+
 ## Reproduce
 
 Use a matching compiler and runtime. The runner defaults to all five
@@ -194,8 +230,8 @@ python benchmarks/interop/runtime_exports.py --library TEZZC/bin/tnrt.dll --out 
 The export check uses `llvm-readobj` on Windows and `nm -D` on Linux.
 Use `--cpu-library` for the complete export inventory. The peer runner needs
 OpenSSL for certificate generation and the Python h2, aioquic and websockets
-packages. Set `$sdk` to the extracted SDK root. For the Windows x86 package
-add `--client-tls-only` to the network command. Use `--x86-compiler` only
+packages. Set `$sdk` to the extracted SDK root. Only use `--client-tls-only`
+for legacy SDKs lacking the external providers. Use `--x86-compiler` only
 for a matching PE32 compiler.
 
 ```powershell

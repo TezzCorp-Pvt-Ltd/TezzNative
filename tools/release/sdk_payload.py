@@ -34,6 +34,17 @@ WINDOWS_TLS_PAIRS = (
     ("libssl-4.dll", "libcrypto-4.dll"),
     ("libssl-4-arm64.dll", "libcrypto-4-arm64.dll"),
 )
+# Required by the shared Win32 HTTP provider build. Keep the original
+# client-only SDK readable when no external providers were requested.
+WIN32_NETWORK = {
+    "nghttp2": ("libnghttp2-14.dll",),
+    "nghttp3": ("libnghttp3-9.dll",),
+    "ngtcp2": ("libngtcp2-16.dll", "libngtcp2_crypto_ossl-0.dll"),
+    "openssl": ("libssl-4.dll", "libcrypto-4.dll"),
+    "libgcc": ("libgcc_s_dw2-1.dll",),
+    "libwinpthread": ("libwinpthread-1.dll",),
+    "zlib": ("zlib1.dll",),
+}
 OPTIONAL = {
     "windows": ("zlib1.dll", "libzstd.dll", "libwinpthread-1.dll"),
     "linux": ("libz.so.1", "libzstd.so.1"),
@@ -147,9 +158,10 @@ def library_path(name, directories, system):
     return next((directory / name for directory in directories if (directory / name).is_file()), system.get(name))
 
 
-def sdk_binaries(platform, arch):
-    # The Windows x86 SDK omits the HTTP/2 and HTTP/3 server provider.
-    return BINARIES[platform][:-1] if platform == "windows" and arch == "x86" else BINARIES[platform]
+def sdk_binaries(platform, arch, win32_network=False):
+    if platform == "windows" and arch == "x86" and not win32_network:
+        return BINARIES[platform][:-1]
+    return BINARIES[platform]
 
 
 def optional_native_binaries(platform, arch):
@@ -160,7 +172,9 @@ def optional_native_binaries(platform, arch):
             yield name
 
 
-def sdk_dependencies(platform, arch, directories):
+def sdk_dependencies(platform, arch, directories, win32_network=False):
+    if win32_network:
+        return tuple(name for group in WIN32_NETWORK.values() for name in group)
     if platform == "linux":
         return DEPENDENCIES[platform]
     if platform == "macos" or arch == "x86":
@@ -187,6 +201,9 @@ def stage_notices(platform, parts, target):
                   "libngtcp2-16": "libngtcp2.so.16",
                   "libngtcp2-crypto-ossl0": "libngtcp2_crypto_ossl.so.0"},
     }
+    if platform == "windows":
+        groups[platform].update({name: dlls[0] for name, dlls in WIN32_NETWORK.items()
+                                 if name not in groups[platform]})
     for package, binary in groups[platform].items():
         if binary not in parts:
             continue
@@ -297,7 +314,10 @@ def stage_payload(target, native, platform, arch, dependencies, curl_library=Non
             raise ValueError(f"Missing libcurl redistribution notices: {curl_notices}")
     output_bin = target / "bin"
     output_bin.mkdir(parents=True, exist_ok=True)
-    for name in sdk_binaries(platform, arch):
+    win32_network = platform == "windows" and arch == "x86" and bool(curl_library)
+    if platform == "windows" and arch == "x86" and not win32_network and (native / "tezzhttp.dll").exists():
+        raise ValueError("The Win32 network SDK requires --curl-library and --curl-notices")
+    for name in sdk_binaries(platform, arch, win32_network):
         origin = native / name
         require_architecture(origin, platform, arch)
         shutil.copy2(origin, output_bin / name)
@@ -317,7 +337,8 @@ def stage_payload(target, native, platform, arch, dependencies, curl_library=Non
 
     system = platform_libraries() if platform == "linux" else {}
     parts = {}
-    required = (*sdk_dependencies(platform, arch, dependencies), *(CURL_DEPENDENCIES[platform] if curl_library else ()))
+    required = (*sdk_dependencies(platform, arch, dependencies, win32_network),
+                *(CURL_DEPENDENCIES[platform] if curl_library else ()))
     optional = OPTIONAL[platform] if arch != "x86" else ()
     for name in dict.fromkeys((*required, *optional)):
         origin = library_path(name, dependencies, system)
@@ -374,6 +395,8 @@ def stage_payload(target, native, platform, arch, dependencies, curl_library=Non
         "compiler_revision": subprocess.check_output(["git", "-C", str(ROOT / "TEZZC"), "rev-parse", "HEAD"], text=True).strip(),
         "files": {path.relative_to(target).as_posix(): digest(path) for path in sorted(target.rglob("*")) if path.is_file()},
     }
+    if win32_network:
+        manifest["win32_network"] = True
     if platform == "macos":
         edits = subprocess.check_output(["git", "-C", ROOT / "TEZZC", "status", "--porcelain"], text=True)
         manifest["compiler_worktree_dirty"] = bool(edits.strip())
@@ -390,7 +413,16 @@ def verify_payload(target, platform, arch):
     if files != manifest["files"]:
         changed = sorted(key for key in files.keys() | manifest["files"].keys() if files.get(key) != manifest["files"].get(key))
         raise ValueError(f"SDK content failed SHA-256 verification: {', '.join(changed[:10])}")
-    for name in (*sdk_binaries(platform, arch), *sdk_dependencies(platform, arch, [target / "bin"])):
+    win32_network = platform == "windows" and arch == "x86" and (
+        manifest.get("win32_network") or "bin/tezzhttp.dll" in files or "bin/libcurl.dll" in files)
+    if win32_network:
+        if "bin/libcurl.dll" not in files:
+            raise ValueError("Win32 network SDK is missing libcurl.dll")
+        for name in WIN32_NETWORK:
+            if not any(key.startswith(f"licenses/{name}/") for key in files):
+                raise ValueError(f"SDK is missing Win32 redistribution notices for {name}")
+    for name in (*sdk_binaries(platform, arch, win32_network),
+                 *sdk_dependencies(platform, arch, [target / "bin"], win32_network)):
         require_architecture(target / "bin" / name, platform, arch)
     if platform == "windows" and f"bin/{NETWORK_METER}" in files:
         verify_network_meter(target / "bin", arch)
@@ -410,7 +442,7 @@ def verify_payload(target, platform, arch):
         for name in CURL_DEPENDENCIES[platform]:
             require_architecture(target / "bin" / name, platform, arch)
         if not any(path.is_file() for path in (target / "licenses/curl-client").rglob("*")):
-            raise ValueError("SDK is missing libcurl redistribution notices")
+            raise ValueError("SDK is missing libcurl redistribution notices in licenses/curl-client")
     lsp = target / "bin" / ("tezz_lsp.exe" if platform == "windows" else "tezz_lsp")
     protocol = manifest.get("lsp_protocol")
     if protocol is not None:
