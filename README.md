@@ -96,7 +96,7 @@ for verified platforms.
 | Tensors and neural networks | Stable | [Tested model placement, FP16 overflow rejection and v1 checkpoint recovery](docs/RUNTIME_DEVICE_CHECKS.md#tensor-placement-and-recovery) for the documented dense training fixture. |
 | Local model inference | Stable | [GGUF metadata checks and generation limits](docs/LOCAL_AI_VERIFICATION.md#pinned-decoder-checks) for the tested Qwen2.5 and TinyMoE Q8 models, including bounded context and explicit CPU fallback reporting. |
 | TEZZOS GUI reference | Stable | [Four QEMU configurations](docs/TEZZOS_GUI.md#verified-virtual-boards) cover the x64 and ARM64 reference desktop before and after firmware handoff, including drawing, editing, pointer input and exit. |
-| Self-hosting | Stable | The bootstrap lexer's token spans and rejection cases in the conformance suite. The [experimental C emitter](TEZZ/compiler/README.md) handles a small subset. Full self-hosted compilation remains open. |
+| Self-hosting | Stable | The bootstrap lexer's token spans and rejection cases in the conformance suite. The [experimental bootstrap](TEZZ/compiler/README.md) rebuilt itself twice on five targets through C11. Full SDK self-hosting remains open. |
 
 ### Additional capabilities under verification
 

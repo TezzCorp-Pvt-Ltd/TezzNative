@@ -16,8 +16,11 @@ support notes.
 - Linux audio uses the system ALSA library on demand. The default PCM
   device handles mono playback and capture. No audio library is loaded
   during compiler startup.
-- The bootstrap compiler gained an experimental [C emitter](TEZZ/compiler/README.md)
-  for a single integer-returning entry point.
+- The [bootstrap compiler](TEZZ/compiler/README.md) now resolves relative
+  imports, checks typed calls and records, and emits C11 for its own source.
+  Two successive standalone builds reproduced the same C and matching
+  executables per target across five Windows and Linux configurations.
+  The full SDK still uses the production C compiler.
 - Machine-wide Windows rollback passed on ARM64. The [desktop test record](docs/DESKTOP_SPEECH_CHECKS.md)
   covers Windows, X11 and Wayland and documents speech limitations.
 

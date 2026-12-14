@@ -1,4 +1,5 @@
-// First independently lowered bootstrap subset. All names borrow source spans.
+// Two passes over a single translation unit. Names borrow spans from the input.
+// Record IDs are 10..73, pointer types add 100, fixed array fields add 200.
 import "./lexer.tn"
 import "io"
 
@@ -11,19 +12,54 @@ struct Bootstrap:
     bindings:int
     depth:int
     nesting:int
+    loops:int
     next_temp:int
     output:*char
     used:int
+    records:[LexToken;64]
+    record_count:int
+    fields:[LexToken;512]
+    owners:[int;512]
+    field_types:[int;512]
+    lengths:[int;512]
+    field_count:int
+    functions:[LexToken;128]
+    arity:[int;128]
+    params:[int;2048]
+    results:[int;128]
+    unsafe_fn:[bool;128]
+    function_count:int
+    current:int
+    entry:int
+    in_unsafe:int
+    args:[int;1040]
+    constants:[LexToken;128]
+    constant_count:int
+    io_enabled:[bool;32]
+    units:int
+    paths:[str;32]
+    aliases:[int;32]
+    imports:[bool;1024]
+    starts:[int;32]
+    ends:[int;32]
+    combined:*char
+    total:int
+    filled:int
 
 let BOOT_INT:int = 1
 let BOOT_BOOL:int = 2
+let BOOT_STR:int = 3
+let BOOT_U64:int = 4
+let BOOT_CHAR:int = 5
+let BOOT_VOID:int = 6
+let BOOT_ZERO:int = 7
 let BOOT_CAP:int = 1048576
 
 unsafe fn fail(p:*Bootstrap, message:str) -> int:
     if p.error == 0: p.error = message
     ret 0
 
-unsafe fn advance(p:*Bootstrap):
+unsafe fn step_token(p:*Bootstrap):
     lexer.next_token(&p.scan, &p.token)
     if strcmp(p.token.kind, "ERROR") == 0:
         fail(p, p.scan.failure)
@@ -33,7 +69,7 @@ unsafe fn at(p:*Bootstrap, kind:str) -> bool:
 
 unsafe fn take(p:*Bootstrap, kind:str) -> bool:
     if !at(p, kind): ret false
-    advance(p)
+    step_token(p)
     ret true
 
 unsafe fn require(p:*Bootstrap, kind:str):
@@ -54,7 +90,7 @@ unsafe fn write(p:*Bootstrap, text:str):
         p.used += 1
         i += 1
 
-unsafe fn number(p:*Bootstrap, value:int):
+unsafe fn write_num(p:*Bootstrap, value:int):
     let digits = to_str(value)
     if digits == 0:
         fail(p, "could not format number")
@@ -74,100 +110,768 @@ unsafe fn lookup(p:*Bootstrap) -> int:
             if i == other.width: ret slot
     ret -1
 
-unsafe fn precedence(p:*Bootstrap) -> int:
-    if at(p, "EQ") || at(p, "NEQ"): ret 1
-    if at(p, "LT") || at(p, "GT") || at(p, "LTE") || at(p, "GTE"): ret 2
-    if at(p, "PLUS") || at(p, "MINUS"): ret 3
-    if at(p, "STAR"): ret 4
+unsafe fn same(p:*Bootstrap, other:LexToken) -> bool:
+    if other.width != p.token.width: ret false
+    let i = 0
+    while i < other.width:
+        if p.scan.source[other.offset + i] != p.scan.source[p.token.offset + i]: ret false
+        i += 1
+    ret true
+
+unsafe fn lines(p:*Bootstrap):
+    while take(p, "NEWLINE"):
+        continue
+
+unsafe fn record_id(p:*Bootstrap) -> int:
+    let i = 0
+    while i < p.record_count:
+        if same(p, p.records[i]): ret 10 + i
+        i += 1
     ret 0
 
-// Each expression emits numbered temporaries. Operators never copy source
-// text into C. Use unsigned arithmetic to make integer wrapping defined.
-unsafe fn temp(p:*Bootstrap, id:int):
-    write(p, "t")
-    number(p, id)
+unsafe fn field_id(p:*Bootstrap, owner:int) -> int:
+    let i = 0
+    while i < p.field_count:
+        if p.owners[i] == owner && same(p, p.fields[i]): ret i
+        i += 1
+    ret -1
+
+// Collect imports in dependency order. Keep all offsets valid until emission
+// finishes. A module can only call functions in its own direct imports.
+unsafe fn unit_at(p:*Bootstrap, offset:int) -> int:
+    let i = 0
+    while i < p.units:
+        if offset >= p.starts[i] && offset < p.ends[i]: ret i
+        i += 1
+    ret 0
+
+unsafe fn imported(p:*Bootstrap) -> int:
+    if !at(p, "IDENT"): ret -1
+    let owner = unit_at(p, p.token.offset)
+    let i = 1
+    while i < p.units:
+        if p.imports[owner * 32 + i]:
+            let path = p.paths[i]
+            let start = p.aliases[i]
+            if start + p.token.width + 3 == len(path):
+                let n = 0
+                while n < p.token.width && path[start + n] == p.scan.source[p.token.offset + n]:
+                    n += 1
+                if n == p.token.width: ret i
+        i += 1
+    ret -1
+
+unsafe fn unit_path(parent:str, text:str, start:int, end_pos:int) -> str:
+    // Restrict bootstrap imports to ./name.tn and nested subdirectories.
+    if end_pos - start < 6 || text[start] != '.' || text[start + 1] != '/': ret 0 as str
+    if text[end_pos - 3] != '.' || text[end_pos - 2] != 't' || text[end_pos - 1] != 'n': ret 0 as str
+    let i = start + 2
+    let first = true
+    while i < end_pos - 3:
+        let c = text[i] as int
+        if c == '/' && !first: first = true
+        else if lexer.name_start(c) || (!first && lexer.digit(c)): first = false
+        else: ret 0 as str
+        i += 1
+    if first: ret 0 as str
+    let prefix = len(parent)
+    while prefix > 0 && parent[prefix - 1] != '/' && parent[prefix - 1] != 92:
+        prefix -= 1
+    let size = prefix + end_pos - start - 2
+    if size > 4095: ret 0 as str
+    let path = malloc(size + 1)
+    if path == 0: ret 0 as str
+    i = 0
+    while i < prefix:
+        path[i] = parent[i] as char
+        i += 1
+    while i < size:
+        path[i] = text[start + 2 + i - prefix] as char
+        i += 1
+    path[size] = 0 as char
+    ret path as str
+
+unsafe fn dependency(p:*Bootstrap, unit:int, path:str) -> int:
+    if path == 0: ret fail(p, "expected relative ./module.tn import")
+    let id = 0
+    while id < p.units && strcmp(p.paths[id], path) != 0:
+        id += 1
+    if id < p.units:
+        free(path)
+        if p.ends[id] == 0: ret fail(p, "cyclic module import")
+    else:
+        if id >= 32:
+            free(path)
+            ret fail(p, "module limit exceeded")
+        p.paths[id] = path
+        p.units += 1
+        let pos = len(path)
+        while pos > 0 && path[pos - 1] != '/' && path[pos - 1] != 92:
+            pos -= 1
+        p.aliases[id] = pos
+        let child = io.read_all(path)
+        if child == 0:
+            say "Could not read import", path
+            ret fail(p, "missing module")
+        let size = len(child)
+        if size != io.file_size_bytes(path): fail(p, "incomplete module")
+        if p.error == 0: load_unit(p, id, child, size)
+        free(child)
+    let i = 1
+    while i < p.units:
+        if i != id && p.imports[unit * 32 + i]:
+            let left = p.paths[i]
+            let right = p.paths[id]
+            if strcmp((&left[p.aliases[i]]) as str, (&right[p.aliases[id]]) as str) == 0:
+                ret fail(p, "ambiguous module alias")
+        i += 1
+    p.imports[unit * 32 + id] = true
+    ret id
+
+unsafe fn load_unit(p:*Bootstrap, unit:int, source:str, size:int):
+    if size > BOOT_CAP - p.total - 1:
+        fail(p, "combined source exceeds 1 MiB")
+        ret
+    p.total += size + 1
+    let scanner:Lexer = Lexer{}
+    let token:LexToken = LexToken{}
+    lexer.init(&scanner, source, size)
+    let start = 0
+    while p.error == 0:
+        lexer.next_token(&scanner, &token)
+        if strcmp(token.kind, "NEWLINE") == 0: continue
+        if strcmp(token.kind, "IMPORT") != 0: break
+        lexer.next_token(&scanner, &token)
+        if strcmp(token.kind, "STRING") != 0:
+            fail(p, "expected import path")
+            ret
+        let left = token.offset + 1
+        let right = left + token.width - 2
+        if lexer.word(&scanner, left, right, "io"): p.io_enabled[unit] = true
+        else: dependency(p, unit, unit_path(p.paths[unit], source, left, right))
+        lexer.next_token(&scanner, &token)
+        if strcmp(token.kind, "NEWLINE") != 0 && strcmp(token.kind, "EOF") != 0:
+            fail(p, "unexpected token after import")
+            ret
+        start = scanner.offset
+    if p.error != 0: ret
+    p.starts[unit] = p.filled
+    let i = 0
+    while i < size:
+        if i >= start || source[i] == '\n':
+            p.combined[p.filled] = source[i] as char
+            p.filled += 1
+        i += 1
+    p.combined[p.filled] = 10 as char
+    p.filled += 1
+    p.ends[unit] = p.filled
+
+unsafe fn function_in(p:*Bootstrap, unit:int) -> int:
+    let i = 0
+    while i < p.function_count:
+        if same(p, p.functions[i]) && unit_at(p, p.functions[i].offset) == unit: ret i
+        i += 1
+    ret -1
+
+unsafe fn function_id(p:*Bootstrap) -> int:
+    ret function_in(p, unit_at(p, p.token.offset))
+
+unsafe fn constant_id(p:*Bootstrap) -> int:
+    let i = 0
+    while i < p.constant_count:
+        if same(p, p.constants[i]): ret i
+        i += 1
+    ret -1
+
+fn numeric(t:int) -> bool:
+    ret t == BOOT_INT || t == BOOT_ZERO || t == BOOT_CHAR || t == BOOT_U64
+
+fn reference(t:int) -> bool:
+    ret t == BOOT_STR || (t >= 100 && t < 200)
+
+fn fits(t:int, value:int) -> bool:
+    if t == BOOT_VOID || value == BOOT_VOID: ret false
+    ret t == value || (numeric(t) && numeric(value))
+
+unsafe fn read_type(p:*Bootstrap) -> int:
+    let pointer = take(p, "STAR")
+    let t = record_id(p)
+    if named(p, "int"): t = BOOT_INT
+    else if named(p, "u64"): t = BOOT_U64
+    else if named(p, "bool"): t = BOOT_BOOL
+    else if named(p, "char") || named(p, "u8"): t = BOOT_CHAR
+    else if named(p, "str"): t = BOOT_STR
+    if t == 0: ret fail(p, "unknown type")
+    require(p, "IDENT")
+    if pointer: t += 100
+    ret t
+
+unsafe fn ctype(p:*Bootstrap, kind:int):
+    let t = kind % 100
+    if t == BOOT_VOID: write(p, "void")
+    else if t >= 10:
+        write(p, "R")
+        write_num(p, t)
+    else if t == BOOT_CHAR: write(p, "unsigned char")
+    else if t == BOOT_STR: write(p, "char *")
+    else: write(p, "uint64_t")
+    if kind >= 100 && kind < 200: write(p, "*")
+
+unsafe fn ident(p:*Bootstrap, prefix:str, id:int):
+    write(p, prefix)
+    write_num(p, id)
+
+unsafe fn temporary(p:*Bootstrap, kind:int) -> int:
+    let id = p.next_temp
+    p.next_temp += 1
+    ctype(p, kind)
+    ident(p, " t", id)
+    write(p, " = ")
+    ret id
+
+unsafe fn decimal(p:*Bootstrap) -> int:
+    if !at(p, "NUMBER"): ret fail(p, "expected a decimal integer")
+    let i = 0
+    let value = 0
+    while i < p.token.width:
+        let digit = (p.scan.source[p.token.offset + i] as int) - 48
+        if digit < 0 || digit > 9: ret fail(p, "expected a decimal integer")
+        if value > 922337203685477580 || (value == 922337203685477580 && digit > 7):
+            ret fail(p, "integer out of range")
+        value = value * 10 + digit
+        i += 1
+    step_token(p)
+    ret value
+
+unsafe fn escaped(p:*Bootstrap, c:int) -> int:
+    if c == 'n': ret 10
+    if c == 't': ret 9
+    if c == 'r': ret 13
+    if c == '\\' || c == '"' || c == '\'': ret c
+    ret fail(p, "unsupported escape")
+
+// Emit quoted bytes as octal escapes. Never splice untrusted source into C.
+unsafe fn literal(p:*Bootstrap, text:bool) -> int:
+    let i = p.token.offset + 1
+    let stop = i + p.token.width - 2
+    let kind = BOOT_INT
+    if text: kind = BOOT_STR
+    temporary(p, kind)
+    if text: write(p, "\"")
+    while i < stop && p.error == 0:
+        let c = p.scan.source[i] as u8 as int
+        i += 1
+        if c == 92:
+            c = escaped(p, p.scan.source[i] as u8 as int)
+            i += 1
+        if text:
+            write(p, "\\")
+            write_num(p, c / 64)
+            write_num(p, c / 8 % 8)
+        else:
+            write_num(p, c)
+        if text: write_num(p, c % 8)
+    if text: write(p, "\"")
+    write(p, ";\n")
+    step_token(p)
+    ret kind
+
+// Keep references to addressable subobjects separate from expression values.
+// An index can contain another call and is evaluated exactly once.
+unsafe fn location(p:*Bootstrap, slot:int) -> int:
+    let kind = p.types[slot]
+    ctype(p, kind)
+    ident(p, " *z", p.next_temp)
+    p.next_temp += 1
+    ident(p, " = &v", slot)
+    write(p, ";\n")
+    step_token(p)
+    let bound = 0
+    while at(p, "DOT") || at(p, "LBRACKET"):
+        let base = p.next_temp - 1
+        if take(p, "DOT"):
+            let owner = kind % 100
+            let field = field_id(p, owner)
+            if !at(p, "IDENT") || kind >= 200 || field < 0: ret fail(p, "unknown field")
+            if kind >= 100 && p.in_unsafe == 0: ret fail(p, "pointer access requires unsafe")
+            step_token(p)
+            let t = p.field_types[field]
+            bound = p.lengths[field]
+            ctype(p, t)
+            ident(p, " *z", p.next_temp)
+            p.next_temp += 1
+            write(p, " = &")
+            if kind >= 100:
+                ident(p, "(*z", base)
+                write(p, ")")
+            else: ident(p, "z", base)
+            ident(p, "->m", field)
+            kind = t
+            if bound != 0:
+                kind += 200
+                write(p, "[0]")
+            write(p, ";\n")
+        else:
+            step_token(p)
+            if kind < 200 && (!reference(kind) || p.in_unsafe == 0): ret fail(p, "invalid index or missing unsafe")
+            if !numeric(expression(p, 1)): ret fail(p, "index requires int")
+            require(p, "RBRACKET")
+            let index = p.next_temp - 1
+            let array = kind >= 200
+            let text = kind == BOOT_STR
+            if text: kind = BOOT_CHAR
+            else: kind = kind % 100
+            ctype(p, kind)
+            ident(p, " *z", p.next_temp)
+            p.next_temp += 1
+            write(p, " = ")
+            if text: write(p, "(unsigned char*)")
+            if !array: write(p, "*")
+            ident(p, "z", base)
+            write(p, " + ")
+            if array:
+                ident(p, "checked_index(t", index)
+                write(p, ",")
+                write_num(p, bound)
+                write(p, ")")
+            else: ident(p, "t", index)
+            write(p, ";\n")
+    if kind >= 200: ret fail(p, "array field requires index")
+    ret kind
+
+unsafe fn construct(p:*Bootstrap, kind:int) -> int:
+    step_token(p)
+    require(p, "LBRACE")
+    let id = temporary(p, kind)
+    write(p, "{0};\n")
+    let last = -1
+    while at(p, "IDENT"):
+        let field = field_id(p, kind)
+        if field < 0 || field <= last || p.lengths[field] != 0: ret fail(p, "invalid or unordered initializer field")
+        last = field
+        step_token(p)
+        require(p, "COLON")
+        if !fits(p.field_types[field], expression(p, 1)): ret fail(p, "field type mismatch")
+        ident(p, "t", id)
+        ident(p, ".m", field)
+        ident(p, " = t", p.next_temp - 1)
+        write(p, ";\n")
+        if !take(p, "COMMA"): break
+    require(p, "RBRACE")
+    if id != p.next_temp - 1:
+        temporary(p, kind)
+        ident(p, "t", id)
+        write(p, ";\n")
+    ret kind
+
+// The small host ABI is available without linking the production compiler.
+unsafe fn invocation(p:*Bootstrap) -> int:
+    let id = function_id(p)
+    let module = imported(p)
+    if module >= 0:
+        step_token(p)
+        require(p, "DOT")
+        id = function_in(p, module)
+        if id < 0: ret fail(p, "unknown module function")
+    let count = 0
+    let t = BOOT_INT
+    let a = BOOT_INT
+    let b = BOOT_INT
+    let target = ""
+    let restricted = false
+    if id >= 0:
+        if id == p.entry: ret fail(p, "cannot call main")
+        restricted = p.unsafe_fn[id]
+        count = p.arity[id]
+        t = p.results[id]
+    else if named(p, "len"):
+        target = "strlen"
+        count = 1
+        a = BOOT_STR
+    else if named(p, "strcmp"):
+        target = "strcmp"
+        count = 2
+        a = BOOT_STR
+        b = BOOT_STR
+    else if named(p, "args_count"): target = "argument_count"
+    else if named(p, "arg"):
+        target = "argument"
+        count = 1
+        t = BOOT_STR
+    else if named(p, "to_str"):
+        target = "format_number"
+        count = 1
+        t = BOOT_STR
+    else if at(p, "MALLOC"):
+        restricted = true
+        target = "malloc"
+        count = 1
+        t = BOOT_CHAR + 100
+    else if at(p, "FREE"):
+        restricted = true
+        target = "free"
+        count = 1
+        a = 0
+        t = BOOT_VOID
+    else if named(p, "io") && p.io_enabled[unit_at(p, p.token.offset)]:
+        step_token(p)
+        require(p, "DOT")
+        a = BOOT_STR
+        count = 1
+        if named(p, "read_all"):
+            target = "read_all"
+            t = BOOT_STR
+        else if named(p, "file_size_bytes"): target = "file_size_bytes"
+        else if named(p, "file_exists"): target = "file_exists"
+        else if named(p, "write_all_bytes"):
+            target = "write_all_bytes"
+            count = 3
+            b = BOOT_CHAR + 100
+        else: ret fail(p, "unknown io function")
+    else: ret fail(p, "unknown name")
+    if restricted && p.in_unsafe == 0: ret fail(p, "call requires unsafe")
+    step_token(p)
+    require(p, "LPAREN")
+    let n = 0
+    let base = p.depth * 16
+    while p.error == 0 && !at(p, "RPAREN"):
+        if n >= count: ret fail(p, "too many arguments")
+        let expected = BOOT_INT
+        if id >= 0: expected = p.params[id * 16 + n]
+        else if n == 0: expected = a
+        else if n == 1: expected = b
+        let actual = expression(p, 1)
+        if expected == 0:
+            if !reference(actual): ret fail(p, "expected pointer")
+        else if !fits(expected, actual): ret fail(p, "argument type mismatch")
+        p.args[base + n] = p.next_temp - 1
+        n += 1
+        if !take(p, "COMMA"): break
+    if n != count: ret fail(p, "missing arguments")
+    require(p, "RPAREN")
+    if t != BOOT_VOID: temporary(p, t)
+    if id >= 0: ident(p, "f", id)
+    else: write(p, target)
+    write(p, "(")
+    let i = 0
+    while i < n:
+        if i != 0: write(p, ",")
+        ident(p, "t", p.args[base + i])
+        i += 1
+    write(p, ");\n")
+    ret t
+
+unsafe fn precedence(p:*Bootstrap) -> int:
+    if at(p, "LOR"): ret 1
+    if at(p, "LAND"): ret 2
+    if at(p, "BOR"): ret 3
+    if at(p, "BXOR"): ret 4
+    if at(p, "BAND"): ret 5
+    if at(p, "EQ") || at(p, "NEQ"): ret 6
+    if at(p, "LT") || at(p, "GT") || at(p, "LTE") || at(p, "GTE"): ret 7
+    if at(p, "PLUS") || at(p, "MINUS"): ret 8
+    if at(p, "STAR") || at(p, "SLASH") || at(p, "PERCENT"): ret 9
+    ret 0
+
+unsafe fn primary(p:*Bootstrap) -> int:
+    if take(p, "LPAREN"):
+        let t = expression(p, 1)
+        require(p, "RPAREN")
+        ret t
+    if at(p, "MINUS") || at(p, "LNOT"):
+        let negate = at(p, "MINUS")
+        step_token(p)
+        let t = expression(p, 10)
+        if negate && !numeric(t): ret fail(p, "expected int")
+        if !negate && t != BOOT_BOOL: ret fail(p, "expected bool")
+        if negate && t != BOOT_U64: t = BOOT_INT
+        let old = p.next_temp - 1
+        temporary(p, t)
+        if negate: write(p, "0ULL - ")
+        else: write(p, "!")
+        ident(p, "t", old)
+        write(p, ";\n")
+        ret t
+    if at(p, "STRING"): ret literal(p, true)
+    if at(p, "NUMBER"):
+        if p.scan.source[p.token.offset] == 39: ret literal(p, false)
+        let value = decimal(p)
+        temporary(p, BOOT_INT)
+        write_num(p, value)
+        write(p, "ULL;\n")
+        if value == 0: ret BOOT_ZERO
+        ret BOOT_INT
+    if at(p, "TRUE") || at(p, "FALSE"):
+        temporary(p, BOOT_BOOL)
+        if at(p, "TRUE"): write(p, "1;\n")
+        else: write(p, "0;\n")
+        step_token(p)
+        ret BOOT_BOOL
+    let address = take(p, "BAND")
+    if at(p, "IDENT"):
+        let slot = lookup(p)
+        if slot >= 0:
+            let t = location(p, slot)
+            let ref = p.next_temp - 1
+            if address:
+                if p.in_unsafe == 0 || t >= 100: ret fail(p, "invalid address or missing unsafe")
+                t += 100
+            temporary(p, t)
+            if !address: write(p, "*")
+            ident(p, "z", ref)
+            write(p, ";\n")
+            ret t
+        if address: ret fail(p, "unknown address")
+        let constant = constant_id(p)
+        if constant >= 0:
+            temporary(p, BOOT_INT)
+            ident(p, "k", constant)
+            write(p, ";\n")
+            step_token(p)
+            ret BOOT_INT
+        let owner = record_id(p)
+        if owner != 0: ret construct(p, owner)
+    if address: ret fail(p, "expected local name")
+    if at(p, "IDENT") || at(p, "MALLOC"): ret invocation(p)
+    ret fail(p, "expected expression")
 
 unsafe fn expression(p:*Bootstrap, minimum:int) -> int:
     if p.depth >= 64: ret fail(p, "expression nesting exceeds 64")
     p.depth += 1
-    let kind = BOOT_INT
-    if take(p, "LPAREN"):
-        kind = expression(p, 1)
-        require(p, "RPAREN")
-    else if at(p, "MINUS") || at(p, "LNOT"):
-        let negate = take(p, "MINUS")
-        if !negate: advance(p)
-        kind = expression(p, 5)
-        if negate && kind != BOOT_INT: ret fail(p, "expected int")
-        if !negate && kind != BOOT_BOOL: ret fail(p, "expected bool")
-        temp(p, p.next_temp - 1)
-        if negate: write(p, " = 0ULL - ")
-        else: write(p, " = !")
-        temp(p, p.next_temp - 1)
+    let kind = primary(p)
+    while take(p, "AS"):
+        let t = read_type(p)
+        let string_cast = t == BOOT_STR && kind == 100 + BOOT_CHAR && p.in_unsafe != 0
+        if !string_cast && (!numeric(kind) || (!numeric(t) && !(kind == BOOT_ZERO && reference(t)))): ret fail(p, "unsupported cast")
+        let old = p.next_temp - 1
+        temporary(p, t)
+        write(p, "(")
+        ctype(p, t)
+        write(p, ")")
+        if reference(t) && !string_cast: write(p, "NULL")
+        else: ident(p, "t", old)
         write(p, ";\n")
-    else:
-        write(p, "uint64_t ")
-        temp(p, p.next_temp)
-        p.next_temp += 1
-        write(p, " = ")
-        if at(p, "NUMBER"):
-            let i = 0
-            let value = 0
-            while i < p.token.width:
-                let digit = (p.scan.source[p.token.offset + i] as int) - 48
-                if digit < 0 || digit > 9: ret fail(p, "expected a decimal integer")
-                if value > 922337203685477580 || (value == 922337203685477580 && digit > 7):
-                    ret fail(p, "integer out of range")
-                value = value * 10 + digit
-                i += 1
-            number(p, value)
-            write(p, "ULL")
-        else if at(p, "TRUE") || at(p, "FALSE"):
-            kind = BOOT_BOOL
-            if at(p, "TRUE"): write(p, "1")
-            else: write(p, "0")
-        else if at(p, "IDENT"):
-            let slot = lookup(p)
-            if slot < 0: ret fail(p, "unknown name")
-            kind = p.types[slot]
-            write(p, "v")
-            number(p, slot)
-        else:
-            ret fail(p, "expected expression")
-        advance(p)
-        write(p, ";\n")
+        kind = t
     while precedence(p) >= minimum:
         let level = precedence(p)
         let left = p.next_temp - 1
         let op = p.token.kind
-        advance(p)
+        step_token(p)
+        if level <= 2:
+            if kind != BOOT_BOOL: ret fail(p, "logical operator requires bool")
+            write(p, "if (")
+            if level == 1: write(p, "!")
+            ident(p, "t", left)
+            write(p, ") {\n")
+            if expression(p, level + 1) != BOOT_BOOL: ret fail(p, "logical operator requires bool")
+            ident(p, "t", left)
+            ident(p, " = t", p.next_temp - 1)
+            write(p, ";\n}\n")
+            temporary(p, BOOT_BOOL)
+            ident(p, "t", left)
+            write(p, ";\n")
+            continue
         let rhs = expression(p, level + 1)
-        if rhs != kind || (level > 1 && kind != BOOT_INT): ret fail(p, "operand type mismatch")
-        write(p, "uint64_t ")
-        temp(p, p.next_temp)
-        write(p, " = ")
-        if level == 2: write(p, "(int64_t)")
-        temp(p, left)
-        if strcmp(op, "PLUS") == 0: write(p, " + ")
+        let right = p.next_temp - 1
+        if !numeric(kind) || !numeric(rhs):
+            let null_test = (kind == BOOT_ZERO && reference(rhs)) || (rhs == BOOT_ZERO && reference(kind))
+            if level != 6 || !(null_test || (kind == rhs && (kind == BOOT_BOOL || reference(kind)))):
+                ret fail(p, "operand type mismatch")
+        let unsigned_value = kind == BOOT_U64 || rhs == BOOT_U64
+        let result = BOOT_INT
+        if unsigned_value: result = BOOT_U64
+        if level == 6 || level == 7: result = BOOT_BOOL
+        temporary(p, result)
+        let division = strcmp(op, "SLASH") == 0 || strcmp(op, "PERCENT") == 0
+        if division:
+            write(p, "quotient(")
+        if level == 7 && !unsigned_value: write(p, "(int64_t)")
+        if kind == BOOT_ZERO && reference(rhs): write(p, "NULL")
+        else: ident(p, "t", left)
+        if division: write(p, ",")
+        else if strcmp(op, "PLUS") == 0: write(p, " + ")
         else if strcmp(op, "MINUS") == 0: write(p, " - ")
         else if strcmp(op, "STAR") == 0: write(p, " * ")
+        else if strcmp(op, "BOR") == 0: write(p, " | ")
+        else if strcmp(op, "BAND") == 0: write(p, " & ")
+        else if strcmp(op, "BXOR") == 0: write(p, " ^ ")
         else if strcmp(op, "EQ") == 0: write(p, " == ")
         else if strcmp(op, "NEQ") == 0: write(p, " != ")
         else if strcmp(op, "LT") == 0: write(p, " < ")
         else if strcmp(op, "GT") == 0: write(p, " > ")
         else if strcmp(op, "LTE") == 0: write(p, " <= ")
         else: write(p, " >= ")
-        if level == 2: write(p, "(int64_t)")
-        temp(p, p.next_temp - 1)
+        if level == 7 && !unsigned_value: write(p, "(int64_t)")
+        if rhs == BOOT_ZERO && reference(kind): write(p, "NULL")
+        else: ident(p, "t", right)
+        if division:
+            if unsigned_value: write(p, ",1")
+            else: write(p, ",0")
+            if strcmp(op, "PERCENT") == 0: write(p, ",1)")
+            else: write(p, ",0)")
         write(p, ";\n")
-        p.next_temp += 1
-        if level <= 2: kind = BOOT_BOOL
+        kind = result
     p.depth -= 1
     ret kind
 
-unsafe fn lines(p:*Bootstrap):
-    while take(p, "NEWLINE"):
-        continue
+unsafe fn binding(p:*Bootstrap, name:LexToken, t:int):
+    if p.bindings >= 256:
+        fail(p, "too many local bindings")
+        ret
+    p.names[p.bindings] = name
+    p.types[p.bindings] = t
+    p.bindings += 1
+
+// The lexer has already checked 64-bit overflow. An explicitly unsigned
+// initializer can exceed the signed range used by the decimal parser.
+unsafe fn initializer(p:*Bootstrap, annotation:int) -> int:
+    if annotation != BOOT_U64 || !at(p, "NUMBER") || p.token.width < 19: ret expression(p, 1)
+    let i = 0
+    while i < p.token.width:
+        let c = p.scan.source[p.token.offset + i] as int
+        if c < 48 || c > 57: ret fail(p, "expected a decimal integer")
+        i += 1
+    temporary(p, BOOT_U64)
+    i = 0
+    while i + 1 < p.token.width && p.scan.source[p.token.offset + i] == 48:
+        i += 1
+    while i < p.token.width:
+        write_num(p, (p.scan.source[p.token.offset + i] as int) - 48)
+        i += 1
+    write(p, "ULL;\n")
+    step_token(p)
+    ret BOOT_U64
+
+unsafe fn assignment(p:*Bootstrap):
+    let declaring = take(p, "LET")
+    if !at(p, "IDENT"):
+        fail(p, "expected a statement")
+        ret
+    let name = p.token
+    let slot = lookup(p)
+    if declaring && slot >= 0:
+        fail(p, "duplicate binding")
+        ret
+    if slot < 0:
+        step_token(p)
+        let annotation = 0
+        if take(p, "COLON"): annotation = read_type(p)
+        else if !declaring: fail(p, "unknown assignment target")
+        let t = annotation
+        let initialized = take(p, "ASSIGN")
+        if initialized:
+            let actual = initializer(p, annotation)
+            if annotation != 0 && !fits(annotation, actual): fail(p, "initializer type mismatch")
+            if t == 0: t = actual
+            if t == BOOT_ZERO: t = BOOT_INT
+        else if declaring || t < 10 || t >= 100:
+            fail(p, "expected initializer")
+        if t == BOOT_VOID: fail(p, "expected value")
+        ctype(p, t)
+        ident(p, " v", p.bindings)
+        if initialized: ident(p, " = t", p.next_temp - 1)
+        else: write(p, " = {0}")
+        binding(p, name, t)
+    else:
+        let kind = location(p, slot)
+        let target = p.next_temp - 1
+        let op = p.token.kind
+        if !at(p, "ASSIGN") && !at(p, "PLUSEQ") && !at(p, "MINUSEQ") && !at(p, "STAREQ"):
+            fail(p, "expected assignment")
+            ret
+        step_token(p)
+        let actual = expression(p, 1)
+        if !fits(kind, actual): fail(p, "assignment type mismatch")
+        if strcmp(op, "ASSIGN") != 0 && !numeric(kind): fail(p, "compound assignment requires int")
+        ident(p, "*z", target)
+        if strcmp(op, "PLUSEQ") == 0: write(p, " += ")
+        else if strcmp(op, "MINUSEQ") == 0: write(p, " -= ")
+        else if strcmp(op, "STAREQ") == 0: write(p, " *= ")
+        else: write(p, " = ")
+        ident(p, "t", p.next_temp - 1)
+    write(p, ";\n")
+
+unsafe fn print_value(p:*Bootstrap):
+    let grouped = take(p, "LPAREN")
+    let more = true
+    while more && p.error == 0:
+        let t = expression(p, 1)
+        let id = p.next_temp - 1
+        if t == BOOT_BOOL:
+            ident(p, "fputs(t", id)
+            write(p, " ? \"true\" : \"false\",stdout)")
+        else if t == BOOT_STR:
+            ident(p, "fputs(t", id)
+            write(p, ",stdout)")
+        else if numeric(t):
+            ident(p, "printf(\"%lld\", (long long)t", id)
+            write(p, ")")
+        else: fail(p, "unsupported output type")
+        more = take(p, "COMMA")
+        if more: write(p, "; putchar(32);\n")
+        else: write(p, "; putchar(10);\n")
+    if grouped: require(p, "RPAREN")
+
+unsafe fn statement(p:*Bootstrap, simple:bool) -> bool:
+    if !simple && (at(p, "IF") || at(p, "WHILE")):
+        let loop = at(p, "WHILE")
+        step_token(p)
+        if loop:
+            write(p, "for (;;) {\n")
+            p.loops += 1
+        if expression(p, 1) != BOOT_BOOL: fail(p, "condition requires bool")
+        if loop: write(p, "if (!")
+        else: write(p, "if (")
+        ident(p, "t", p.next_temp - 1)
+        if loop: write(p, ") break;\n")
+        else: write(p, ") {\n")
+        let yes = block(p)
+        write(p, "}\n")
+        if loop: p.loops -= 1
+        lines(p)
+        if !loop && take(p, "ELSE"):
+            write(p, "else {\n")
+            let no = false
+            if at(p, "IF"):
+                if p.nesting >= 48:
+                    fail(p, "block nesting exceeds 48")
+                    ret false
+                p.nesting += 1
+                no = statement(p, false)
+                p.nesting -= 1
+            else: no = block(p)
+            write(p, "}\n")
+            ret yes && no
+        ret false
+    if !simple && take(p, "UNSAFE"):
+        p.in_unsafe += 1
+        write(p, "{\n")
+        let done = block(p)
+        write(p, "}\n")
+        p.in_unsafe -= 1
+        ret done
+    let returns = false
+    if take(p, "RET"):
+        let expected = p.results[p.current]
+        if expected == BOOT_VOID:
+            write(p, "return;\n")
+        else:
+            let t = expression(p, 1)
+            if !fits(expected, t): fail(p, "return type mismatch")
+            ident(p, "return t", p.next_temp - 1)
+            write(p, ";\n")
+        returns = true
+    else if at(p, "BREAK") || at(p, "CONTINUE"):
+        if p.loops == 0: fail(p, "loop control outside loop")
+        if at(p, "BREAK"): write(p, "break;\n")
+        else: write(p, "continue;\n")
+        step_token(p)
+    else if take(p, "SAY"): print_value(p)
+    else if at(p, "FREE") || (at(p, "IDENT") && lookup(p) < 0 && (function_id(p) >= 0 || imported(p) >= 0 || named(p, "io"))):
+        invocation(p)
+    else: assignment(p)
+    if !at(p, "DEDENT"): require(p, "NEWLINE")
+    ret returns
 
 unsafe fn block(p:*Bootstrap) -> bool:
     if p.nesting >= 48:
@@ -176,119 +880,285 @@ unsafe fn block(p:*Bootstrap) -> bool:
     p.nesting += 1
     let base = p.bindings
     require(p, "COLON")
-    require(p, "NEWLINE")
-    lines(p)
-    require(p, "INDENT")
     let returns = false
-    let statements = 0
-    while p.error == 0 && !at(p, "DEDENT") && !at(p, "EOF"):
+    if take(p, "NEWLINE"):
         lines(p)
-        if at(p, "DEDENT"): break
-        statements += 1
-        if at(p, "IF") || at(p, "WHILE"):
-            let loop = at(p, "WHILE")
-            advance(p)
-            if loop: write(p, "for (;;) {\n")
-            if expression(p, 1) != BOOT_BOOL: fail(p, "condition requires bool")
-            if loop: write(p, "if (!")
-            else: write(p, "if (")
-            temp(p, p.next_temp - 1)
-            if loop: write(p, ") break;\n")
-            else: write(p, ") {\n")
-            let yes = block(p)
-            write(p, "}\n")
+        require(p, "INDENT")
+        let statements = 0
+        while p.error == 0 && !at(p, "DEDENT") && !at(p, "EOF"):
             lines(p)
-            if !loop && take(p, "ELSE"):
-                write(p, "else {\n")
-                let no = block(p)
-                returns = returns || (yes && no)
-                write(p, "}\n")
-            continue
-        if take(p, "RET"):
-            if expression(p, 1) != BOOT_INT: fail(p, "main must return int")
-            write(p, "return (int)")
-            temp(p, p.next_temp - 1)
-            returns = true
-        else if take(p, "SAY"):
-            let t = expression(p, 1)
-            if t == BOOT_BOOL:
-                write(p, "puts(")
-                temp(p, p.next_temp - 1)
-                write(p, " ? \"true\" : \"false\")")
-            else:
-                write(p, "printf(\"%lld\\n\", (long long)")
-                temp(p, p.next_temp - 1)
-                write(p, ")")
-        else:
-            let declaring = take(p, "LET")
-            if !at(p, "IDENT"):
-                fail(p, "expected a statement")
-                break
-            let name = p.token
-            let slot = lookup(p)
-            if declaring && slot >= 0: fail(p, "duplicate binding")
-            if !declaring && slot < 0: fail(p, "unknown assignment target")
-            if p.error != 0: break
-            advance(p)
-            let annotation = 0
-            if declaring && take(p, "COLON"):
-                if named(p, "int"): annotation = BOOT_INT
-                else if named(p, "bool"): annotation = BOOT_BOOL
-                else: fail(p, "unknown type")
-                advance(p)
-            require(p, "ASSIGN")
-            let actual = expression(p, 1)
-            if p.error != 0: break
-            if declaring:
-                if annotation != 0 && annotation != actual: fail(p, "initializer type mismatch")
-                if p.bindings >= 256:
-                    fail(p, "too many local bindings")
-                    break
-                slot = p.bindings
-                p.names[slot] = name
-                p.types[slot] = actual
-                p.bindings += 1
-                write(p, "uint64_t ")
-            else if p.types[slot] != actual:
-                fail(p, "assignment type mismatch")
-            write(p, "v")
-            number(p, slot)
-            write(p, " = ")
-            temp(p, p.next_temp - 1)
-        write(p, ";\n")
-        if !at(p, "DEDENT"): require(p, "NEWLINE")
-    if statements == 0: fail(p, "empty block")
-    require(p, "DEDENT")
+            if at(p, "DEDENT"): break
+            statements += 1
+            if statement(p, false): returns = true
+        if statements == 0: fail(p, "empty block")
+        require(p, "DEDENT")
+    else: returns = statement(p, true)
     p.bindings = base
     p.nesting -= 1
     ret returns
+
+unsafe fn record(p:*Bootstrap):
+    if p.record_count >= 64 || record_id(p) != 0:
+        fail(p, "duplicate record or record limit exceeded")
+        ret
+    let owner = p.record_count + 10
+    p.records[p.record_count] = p.token
+    p.record_count += 1
+    require(p, "IDENT")
+    require(p, "COLON")
+    require(p, "NEWLINE")
+    lines(p)
+    require(p, "INDENT")
+    ident(p, "typedef struct R", owner)
+    ident(p, " R", owner)
+    ident(p, ";\nstruct R", owner)
+    write(p, " {\n")
+    let first = p.field_count
+    while at(p, "IDENT"):
+        let id = p.field_count
+        if id >= 512 || field_id(p, owner) >= 0:
+            fail(p, "duplicate field or field limit exceeded")
+            ret
+        p.fields[id] = p.token
+        p.owners[id] = owner
+        step_token(p)
+        require(p, "COLON")
+        let array = take(p, "LBRACKET")
+        let t = read_type(p)
+        if t == owner: fail(p, "recursive field requires pointer")
+        p.field_types[id] = t
+        ctype(p, t)
+        ident(p, " m", id)
+        if array:
+            require(p, "SEMI")
+            let n = decimal(p)
+            if t >= 100 || n <= 0 || n > 65536: fail(p, "invalid array field")
+            p.lengths[id] = n
+            write(p, "[")
+            write_num(p, n)
+            write(p, "]")
+            require(p, "RBRACKET")
+        write(p, ";\n")
+        p.field_count += 1
+        if !at(p, "DEDENT"): require(p, "NEWLINE")
+        lines(p)
+    if first == p.field_count: fail(p, "expected record fields")
+    require(p, "DEDENT")
+    write(p, "};\n")
+
+unsafe fn skip_body(p:*Bootstrap):
+    require(p, "COLON")
+    if !take(p, "NEWLINE"):
+        while p.error == 0 && !at(p, "EOF") && !at(p, "NEWLINE"):
+            step_token(p)
+        ret
+    lines(p)
+    require(p, "INDENT")
+    let depth = 1
+    while depth > 0 && p.error == 0:
+        if at(p, "EOF"):
+            fail(p, "unterminated body")
+            ret
+        if at(p, "INDENT"): depth += 1
+        if at(p, "DEDENT"): depth -= 1
+        step_token(p)
+
+unsafe fn routine(p:*Bootstrap, collect:bool):
+    let restricted = take(p, "UNSAFE")
+    require(p, "FN")
+    if !at(p, "IDENT"):
+        fail(p, "expected function name")
+        ret
+    let id = function_id(p)
+    if collect:
+        if id >= 0 || p.function_count >= 128:
+            fail(p, "duplicate function or function limit exceeded")
+            ret
+        id = p.function_count
+        p.functions[id] = p.token
+        p.function_count += 1
+        p.unsafe_fn[id] = restricted
+        if named(p, "main") && unit_at(p, p.token.offset) == 0: p.entry = id
+    if id < 0:
+        fail(p, "missing function declaration")
+        ret
+    p.current = id
+    p.next_temp = 0
+    p.bindings = 0
+    p.in_unsafe = 0
+    if restricted: p.in_unsafe = 1
+    step_token(p)
+    require(p, "LPAREN")
+    while at(p, "IDENT"):
+        if p.bindings >= 16 || lookup(p) >= 0:
+            fail(p, "duplicate parameter or parameter limit exceeded")
+            ret
+        let name = p.token
+        step_token(p)
+        require(p, "COLON")
+        let t = read_type(p)
+        p.params[id * 16 + p.bindings] = t
+        binding(p, name, t)
+        if !take(p, "COMMA"): break
+    require(p, "RPAREN")
+    let result = BOOT_VOID
+    if take(p, "ARROW"): result = read_type(p)
+    if id == p.entry && (p.bindings != 0 || result != BOOT_INT || restricted):
+        fail(p, "expected fn main() -> int")
+    p.arity[id] = p.bindings
+    p.results[id] = result
+    ctype(p, result)
+    ident(p, " f", id)
+    write(p, "(")
+    if p.bindings == 0: write(p, "void")
+    let i = 0
+    while i < p.bindings:
+        if i != 0: write(p, ",")
+        ctype(p, p.types[i])
+        ident(p, " v", i)
+        i += 1
+    if collect:
+        write(p, ");\n")
+        skip_body(p)
+    else:
+        write(p, ") {\n")
+        if !block(p) && result != BOOT_VOID: fail(p, "missing return")
+        write(p, "}\n")
+
+unsafe fn translation(p:*Bootstrap, collect:bool):
+    step_token(p)
+    lines(p)
+    while p.error == 0 && !at(p, "EOF"):
+        if take(p, "STRUCT"):
+            if collect: record(p)
+            else:
+                require(p, "IDENT")
+                skip_body(p)
+        else if take(p, "LET"):
+            if collect:
+                if p.constant_count >= 128 || constant_id(p) >= 0:
+                    fail(p, "duplicate constant or constant limit exceeded")
+                    ret
+                p.constants[p.constant_count] = p.token
+                ident(p, "static const uint64_t k", p.constant_count)
+                p.constant_count += 1
+            require(p, "IDENT")
+            require(p, "COLON")
+            if read_type(p) != BOOT_INT: fail(p, "expected integer constant")
+            require(p, "ASSIGN")
+            let value = decimal(p)
+            if collect:
+                write(p, " = ")
+                write_num(p, value)
+                write(p, "ULL;\n")
+            require(p, "NEWLINE")
+        else: routine(p, collect)
+        lines(p)
+
+// Emit the portable C11 host services used by standalone executables.
+unsafe fn preamble(p:*Bootstrap):
+    write(p, "#include <stdint.h>\n")
+    write(p, "#include <stdio.h>\n")
+    write(p, "#include <stdlib.h>\n")
+    write(p, "#include <string.h>\n")
+    write(p, "static int argc_host;\n")
+    write(p, "static char **argv_host;\n")
+    write(p, "static uint64_t argument_count(void) { return argc_host - 1; }\n")
+    write(p, "static char *argument(uint64_t i) { return i < argument_count() ? argv_host[i+1] : NULL; }\n")
+    write(p, "static uint64_t checked_index(uint64_t i, uint64_t count) {\n")
+    write(p, "    if (i >= count) { fputs(\"index out of range\\n\", stderr); exit(1); }\n")
+    write(p, "    return i;\n")
+    write(p, "}\n")
+    write(p, "static uint64_t quotient(uint64_t a, uint64_t b, int positive, int mod) {\n")
+    write(p, "    if (!b) { fputs(\"division by zero\\n\", stderr); exit(1); }\n")
+    write(p, "    if (positive) return mod ? a % b : a / b;\n")
+    write(p, "    if (a == (1ULL<<63) && b == UINT64_MAX) return mod ? 0 : a;\n")
+    write(p, "    return mod ? (int64_t)a % (int64_t)b : (int64_t)a / (int64_t)b;\n")
+    write(p, "}\n")
+    write(p, "static char *format_number(uint64_t x) {\n")
+    write(p, "    char *buf = malloc(32);\n")
+    write(p, "    if (buf) snprintf(buf,32,\"%lld\",(long long)x);\n")
+    write(p, "    return buf;\n")
+    write(p, "}\n")
+    write(p, "static uint64_t file_size_bytes(const char *path) {\n")
+    write(p, "    FILE *f = fopen(path,\"rb\");\n")
+    write(p, "    if (!f) return UINT64_MAX;\n")
+    write(p, "    long n = fseek(f,0,SEEK_END) ? -1 : ftell(f);\n")
+    write(p, "    fclose(f);\n")
+    write(p, "    return n;\n")
+    write(p, "}\n")
+    write(p, "static int file_exists(const char *path) {\n")
+    write(p, "    FILE *f = fopen(path,\"rb\");\n")
+    write(p, "    if (!f) return 0;\n")
+    write(p, "    fclose(f);\n")
+    write(p, "    return 1;\n")
+    write(p, "}\n")
+    write(p, "static char *read_all(const char *path) {\n")
+    write(p, "    uint64_t bytes = file_size_bytes(path);\n")
+    write(p, "    if (bytes >= SIZE_MAX) return NULL;\n")
+    write(p, "    FILE *f = fopen(path,\"rb\");\n")
+    write(p, "    if (!f) return NULL;\n")
+    write(p, "    char *s = malloc(bytes+1);\n")
+    write(p, "    if (s && fread(s,1,bytes,f) != bytes) { free(s); s = NULL; }\n")
+    write(p, "    if (s) s[bytes] = 0;\n")
+    write(p, "    fclose(f);\n")
+    write(p, "    return s;\n")
+    write(p, "}\n")
+    write(p, "static uint64_t write_all_bytes(const char *path, unsigned char *s, uint64_t n) {\n")
+    write(p, "    if (n > SIZE_MAX) return UINT64_MAX;\n")
+    write(p, "    FILE *f = fopen(path,\"wb\");\n")
+    write(p, "    if (!f) return UINT64_MAX;\n")
+    write(p, "    size_t count = fwrite(s,1,n,f);\n")
+    write(p, "    return fclose(f) ? UINT64_MAX : count;\n")
+    write(p, "}\n")
+    write(p, "\n")
+
+unsafe fn generate(p:*Bootstrap, source:str, size:int, path:str, destination:str) -> int:
+    p.entry = -1
+    preamble(p)
+    lexer.init(&p.scan, source, size)
+    translation(p, true)
+    if p.entry < 0: fail(p, "missing main")
+    if p.error == 0:
+        lexer.init(&p.scan, source, size)
+        translation(p, false)
+    write(p, "int main(int argc,char **argv) {\nargc_host = argc; argv_host = argv;\n")
+    ident(p, "return (int)f", p.entry)
+    write(p, "();\n}\n")
+    if p.error != 0:
+        let unit = unit_at(p, p.token.offset)
+        let line = 1
+        let i = p.starts[unit]
+        while i < p.token.offset && i < size:
+            if source[i] == 10: line += 1
+            i += 1
+        say p.paths[unit], ":", line, ":", p.token.column, ": ", p.error
+        ret 1
+    if io.write_all_bytes(destination, p.output, p.used) != p.used:
+        say "Could not write generated C file"
+        ret 1
+    ret 0
 
 unsafe fn emit(source:str, size:int, path:str, destination:str) -> int:
     state:Bootstrap = Bootstrap{}
     let p = &state
     p.output = malloc(BOOT_CAP)
     if p.output == 0: ret 1
-    defer free(p.output)
-    lexer.init(&p.scan, source, size)
-    advance(p)
-    lines(p)
-    require(p, "FN")
-    if !named(p, "main"): fail(p, "expected main")
-    require(p, "IDENT")
-    require(p, "LPAREN")
-    require(p, "RPAREN")
-    require(p, "ARROW")
-    if !named(p, "int"): fail(p, "expected int")
-    require(p, "IDENT")
-    write(p, "#include <stdint.h>\n#include <stdio.h>\nint main(void) {\n")
-    if !block(p): fail(p, "missing return")
-    lines(p)
-    require(p, "EOF")
-    write(p, "}\n")
-    if p.error != 0:
-        say path, ":", p.token.line, ":", p.token.column, ": ", p.error
+    p.combined = malloc(BOOT_CAP + 1)
+    if p.combined == 0:
+        free(p.output)
         ret 1
-    if io.write_all_bytes(destination, p.output, p.used) != p.used:
-        say "Could not write generated C file"
-        ret 1
-    ret 0
+    p.paths[0] = path
+    p.units = 1
+    load_unit(p, 0, source, size)
+    p.combined[p.filled] = 0 as char
+    let result = 1
+    if p.error == 0: result = generate(p, p.combined as str, p.filled, path, destination)
+    else: say path, ": ", p.error
+    let i = 1
+    while i < p.units:
+        free(p.paths[i])
+        i += 1
+    free(p.combined)
+    free(p.output)
+    ret result

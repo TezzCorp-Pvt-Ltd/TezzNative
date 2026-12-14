@@ -249,7 +249,7 @@ bind. It passed in all three execution modes on all five targets.
 | Linux ARM64 under WSL | 966 passed, 6 skipped, 0 failed in the general runner. This used a rebuilt Linux compiler and the updated library sources. |
 | Direct C imports | [Two providers](C_ABI.md#direct-shared-libraries) passed on the three extracted Windows SDKs and both Linux targets. Each Windows SDK rejected DLLs for the other two architectures, preserving the old executable in all six cases. |
 | Desktop and speech | [Repeated GUI contracts and speech](DESKTOP_SPEECH_CHECKS.md) include rendering timings, external accessibility, audio device simulation and a failed human clarity check. |
-| Bootstrap C emission | Seven programs matched native output and exit codes and ten diagnostics passed in both bootstrap modes on Windows and Linux ARM64. |
+| Bootstrap C emission | The [bootstrap](../TEZZ/compiler/README.md#reproducibility-and-comparison) rebuilt itself twice on all five hosted targets with matching C across targets and identical executable bytes per target. Each passed 21 program comparisons, 36 diagnostics and two runtime checks. |
 | Network peers | [1,320 reports across five targets](NETWORK_RUNTIME_CHECKS.md#interoperability-and-packaging) include 72 HTTP/2 and HTTP/3 session recovery checks. Windows x86 coverage excludes external providers. |
 | Native networking and async | [Five targets](NETWORK_RUNTIME_CHECKS.md) passed the import inventory, the original 3,000 stress launches and a further 2,250 after the listener change. All three Windows installers passed extraction and external-project checks. |
 | Windows ARM64 conformance, cumulative | 39 core checks, 3 ABI fixtures, 8 Python bridge checks, 48 developer tooling checks and 12 package trust checks passed. The developer tooling suite includes an LSP source check. |
@@ -385,7 +385,7 @@ close markers, mapped bytes and successful release. See the
 | Local inference | Tokenization, quantization, cache limits and decoder fixtures | Verify real model and tokenizer combinations against a pinned llama.cpp build with matching prompts and output IDs. |
 | Desktop GUI | Retained controls, layouts, input, virtualization and X11 | Repeat long-running resize, editor and accessibility sessions on each supported display backend. |
 | TEZZOS GUI | Freestanding surfaces, managed widgets and text editing | Validate physical display and input drivers when hardware access is available. |
-| Self-hosting | Bootstrap token streams and [bounded C emission](../TEZZ/compiler/README.md) | Expand beyond a single function, compile the compiler and reproduce a full SDK. |
+| Self-hosting | Bootstrap token streams and [bounded C emission](../TEZZ/compiler/README.md) | The bootstrap rebuilds itself through C11. Full language parity, production conformance and clean SDK rebuilds remain open. |
 | TEZZOS | QEMU boot, storage persistence and restart recovery | Physical boot is pending access. The hosted regression suite does not establish firmware or disk compatibility. |
 | NPU and speech | Speech fixtures and dedicated HTP inference | Check additional hardware and models, including raw HTP rounding near midpoints. Improve the [failed listening test and recognition results](DESKTOP_SPEECH_CHECKS.md#speech). |
 

@@ -71,8 +71,8 @@ The measurements still show a CUDA token difference and slower decoding.
 Phase 6 passed the [four GUI image checks](TEZZOS_GUI.md#verified-virtual-boards)
 and [x64 boot and recovery tests](LANGUAGE_STABILITY.md#tezzos-boot-and-recovery).
 The reference images reproduced byte for byte across two builds each.
-Physical boot and a full self-hosted compiler remain open. The bootstrap
-now lowers a checked subset of single-function programs to C.
+The bootstrap now compiles its own sources through C11 on all five hosted
+targets. Physical boot and a self-hosted production SDK remain open.
 
 ## Phase 1 · Small library and tooling fixes
 
@@ -292,7 +292,10 @@ matched llama.cpp. Cross-device parity and throughput remain separate goals.
 
 ## Phase 6 · Freestanding systems and self-hosting
 
-The bootstrap can emit C for a limited subset. Full self-compilation and physical boot are open.
+The [bootstrap compiler](../TEZZ/compiler/README.md) rebuilt itself twice.
+All five targets produced the same C. Each target reproduced its own
+executable bytes. The production compiler, full SDK and physical boot
+still need verification beyond the bootstrap subset.
 
 ### 13. TEZZOS GUI reference
 
@@ -310,13 +313,16 @@ The bootstrap can emit C for a limited subset. Full self-compilation and physica
 
 - [x] Compare bootstrap lexer tokens and diagnostics to the C compiler for
   normal sources, malformed literals, nested blocks and end-of-file cases.
-- [x] Build and compare the [single-function C emitter](../TEZZ/compiler/README.md)
-  in native and bytecode modes on Windows and Linux ARM64. Compare seven
-  programs with the host compiler and check ten invalid cases in both modes.
-- [ ] Build the parser, resolver, type checker, lowering and code generator in
-  TezzNative. Run each stage against a shared conformance corpus.
-- [ ] Rebuild the compiler with itself twice, compare reproducible artifacts
-  and run the full suite and clean SDK builds with the resulting compiler.
+- [x] Build and compare [C emission](../TEZZ/compiler/README.md) from the
+  native seed, bytecode seed and two successive standalone compilers.
+- [x] Implement the bootstrap parser, module and name resolution, type checks,
+  lowering and C generation in TezzNative. All four compiler runs passed
+  the [shared corpus](../benchmarks/interop/bootstrap.py) on Windows ARM64,
+  x64 and x86 and Linux ARM64 and x64 under WSL. Each target passed 21
+  program comparisons, 36 diagnostics and two runtime error cases.
+- [ ] Expand the bootstrap subset to production language and library coverage,
+  rebuild the production compiler with itself twice, compare reproducible
+  artifacts and run the full suite and clean SDK builds with it.
 
 ## Deferred hardware work
 
