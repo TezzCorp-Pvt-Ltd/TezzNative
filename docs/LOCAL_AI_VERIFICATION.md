@@ -6,6 +6,89 @@ GPU expert cache must keep and transfer. A separate cache policy uses recent
 expert reuse to decide whether a miss should replace resident weights or run
 on CPU.
 
+## RTX 3060 Q8 decoder update
+
+On 14 December 2026 the [updated CUDA runtime](https://github.com/TezzCorp-Pvt-Ltd/TEZZC/commit/f08848d49bdc6598340d457dfbf068c6692bc904)
+decoded the Qwen2.5 Sky continuation at **346.7 tokens/s** versus **322.2**
+for llama.cpp, with all 128 IDs equal. The previous TezzNative runtime
+reached 290.8 tokens/s. The first token still took 33.9 ms versus 16.4 ms.
+The clocks below exclude model loading and differ in how they include
+transport. These results establish a decode advantage for specific prompts.
+Applications with short answers or long prompts may still finish sooner on llama.cpp.
+
+| Model and prompt | Output tokens | Previous Tezz | Updated Tezz | llama.cpp | Matching prefix |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen2.5-0.5B, Sky | 128 | 290.8 | 346.7 | 322.2 | 128 |
+| Qwen2.5-0.5B, France | 128 | 291.3 | 348.1 | 323.4 | 13 |
+| Qwen2.5-0.5B, Sky | 32 | 290.4 | 344.6 | 303.6 | 32 |
+| Qwen2.5-0.5B, France | 32 | 285.9 | 349.6 | 315.8 | 13 |
+| Qwen2.5-0.5B, 250-token input | 32 | 251.9 | 297.5 | 300.1 | 10 |
+| Qwen3-0.6B, Sky | 32 | 229.6 | 264.7 | 222.8 | 32 |
+| Qwen3-0.6B, France | 32 | 231.0 | 265.3 | 224.7 | 32 |
+| Qwen3-0.6B, 250-token input | 32 | 190.3 | 214.4 | 188.4 | 32 |
+
+Each speed is the median decode rate in tokens/s. We used an RTX 3060
+12 GB on Windows x64, six host threads, the same Q8_0 source weights,
+prompt IDs, greedy decoding, FP32 KV, 1,024 context slots and llama.cpp
+`4c0ad42` with Flash Attention enabled. The harness reversed execution order
+on alternate rounds. It checked every output ID against the previous
+TezzNative build. All eight runs preserved those sequences. Only rows with
+a full matching prefix establish a speed win on identical llama.cpp output.
+The 250-token prompt repeats ` blue` 245 times before ` The capital of France is`
+to exercise the transition from shared to global score storage.
+
+- [128-token trials](../benchmarks/references/results/cuda-q8-128.json) use five
+  timed rounds per prompt after one warmup. [32-token trials](../benchmarks/references/results/cuda-q8-paired.json)
+  use three. Both compare the updated runtime with the earlier pinned CUDA DLL.
+- [Six-round verification](../benchmarks/references/results/cuda-q8-pinned.json)
+  repeated the two short Qwen2.5 checks and both TinyMoE cases. Qwen2.5
+  reached 348.1 and 349.2 tokens/s. TinyMoE still trails llama.cpp at
+  197.9?200.2 versus 445.0?447.3 tokens/s. Both TinyMoE sequences matched.
+- The [alternate integer profile](../benchmarks/references/results/cuda-q8-integer.json)
+  matched France at 274.3 versus 313.3 tokens/s. Its Sky sequence still
+  diverged at token 20. We used the same fast attention profile across the
+  main table.
+- Graph capture groups compatible Q8 query, key and value projections in
+  one launch and gate and up projections in another. The same lane groups
+  reduce each column. Long projections issue multiple loads before using
+  them. RMSNorm retains FP64 accumulation. Matching layers share rotary
+  coefficients computed once per token, using up to 2 KiB of extra graph
+  workspace. The fast attention path uses 2 KiB of shared score storage
+  per head for up to 256 tokens. Longer inputs use the existing global buffer.
+- Run `python benchmarks/references/check_cuda_q8.py` to verify the records.
+  The earlier [Phase 5 results](#pinned-decoder-checks) below remain available
+  for comparison. The [CUDA regression](https://github.com/TezzCorp-Pvt-Ltd/TEZZC/blob/f08848d49bdc6598340d457dfbf068c6692bc904/tests/decoder_q8.cu)
+  checks individual projection and normalization outputs bit for bit.
+
+### Run the CUDA decoder
+
+The [Windows x64 CUDA package](https://tezznative.org/download/language-stability/cuda-q8-20261214/tezznative-q8-win-x64.zip)
+contains the importer, generator and TezzNative runtime DLLs. We tested it on
+an RTX 3060 with CUDA 13.5 and the x64 Visual C++ runtime. The NVIDIA driver
+and CUDA libraries are external. Make sure `cublas64_13.dll` and
+`cublasLt64_13.dll` are on PATH. Extract the package to its own directory,
+open PowerShell there and supply your Q8_0 GGUF as `qwen.gguf`.
+Set these variables in the current PowerShell session before running either
+the generator or the benchmark. The faster attention calculation is opt-in.
+It can change token choices. The 95% VRAM setting is a limit.
+
+```powershell
+$env:TEZZ_CUDA_FAST_ATTENTION = "1"
+$env:TEZZ_CUDA_Q8_INT8 = "0"
+$env:TEZZ_CUDA_Q8_FP16 = "1"
+$env:NVIDIA_TF32_OVERRIDE = "0"
+.\import_decoder.exe --import-qwen2-preserve-q8 qwen.gguf qwen.tnmodel
+.\generate.exe qwen.tnmodel cuda 128 "The main reason the sky looks blue is" --context 1024 --cpu-threads 6 --cuda-vram-percent 95 --stats 1 --ids 1
+```
+
+Use `--import-qwen3-preserve-q8` for Qwen3. To repeat the paired test,
+keep the previous generator and DLLs in a separate directory. Run this
+command from the repository root with the indicated paths adjusted.
+
+```powershell
+python benchmarks/references/compare_moe.py --generate new/generate.exe --against-generate old/generate.exe --require-cuda-graph --llama-server reference/llama-server.exe --model qwen.gguf --archive qwen.tnmodel --device cuda --reference-flash-attention --threads 6 --context 1024 --tokens 128 --runs 5 --stream --report-reference-divergence --prompt "The capital of France is" --prompt "The main reason the sky looks blue is"
+```
+
 ## Pinned decoder checks
 
 On 14 December 2026 the ARM64 CPU matched all four 32-token llama.cpp

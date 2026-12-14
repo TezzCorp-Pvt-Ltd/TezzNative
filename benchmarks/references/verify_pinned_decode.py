@@ -132,15 +132,16 @@ def validate_graph(stats, steps):
             stats["graph_workspace_bytes"] > 0, "incomplete CUDA graph replay")
 
 
-def validate_medians(row, native, reference):
+def validate_medians(row, native, reference, tokens=32, summary="tezznative"):
     # Recompute published metrics from raw runs. Rates are medians of per-run rates.
     native_stats = {key: median(t[key] for t in native) for key in native[0]}
     native_stats["decode_tokens_per_second"] = median(
-        31e9 / (t["elapsed_ns"] - t["first_token_ns"]) for t in native)
+        (tokens - 1) * 1e9 / (t["elapsed_ns"] - t["first_token_ns"]) for t in native)
     ref_stats = {key: median(t[key] for t in reference)
                  for key in ("prompt_ms", "predicted_ms", "predicted_per_second", "loopback_first_token_ns")}
-    ref_stats["decode_tokens_per_second"] = median(31000 / t["predicted_ms"] for t in reference)
-    require(native_stats == row["tezznative"] and ref_stats == row["llama_cpp"],
+    ref_stats["decode_tokens_per_second"] = median(
+        (tokens - 1) * 1000 / t["predicted_ms"] for t in reference)
+    require(native_stats == row[summary] and ref_stats == row["llama_cpp"],
             "summary differs from recorded samples")
 
 

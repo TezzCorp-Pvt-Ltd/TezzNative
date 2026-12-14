@@ -286,7 +286,10 @@ An exact-fit nine-token CUDA request replayed three graph steps and used
 budget returned a memory error before emitting output. An automatic run
 with a one-byte CUDA budget retried on CPU without duplicating tokens.
 The two tested GPU profiles diverged from llama.cpp on different prompts.
-The measured decode rates were lower than the reference on both machines.
+The original Phase 5 rates trailed llama.cpp on both machines. The
+[updated CUDA decoder](LOCAL_AI_VERIFICATION.md#rtx-3060-q8-decoder-update)
+exceeded llama.cpp on the matched Qwen3 cases and the Qwen2.5 Sky prompt.
+TinyMoE and first-token latency remain behind.
 
 ## TEZZOS boot and recovery
 
