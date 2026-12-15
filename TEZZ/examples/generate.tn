@@ -8,6 +8,9 @@ import "io"
 import "str"
 import "tzgpu"
 
+extern fn tn_tensor_budget_begin_profile(host_bytes:int, cuda_bytes:int, cpu_threads:int) -> int
+extern fn tn_tensor_budget_end(peaks:*int) -> int
+
 struct Output:
   tokenizer:*SentencePiece
   ids:bool
@@ -258,7 +261,16 @@ fn _run() -> int:
   else:
     if cache_budget >= 0 || len(cache_policy) != 0 || source_q8: ret 1
     let placement = InferenceLoadOptions{cuda_vram_percent:options.cuda_vram_percent,weight_int8:weight_int8,cpu_fallback:auto && !options.cuda_graph && !options.trace_prefill}
+    // Loading and generation have separate lifetimes and memory accounting.
+    let parallel_load = device < 0 && weight_int8 && options.cpu_threads > 1
+    if parallel_load && tn_tensor_budget_begin_profile(-1,-1,options.cpu_threads) != 0: ret 1
     bundle = nn.inference.load_bundle_with_options(arg(0),device,placement)
+    if parallel_load:
+      let peaks:[int;2]
+      unsafe:
+        if tn_tensor_budget_end(&peaks[0]) != 0:
+          nn.inference.free_bundle(bundle)
+          ret 1
     if bundle.model != 0:
       if device >= 0 && nn.model.device(bundle.model) < 0: fallback = 2
       device = nn.model.device(bundle.model)

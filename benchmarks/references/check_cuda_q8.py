@@ -184,7 +184,7 @@ def validate_additional_cpu(holdout, prior, integer, prefixes, pin):
         require(len(native) == len(refs) == 4, "missing CPU round")
         for sample, ref in zip(native, refs):
             require(sample["device"] == -1 and sample["status"] == sample["fallback"] == 0 and
-                    sample["context"] == 1024 and sample["prompt_tokens"] == ref["prompt_n"] == len(row["prompt_ids"]) and
+                    sample["context"] == prior["context"] and sample["prompt_tokens"] == ref["prompt_n"] == len(row["prompt_ids"]) and
                     sample["generated"] == ref["predicted_n"] == 32 and
                     0 < sample["first_token_ns"] < sample["elapsed_ns"] and ref["predicted_ms"] > 0,
                     "unexpected ARM64 execution")
@@ -256,6 +256,103 @@ def check_extended(folder, pins):
             check_samples(row, len(row["prompt_ids"]), trial["prefill_rows"] or 256)
 
 
+def check_runtime(folder, pins):
+    previous = json.loads((folder / "q8-extended.json").read_text())
+    trial = json.loads((folder / "q8-runtime.json").read_text())
+    binaries = {
+        "arm64": {
+            "generate.exe": "e02b54269c7ddc6121ee9068c7cd902a9c38f13c50a7840c44c1eec32309aee4",
+            "tzcpu.dll": "fe7e3edcf717bd8304c4f14c5c25902031afaae6045936b4adb3f41ec08d6a4c",
+            "tnrt.dll": "de8448579fc36083aee0438c88844edcc6c48d8ad8935dcdf8d741005395da59"
+        },
+        "x64": {
+            "generate.exe": "f7cee2c464ecf1dcee5e7a3d46c89c46fa75c4ce08446472b90a2fd1c618d2e5",
+            "tzcpu.dll": "4723710097dd1f076f3490abb2abcaf96652aa038b310b1990b78bd5f8040565",
+            "tzgpu.dll": "6ec225fb0ffeb75f2d27b46b233bf38d3535a314d26f3be51c668061e8bfddae",
+            "tnrt.dll": "df27b37083c385bf2c4eb1168fc714c2b5a8946690545bbcad34add9d9409f40"
+        }
+    }
+    check_pinned_profiles(trial, pins, binaries)
+    validate_additional_cpu(trial["additional_arm64"], trial["arm64"]["qwen2"], True, (7, 32, 17),
+                            "4fba55cffb9baabc7ad715eb9017e365960cd7ee2b0e5d6362fb04315306c16b")
+    for key, model, prefixes, pin in (
+        ("stories15", "60e7f3915c882b2cb0f61ad45b54ee6feeb384c6cd27b6487111f26160e4fc57",
+         (13, 17, 32), "9d0c051e7b4494bc3af10234c087c3524753259f44b042c40f4dc01f16152b03"),
+        ("stories42", "daf5ec2c43a73d6c2bfe1cdae2ce56d016515259cfe9ee14aba276ea254a4c2b",
+         (16, 26, 32), "4dd26917f4f350070c4a4afc950fb6a98b6fc5af9cf518a85af5eaa5aa25fc00"),
+    ):
+        settings = dict(trial["arm64"]["qwen2"], context=128, model_sha256=model)
+        validate_additional_cpu(trial[key], settings, True, prefixes, pin)
+
+    for name in ("compact", "qwen3", "tinyllama", "integer", "mixed"):
+        current, prior = trial[name], previous[name]
+        require(not current["weight_int8"] and not current["cpu_q8_dot"], "wrong GPU weight profile")
+        for key in ("llama_cpp_version", "model_sha256", "context", "device", "threads", "runs",
+                    "tezznative_cuda_vram_percent", "require_cuda_graph", "reference_flash_attention",
+                    "tezznative_kv", "reference_kv", "cuda_flags", "prefill_rows",
+                    "alternate_profile", "lookup_tokens"):
+            require(current[key] == prior[key], f"{name} changed settings: {key}")
+        for row, expected in zip(current["results"], prior["results"], strict=True):
+            for key in ("prompt", "prompt_ids", "generated_ids", "reference_generated_ids",
+                        "reference_matching_prefix"):
+                require(row[key] == expected[key], f"{name} changed sequence: {key}")
+            check_samples(row, len(row["prompt_ids"]), current["prefill_rows"] or 256)
+
+    for name, primary, index in (("sky", trial["arm64"]["qwen2"], 1), ("dragon", trial["stories42"], 2)):
+        pair = trial["paired"][name]
+        require(pair["alternate_profile"] == "control", "missing CPU control")
+        for key in ("model_sha256", "llama_cpp_version", "context", "device", "threads", "runs",
+                    "weight_int8", "cpu_q8_dot", "reference_kv", "tezznative_kv"):
+            require(pair[key] == primary[key], f"unexpected CPU pair setting: {key}")
+        row, = pair["results"]
+        for key in ("prompt", "prompt_ids", "generated_ids", "reference_generated_ids",
+                    "reference_matching_prefix"):
+            require(row[key] == primary["results"][index][key], f"paired CPU sequence drift: {key}")
+        refs = row["samples"]["llama_cpp"]
+        require(len(refs) == 4 and all(s["predicted_n"] == 32 and s["prompt_n"] == len(row["prompt_ids"])
+                and s["predicted_ms"] > 0 for s in refs), "missing CPU reference timing")
+        for key, summary in (("lru", "tezznative"), ("control", "tezznative_alternate")):
+            samples = row["samples"]["tezznative"][key]
+            require(len(samples) == 4 and all(s["status"] == s["fallback"] == 0 and s["device"] == -1
+                    and s["generated"] == 32 and s["context"] == primary["context"]
+                    and s["prompt_tokens"] == len(row["prompt_ids"])
+                    and 0 < s["first_token_ns"] < s["elapsed_ns"] < s["wall_ns"] for s in samples),
+                    "unexpected CPU timing")
+            validate_medians(row, samples, refs, summary=summary)
+
+    for name in ("compact", "qwen3"):
+        pair = trial["paired"][name]
+        require(pair["alternate_profile"] == "control", "missing control decoder")
+        for key in ("model_sha256", "cuda_flags", "tezznative_kv", "reference_kv", "runs",
+                    "prefill_rows", "llama_cpp_version", "device", "context", "threads",
+                    "tezznative_cuda_vram_percent", "require_cuda_graph", "reference_flash_attention"):
+            require(pair[key] == trial[name][key], f"paired settings drift: {key}")
+        row, = pair["results"]
+        for key in ("prompt", "prompt_ids", "generated_ids", "reference_generated_ids",
+                    "reference_matching_prefix"):
+            require(row[key] == trial[name]["results"][-1][key], f"paired sequence drift: {key}")
+        check_samples(row, 766, 1024)
+        control = row["samples"]["tezznative"]["control"]
+        require(len(control) == 4, "missing paired control")
+        for sample in control:
+            validate_graph(sample, 31)
+            require(sample["device"] == sample["status"] == sample["fallback"] == 0 and
+                    sample["context"] == 1024 and sample["prompt_tokens"] == 766 and
+                    sample["prefill_chunks"] == 1 and sample["generated"] == 32 and
+                    0 < sample["first_token_ns"] < sample["elapsed_ns"] and
+                    0 < sample["cuda_tensor_peak"] <= sample["cuda_tensor_limit"], "bad control")
+        validate_medians(row, control, row["samples"]["llama_cpp"], summary="tezznative_alternate")
+
+    rows = [row for group in (trial["arm64"]["qwen2"], trial["arm64"]["llama"], trial["x64"]["llama"],
+                              trial["additional_arm64"], trial["stories15"], trial["stories42"],
+                              trial["compact"], trial["qwen3"], trial["tinyllama"]) for row in group["results"]]
+    matches = [row for row in rows if row["generated_ids"] == row["reference_generated_ids"]]
+    wins = sum(row["tezznative"]["decode_tokens_per_second"] > row["llama_cpp"]["decode_tokens_per_second"]
+               for row in matches)
+    require((len(rows), len(matches), wins) == (26, 20, 16), "published Q8 summary mismatch")
+    print(f"Q8 runtime verified. {len(matches)}/{len(rows)} exact matches, {wins} faster matched decodes.")
+
+
 def main():
     pins = json.loads((HERE / "gguf-pins.json").read_text())
     folder = HERE / "results"
@@ -279,6 +376,7 @@ def main():
     check_decoder_update(folder, pins, dense)
     check_mixed(folder, pins, dense)
     check_extended(folder, pins)
+    check_runtime(folder, pins)
     longer = json.loads((folder / "cuda-q8-128.json").read_text())
     check_pair(qwen["sha256"], longer, prompts, 128, 5)
     for short, long, right in zip(dense[0]["results"][:2], longer["results"], current["qwen2"]["results"],

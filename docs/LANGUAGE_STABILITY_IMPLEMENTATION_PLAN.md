@@ -282,12 +282,12 @@ provider execution. The provider does not expose a VRAM residency counter.
 
 ### 12. Local model inference
 
-The [extended Q8 comparison](LOCAL_AI_VERIFICATION.md#extended-q8-verification)
-covers four checkpoints on Snapdragon X Elite and RTX 3060. 18 of 20 cases matched all 32 generated token IDs. TezzNative decoded faster in 15 of those 18 cases.
-ARM64 Sky now leads in decode throughput. The compact CUDA profile matches
-the full Qwen2.5 continuation on all four prompts. The mixed CUDA profile
-still diverges on the 766-token input. GPU first-token latency, TinyLlama
-throughput and generalization to other prompts remain open.
+The [Q8 runtime comparison](LOCAL_AI_VERIFICATION.md#q8-runtime-comparison)
+uses Snapdragon X Elite and RTX 3060. Across six checkpoints, 20 of 26 cases matched all 32 output IDs. TezzNative decoded faster in 16 of those 20 cases.
+The compact CUDA profile matches the Qwen2.5 continuation on all four
+prompts. The mixed profile still diverges at output 28 on the longest
+input. Open issues include ARM64 token agreement on Qwen2.5 and Stories,
+GPU first-token latency and TinyLlama throughput.
 
 #### Follow-up performance checks
 
@@ -296,6 +296,8 @@ throughput and generalization to other prompts remain open.
 - [x] Beat the ARM64 Sky decode baseline with 32 matching IDs.
 - [x] Add a fourth checkpoint and additional ARM64 prompts. Publish the
   full trial set including divergent cases.
+- [x] Compare paired packages on long GPU prompts and add ARM64 Stories15M
+  and Stories42M checks, including the divergent continuations.
 - [ ] Bring GPU first-token latency below the matched reference for both
   long Qwen inputs. Measure the effect on peak workspace.
 - [ ] Close the TinyLlama throughput gap and reproduce both additional

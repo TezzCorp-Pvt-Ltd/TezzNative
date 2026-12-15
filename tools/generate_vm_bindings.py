@@ -79,7 +79,7 @@ def generate_gpu():
             values.append(words[1])
         unavailable = 0 if name in ("tz_cuda_backend_kind", "tz_cuda_device_count", "tz_cuda_malloc",
                                     "tz_cuda_mem_free", "tz_cuda_mem_total") else -1
-        if name in ("tz_gpu_typed_norm_owned_f32", "tz_gpu_typed_norm_owned_f64"):
+        if name in ("tz_gpu_typed_norm_owned_f32", "tz_gpu_typed_norm_owned_f64", "tz_gpu_q8_output_rows_workspace"):
             unavailable = -2  # Distinguish a missing symbol from a validation failure.
         lines.append(f"TN_GPU_BIND({name}, {result}, ({', '.join(declarations) or 'void'}), "
                      f"({', '.join(values)}), {unavailable})")

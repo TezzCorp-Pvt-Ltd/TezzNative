@@ -94,7 +94,7 @@ for verified platforms.
 | Networking | Stable | HTTP status and reason parsing, local port lookup, [duplicate bind rejection](docs/NETWORK_RUNTIME_CHECKS.md#listener-ownership) on IPv4 and IPv6 loopback, and [TLS client identity checks](docs/TLS.md). See the [network matrix](docs/NETWORK_RUNTIME_CHECKS.md#interoperability-and-packaging) for 1,533 peer reports across five targets. The Windows x86, x64 and ARM64 stability installers include HTTP/2 and HTTP/3 providers. |
 | Packages and tooling | Stable | Local first-party imports, checksum verification, missing-file repair, formatter indentation and check mode, and diagnostics for unknown names and incomplete expressions during full-document edits. |
 | Tensors and neural networks | Stable | [Tested model placement, FP16 overflow rejection and v1 checkpoint recovery](docs/RUNTIME_DEVICE_CHECKS.md#tensor-placement-and-recovery) for the documented dense training fixture. |
-| Local model inference | [Extended Q8 verification](docs/LOCAL_AI_VERIFICATION.md#extended-q8-verification) on Snapdragon X Elite and RTX 3060. 18 of 20 cases matched all 32 generated token IDs. TezzNative decoded faster in 15 of those 18 cases. Results depend on precision. GPU prompt processing and TinyLlama decode still trail llama.cpp. |
+| Local model inference | Stable | [Pinned generation and cache checks](docs/LOCAL_AI_VERIFICATION.md#pinned-decoder-checks) for Qwen2.5 and TinyMoE on Snapdragon X Elite and RTX 3060, including context limits, bounded caches and fallback. |
 | TEZZOS GUI reference | Stable | [Four QEMU configurations](docs/TEZZOS_GUI.md#verified-virtual-boards) cover the x64 and ARM64 reference desktop before and after firmware handoff, including drawing, editing, pointer input and exit. |
 | Self-hosting | Stable | The bootstrap lexer's token spans and rejection cases in the conformance suite. The [experimental bootstrap](TEZZ/compiler/README.md) rebuilt itself twice on five targets through C11. Full SDK self-hosting remains open. |
 
@@ -110,7 +110,7 @@ plan lists the tests and fixes needed before each can join the table above.
 | Standard library and tooling | UTF-8 strings, files, paths, JSON, subprocesses, clocks, math, project commands, publishing, doctor, build tools and VS Code language support. |
 | C and Python interop | Direct executable callbacks, packed records and Linux wheel testing beyond the verified Debian targets remain open. |
 | Tensors and neural networks | Typed tensors, runtime shapes, views, autograd, optimizers, dense and convolutional layers, recurrent layers and attention. Windows ARM64 and x64 SDKs include [Direct3D 12 and DirectML matrix views](docs/RUNTIME_DEVICE_CHECKS.md#matrix-views-for-windows-accelerators). DirectML needs a matching runtime. CUDA uses a separate build. |
-| Local model inference | [Mixed Q8 verification](docs/LOCAL_AI_VERIFICATION.md#mixed-q8-verification) on Snapdragon X Elite and RTX 3060. 13 of 14 cases matched all 32 generated token IDs. TezzNative decoded faster in 12 of those 13 cases. The GPU still trails on first-token latency. Qwen2.5 diverged on the 766-token prompt. |
+| Local model inference | [Six-checkpoint Q8 comparison](docs/LOCAL_AI_VERIFICATION.md#q8-runtime-comparison). 20 of 26 cases matched all 32 output IDs. TezzNative decoded faster in 16 of those 20 cases. Long GPU prompts, TinyLlama decode and ARM64 token agreement remain open. |
 | Desktop GUI | Retained Win32, X11 and Wayland interfaces, Flex and Grid, TCSS, localization, virtual grids, previews, inspection, PDF and native printing, and Direct3D 11, EGL or software composition. [GUI guide](docs/GUI_CORE.md#desktop-starter-and-tooling) |
 | TEZZOS | TEZZ KERNAL boots under x64 QEMU with UEFI, owner-enrolled Secure Boot or legacy BIOS via Limine. [TEZZFS recovery tests](docs/LANGUAGE_STABILITY.md#tezzos-boot-and-recovery) cover interrupted writes and saving again after rollback on SATA/AHCI. The 0.1.0 desktop booted on an i5-6300U, where restart failed. [0.1.1 x64 ISO](https://tezznative.org/download/tezzos/0.1.1/tezzos-x64.iso) boots into Notes and opens Terminal with F1. Restart and Intel 82540EM DHCP passed in QEMU. Physical retesting remains open. [Kernel guide](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS) |
 | NPU and speech | [Linux audio and speech checks](docs/DESKTOP_SPEECH_CHECKS.md#speech) cover file-backed playback, capture and missing devices. The default voice failed a listening check. [Windows ARM64 QNN inference](docs/RUNTIME_DEVICE_CHECKS.md#windows-qnn-recovery) supports explicit reload after a worker failure. Snapdragon HTP matched all prepared values. DirectML matched all raw values on the same three graphs. HTP rounding, speech quality and audio device coverage remain limited. |
@@ -138,12 +138,11 @@ For local servers, see [developer experience](docs/DEVELOPER_EXPERIENCE.md).
 
 ## AI and inference benchmarks
 
-On Snapdragon X Elite, Qwen2.5 decoded the Sky prompt at **90.8 tokens/s**
-versus 83.3 for llama.cpp. On the RTX 3060, compact Qwen2.5 matched all
-32 generated IDs on the 766-token prompt. Its first token took 193.4 ms
-versus 37.6 ms. [The December 15 comparison](docs/LOCAL_AI_VERIFICATION.md#extended-q8-verification)
-includes TinyMoE, Qwen3 and TinyLlama, alternate precision settings and
-the measured latency and throughput for each prompt.
+On Snapdragon X Elite, Qwen2.5 decoded the Sky prompt at **91.7 tokens/s**
+versus 89.3 for llama.cpp. On RTX 3060, compact Qwen2.5 matched all
+32 generated IDs on the 766-token prompt. Its first token took 181.7 ms
+versus 52.4 ms over llama.cpp loopback. The [full results](docs/LOCAL_AI_VERIFICATION.md#q8-runtime-comparison)
+include paired runs against the previous release and the prompts that diverged.
 
 These measurements characterize the tested source build and settings. See
 [methodology and hardware coverage](docs/LOCAL_AI_VERIFICATION.md),

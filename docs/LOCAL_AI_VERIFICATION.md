@@ -1,5 +1,114 @@
 # Local AI verification
 
+## Q8 runtime comparison
+
+Windows, December 15, 2026. Across six checkpoints, 20 of 26 cases matched all 32 output IDs. TezzNative decoded faster in 16 of those 20 cases.
+A difference at any output excludes that case from speed wins. The
+new Stories checkpoints and prompt sets expose additional disagreements.
+The results do not establish an overall lead across models.
+
+### What changed
+
+- The CPU loader prepares independent eight-column groups in parallel
+  using the requested thread budget. If a scale would lose precision, the
+  workers finish before the loader retries with the canonical weights.
+  On ARM64, small single-token projections avoid waking the worker pool.
+- CUDA quantizes each prompt block once for wide integer Tensor Core
+  projections with at least 64 rows and 2,048 outputs. The optional buffer
+  uses 36 bytes per 32 activations in the existing generation workspace.
+  A full workspace, a tight VRAM budget or an older GPU library can use
+  the inline path. The 95% setting is a limit on allocation.
+- A CUDA warp copies each contiguous strip of a four-dimensional head
+  view. Generic strided views remain supported.
+
+### Paired checks against the previous package
+
+Both versions used identical token IDs for each of these prompts. The
+control was the [previous decoder](#extended-q8-verification). Each pair
+alternated execution order after a warmup. The CPU wall times include
+starting a new process, loading the archive and generating 32 tokens.
+GPU times start inside generation after loading the model.
+
+| CPU case | Wall time before / after, ms | Decode before / after, tok/s | llama.cpp tok/s |
+| --- | ---: | ---: | ---: |
+| Qwen2.5 Sky | 1833.3 / 1748.3 | 94.3 / 95.1 | 89.3 |
+| Stories42M Dragon | 212.5 / 196.8 | 566.7 / 687.0 | 667.7 |
+
+| GPU case | First token before / after, ms | llama.cpp loopback, ms | Generation tensors before / after, MB |
+| --- | ---: | ---: | ---: |
+| Qwen2.5 766 | 195.2 / 177.4 | 53.6 | 108.0 / 108.8 |
+| Qwen3 766 | 342.7 / 322.1 | 66.7 | 273.8 / 274.7 |
+
+### Model and prompt results
+
+These independent runs used four measured rounds after a warmup. The
+table reports medians. Decode throughput covers the 31 intervals after
+the first token. The final column compares TezzNative generation time
+to first token with llama.cpp server time to first token over loopback.
+The clocks cover different work. Neither measures full cold startup.
+Small rate differences can reverse on a repeat run.
+
+| Device | Model | Prompt | Matching prefix | TezzNative tok/s | llama.cpp tok/s | First token ms, TezzNative / llama.cpp |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| X Elite | Qwen2.5 | France | 32/32 | 91.8 | 88.2 | 31.5 / 40.5 |
+| X Elite | Qwen2.5 | Sky | 32/32 | 91.7 | 89.3 | 42.0 / 35.3 |
+| X Elite | Qwen2.5 | Japan | 7/32 | 92.8 | 88.7 | 31.6 / 42.2 |
+| X Elite | Qwen2.5 | Circle | 32/32 | 91.9 | 88.9 | 45.1 / 66.1 |
+| X Elite | Qwen2.5 | Village | 17/32 | 92.8 | 88.4 | 50.0 / 47.0 |
+| X Elite | TinyMoE | Rabbit | 32/32 | 629.2 | 615.3 | 15.0 / 18.1 |
+| X Elite | TinyMoE | Lily | 32/32 | 654.0 | 634.4 | 13.7 / 9.7 |
+| X Elite | Stories15M | Rabbit | 13/32 | 1857.3 | 1284.2 | 4.5 / 4.7 |
+| X Elite | Stories15M | Lily | 17/32 | 1948.7 | 1310.4 | 4.3 / 10.8 |
+| X Elite | Stories15M | Dragon | 32/32 | 1950.4 | 1310.3 | 3.7 / 11.2 |
+| X Elite | Stories42M | Rabbit | 16/32 | 685.6 | 684.3 | 9.3 / 18.3 |
+| X Elite | Stories42M | Lily | 26/32 | 683.2 | 677.0 | 9.5 / 17.6 |
+| X Elite | Stories42M | Dragon | 32/32 | 685.0 | 686.6 | 7.5 / 15.2 |
+| RTX 3060 | TinyMoE | Rabbit | 32/32 | 1073.9 | 499.6 | 34.1 / 15.7 |
+| RTX 3060 | TinyMoE | Lily | 32/32 | 1053.8 | 501.9 | 32.8 / 14.5 |
+| RTX 3060 | Qwen2.5 | France | 32/32 | 335.8 | 304.4 | 24.7 / 19.5 |
+| RTX 3060 | Qwen2.5 | Sky | 32/32 | 335.5 | 305.0 | 23.9 / 10.9 |
+| RTX 3060 | Qwen2.5 | 250 | 32/32 | 307.9 | 286.8 | 61.1 / 21.2 |
+| RTX 3060 | Qwen2.5 | 766 | 32/32 | 277.7 | 276.3 | 181.7 / 52.4 |
+| RTX 3060 | Qwen3 | France | 32/32 | 258.3 | 212.8 | 26.8 / 22.6 |
+| RTX 3060 | Qwen3 | Sky | 32/32 | 255.9 | 213.8 | 29.8 / 10.0 |
+| RTX 3060 | Qwen3 | 250 | 32/32 | 223.9 | 179.4 | 91.5 / 32.8 |
+| RTX 3060 | Qwen3 | 766 | 32/32 | 188.4 | 132.1 | 319.1 / 68.7 |
+| RTX 3060 | TinyLlama | Once | 32/32 | 189.3 | 209.9 | 36.0 / 11.0 |
+| RTX 3060 | TinyLlama | Dragon | 32/32 | 188.7 | 209.5 | 38.7 / 9.9 |
+| RTX 3060 | TinyLlama | Japan | 32/32 | 188.2 | 209.9 | 33.4 / 13.3 |
+
+### Reproduction and limits
+
+Use llama.cpp revision `4c0ad42`, greedy generation, six CPU threads,
+32 output tokens and a 1,024-token context except for Stories15M and
+Stories42M, which both use 128 slots. The new Stories checkpoints were
+quantized to Q8_0 using the reference quantizer and imported with
+`import_decoder.exe --import-llama-preserve-q8`. For all dense ARM64
+trials use `--weight-int8 1` and set `TEZZ_CPU_Q8_DOT=1`. The Stories
+rows reuse the TinyMoE Rabbit and Lily prompts and the TinyLlama Dragon
+prompt. Each model uses the same settings on all its prompts.
+
+For CUDA, use the [precision settings below](#extended-q8-verification)
+and require graph replay. The compact profile uses half-scale activations
+and FP16 KV while the reference uses FP32 KV. Original mixed Qwen2.5
+still differs at output 28 on the 766-token input. Full integer FP32 KV
+also diverges on two shorter inputs. The CPU Japan and Village continuations
+still diverge. A floating activation run matched both but changed Circle.
+TinyLlama decode and long GPU prompt latency remain open.
+
+For the two new Stories checkpoints, verify these source GGUF SHA-256
+hashes before quantizing with `llama-quantize INPUT.gguf OUTPUT.gguf Q8_0 4`.
+
+| Input | SHA-256 |
+| --- | --- |
+| Stories15M | `61b50d457809a5194818fd22e6724b456cd7bb9a6264c52c8110684c53f3704a` |
+| Stories42M v3 | `8fefb9ff39ec7549e66dd2e2122a2830e7a5744123f4232d1d5136fbf7c8707e` |
+
+The [raw measurements](../benchmarks/references/results/q8-runtime.json)
+include model hashes, prompts, generated token IDs, control runs, cache
+counters and runtime hashes. To audit the measurements offline run
+`python benchmarks/references/check_cuda_q8.py`.
+
 ## Extended Q8 verification
 
 Windows, December 15, 2026. 18 of 20 cases matched all 32 generated token IDs. TezzNative decoded faster in 15 of those 18 cases.

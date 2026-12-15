@@ -23,6 +23,8 @@ extern fn tn_dyn_tensor_tape_values(value:*char) -> *char
 extern fn tn_tensor_storage_data(storage:*char) -> *char
 extern fn tn_tensor_storage_release(storage:*char) -> int
 extern fn tn_tensor_budget_begin(host:int, cuda:int) -> int
+extern fn tn_tensor_budget_begin_profile(host:int, cuda:int, threads:int) -> int
+extern fn tn_tensor_budget_cpu_peak() -> int
 extern fn tn_tensor_budget_end(peaks:*int) -> int
 
 fn append(model:*Module, name:str, layer:*Module) -> bool:
@@ -425,6 +427,47 @@ fn test_q8_prefill(device:int) -> int:
         if data[row*64+col] != expected: ret 63
   ret 0
 
+// Cover more than the parallel pack threshold. The last block can force
+// a canonical retry after other workers have already finished their tiles.
+fn test_parallel_weight_pack(fallback:bool) -> int:
+  let blocks = 65536
+  unsafe:
+    let bytes = malloc(blocks*34)
+    defer free(bytes)
+    if bytes == 0: ret 180
+    for i = 0; i < blocks; i++:
+      bytes[i*34] = 0 as char
+      bytes[i*34+1] = 56 as char
+      bytes[i*34+2] = 127 as char
+      for k = 1; k < 32; k++: bytes[i*34+2+k] = ((i*13+k)%245-122) as char
+    if fallback: bytes[(blocks-1)*34+2] = 126 as char
+    let raw = nn.q8.create(bytes,2048,1024)
+    defer tn_dyn_tensor_free(raw)
+    let source = tn_dyn_tensor_int8_pack_q8_rows(raw,1024,2048)
+    defer tn_dyn_tensor_free(source)
+    if source == 0 || tn_tensor_budget_begin_profile(-1,-1,4) != 0: ret 181
+    let packed = tn_dyn_tensor_int8_pack_q8_profile(raw,1024,2048,1)
+    let threads = tn_tensor_budget_cpu_peak()
+    let peaks:[int;2]
+    let status = tn_tensor_budget_end(&peaks[0])
+    defer tn_dyn_tensor_free(packed)
+    if status != 0 || packed == 0: ret 182
+    if fallback && nn.model._rank(packed) != 1: ret 183
+    if str.str_eq(get_env("TEZZ_TEST_REQUIRE_TILES"),"1") != 0:
+      if threads < 2 || (!fallback && nn.model._rank(packed) != 2): ret 184
+    let restored = tn_dyn_tensor_int8_canonical(packed,1024,2048)
+    defer tn_dyn_tensor_free(restored)
+    let a = tn_dyn_tensor_tape_values(source)
+    let b = tn_dyn_tensor_tape_values(restored)
+    defer tn_tensor_storage_release(a)
+    defer tn_tensor_storage_release(b)
+    if a == 0 || b == 0: ret 185
+    let expected = tn_tensor_storage_data(a)
+    let actual = tn_tensor_storage_data(b)
+    for i = 0; i < blocks*36; i++:
+      if expected[i] != actual[i]: ret 186
+  ret 0
+
 fn test_int8_weight_layout(device:int) -> int:
   let packed_bytes:[char;1088]
   for block = 0; block < 32; block++:
@@ -731,6 +774,11 @@ fn main() -> int:
   if prefill != 0: ret prefill
   let integer = test_integer_dot(device)
   if integer != 0: ret integer
+  if device < 0:
+    let parallel = test_parallel_weight_pack(false)
+    if parallel != 0: ret parallel
+    let retry = test_parallel_weight_pack(true)
+    if retry != 0: ret retry
   let layout = test_int8_weight_layout(device)
   if layout != 0: ret layout
   ret test_affine_relu(device)
