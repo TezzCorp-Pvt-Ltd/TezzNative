@@ -110,7 +110,7 @@ plan lists the tests and fixes needed before each can join the table above.
 | Standard library and tooling | UTF-8 strings, files, paths, JSON, subprocesses, clocks, math, project commands, publishing, doctor, build tools and VS Code language support. |
 | C and Python interop | Direct executable callbacks, packed records and Linux wheel testing beyond the verified Debian targets remain open. |
 | Tensors and neural networks | Typed tensors, runtime shapes, views, autograd, optimizers, dense and convolutional layers, recurrent layers and attention. Windows ARM64 and x64 SDKs include [Direct3D 12 and DirectML matrix views](docs/RUNTIME_DEVICE_CHECKS.md#matrix-views-for-windows-accelerators). DirectML needs a matching runtime. CUDA uses a separate build. |
-| Local model inference | [Six-checkpoint Q8 comparison](docs/LOCAL_AI_VERIFICATION.md#grouped-cuda-attention). With optional CPU FP32 RMS rounding, 27 of 38 cases matched all 32 llama.cpp output IDs. TezzNative decoded faster in 22 of those 27 cases. Ten ARM64 cases and one CUDA Qwen3 case diverged. GPU first-token latency and TinyLlama decode remain open. |
+| Local model inference | [Six-checkpoint Q8 comparison](docs/LOCAL_AI_VERIFICATION.md#arm64-q8-generation-and-wide-cuda-projections). The tested profiles matched all 32 llama.cpp output IDs in 37 of 38 cases. TezzNative decoded faster in 33 of the 37 matches. CUDA Qwen3 diverged on one prompt. Long GPU prompts and TinyLlama decode remain slower. |
 | Desktop GUI | Retained Win32, X11 and Wayland interfaces, Flex and Grid, TCSS, localization, virtual grids, previews, inspection, PDF and native printing, and Direct3D 11, EGL or software composition. [GUI guide](docs/GUI_CORE.md#desktop-starter-and-tooling) |
 | TEZZOS | TEZZ KERNAL boots under x64 QEMU with UEFI, owner-enrolled Secure Boot or legacy BIOS via Limine. [TEZZFS recovery tests](docs/LANGUAGE_STABILITY.md#tezzos-boot-and-recovery) cover interrupted writes and saving again after rollback on SATA/AHCI. The 0.1.0 desktop booted on an i5-6300U, where restart failed. [0.1.1 x64 ISO](https://tezznative.org/download/tezzos/0.1.1/tezzos-x64.iso) boots into Notes and opens Terminal with F1. Restart and Intel 82540EM DHCP passed in QEMU. Physical retesting remains open. [Kernel guide](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS) |
 | NPU and speech | [Linux audio and speech checks](docs/DESKTOP_SPEECH_CHECKS.md#speech) cover file-backed playback, capture and missing devices. The default voice failed a listening check. [Windows ARM64 QNN inference](docs/RUNTIME_DEVICE_CHECKS.md#windows-qnn-recovery) supports explicit reload after a worker failure. Snapdragon HTP matched all prepared values. DirectML matched all raw values on the same three graphs. HTP rounding, speech quality and audio device coverage remain limited. |
@@ -138,11 +138,12 @@ For local servers, see [developer experience](docs/DEVELOPER_EXPERIENCE.md).
 
 ## AI and inference benchmarks
 
-Grouped attention on RTX 3060 reduced median first-token time on the
-766-token prompts from 153.1 to 143.0 ms for Qwen2.5 and from 265.0 to
-226.0 ms for Qwen3. llama.cpp reached 53.4 and 74.6 ms over loopback.
-Both prompts matched all 32 output IDs. The [paired results](docs/LOCAL_AI_VERIFICATION.md#grouped-cuda-attention)
-also cover TinyLlama and the first differing token on ten ARM64 prompts.
+The optional ARM64 Q8 generation profile matched llama.cpp on all 22
+Snapdragon X Elite cases, including ten earlier mismatches. On RTX 3060,
+15 of 16 cases matched. With 766 input tokens, Qwen2.5 decoded at 286.3
+tokens/s versus 280.7 for llama.cpp, but took 134.6 ms to emit the first
+token versus 68.1 ms over loopback. See the [profiles, timing breakdown
+and remaining gaps](docs/LOCAL_AI_VERIFICATION.md#arm64-q8-generation-and-wide-cuda-projections).
 
 These measurements characterize the tested source build and settings. See
 [methodology and hardware coverage](docs/LOCAL_AI_VERIFICATION.md),

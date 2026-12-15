@@ -182,7 +182,7 @@ def validate_additional_cpu(holdout, prior, integer, prefixes, pin):
         prefix = next((i for i in range(32) if row["generated_ids"][i] != row["reference_generated_ids"][i]), 32)
         require(row["reference_matching_prefix"] == prefix == expected, "wrong ARM64 prefix")
         native, refs = row["samples"]["tezznative"]["lru"], row["samples"]["llama_cpp"]
-        require(len(native) == len(refs) == 4, "missing CPU round")
+        require(len(native) == len(refs) == prior["runs"], "missing CPU round")
         for sample, ref in zip(native, refs):
             require(sample["device"] == -1 and sample["status"] == sample["fallback"] == 0 and
                     sample["context"] == prior["context"] and sample["prompt_tokens"] == ref["prompt_n"] == len(row["prompt_ids"]) and
@@ -511,6 +511,98 @@ def check_attention(folder, pins):
     print("Verified grouped CUDA prefill and replay rankings. 27/38 exact, 22/27 faster.")
 
 
+def check_execution(folder, pins):
+    trial = json.loads((folder / "q8-execution.json").read_text())
+    old_cpu = json.loads((folder / "q8-prefill.json").read_text())
+    old_gpu = json.loads((folder / "q8-attention.json").read_text())
+    binaries = {
+        "arm64": {
+            "generate.exe": "6f5c77d1ef09fe01d6aa47d3033f577b790a1747c00d3ae8f48db2bd15bf711b",
+            "tzcpu.dll": "fe7e3edcf717bd8304c4f14c5c25902031afaae6045936b4adb3f41ec08d6a4c",
+            "tnrt.dll": "46c3f99b97cf8d715054db237a1c0c9c0fa4a4d1060921a4501bab6e91f79fb1"
+        },
+        "x64": {
+            "generate.exe": "c32d5b061bbecc7c49344772731a71b90531535c1138caffb8e43269a57d4cf6",
+            "tzcpu.dll": "e738946623fa7955bdfad91ac1ab689d1e03e845e854c1299be23fc4d6cc1d61",
+            "tzgpu.dll": "32532f6123e143ef2722573ff1cf82501e595f329851ad151061af69ddecd0df",
+            "tnrt.dll": "73cffb46af7be7d5637299ec5a5bcc1a391a9c0c831e09354144bef78fa64adf"
+        }
+    }
+    check_pinned_profiles(trial, pins, binaries)
+    require(trial["arm64"]["cpu_generation_q8"] is True and
+            trial["control_runtime"] == old_gpu["x64"]["runtime"], "wrong generation runtime")
+    seen = set()
+    matched = faster = 0
+
+    def count(group, row):
+        nonlocal matched, faster
+        key = group["device"], group["model_sha256"], row["prompt"]
+        require(key not in seen, "duplicate decoder case")
+        seen.add(key)
+        ids, reference = row["generated_ids"], row["reference_generated_ids"]
+        require(len(ids) == len(reference) == 32, "missing output IDs")
+        prefix = next((i for i in range(32) if ids[i] != reference[i]), 32)
+        require(row["reference_matching_prefix"] == prefix, "incorrect matching prefix")
+        if prefix == 32:
+            matched += 1
+            faster += row["tezznative"]["decode_tokens_per_second"] > row["llama_cpp"]["decode_tokens_per_second"]
+
+    for group in (trial["arm64"]["qwen2"], trial["arm64"]["llama"], trial["x64"]["llama"]):
+        for row in group["results"]:
+            count(group, row)
+    for name in ("additional_arm64", "stories15", "stories42", "15", "42", "qwen"):
+        baseline = old_cpu[name] if name in old_cpu else old_cpu["extra"]["f32"][name]
+        group = trial["cpu"][name]
+        require(group["cpu_generation_q8"] is True and group["cpu_generation_rms_f32"] is True,
+                "missing CPU arithmetic profile")
+        expected = [[row["prompt"], row["prompt_ids"]] + [row["reference_generated_ids"]] * 2
+                    for row in baseline["results"]]
+        validate_additional_cpu(group, baseline, True, (32,) * len(expected),
+                                hashlib.sha256(json.dumps(expected).encode()).hexdigest())
+        for row in group["results"]:
+            count(group, row)
+
+    for name in ("compact", "qwen3", "tinyllama"):
+        baseline = old_gpu[name]
+        group = trial[name]
+        tiny = name == "tinyllama"
+        expected = baseline["results"] + [old_gpu["paired"][name]["results"][-1]]
+        expected_flags = dict(baseline["cuda_flags"], TEZZ_CUDA_Q8_WIDE_FFN="1" if tiny else None)
+        if tiny:
+            expected_flags["TEZZ_CUDA_Q8_MMA"] = "1"
+        require(group["cuda_flags"] == expected_flags and group["prefill_rows"] == 1024 and
+                group["alternate_profile"] == ("control" if tiny else None), "wrong CUDA profile")
+        for key in ("model_sha256", "device", "llama_cpp_version", "threads", "context", "runs",
+                    "tezznative_cuda_vram_percent", "require_cuda_graph", "reference_flash_attention",
+                    "weight_int8", "tezznative_kv", "reference_kv"):
+            require(group[key] == baseline[key], f"changed CUDA setting: {key}")
+        by_prompt = {row["prompt"]: row for row in expected}
+        for row in group["results"]:
+            require(row["prompt"] in by_prompt, "unexpected CUDA prompt")
+            other = by_prompt.pop(row["prompt"])
+            for key in ("prompt_ids", "reference_generated_ids", "generated_ids", "diagnostic"):
+                require(row.get(key) == other.get(key), f"changed CUDA continuation: {key}")
+            if tiny:
+                check_control_samples(row, len(row["prompt_ids"]), group)
+            else:
+                check_samples(row, len(row["prompt_ids"]), 1024)
+            count(group, row)
+        require(not by_prompt, "missing CUDA case")
+
+    require((len(seen), matched, faster) == (38, 37, 33), "wrong decoder totals")
+    print(f"Q8 generation verified. {matched}/38 exact, {faster}/{matched} faster.")
+    holdout_pins = {
+        "15": "1c6d51ffae44a8f642c77c50a44d096e66625f2bf3589cb1cb284cf3142d736e",
+        "42": "cbeba887059a8f88c976eaaada2fd221dc6f418d1e0256234b71af7edf489573",
+        "qwen": "ad5929aa06a78ed4e644b5ea1e2885fd25aec1c4c5f03df87874bf7886feed0d"
+    }
+    for name, pin in holdout_pins.items():
+        extra = trial["holdout"][name]
+        baseline = dict(old_cpu["extra"]["f32"][name], runs=2)
+        require(extra["cpu_generation_q8"] is True, "missing ARM64 holdout profile")
+        validate_additional_cpu(extra, baseline, True, (32,) * 4, pin)
+
+
 def main():
     pins = json.loads((HERE / "gguf-pins.json").read_text())
     folder = HERE / "results"
@@ -537,6 +629,7 @@ def main():
     check_runtime(folder, pins)
     check_prefill(folder, pins)
     check_attention(folder, pins)
+    check_execution(folder, pins)
     longer = json.loads((folder / "cuda-q8-128.json").read_text())
     check_pair(qwen["sha256"], longer, prompts, 128, 5)
     for short, long, right in zip(dense[0]["results"][:2], longer["results"], current["qwen2"]["results"],

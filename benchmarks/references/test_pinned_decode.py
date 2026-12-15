@@ -99,13 +99,14 @@ class PinnedDecodeTests(unittest.TestCase):
 
     def test_q8_presets_reproduce_recorded_precision(self):
         trials = json.loads((verifier.HERE / "results/q8-extended.json").read_text())
-        for name, key in (("mixed", "mixed"), ("mixed-mma", "qwen3"),
+        for name, key in (("mixed", "mixed"), ("mixed-mma", "qwen3"), ("wide-mma", "qwen3"),
                           ("integer", "integer"), ("compact", "compact")):
             with self.subTest(profile=name), patch.dict(os.environ, {}, clear=True):
                 args = SimpleNamespace(cuda_q8_profile=name, device="cuda", archive="test.tnmodel",
                                        weight_int8=False, kv_fp16=False, prefill_rows=None)
                 compare_moe.configure_q8(args)
-                self.assertEqual(dict(os.environ), trials[key]["cuda_flags"])
+                flags = dict(trials[key]["cuda_flags"], TEZZ_CUDA_Q8_WIDE_FFN="1" if name == "wide-mma" else "0")
+                self.assertEqual(dict(os.environ), flags)
                 self.assertEqual(args.prefill_rows, trials[key]["prefill_rows"])
                 self.assertEqual(args.kv_fp16, trials[key]["tezznative_kv"] == "f16")
                 args.device = "cpu"
@@ -148,7 +149,8 @@ class PinnedDecodeTests(unittest.TestCase):
         folder = verifier.HERE / "results"
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             staging = Path(tmp)
-            (staging / control).write_bytes((folder / control).read_bytes())
+            for dependency in (control,) if isinstance(control, str) else control:
+                (staging / dependency).write_bytes((folder / dependency).read_bytes())
             target = staging / name
             source = (folder / name).read_bytes()
             target.write_bytes(source)
@@ -185,6 +187,18 @@ class PinnedDecodeTests(unittest.TestCase):
             ("paired/compact/results/0/tezznative_alternate/first_token_ns", 0),
             ("paired/qwen3/results/0/samples/tezznative/lru/0/fallback", 1),
             ("paired/tinyllama/results/0/generated_ids/1", -1),
+        ))
+
+    def test_execution_evidence(self):
+        self.check_evidence("q8-execution.json", ("q8-prefill.json", "q8-attention.json"),
+                            check_cuda_q8.check_execution, (
+            ("arm64/qwen2/cpu_generation_q8", False),
+            ("cpu/15/results/2/generated_ids/3", -1),
+            ("cpu/42/results/0/tezznative/decode_tokens_per_second", 0),
+            ("holdout/qwen/results/1/reference_generated_ids/2", -1),
+            ("tinyllama/cuda_flags/TEZZ_CUDA_Q8_WIDE_FFN", "0"),
+            ("tinyllama/results/1/tezznative_alternate/first_token_ns", 0),
+            ("qwen3/results/2/reference_matching_prefix", 32),
         ))
 
     def test_divergence_replay(self):

@@ -15,6 +15,7 @@ import "nn.model_replication"
 import "nn.model_state"
 
 extern fn tn_dyn_tensor_read_shape(t:*char, dims:*int) -> int
+extern fn tn_dyn_tensor_generation_swiglu(gate:*char, up:*char) -> *char
 extern fn tn_dyn_tensor_apply(op:int, dtype:int, a:*char, b:*char, c:*char) -> *char
 extern fn tn_dyn_tensor_nf4_linear(input:*char, packed:*char, bias:*char) -> *char
 extern fn tn_dyn_tensor_q8_linear(input:*char, packed:*char, bias:*char, inputs:int) -> *char
@@ -363,6 +364,17 @@ fn _decoder_block(module:*Module, input:*char, mask:AttentionMask, first:int) ->
   defer tn_dyn_tensor_free(attention)
   ret _decoder_residual(module,input,attention)
 
+fn _decoder_swiglu(module:*Module, gate:*char, up:*char) -> *char:
+  if !nn.model_state.is_training(module):
+    let fused = tn_dyn_tensor_generation_swiglu(gate,up)
+    if fused != 0: ret fused
+  let none = 0 as *char
+  let sigmoid = _decoder_op(module,MODEL_SIGMOID,gate,none)
+  defer tn_dyn_tensor_free(sigmoid)
+  let silu = _decoder_op(module,MODEL_MUL,gate,sigmoid)
+  defer tn_dyn_tensor_free(silu)
+  ret _decoder_op(module,MODEL_MUL,silu,up)
+
 fn _decoder_residual(module:*Module, input:*char, attention:*char) -> *char:
   let none = 0 as *char
   if attention == 0 || (nn.model_state.is_training(module) && nn.model_state._experts(module) != 0): ret none
@@ -380,11 +392,7 @@ fn _decoder_residual(module:*Module, input:*char, attention:*char) -> *char:
   defer tn_dyn_tensor_free(gate)
   defer tn_dyn_tensor_free(up)
   if gate == 0 || up == 0: ret none
-  let sigmoid = _decoder_op(module,MODEL_SIGMOID,gate,none)
-  defer tn_dyn_tensor_free(sigmoid)
-  let silu = _decoder_op(module,MODEL_MUL,gate,sigmoid)
-  defer tn_dyn_tensor_free(silu)
-  let hidden = _decoder_op(module,MODEL_MUL,silu,up)
+  let hidden = _decoder_swiglu(module,gate,up)
   defer tn_dyn_tensor_free(hidden)
   let output = _decoder_child(module,"down",hidden)
   defer tn_dyn_tensor_free(output)

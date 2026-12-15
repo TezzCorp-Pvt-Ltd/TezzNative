@@ -299,6 +299,13 @@ time on the repeated 766-token prompts fell to 143.0 ms for Qwen2.5 and
 decoded faster. Ten ARM64 cases and the new CUDA Qwen3 Observatory case
 diverged. GPU first-token latency and TinyLlama throughput remain open.
 
+The [ARM64 Q8 generation rerun](LOCAL_AI_VERIFICATION.md#arm64-q8-generation-and-wide-cuda-projections)
+matched all 22 CPU continuations with one arithmetic profile. Combined
+with 15 of 16 CUDA matches, 37 of 38 cases matched llama.cpp and 33 of
+those decoded faster. Twelve additional ARM64 checks matched separately.
+CUDA Qwen3 still diverges at output 2 on Observatory. Long GPU prompts
+and all four TinyLlama decode cases still trail the reference.
+
 ## TEZZOS boot and recovery
 
 A user booted the 0.1.0 x64 image via UEFI on an Intel i5-6300U laptop.

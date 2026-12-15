@@ -296,6 +296,13 @@ time on the repeated 766-token prompts fell to 143.0 ms for Qwen2.5 and
 decoded faster. Ten ARM64 cases and the new CUDA Qwen3 Observatory case
 diverged. GPU first-token latency and TinyLlama throughput remain open.
 
+The [ARM64 Q8 generation rerun](LOCAL_AI_VERIFICATION.md#arm64-q8-generation-and-wide-cuda-projections)
+matched all 22 CPU continuations with one arithmetic profile. Combined
+with 15 of 16 CUDA matches, 37 of 38 cases matched llama.cpp and 33 of
+those decoded faster. Twelve additional ARM64 checks matched separately.
+CUDA Qwen3 still diverges at output 2 on Observatory. Long GPU prompts
+and all four TinyLlama decode cases still trail the reference.
+
 #### Follow-up performance checks
 
 - [x] Match the 766-token Qwen2.5 case on CUDA and preserve the three
@@ -313,8 +320,11 @@ diverged. GPU first-token latency and TinyLlama throughput remain open.
   candidates at the first difference.
 - [ ] Bring GPU first-token latency below the matched reference for both
   long Qwen inputs. Measure the effect on peak workspace.
-- [ ] Close the TinyLlama throughput gap and match the remaining ARM64
-  continuations with a single configuration.
+- [x] Match all ten remaining ARM64 continuations with a single arithmetic
+  profile and check twelve additional cases.
+- [ ] Match the CUDA Qwen3 Observatory continuation while retaining the
+  other four Qwen3 matches.
+- [ ] Close the TinyLlama throughput gap across all four matched prompts.
 
 The [pinned comparisons](LOCAL_AI_VERIFICATION.md#pinned-decoder-checks)
 cover both GGUF tokenizers, the Qwen archive and the metadata for each model.

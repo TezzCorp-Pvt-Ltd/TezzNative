@@ -1,5 +1,75 @@
 # Local AI verification
 
+## ARM64 Q8 generation and wide CUDA projections
+
+December 15, 2026. We repeated the 38 cases from the [grouped attention
+comparison](#grouped-cuda-attention) with the same prompt IDs and reference
+continuations. An exact match requires all 32 greedy output IDs. The speed
+comparison counts only exact matches.
+
+| Windows device | Exact matches | Higher median decode rate than llama.cpp |
+| --- | ---: | ---: |
+| Snapdragon X Elite | 22/22 | 22/22 |
+| RTX 3060 12 GB | 15/16 | 11/15 |
+| Combined | 37/38 | 33/37 |
+
+All ten earlier CPU mismatches now match. We also ran four new prompts
+each on Stories15M, Stories42M and Qwen2.5 on ARM64. All 12 matched and
+decoded faster in two-round tests. These are separate from the main table.
+
+### Reproduce the profiles
+
+Download the standalone [Windows ARM64 CPU](https://tezznative.org/download/language-stability/q8-execution-20261215/tezznative-q8-win-arm64.zip)
+or [Windows x64 CUDA](https://tezznative.org/download/language-stability/q8-execution-20261215/tezznative-q8-win-x64.zip)
+decoder and [checksums](https://tezznative.org/download/language-stability/q8-execution-20261215/release.json).
+Each archive includes instructions. Supply the matching GGUF and Visual C++
+runtime. CUDA also needs CUDA 13 cuBLAS. The [raw results](../benchmarks/references/results/q8-execution.json)
+record the model hashes, input and output IDs, configurations and timings.
+Run `python benchmarks/references/check_cuda_q8.py` from the repository root
+to check the saved comparisons offline.
+
+- On ARM64 with dot-product support, enable `TEZZ_CPU_Q8_DOT=1`,
+  `TEZZ_CPU_GENERATION_RMS_F32=1` and `TEZZ_CPU_GENERATION_Q8=1`.
+  Use `--weight-int8 1` for dense Q8_0 weights. TinyMoE uses raw expert
+  weights. The new profile rounds activation scales to half precision and
+  aligns dot-product accumulation with the single-row and paired-row
+  paths in the Windows reference build. It also adjusts rotary phases,
+  attention accumulation and SwiGLU evaluation during generation. The
+  profile is opt-in because arithmetic changes can change continuations.
+- In `benchmarks/references/compare_moe.py`, use the compact profile for
+  Qwen2.5, mixed MMA for Qwen3, and `--cuda-q8-profile wide-mma` for
+  TinyLlama. The latter enables `TEZZ_CUDA_Q8_WIDE_FFN=1`. Sixteen lanes
+  share a wide feed-forward dot product, changing its reduction order.
+  The device test checks partial output blocks and compares results to an
+  independent scalar calculation.
+
+### RTX 3060 long prompts
+
+Each pair gives TezzNative followed by llama.cpp at revision `4c0ad42`.
+The main comparisons use six host threads and four measured rounds after
+warm-up. First-token time includes loopback for llama.cpp. Decode measures
+the remaining 31 intervals. A higher median alone does not establish a
+repeatable lead. For example, the 438-token Qwen2.5 run differed by only
+0.5 tokens/s.
+
+| Model | Input tokens | First token (ms) | Decode (tokens/s) | Matching IDs |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen2.5 | 766 | 134.6 / 68.1 | 286.3 / 280.7 | 32/32 |
+| Qwen3 | 766 | 212.3 / 65.5 | 190.5 / 139.1 | 32/32 |
+| TinyLlama | 768 | 263.6 / 78.0 | 173.1 / 192.0 | 32/32 |
+
+TinyLlama's first token improved from 366.0 ms in the earlier mixed run.
+With MMA enabled, the previous executable took 264.0 ms on the same
+prompt. The wide kernel therefore explains little of the latency change.
+Against that paired executable, the four decode rates changed from
+195.9 to 198.9, 195.5 to 195.4, 194.9 to 198.1 and 171.0 to 173.1
+tokens/s. All four still trail llama.cpp.
+
+On the 438-token Qwen3 Observatory prompt, CUDA produced ID 334 at
+output position 2 where llama.cpp produced 1249. The report includes
+the reference rankings. This divergent case is excluded from speed wins.
+The data do not establish a consistent advantage across models or devices.
+
 ## Grouped CUDA attention
 
 December 15, 2026. On the RTX 3060, TezzNative now processes four adjacent
