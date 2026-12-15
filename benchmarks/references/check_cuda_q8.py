@@ -284,6 +284,10 @@ def check_runtime(folder, pins):
         settings = dict(trial["arm64"]["qwen2"], context=128, model_sha256=model)
         validate_additional_cpu(trial[key], settings, True, prefixes, pin)
 
+    check_runtime_cases(trial, previous, ("compact", "qwen3"), (26, 20, 16))
+
+
+def check_runtime_cases(trial, previous, paired_gpu, totals):
     for name in ("compact", "qwen3", "tinyllama", "integer", "mixed"):
         current, prior = trial[name], previous[name]
         require(not current["weight_int8"] and not current["cpu_q8_dot"], "wrong GPU weight profile")
@@ -320,28 +324,32 @@ def check_runtime(folder, pins):
                     "unexpected CPU timing")
             validate_medians(row, samples, refs, summary=summary)
 
-    for name in ("compact", "qwen3"):
+    for name in paired_gpu:
         pair = trial["paired"][name]
         require(pair["alternate_profile"] == "control", "missing control decoder")
         for key in ("model_sha256", "cuda_flags", "tezznative_kv", "reference_kv", "runs",
                     "prefill_rows", "llama_cpp_version", "device", "context", "threads",
                     "tezznative_cuda_vram_percent", "require_cuda_graph", "reference_flash_attention"):
             require(pair[key] == trial[name][key], f"paired settings drift: {key}")
-        row, = pair["results"]
-        for key in ("prompt", "prompt_ids", "generated_ids", "reference_generated_ids",
-                    "reference_matching_prefix"):
-            require(row[key] == trial[name]["results"][-1][key], f"paired sequence drift: {key}")
-        check_samples(row, 766, 1024)
-        control = row["samples"]["tezznative"]["control"]
-        require(len(control) == 4, "missing paired control")
-        for sample in control:
-            validate_graph(sample, 31)
-            require(sample["device"] == sample["status"] == sample["fallback"] == 0 and
-                    sample["context"] == 1024 and sample["prompt_tokens"] == 766 and
-                    sample["prefill_chunks"] == 1 and sample["generated"] == 32 and
-                    0 < sample["first_token_ns"] < sample["elapsed_ns"] and
-                    0 < sample["cuda_tensor_peak"] <= sample["cuda_tensor_limit"], "bad control")
-        validate_medians(row, control, row["samples"]["llama_cpp"], summary="tezznative_alternate")
+        expected = trial[name]["results"]
+        if name != "tinyllama":
+            expected = expected[-1:]
+        for row, baseline in zip(pair["results"], expected, strict=True):
+            count = len(baseline["prompt_ids"])
+            for key in ("prompt", "prompt_ids", "generated_ids", "reference_generated_ids",
+                        "reference_matching_prefix"):
+                require(row[key] == baseline[key], f"paired sequence drift: {key}")
+            check_samples(row, count, pair['prefill_rows'] or 256)
+            control = row["samples"]["tezznative"]["control"]
+            require(len(control) == 4, "missing paired control")
+            for sample in control:
+                validate_graph(sample, 31)
+                require(sample["device"] == sample["status"] == sample["fallback"] == 0 and
+                        sample["context"] == 1024 and sample["prompt_tokens"] == count and
+                        sample["prefill_chunks"] == 1 and sample["generated"] == 32 and
+                        0 < sample["first_token_ns"] < sample["elapsed_ns"] and
+                        0 < sample["cuda_tensor_peak"] <= sample["cuda_tensor_limit"], "bad control")
+            validate_medians(row, control, row["samples"]["llama_cpp"], summary="tezznative_alternate")
 
     rows = [row for group in (trial["arm64"]["qwen2"], trial["arm64"]["llama"], trial["x64"]["llama"],
                               trial["additional_arm64"], trial["stories15"], trial["stories42"],
@@ -349,8 +357,64 @@ def check_runtime(folder, pins):
     matches = [row for row in rows if row["generated_ids"] == row["reference_generated_ids"]]
     wins = sum(row["tezznative"]["decode_tokens_per_second"] > row["llama_cpp"]["decode_tokens_per_second"]
                for row in matches)
-    require((len(rows), len(matches), wins) == (26, 20, 16), "published Q8 summary mismatch")
-    print(f"Q8 runtime verified. {len(matches)}/{len(rows)} exact matches, {wins} faster matched decodes.")
+    require((len(rows), len(matches), wins) == totals, "published Q8 summary mismatch")
+    print(f"Q8 verified. {len(matches)}/{len(rows)} exact matches, {wins} faster matched decodes.")
+
+
+def check_prefill(folder, pins):
+    previous = json.loads((folder / "q8-runtime.json").read_text())
+    trial = json.loads((folder / "q8-prefill.json").read_text())
+    binaries = {
+        "arm64": {
+            "generate.exe": "ed3a4692309f043168de523ce2ca063dba88cf6a51eaeb53b2a7d7a531924436",
+            "tzcpu.dll": "fe7e3edcf717bd8304c4f14c5c25902031afaae6045936b4adb3f41ec08d6a4c",
+            "tnrt.dll": "caaf00cf04519d1f8c7c188cb37337503e88479fafd1fc697b05e555c2d15fc8"
+        },
+        "x64": {
+            "generate.exe": "78314613cf06489c6b5a458ba3ae1f6a639e14ba8ae532bb28e6cc9377ac407b",
+            "tzcpu.dll": "d7a3e43828196e249354b898b7ba427f7902984299919ef09063a311c4c8fb71",
+            "tzgpu.dll": "acece902b148480e235d6f621fa0f3708a2a271a0d8ecf46945a63e4aceb7ad8",
+            "tnrt.dll": "e14db1ad977746a26fe9118262afd51d288453bc08c07e5add48b49471b17a6e"
+        }
+    }
+    check_pinned_profiles(trial, pins, binaries)
+    require(trial["arm64"]["cpu_generation_rms_f32"] is True, "missing RMS profile")
+    for name in ("sky", "dragon"):
+        require(trial["paired"][name]["cpu_generation_rms_f32"] is True, "wrong paired RMS profile")
+    check_runtime_cases(trial, previous, ("compact", "qwen3", "tinyllama"), (26, 22, 19))
+    sequences = (
+        ('additional_arm64', (7, 32, 5), "1f88d0f1e021291b215a9275027099489442ec58a50e26366155de0e1af436b6"),
+        ('stories15', (13, 17, 32), "9d0c051e7b4494bc3af10234c087c3524753259f44b042c40f4dc01f16152b03"),
+        ('stories42', (32, 32, 32), "d59d6f086a81f396e5dae33b94238c47e1bee9cd6ce38f50f848253913dc0aad"),
+        ('default/15', (15, 32, 11), "47315200182af43cbee03c17daa9df664acea70f1e2ab8d674d90a86151b8ef6"),
+        ('default/42', (32, 32, 30), "13d3e409543044f3c7c4f5988ba098b28c6c27d4b6ec681d8d558dbd3a6c1902"),
+        ('default/qwen', (31, 11, 23), "45e04846759e3bf499b41ad3a63277e04db1301ed5ad4d6e5561ba5de5ca79a5"),
+        ('f32/15', (15, 14, 11), "b6de4372be4580300e98cc009fad5e128d1c4dfbcb23ef295580b997edbf8f49"),
+        ('f32/42', (32, 32, 30), "13d3e409543044f3c7c4f5988ba098b28c6c27d4b6ec681d8d558dbd3a6c1902"),
+        ('f32/qwen', (12, 32, 23), "6f26175c9f11a15e65a712b01785c576e1e5f62606bc69915bc081b9d4744b35"),
+    )
+    for name, prefixes, digest in sequences:
+        profile, _, model = name.partition("/")
+        if model:
+            case = trial["extra"][profile][model]
+            parent = trial["arm64"]["qwen2"] if model == "qwen" else trial["stories" + model]
+            settings = dict(parent, context=128)
+            for row, other in zip(case["results"], trial["extra"]["default"][model]["results"], strict=True):
+                for key in ("prompt", "prompt_ids", "reference_generated_ids"):
+                    require(row[key] == other[key], "unmatched ARM64 holdout")
+        else:
+            case = trial[name]
+            settings = previous[name]
+        require(case["cpu_generation_rms_f32"] is (profile != "default"), "wrong RMS setting")
+        validate_additional_cpu(case, settings, True, prefixes, digest)
+
+    for profile in ("default", "f32"):
+        rows = [row for model in ("15", "42", "qwen") for row in trial["extra"][profile][model]["results"]]
+        exact = [row for row in rows if row["generated_ids"] == row["reference_generated_ids"]]
+        require(len(rows) == 9 and len(exact) == 3, "wrong extra prompt agreement")
+        if profile == "f32":
+            require(sum(row["tezznative"]["decode_tokens_per_second"] > row["llama_cpp"]["decode_tokens_per_second"]
+                        for row in exact) == 2, "wrong extra prompt win count")
 
 
 def main():
@@ -377,6 +441,7 @@ def main():
     check_mixed(folder, pins, dense)
     check_extended(folder, pins)
     check_runtime(folder, pins)
+    check_prefill(folder, pins)
     longer = json.loads((folder / "cuda-q8-128.json").read_text())
     check_pair(qwen["sha256"], longer, prompts, 128, 5)
     for short, long, right in zip(dense[0]["results"][:2], longer["results"], current["qwen2"]["results"],

@@ -285,12 +285,14 @@ An exact-fit nine-token CUDA request replayed three graph steps and used
 196,608 KV bytes. An eight-token limit stopped both devices before allocation. A tight host
 budget returned a memory error before emitting output. An automatic run
 with a one-byte CUDA budget retried on CPU without duplicating tokens.
-The [Q8 runtime comparison](LOCAL_AI_VERIFICATION.md#q8-runtime-comparison)
-uses Snapdragon X Elite and RTX 3060. Across six checkpoints, 20 of 26 cases matched all 32 output IDs. TezzNative decoded faster in 16 of those 20 cases.
-The compact CUDA profile matches the Qwen2.5 continuation on all four
-prompts. The mixed profile still diverges at output 28 on the longest
-input. Open issues include ARM64 token agreement on Qwen2.5 and Stories,
-GPU first-token latency and TinyLlama throughput.
+The [Q8 prefill and continuation tests](LOCAL_AI_VERIFICATION.md#q8-prefill-and-continuations)
+cover Snapdragon X Elite and RTX 3060. Across six checkpoints, 22 of the
+original 26 cases matched all 32 output IDs and 19 decoded faster. Including
+nine new ARM64 cases, 25 of 35 matched and 21 matched cases decoded faster.
+The optional CPU FP32 RMS profile restored two Stories42M continuations.
+Four original and six new ARM64 cases still diverge. Compact CUDA Qwen2.5
+matched all four prompts. Mixed Qwen2.5 diverged at output 28 on the
+longest input. GPU first-token latency and TinyLlama throughput remain open.
 
 ## TEZZOS boot and recovery
 

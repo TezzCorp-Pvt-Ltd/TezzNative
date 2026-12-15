@@ -152,11 +152,15 @@ def validate_report(report, pins, *, record=None):
             "wrong integer profile")
     mixed = report.get("cuda_mixed", False)
     dot = report.get("cpu_q8_dot", False)
+    rms = report.get("cpu_generation_rms_f32", False)
+    require(type(rms) is bool and (not rms or not cuda) and
+            all(report[arch].get("cpu_generation_rms_f32", False) is rms for arch in ("qwen2", "llama")),
+            "inconsistent CPU generation RMS profile")
     require(type(mixed) is bool and type(dot) is bool and
             (not mixed or (cuda and not report["cuda_integer"])) and (not dot or not cuda),
             "incompatible Q8 profile")
     if record is not None:
-        require(not mixed and not dot, "historical report cannot change precision")
+        require(not mixed and not dot and not rms, "historical report cannot change precision")
         require(record == ("integer" if report["cuda_integer"] else report["profile"]),
                 "report does not match published profile")
         require(report["runtime"] == pins["published_runtime"][report["profile"]], "wrong runtime hashes")
@@ -328,6 +332,7 @@ def main():
     report["cuda_integer"] = args.cuda_integer
     report["cuda_mixed"] = args.cuda_mixed
     report["cpu_q8_dot"] = args.cpu_q8_dot
+    report["cpu_generation_rms_f32"] = args.device == "cpu" and os.environ.get("TEZZ_CPU_GENERATION_RMS_F32") == "1"
     os.environ["TEZZ_CPU_Q8_DOT"] = "1" if args.cpu_q8_dot else "0"
     for arch, path in (("qwen2", args.qwen2), ("llama", args.tinymoe)):
         command = [sys.executable, HERE / "compare_moe.py", "--generate", args.generate,

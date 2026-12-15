@@ -1,5 +1,122 @@
 # Local AI verification
 
+## Q8 prefill and continuations
+
+December 15, 2026. With the optional CPU rounding profile and the compact
+Qwen2.5 CUDA profile, **22 of 26** cases matched all 32 llama.cpp output
+IDs on the original suite. TezzNative decoded faster in **19** of those
+22. Nine additional ARM64 cases brought the total to **25 of 35** exact
+matches and **21** faster matched decodes. The other ten outputs diverged.
+These results do not establish consistent superiority across models.
+
+### Time to first token on RTX 3060
+
+Each pair used the [previous package](#q8-runtime-comparison) and the
+candidate in alternating order, with four measured rounds after warmup.
+Both returned the same 32 IDs as llama.cpp on the 766-token prompts.
+The TezzNative clock starts after loading the model. The llama.cpp clock
+includes the loopback server request. Neither measures cold startup.
+
+| Model | Previous ms | Current ms | Reduction | llama.cpp ms | Peak generation tensors, previous to current MB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen2.5 | 180.1 | 153.8 | 14.6% | 52.6 | 108.8 to 110.2 |
+| Qwen3 | 321.2 | 267.0 | 16.9% | 77.4 | 274.7 to 276.1 |
+
+The CUDA forward pass computes one pair of rotary coefficients for up
+to eight heads on long FP32 inputs. Generation with both the prompt
+and chunk size above 256 tokens can retain up to 160 MiB of released
+buffers, up from 32 MiB. This is a reuse limit. The allocator still
+charges retained buffers to the request and can reclaim them under
+memory pressure. The 95% VRAM cap remains in force.
+
+### Paired decode throughput
+
+| Model and prompt | Previous tok/s | Current tok/s | llama.cpp tok/s |
+| --- | ---: | ---: | ---: |
+| ARM64 Qwen2.5 Sky | 95.6 | 97.6 | 89.2 |
+| ARM64 Stories42M Dragon | 732.4 | 758.0 | 681.6 |
+| RTX 3060 TinyLlama Once | 188.7 | 190.2 | 210.0 |
+| RTX 3060 TinyLlama Dragon | 188.6 | 189.9 | 210.1 |
+| RTX 3060 TinyLlama Japan | 188.9 | 189.9 | 209.4 |
+| RTX 3060 Qwen2.5 766 | 277.5 | 274.9 | 274.1 |
+| RTX 3060 Qwen3 766 | 188.0 | 187.7 | 132.0 |
+
+Smaller CUDA blocks distribute wide gate/up projections across more
+blocks. Wide paired down projections read common activations directly.
+The TinyLlama difference from the previous build is under 1% and may be
+within run-to-run variation. The long-prompt changes improved first-token
+time while the paired Qwen decode rates dipped slightly.
+
+### ARM64 rounding and new prompts
+
+Set `TEZZ_CPU_GENERATION_RMS_F32=1` for the CPU results in this section.
+The setting applies inside the generation workspace. It rounds each
+square, reciprocal RMS and normalized value to FP32, sums in FP64 and
+retries the general path if the denominator falls outside normal FP32
+range. Leaving it unset reproduced all 11 original dense continuations
+from the previous package. The opt-in profile recovered Rabbit and Lily
+on Stories42M. Village diverged at output 6 instead of 18.
+
+The additional prompts used 128 context slots and the same three models
+with and without the option. Entries show the number of consecutive
+matching IDs before the first difference, default / opt-in, out of 32.
+
+| Prompt | Stories15M | Stories42M | Qwen2.5 |
+| --- | ---: | ---: | ---: |
+| It was raining outside, so | 15 / 15 | 32 / 32 | 31 / 12 |
+| When the sun rose over the hill, | 32 / 14 | 32 / 32 | 11 / 32 |
+| The first thing I learned about | 11 / 11 | 30 / 30 | 23 / 23 |
+
+Each profile matched three of nine new cases. The opt-in profile
+matched Qwen2.5 on the hill prompt but lost that match on Stories15M.
+Only the opt-in runs count toward the expanded total, using one setting
+for every ARM64 case.
+
+### Original suite rerun
+
+Separate from the paired tests, these medians cover four runs after
+warmup. Rates count 31 intervals after the first token. Follow the
+[previous setup](#reproduction-and-limits) with the CPU option above.
+The compact profile uses FP16 KV on CUDA and FP32 KV on llama.cpp.
+Mixed Qwen2.5 still diverges at output 28 on the long input. The integer
+FP32 KV profile diverges on two shorter prompts. The alternate CUDA
+profiles are recorded separately and excluded from the totals.
+
+| Device | Model | Prompt | Matching prefix | TezzNative tok/s | llama.cpp tok/s | First token ms, TezzNative / llama.cpp |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| X Elite | Qwen2.5 | France | 32/32 | 98.3 | 87.3 | 30.7 / 53.0 |
+| X Elite | Qwen2.5 | Sky | 32/32 | 97.9 | 87.1 | 41.5 / 44.3 |
+| X Elite | Qwen2.5 | Japan | 7/32 | 96.2 | 88.7 | 31.0 / 56.0 |
+| X Elite | Qwen2.5 | Circle | 32/32 | 96.5 | 88.2 | 43.5 / 80.4 |
+| X Elite | Qwen2.5 | Village | 5/32 | 96.7 | 88.7 | 49.1 / 43.6 |
+| X Elite | TinyMoE | Rabbit | 32/32 | 699.7 | 641.6 | 14.5 / 29.0 |
+| X Elite | TinyMoE | Lily | 32/32 | 703.9 | 634.0 | 13.2 / 15.0 |
+| X Elite | Stories15M | Rabbit | 13/32 | 2211.0 | 1190.5 | 4.4 / 10.3 |
+| X Elite | Stories15M | Lily | 17/32 | 2207.4 | 1215.8 | 4.8 / 12.1 |
+| X Elite | Stories15M | Dragon | 32/32 | 2224.8 | 1201.9 | 3.9 / 16.3 |
+| X Elite | Stories42M | Rabbit | 32/32 | 747.5 | 681.6 | 8.9 / 18.3 |
+| X Elite | Stories42M | Lily | 32/32 | 756.1 | 685.8 | 10.5 / 11.6 |
+| X Elite | Stories42M | Dragon | 32/32 | 741.2 | 656.8 | 7.2 / 16.3 |
+| RTX 3060 | TinyMoE | Rabbit | 32/32 | 1080.5 | 450.5 | 35.5 / 28.3 |
+| RTX 3060 | TinyMoE | Lily | 32/32 | 1046.0 | 448.9 | 34.1 / 33.1 |
+| RTX 3060 | Qwen2.5 | France | 32/32 | 336.3 | 303.4 | 21.7 / 21.5 |
+| RTX 3060 | Qwen2.5 | Sky | 32/32 | 335.4 | 302.7 | 25.2 / 14.0 |
+| RTX 3060 | Qwen2.5 | 250 | 32/32 | 308.9 | 286.3 | 55.3 / 29.7 |
+| RTX 3060 | Qwen2.5 | 766 | 32/32 | 275.4 | 266.5 | 151.2 / 61.9 |
+| RTX 3060 | Qwen3 | France | 32/32 | 258.4 | 212.6 | 25.7 / 11.2 |
+| RTX 3060 | Qwen3 | Sky | 32/32 | 256.9 | 213.2 | 34.5 / 21.0 |
+| RTX 3060 | Qwen3 | 250 | 32/32 | 223.9 | 178.2 | 84.0 / 25.7 |
+| RTX 3060 | Qwen3 | 766 | 32/32 | 188.8 | 132.1 | 265.2 / 70.3 |
+| RTX 3060 | TinyLlama | Once | 32/32 | 190.1 | 209.1 | 32.0 / 11.4 |
+| RTX 3060 | TinyLlama | Dragon | 32/32 | 189.7 | 209.3 | 38.9 / 14.0 |
+| RTX 3060 | TinyLlama | Japan | 32/32 | 190.1 | 209.6 | 31.3 / 10.6 |
+
+The [raw runs](../benchmarks/references/results/q8-prefill.json) include
+token IDs, settings, model hashes, binary hashes and timing samples.
+Run `python benchmarks/references/check_cuda_q8.py` to verify the report
+offline and `python benchmarks/references/test_pinned_decode.py` to
+test that altered results are rejected.
+
 ## Q8 runtime comparison
 
 Windows, December 15, 2026. Across six checkpoints, 20 of 26 cases matched all 32 output IDs. TezzNative decoded faster in 16 of those 20 cases.

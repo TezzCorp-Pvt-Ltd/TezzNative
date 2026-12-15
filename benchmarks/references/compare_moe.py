@@ -315,6 +315,7 @@ def main():
                       "threads": args.threads, "runs": args.runs,
                       "server_peak_rss_bytes": server_peak,
                       "weight_int8": args.weight_int8,
+                      "cpu_generation_rms_f32": args.device == "cpu" and os.environ.get("TEZZ_CPU_GENERATION_RMS_F32") == "1",
                       "cpu_q8_dot": os.environ.get("TEZZ_CPU_Q8_DOT") == "1",
                       "prefill_rows": args.prefill_rows,
                       "tezznative_kv": "f16" if args.kv_fp16 else "f32",

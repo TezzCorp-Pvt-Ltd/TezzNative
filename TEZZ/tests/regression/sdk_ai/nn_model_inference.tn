@@ -10,6 +10,11 @@ import "io"
 import "tztensor"
 import "../../../lib/vector.tn"
 
+extern fn tn_dyn_tensor_workspace_new(device:int, bytes:int) -> *char
+extern fn tn_dyn_tensor_workspace_begin_generation(workspace:*char) -> int
+extern fn tn_dyn_tensor_workspace_end(workspace:*char) -> int
+extern fn tn_dyn_tensor_workspace_free(workspace:*char) -> int
+extern fn tn_dyn_tensor_norm(op:int, dtype:int, x:*char, w:*char, bias:*char, epsilon:*float) -> *char
 extern fn get_env(name:str) -> str
 extern fn tn_dyn_tensor_q8_output_rows(input:*char, packed:*char, bias:*char, inner:int) -> *char
 extern fn tn_dyn_tensor_q8_linear(input:*char, packed:*char, bias:*char, inner:int) -> *char
@@ -711,7 +716,45 @@ fn test_int8_rounding() -> bool:
     ret values != 0 && values[0] == 16283.0 && values[1] == 0.0
   ret false
 
+fn check_generation_norm(input:*char, weight:*char, compact:bool, huge:bool) -> bool:
+  let epsilon = 0.00001
+  unsafe:
+    let result = tn_dyn_tensor_norm(27,3,input,weight,0 as *char,&epsilon)
+    defer tn_dyn_tensor_free(result)
+    let storage = tn_dyn_tensor_tape_values(result)
+    defer tn_tensor_storage_release(storage)
+    let values = tn_tensor_storage_data(storage) as *f32
+    if values == 0: ret false
+    if huge: ret values[0] == 1.0 && values[1] == -1.0
+    if compact: ret values[0] == (0.19999602437019348 as f32)
+    ret values[0] == (0.1999960094690323 as f32)
+  ret false
+
+fn test_generation_norm() -> bool:
+  let ops = nn.tensor_ops.on(false,-1)
+  let dims:[int;1] = [2]
+  let data:[f32;2] = [0.1,0.7]
+  let ones:[f32;2] = [1.0,1.0]
+  let huge:[f32;2] = [1.0e30,-1.0e30]
+  let workspace = tn_dyn_tensor_workspace_new(-1,0)
+  defer tn_dyn_tensor_workspace_free(workspace)
+  let compact = str.str_eq(get_env("TEZZ_CPU_GENERATION_RMS_F32"),"1") != 0
+  unsafe:
+    let x = nn.tensor_ops.from_host(ops,3,1,&dims[0],(&data[0]) as *char)
+    let w = nn.tensor_ops.from_host(ops,3,1,&dims[0],(&ones[0]) as *char)
+    let large = nn.tensor_ops.from_host(ops,3,1,&dims[0],(&huge[0]) as *char)
+    defer tn_dyn_tensor_free(x)
+    defer tn_dyn_tensor_free(w)
+    defer tn_dyn_tensor_free(large)
+    if !check_generation_norm(x,w,false,false): ret false
+    if tn_dyn_tensor_workspace_begin_generation(workspace) != 0: ret false
+    let ok = check_generation_norm(x,w,compact,false) && check_generation_norm(large,w,false,true)
+    if tn_dyn_tensor_workspace_end(workspace) != 0: ret false
+    ret ok && check_generation_norm(x,w,false,false)
+  ret false
+
 fn main() -> int:
+  if !test_generation_norm(): ret 171
   if !test_int8_rounding(): ret 170
   let device = -1
   if str.str_eq(get_env("TEZZ_TEST_REQUIRE_CUDA"),"1") != 0:

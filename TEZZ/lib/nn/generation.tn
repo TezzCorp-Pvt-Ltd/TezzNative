@@ -124,11 +124,17 @@ struct PrefillProfile:
   feedforward_ns:int
   selection_ns:int
 
-fn _begin_workspace(model:*Module) -> *char:
+fn _begin_workspace(model:*Module, prompt_rows:int, chunk_rows:int) -> *char:
   let none = 0 as *char
   let ordinal = nn.model.device(model)
-  if ordinal < 0: ret none
-  let workspace = tn_dyn_tensor_workspace_new(ordinal,33554432)
+  // Cache only released buffers. Long prompts can reuse multiple wide
+  // projections. The runtime charges idle storage to the same VRAM budget
+  // and evicts it before retrying a required allocation.
+  let idle_limit = 33554432
+  if prompt_rows > 256 && chunk_rows > 256: idle_limit = 167772160
+  // CPU generation carries the numerical profile only. Keep host caching off.
+  if ordinal < 0: idle_limit = 0
+  let workspace = tn_dyn_tensor_workspace_new(ordinal,idle_limit)
   if workspace == 0: ret none
   if tn_dyn_tensor_workspace_begin_generation(workspace) == 0: ret workspace
   tn_dyn_tensor_workspace_free(workspace)
@@ -781,7 +787,7 @@ fn _generate(model:*Module, draft:*Module, lookahead:int, prompt:*i32, count:int
     report.status = GENERATE_MEMORY
     ret report
   let start = time.monotonic_ns()
-  let workspace = _begin_workspace(model)
+  let workspace = _begin_workspace(model,count,options.prefill_rows)
   let peaks:[int;2]
   unsafe:
     if lookahead > 0: report.status = _speculate(model,spec,draft,proposal,prompt,count,options,lookahead,&report,emit,user,format)

@@ -144,6 +144,34 @@ class PinnedDecodeTests(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         check_cuda_q8.check_extended(staging, self.pins)
 
+    def test_prefill_evidence(self):
+        folder = verifier.HERE / "results"
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            staging = Path(tmp)
+            (staging / "q8-runtime.json").write_bytes((folder / "q8-runtime.json").read_bytes())
+            source = folder / "q8-prefill.json"
+            target = staging / source.name
+            target.write_bytes(source.read_bytes())
+            check_cuda_q8.check_prefill(staging, self.pins)
+            for path, value in (
+                ("arm64/qwen2/cpu_generation_rms_f32", False),
+                ("extra/default/qwen/cpu_generation_rms_f32", True),
+                ("extra/f32/15/results/1/generated_ids/14", -1),
+                ("stories42/results/0/reference_matching_prefix", 16),
+                ("paired/tinyllama/results/1/tezznative_alternate/decode_tokens_per_second", 999),
+                ("paired/qwen3/results/0/samples/tezznative/control/0/first_token_ns", -1),
+            ):
+                with self.subTest(path=path):
+                    record = json.loads(source.read_bytes())
+                    node = record
+                    for part in path.split("/")[:-1]:
+                        node = node[int(part) if isinstance(node, list) else part]
+                    leaf = path.split("/")[-1]
+                    node[int(leaf) if isinstance(node, list) else leaf] = value
+                    target.write_text(json.dumps(record))
+                    with self.assertRaises(RuntimeError):
+                        check_cuda_q8.check_prefill(staging, self.pins)
+
     def test_wrong_profile_and_duplicate_counter(self):
         with self.assertRaisesRegex(RuntimeError, "published profile"):
             verifier.validate_report(self.cuda, self.pins, record="integer")
