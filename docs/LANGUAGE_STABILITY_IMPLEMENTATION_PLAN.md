@@ -289,7 +289,12 @@ nine new ARM64 cases, 25 of 35 matched and 21 matched cases decoded faster.
 The optional CPU FP32 RMS profile restored two Stories42M continuations.
 Four original and six new ARM64 cases still diverge. Compact CUDA Qwen2.5
 matched all four prompts. Mixed Qwen2.5 diverged at output 28 on the
-longest input. GPU first-token latency and TinyLlama throughput remain open.
+longest input. The [grouped attention rerun](LOCAL_AI_VERIFICATION.md#grouped-cuda-attention)
+preserved all 19 dense CUDA continuations across five profiles. First-token
+time on the repeated 766-token prompts fell to 143.0 ms for Qwen2.5 and
+226.0 ms for Qwen3. Across 38 cases, 27 matched all 32 IDs and 22 of those
+decoded faster. Ten ARM64 cases and the new CUDA Qwen3 Observatory case
+diverged. GPU first-token latency and TinyLlama throughput remain open.
 
 #### Follow-up performance checks
 
@@ -303,6 +308,9 @@ longest input. GPU first-token latency and TinyLlama throughput remain open.
 - [x] Compare long prompt latency, peak generation tensors and TinyLlama
   decode against the previous package with identical output IDs.
 - [x] Publish the CPU RMS rounding trade-off on nine additional cases.
+- [x] Check grouped attention against single-row results on RTX 3060.
+- [x] Replay all ten ARM64 mismatches and record the top eight reference
+  candidates at the first difference.
 - [ ] Bring GPU first-token latency below the matched reference for both
   long Qwen inputs. Measure the effect on peak workspace.
 - [ ] Close the TinyLlama throughput gap and match the remaining ARM64

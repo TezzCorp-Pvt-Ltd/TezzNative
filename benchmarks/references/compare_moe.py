@@ -146,6 +146,25 @@ def summarize_native(samples, token_count):
     return result
 
 
+def diagnose_divergence(port, row):
+    """Replay the original request outside the timing loop, preserving its prefill boundaries."""
+    prefix = row["reference_matching_prefix"]
+    expected = row["reference_generated_ids"]
+    if prefix == len(expected):
+        return None
+    reply = request(port, "completion", {
+        "prompt": row["prompt_ids"], "n_predict": len(expected), "temperature": 0,
+        "cache_prompt": False, "return_tokens": True, "repeat_penalty": 1.0, "n_probs": 8,
+    })
+    if reply["tokens"] != expected:
+        raise RuntimeError("diagnostic replay changed the reference continuation")
+    scores = reply["completion_probabilities"][prefix]["top_logprobs"]
+    if not scores or scores[0]["id"] != expected[prefix]:
+        raise RuntimeError("diagnostic ranking disagrees with the reference token")
+    return {"first_difference": prefix + 1,
+            "reference_top": [{"id": item["id"], "logprob": item["logprob"]} for item in scores]}
+
+
 def compare(args, port, prompt, rss_path):
     command = [str(args.generate), "--tokenize", str(args.archive or args.model), prompt]
     ids = [int(line) for line in subprocess.check_output(command, encoding="utf-8").splitlines()]
@@ -210,6 +229,8 @@ def compare(args, port, prompt, rss_path):
             row["loopback_first_token_ns"] for row in reference)
         result["llama_cpp"]["decode_tokens_per_second"] = statistics.median(
             (args.tokens - 1) * 1000 / row["predicted_ms"] for row in reference)
+    if args.diagnose_divergence and matching < len(reference_tokens):
+        result["diagnostic"] = diagnose_divergence(port, result)
     return result
 
 
@@ -250,11 +271,15 @@ def main():
                         help="override TezzNative prompt chunk size")
     parser.add_argument("--stream", action="store_true",
                         help="measure llama.cpp loopback time to first token and server peak RSS")
+    parser.add_argument("--diagnose-divergence", action="store_true",
+                        help="replay mismatches after timing to record the reference top eight tokens")
     parser.add_argument("--prompt", action="append", required=True)
     parser.add_argument("--tokens", type=int, default=32)
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--runs", type=int, default=3)
     args = parser.parse_args()
+    if args.diagnose_divergence and not args.report_reference_divergence:
+        parser.error("--diagnose-divergence requires --report-reference-divergence")
     try:
         configure_q8(args)
     except ValueError as error:

@@ -292,7 +292,12 @@ nine new ARM64 cases, 25 of 35 matched and 21 matched cases decoded faster.
 The optional CPU FP32 RMS profile restored two Stories42M continuations.
 Four original and six new ARM64 cases still diverge. Compact CUDA Qwen2.5
 matched all four prompts. Mixed Qwen2.5 diverged at output 28 on the
-longest input. GPU first-token latency and TinyLlama throughput remain open.
+longest input. The [grouped attention rerun](LOCAL_AI_VERIFICATION.md#grouped-cuda-attention)
+preserved all 19 dense CUDA continuations across five profiles. First-token
+time on the repeated 766-token prompts fell to 143.0 ms for Qwen2.5 and
+226.0 ms for Qwen3. Across 38 cases, 27 matched all 32 IDs and 22 of those
+decoded faster. Ten ARM64 cases and the new CUDA Qwen3 Observatory case
+diverged. GPU first-token latency and TinyLlama throughput remain open.
 
 ## TEZZOS boot and recovery
 

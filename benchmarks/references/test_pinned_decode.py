@@ -144,33 +144,69 @@ class PinnedDecodeTests(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         check_cuda_q8.check_extended(staging, self.pins)
 
-    def test_prefill_evidence(self):
+    def check_evidence(self, name, control, validator, changes):
         folder = verifier.HERE / "results"
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             staging = Path(tmp)
-            (staging / "q8-runtime.json").write_bytes((folder / "q8-runtime.json").read_bytes())
-            source = folder / "q8-prefill.json"
-            target = staging / source.name
-            target.write_bytes(source.read_bytes())
-            check_cuda_q8.check_prefill(staging, self.pins)
-            for path, value in (
-                ("arm64/qwen2/cpu_generation_rms_f32", False),
-                ("extra/default/qwen/cpu_generation_rms_f32", True),
-                ("extra/f32/15/results/1/generated_ids/14", -1),
-                ("stories42/results/0/reference_matching_prefix", 16),
-                ("paired/tinyllama/results/1/tezznative_alternate/decode_tokens_per_second", 999),
-                ("paired/qwen3/results/0/samples/tezznative/control/0/first_token_ns", -1),
-            ):
+            (staging / control).write_bytes((folder / control).read_bytes())
+            target = staging / name
+            source = (folder / name).read_bytes()
+            target.write_bytes(source)
+            validator(staging, self.pins)
+            for path, value in changes:
                 with self.subTest(path=path):
-                    record = json.loads(source.read_bytes())
+                    record = json.loads(source)
                     node = record
                     for part in path.split("/")[:-1]:
                         node = node[int(part) if isinstance(node, list) else part]
                     leaf = path.split("/")[-1]
-                    node[int(leaf) if isinstance(node, list) else leaf] = value
+                    key = int(leaf) if isinstance(node, list) else leaf
+                    self.assertNotEqual(node[key], value)
+                    node[key] = value
                     target.write_text(json.dumps(record))
                     with self.assertRaises(RuntimeError):
-                        check_cuda_q8.check_prefill(staging, self.pins)
+                        validator(staging, self.pins)
+
+    def test_prefill_evidence(self):
+        self.check_evidence("q8-prefill.json", "q8-runtime.json", check_cuda_q8.check_prefill, (
+            ("arm64/qwen2/cpu_generation_rms_f32", False),
+            ("extra/default/qwen/cpu_generation_rms_f32", True),
+            ("extra/f32/15/results/1/generated_ids/14", -1),
+            ("stories42/results/0/reference_matching_prefix", 16),
+            ("paired/tinyllama/results/1/tezznative_alternate/decode_tokens_per_second", 999),
+            ("paired/qwen3/results/0/samples/tezznative/control/0/first_token_ns", -1),
+        ))
+
+    def test_attention_evidence(self):
+        self.check_evidence("q8-attention.json", "q8-prefill.json", check_cuda_q8.check_attention, (
+            ("arm64_diagnostics/1/first_difference", 0),
+            ("arm64_diagnostics/2/reference_top/0/id", -1),
+            ("control_runtime/tzgpu.dll", "unknown"),
+            ("paired/compact/results/0/tezznative_alternate/first_token_ns", 0),
+            ("paired/qwen3/results/0/samples/tezznative/lru/0/fallback", 1),
+            ("paired/tinyllama/results/0/generated_ids/1", -1),
+        ))
+
+    def test_divergence_replay(self):
+        row = {"prompt_ids": [9, 8], "reference_generated_ids": [1, 5],
+               "reference_matching_prefix": 2}
+        scores = [{"id": 5, "logprob": -1.25}, {"id": 7, "logprob": -1.5}]
+        with patch.object(compare_moe, "request") as request:
+            self.assertIsNone(compare_moe.diagnose_divergence(42, row))
+            request.assert_not_called()
+            row["reference_matching_prefix"] = 1
+            request.return_value = {"tokens": [1, 5], "completion_probabilities": [{}, {"top_logprobs": scores}]}
+            self.assertEqual(compare_moe.diagnose_divergence(42, row),
+                             {"first_difference": 2, "reference_top": scores})
+            self.assertEqual(request.call_args.args[2]["prompt"], [9, 8])
+            self.assertFalse(request.call_args.args[2]["cache_prompt"])
+            request.return_value["tokens"] = [1, 7]
+            with self.assertRaisesRegex(RuntimeError, "changed the reference"):
+                compare_moe.diagnose_divergence(42, row)
+            request.return_value["tokens"] = [1, 5]
+            scores.reverse()
+            with self.assertRaisesRegex(RuntimeError, "ranking disagrees"):
+                compare_moe.diagnose_divergence(42, row)
 
     def test_wrong_profile_and_duplicate_counter(self):
         with self.assertRaisesRegex(RuntimeError, "published profile"):

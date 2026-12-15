@@ -1,5 +1,99 @@
 # Local AI verification
 
+## Grouped CUDA attention
+
+December 15, 2026. On the RTX 3060, TezzNative now processes four adjacent
+causal queries per block. Each group reads the same keys and values once
+and masks future positions for each query. The kernel preserves the
+single-row dot products and reduction order. Partial groups and groups
+with non-finite results retry rows independently. The fast path applies
+to FP16 or FP32 caches, head widths 64 or 128, at least 128 prompt rows,
+and up to 1,024 active tokens within one page.
+
+The CUDA tests compare every output bit against the single-row kernel.
+They cover partial groups, nonzero offsets, shared heads, score overflow
+and a sentinel just beyond the output. All 19 dense cases across the five
+previous CUDA profiles reproduced their previous output IDs. This includes
+the mixed and integer profiles that still differ from llama.cpp.
+
+### Paired measurements
+
+The control is the [previous package](#q8-prefill-and-continuations).
+Each row uses alternating order over four measured rounds after warmup,
+six CPU threads, a 1,024-token context, 1,024-row prompt chunks, a 95%
+VRAM ceiling, CUDA Graph replay and greedy generation. The ID column
+compares the shared TezzNative output with llama.cpp revision `4c0ad42`.
+The timing columns give median first-token milliseconds after model load
+and decode tokens per second across the remaining 31 intervals. The
+llama.cpp first-token clock includes a loopback server request.
+
+| Model | Prompt | Input IDs | Matching prefix | Previous ms | Current ms | llama.cpp ms | Previous tok/s | Current tok/s | llama.cpp tok/s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen2.5 | Repeated | 766 | 32/32 | 153.1 | 143.0 | 53.4 | 276.9 | 276.7 | 273.9 |
+| Qwen2.5 | Observatory | 438 | 32/32 | 79.7 | 75.9 | 35.9 | 296.7 | 295.8 | 291.4 |
+| Qwen3 | Repeated | 766 | 32/32 | 265.0 | 226.0 | 74.6 | 189.4 | 187.7 | 132.1 |
+| Qwen3 | Observatory | 438 | 1/32 | 127.4 | 117.4 | 41.9 | 209.7 | 209.9 | 174.6 |
+| TinyLlama | Once | 5 | 32/32 | 29.5 | 31.1 | 11.4 | 190.4 | 190.2 | 209.4 |
+| TinyLlama | Dragon | 9 | 32/32 | 38.0 | 41.2 | 12.8 | 190.6 | 190.4 | 210.5 |
+| TinyLlama | Japan | 6 | 32/32 | 32.3 | 33.5 | 9.3 | 190.3 | 190.2 | 209.8 |
+| TinyLlama | Repeated | 768 | 32/32 | 395.4 | 366.0 | 84.0 | 169.7 | 169.7 | 187.0 |
+
+The expanded comparison counts each device, checkpoint and prompt once.
+It combines the previous 22 ARM64 cases with 13 rerun GPU cases and three
+new GPU inputs (both Observatory rows and the long TinyLlama row).
+**27 of 38** matched all 32 IDs. TezzNative decoded faster in **22 of
+those 27**. The ten ARM64 differences remain. On Qwen3 Observatory both
+TezzNative builds selected ID 334 at output two. An untimed llama.cpp
+replay ranked it second, 0.05846 natural log units behind ID 1249.
+The paired runs agree on all TezzNative IDs, including this mismatch.
+
+Grouped attention reduced first-token time on the three repeated inputs
+by 6.6%, 14.7% and 7.4% respectively. All eight first-token medians
+still trail llama.cpp. The three short TinyLlama inputs bypass grouping
+and took longer to start in this run. TinyLlama decode also remains
+slower on all four prompts.
+
+The repeated prompt uses 761 copies of ` blue` followed by
+` The capital of France is`. The observatory prompt contains 18 numbered
+weather measurements. The [raw report](../benchmarks/references/results/q8-attention.json)
+includes the exact text, token IDs and timing samples. Use
+`benchmarks/references/compare_moe.py` with `--against-generate`,
+`--require-cuda-graph --reference-flash-attention --stream --runs 4`,
+`--context 1024 --tokens 32 --threads 6 --prefill-rows 1024` and
+`--report-reference-divergence`. The respective `--cuda-q8-profile`
+values are `compact` for Qwen2.5, `mixed-mma` for Qwen3 and `mixed`
+for TinyLlama. The compact profile uses FP16 KV. The reference uses
+FP32 KV for all three.
+
+### ARM64 first differences
+
+The ARM64 package is unchanged. Replaying the ten divergent prompts
+from the [35-case comparison](#q8-prefill-and-continuations) with the
+same reference binary reproduced every reference continuation. At the
+first disagreement TezzNative chose the reference runner-up nine times
+and the third-ranked token once. This measures how close the alternatives
+were in llama.cpp. It does not identify which operation caused the drift.
+
+| Model | Prompt | First differing output | Reference rank of TezzNative token | Natural log probability gap |
+| --- | --- | ---: | ---: | ---: |
+| Stories15M | Once upon a time a little rabbit found a golden key | 14 | 2 | 0.07269 |
+| Stories15M | Lily looked out of the window and saw a little bird | 18 | 2 | 0.05503 |
+| Stories15M | It was raining outside, so | 16 | 2 | 0.01733 |
+| Stories15M | When the sun rose over the hill, | 15 | 3 | 0.09087 |
+| Stories15M | The first thing I learned about | 12 | 2 | 0.01791 |
+| Stories42M | The first thing I learned about | 31 | 2 | 0.02846 |
+| Qwen2.5 | The capital of Japan is | 8 | 2 | 0.02354 |
+| Qwen2.5 | In a small village surrounded by mountains, there lived | 6 | 2 | 0.00685 |
+| Qwen2.5 | It was raining outside, so | 13 | 2 | 0.03624 |
+| Qwen2.5 | The first thing I learned about | 24 | 2 | 0.00041 |
+
+To inspect a mismatch, pass `--report-reference-divergence --diagnose-divergence`
+to `compare_moe.py`. It makes a separate untimed request for the top eight
+reference candidates. The replay must reproduce the original reference
+IDs. No replay is made on an exact match. Run
+`python benchmarks/references/check_cuda_q8.py` to check the recorded
+samples and rankings offline.
+
 ## Q8 prefill and continuations
 
 December 15, 2026. With the optional CPU rounding profile and the compact
