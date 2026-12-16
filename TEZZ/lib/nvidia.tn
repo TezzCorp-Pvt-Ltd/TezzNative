@@ -1,0 +1,180 @@
+// Native 64-bit NVIDIA Driver API for TezzNative PTX.
+// cu* return codes are positive on failure. Negative codes are local checks.
+extern fn cuInit(flags:u32) -> i32
+extern fn cuDriverGetVersion(version:*i32) -> i32
+extern fn cuDeviceGetCount(count:*i32) -> i32
+extern fn cuDeviceGet(device:*i32, ordinal:i32) -> i32
+extern fn cuDeviceGetName(name:*char, size:i32, device:i32) -> i32
+extern fn cuDeviceGetAttribute(value:*i32, attribute:i32, device:i32) -> i32
+extern fn cuDeviceTotalMem_v2(bytes:*u64, device:i32) -> i32
+extern fn cuDevicePrimaryCtxRetain(ctx:*u64, device:i32) -> i32
+extern fn cuDevicePrimaryCtxRelease_v2(device:i32) -> i32
+extern fn cuCtxPushCurrent_v2(ctx:u64) -> i32
+extern fn cuCtxGetCurrent(ctx:*u64) -> i32
+extern fn cuCtxPopCurrent_v2(ctx:*u64) -> i32
+extern fn cuModuleLoadData(modptr:*u64, image:str) -> i32
+extern fn cuModuleGetFunction(kernelptr:*u64, modhandle:u64, name:*char) -> i32
+extern fn cuModuleUnload(modhandle:u64) -> i32
+extern fn cuMemAlloc_v2(ptr:*u64, bytes:u64) -> i32
+extern fn cuMemFree_v2(ptr:u64) -> i32
+extern fn cuMemcpyHtoD_v2(dst:u64, src:*f32, bytes:u64) -> i32
+extern fn cuMemcpyDtoH_v2(dst:*f32, src:u64, bytes:u64) -> i32
+extern fn cuLaunchKernel(entry:u64, gx:u32, gy:u32, gz:u32, bx:u32, by:u32, bz:u32, shared:u32, stream:u64, params:*u64, extra:u64) -> i32
+extern fn cuCtxSynchronize() -> i32
+
+struct NvidiaDevice:
+    device:i32
+    count:i32
+    driver:i32
+    major:i32
+    minor:i32
+    memory:u64
+    name:[char;256]
+
+// One owning session per kernel. Keep on the opening thread, close in LIFO order.
+// Do not copy a live session or change the active context behind it.
+struct NvidiaSession:
+    device:i32
+    ctx:u64
+    module_handle:u64
+    entry:u64
+    pointers:[u64;8]
+    capacity:int
+    buffers:int
+    initialized:[int;8]
+
+unsafe fn probe(info:*NvidiaDevice, ordinal:int) -> int:
+    if info == 0 || ordinal < 0 || ordinal > 2147483647 || sizeof(int) != 8: ret -1
+    let rc = cuInit(0)
+    if rc != 0: ret rc
+    rc = cuDriverGetVersion(&info.driver)
+    if rc != 0: ret rc
+    rc = cuDeviceGetCount(&info.count)
+    if rc != 0: ret rc
+    if ordinal >= info.count: ret -1
+    rc = cuDeviceGet(&info.device, ordinal as i32)
+    if rc != 0: ret rc
+    rc = cuDeviceGetName(&info.name[0], 256, info.device)
+    if rc != 0: ret rc
+    rc = cuDeviceGetAttribute(&info.major, 75, info.device)
+    if rc != 0: ret rc
+    rc = cuDeviceGetAttribute(&info.minor, 76, info.device)
+    if rc != 0: ret rc
+    ret cuDeviceTotalMem_v2(&info.memory, info.device)
+
+unsafe fn current(s:*NvidiaSession) -> int:
+    if s == 0 || s.ctx == 0: ret -3
+    ctx:u64 = 0
+    let rc = cuCtxGetCurrent(&ctx)
+    if rc != 0: ret rc
+    if ctx != s.ctx: ret -3
+    ret 0
+
+unsafe fn close(s:*NvidiaSession) -> int:
+    if s == 0: ret -1
+    if s.ctx == 0: ret 0
+    let status = current(s)
+    if status != 0: ret status
+    let i = 0
+    while i < s.buffers:
+        if s.pointers[i] != 0:
+            let released = cuMemFree_v2(s.pointers[i])
+            if status == 0: status = released
+            s.pointers[i] = 0
+        s.initialized[i] = 0
+        i += 1
+    if s.module_handle != 0:
+        let unloaded = cuModuleUnload(s.module_handle)
+        if status == 0: status = unloaded
+        s.module_handle = 0
+    s.entry = 0
+    s.buffers = 0
+    s.capacity = 0
+    popped:u64 = 0
+    let rc = cuCtxPopCurrent_v2(&popped)
+    if rc != 0: ret rc
+    s.ctx = 0
+    rc = cuDevicePrimaryCtxRelease_v2(s.device)
+    if status != 0: ret status
+    ret rc
+
+unsafe fn prepare(s:*NvidiaSession, image:str, symbol:*char) -> int:
+    let rc = cuModuleLoadData(&s.module_handle, image)
+    if rc != 0: ret rc
+    rc = cuModuleGetFunction(&s.entry, s.module_handle, symbol)
+    if rc != 0: ret rc
+    let i = 0
+    while i < s.buffers:
+        rc = cuMemAlloc_v2(&s.pointers[i], (s.capacity*4) as u64)
+        if rc != 0: ret rc
+        i += 1
+    ret 0
+
+// image must be trusted, NUL-terminated output from tezz-ptx.
+unsafe fn open(s:*NvidiaSession, ordinal:int, image:str, name:str, buffers:int, capacity:int) -> int:
+    if s == 0 || s.ctx != 0 || image == 0 || name == 0: ret -1
+    if buffers < 1 || buffers > 8 || capacity < 1 || capacity > 2147483647: ret -1
+    let n = len(name)
+    if n < 1 || n > 120: ret -1
+    symbol:[char;128]
+    let i = 0
+    while i < 5:
+        symbol[i] = "tn1_b"[i] as char
+        i += 1
+    symbol[5] = (48+buffers) as char
+    symbol[6] = '_' as char
+    i = 0
+    while i < n:
+        symbol[i+7] = name[i] as char
+        i += 1
+    symbol[n+7] = 0 as char
+    info:NvidiaDevice = NvidiaDevice{}
+    let rc = probe(&info, ordinal)
+    if rc != 0: ret rc
+    if info.major < 7 || (info.major == 7 && info.minor < 5): ret -2
+    if info.driver < 11000: ret -2
+    s.device = info.device
+    ctx:u64 = 0
+    rc = cuDevicePrimaryCtxRetain(&ctx, s.device)
+    if rc != 0: ret rc
+    rc = cuCtxPushCurrent_v2(ctx)
+    if rc != 0:
+        cuDevicePrimaryCtxRelease_v2(s.device)
+        ret rc
+    s.ctx = ctx
+    s.buffers = buffers
+    s.capacity = capacity
+    rc = prepare(s, image, &symbol[0])
+    if rc != 0: close(s)
+    ret rc
+
+// Host ranges must hold at least count f32 elements. Transfers are synchronous.
+unsafe fn upload(s:*NvidiaSession, slot:int, host:*f32, count:int) -> int:
+    if s == 0 || slot < 0 || slot >= s.buffers || host == 0 || count < 1 || count > s.capacity: ret -1
+    let rc = current(s)
+    if rc != 0: ret rc
+    rc = cuMemcpyHtoD_v2(s.pointers[slot], host, (count*4) as u64)
+    if rc == 0: s.initialized[slot] = count
+    ret rc
+
+unsafe fn download(s:*NvidiaSession, slot:int, host:*f32, count:int) -> int:
+    if s == 0 || slot < 0 || slot >= s.buffers || host == 0 || count < 1 || count > s.initialized[slot]: ret -1
+    let rc = current(s)
+    if rc != 0: ret rc
+    ret cuMemcpyDtoH_v2(host, s.pointers[slot], (count*4) as u64)
+
+unsafe fn launch(s:*NvidiaSession, count:int) -> int:
+    if s == 0 || s.entry == 0 || count < 1 || count > s.capacity: ret -1
+    let rc = current(s)
+    if rc != 0: ret rc
+    params:[u64;9]
+    let i = 0
+    while i < s.buffers:
+        if count > s.initialized[i]: ret -4
+        params[i] = (&s.pointers[i]) as u64
+        i += 1
+    lanes:u32 = count as u32
+    params[i] = (&lanes) as u64
+    rc = cuLaunchKernel(s.entry, ((count+127)/128) as u32, 1, 1, 128, 1, 1, 0, 0, &params[0], 0)
+    if rc != 0: ret rc
+    ret cuCtxSynchronize()

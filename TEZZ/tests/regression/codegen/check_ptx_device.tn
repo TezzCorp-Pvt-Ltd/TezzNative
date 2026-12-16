@@ -1,0 +1,57 @@
+import "../../../compiler/lib/ptx_device.tn"
+import "../../../lib/nvidia.tn"
+
+unsafe fn check_one(s:*NvidiaSession) -> int:
+    let code = "kernel fn affine(data:*char) -> int:\n  unsafe:\n    index:int = gpu_tid()\n    values:*f32 = data as *f32\n    values[index] = -(values[index] * 1.5 + 2.0) / 2.0\n    ret 0"
+    let rc = ptx_device.open_source(s, 0, code, 1)
+    if rc != 0: ret rc
+    x:f32 = 4.0
+    rc = nvidia.upload(s, 0, &x, 1)
+    if rc != 0: ret rc
+    rc = nvidia.launch(s, 1)
+    if rc != 0: ret rc
+    rc = nvidia.download(s, 0, &x, 1)
+    if rc != 0: ret rc
+    if x != -4.0: ret -10
+    ret 0
+
+unsafe fn check_eight(s:*NvidiaSession) -> int:
+    let code = "kernel fn gather(a:*f32,b:*f32,c:*f32,d:*f32,e:*f32,f:*f32,g:*f32,h:*f32) -> int:\n    unsafe:\n        let i = gpu_tid()\n        h[i] = a[i]+b[i]+c[i]+d[i]+e[i]+f[i]+g[i]-h[i]\n        ret 0"
+    let rc = ptx_device.open_source(s, 0, code, 128)
+    if rc != 0: ret rc
+    data:[f32;128]
+    let slot = 0
+    while slot < 8:
+        let i = 0
+        while i < 128:
+            data[i] = (i + slot) as f32
+            i += 1
+        rc = nvidia.upload(s, slot, &data[0], 128)
+        if rc != 0: ret rc
+        slot += 1
+    rc = nvidia.launch(s, 128)
+    if rc != 0: ret rc
+    rc = nvidia.download(s, 7, &data[0], 128)
+    if rc != 0: ret rc
+    let j = 0
+    while j < 128:
+        if data[j] != (j*6+14) as f32: ret -11
+        j += 1
+    ret 0
+
+fn main() -> int:
+    unsafe:
+        s:NvidiaSession = NvidiaSession{}
+        if ptx_device.open_source(&s, 0, "kernel fn bad()", 1) != -5 || s.ctx != 0: ret 1
+        let rc = check_one(&s)
+        let released = nvidia.close(&s)
+        if rc != 0 || released != 0:
+            say "One-buffer failure ", rc, " cleanup ", released
+            ret 2
+        rc = check_eight(&s)
+        released = nvidia.close(&s)
+        if rc != 0 || released != 0:
+            say "Eight-buffer failure ", rc, " cleanup ", released
+            ret 3
+    say "PASS source to GPU, invalid source, one lane, eight buffers and 128 lanes"
+    ret 0

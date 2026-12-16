@@ -1,0 +1,378 @@
+// Single-entry, one-dimensional PTX backend. Only the guarded lane may index a buffer.
+import "./lexer.tn"
+import "io"
+
+let PTX_RAW:int = 1
+let PTX_BUFFER:int = 2
+let PTX_LANE:int = 3
+let PTX_FLOAT:int = 4
+let PTX_LIMIT:int = 1048576
+
+struct PtxCompiler:
+    scan:Lexer
+    token:LexToken
+    entry:LexToken
+    error:str
+    names:[LexToken;128]
+    kinds:[int;128]
+    registers:[int;128]
+    bindings:int
+    buffers:int
+    stores:int
+    temps:int
+    output:*char
+    used:int
+
+unsafe fn fail(p:*PtxCompiler, message:str) -> int:
+    if p.error == 0: p.error = message
+    ret 0
+
+unsafe fn advance(p:*PtxCompiler):
+    if p.error != 0: ret
+    lexer.next_token(&p.scan, &p.token)
+    if strcmp(p.token.kind, "ERROR") == 0: fail(p, p.scan.failure)
+
+unsafe fn at(p:*PtxCompiler, kind:str) -> bool:
+    ret p.error == 0 && strcmp(p.token.kind, kind) == 0
+
+unsafe fn take(p:*PtxCompiler, kind:str) -> bool:
+    if !at(p, kind): ret false
+    advance(p)
+    ret true
+
+unsafe fn need(p:*PtxCompiler, kind:str):
+    if !take(p, kind): fail(p, kind)
+
+unsafe fn word(p:*PtxCompiler, name:str) -> bool:
+    ret at(p, "IDENT") && lexer.word(&p.scan, p.token.offset, p.token.offset + p.token.width, name)
+
+unsafe fn lines(p:*PtxCompiler):
+    if !at(p, "DEDENT"): need(p, "NEWLINE")
+    while take(p, "NEWLINE"): continue
+
+unsafe fn block(p:*PtxCompiler):
+    need(p, "COLON")
+    lines(p)
+    need(p, "INDENT")
+
+unsafe fn put(p:*PtxCompiler, text:str):
+    if p.error != 0: ret
+    let n = len(text)
+    if n > PTX_LIMIT - p.used:
+        fail(p, "PTX output too large")
+        ret
+    let i = 0
+    while i < n:
+        p.output[p.used] = text[i] as char
+        p.used += 1
+        i += 1
+
+unsafe fn number(p:*PtxCompiler, value:int):
+    if p.error != 0: ret
+    let digits = to_str(value)
+    if digits == 0:
+        fail(p, "cannot format PTX operand")
+        ret
+    put(p, digits)
+    free(digits)
+
+unsafe fn spelling(p:*PtxCompiler, t:LexToken):
+    if p.error != 0: ret
+    if t.width > PTX_LIMIT - p.used:
+        fail(p, "PTX output too large")
+        ret
+    let i = 0
+    while i < t.width:
+        p.output[p.used] = p.scan.source[t.offset+i] as char
+        p.used += 1
+        i += 1
+
+unsafe fn lookup(p:*PtxCompiler) -> int:
+    if !at(p, "IDENT"): ret -1
+    let slot = 0
+    while slot < p.bindings:
+        let other = p.names[slot]
+        if other.width == p.token.width:
+            let i = 0
+            while i < other.width && p.scan.source[other.offset+i] == p.scan.source[p.token.offset+i]:
+                i += 1
+            if i == other.width: ret slot
+        slot += 1
+    ret -1
+
+unsafe fn bind(p:*PtxCompiler, name:LexToken, kind:int, reg:int):
+    if p.error != 0: ret
+    let slot = p.bindings
+    if slot >= 128:
+        fail(p, "too many kernel bindings")
+        ret
+    p.names[slot] = name
+    p.kinds[slot] = kind
+    p.registers[slot] = reg
+    p.bindings += 1
+
+unsafe fn temp(p:*PtxCompiler) -> int:
+    if p.temps >= 4095: ret fail(p, "too many PTX temporaries")
+    p.temps += 1
+    ret p.temps
+
+unsafe fn lane(p:*PtxCompiler):
+    if word(p, "gpu_tid"):
+        advance(p)
+        need(p, "LPAREN")
+        need(p, "RPAREN")
+        ret
+    let slot = lookup(p)
+    if slot < 0 || p.kinds[slot] != PTX_LANE:
+        fail(p, "expected gpu_tid() or a lane index")
+        ret
+    advance(p)
+
+unsafe fn subscript(p:*PtxCompiler):
+    need(p, "LBRACKET")
+    lane(p)
+    need(p, "RBRACKET")
+
+unsafe fn operand(p:*PtxCompiler, depth:int) -> int:
+    if depth > 48: ret fail(p, "expression nesting limit")
+    if take(p, "LPAREN"):
+        let nested = expression(p, 1, depth+1)
+        need(p, "RPAREN")
+        ret nested
+    if take(p, "MINUS"):
+        let source = operand(p, depth+1)
+        let neg = temp(p)
+        put(p, "    neg.f32 %f")
+        number(p, neg)
+        put(p, ", %f")
+        number(p, source)
+        put(p, ";\n")
+        ret neg
+    if at(p, "FLOAT") || at(p, "NUMBER"):
+        let integer = at(p, "NUMBER")
+        if p.token.width > 38: ret fail(p, "decimal literal exceeds 38 characters")
+        let i = 0
+        while i < p.token.width:
+            let c = p.scan.source[p.token.offset+i]
+            if (c < '0' || c > '9') && c != '.':
+                ret fail(p, "expected plain decimal literal")
+            i += 1
+        let literal = temp(p)
+        put(p, "    mov.f32 %f")
+        number(p, literal)
+        put(p, ", ")
+        spelling(p, p.token)
+        if integer: put(p, ".0")
+        put(p, ";\n")
+        advance(p)
+        ret literal
+    let slot = lookup(p)
+    if slot < 0: ret fail(p, "expected f32 expression or known buffer")
+    let reg = p.registers[slot]
+    advance(p)
+    if p.kinds[slot] == PTX_FLOAT: ret reg
+    if p.kinds[slot] != PTX_BUFFER: ret fail(p, "expected f32 or *f32")
+    subscript(p)
+    let loaded = temp(p)
+    put(p, "    ld.global.f32 %f")
+    number(p, loaded)
+    put(p, ", [%rd")
+    number(p, reg)
+    put(p, "];\n")
+    ret loaded
+
+unsafe fn expression(p:*PtxCompiler, minimum:int, depth:int) -> int:
+    let lhs = operand(p, depth)
+    while p.error == 0:
+        let precedence = 1
+        op:str = "add"
+        if at(p, "STAR") || at(p, "SLASH"):
+            precedence = 2
+            op = "mul"
+            if at(p, "SLASH"): op = "div"
+        else if at(p, "MINUS"):
+            op = "sub"
+        else if !at(p, "PLUS"):
+            break
+        if precedence < minimum: break
+        advance(p)
+        let rhs = expression(p, precedence+1, depth+1)
+        let dest = temp(p)
+        put(p, "    ")
+        put(p, op)
+        put(p, ".rn.f32 %f")
+        number(p, dest)
+        put(p, ", %f")
+        number(p, lhs)
+        put(p, ", %f")
+        number(p, rhs)
+        put(p, ";\n")
+        lhs = dest
+    ret lhs
+
+unsafe fn statement(p:*PtxCompiler):
+    let inferred = take(p, "LET")
+    let slot = lookup(p)
+    if !at(p, "IDENT") || word(p, "gpu_tid"):
+        fail(p, "expected kernel binding or indexed store")
+        ret
+    let name = p.token
+    advance(p)
+    if slot >= 0:
+        if inferred || p.kinds[slot] != PTX_BUFFER || !at(p, "LBRACKET"):
+            fail(p, "duplicate binding or invalid store")
+            ret
+        subscript(p)
+        need(p, "ASSIGN")
+        let value = expression(p, 1, 0)
+        put(p, "    st.global.f32 [%rd")
+        number(p, p.registers[slot])
+        put(p, "], %f")
+        number(p, value)
+        put(p, ";\n")
+        p.stores += 1
+        ret
+    let kind = PTX_FLOAT
+    let annotated = !inferred || at(p, "COLON")
+    if annotated:
+        need(p, "COLON")
+        if take(p, "STAR"):
+            kind = PTX_BUFFER
+        else if word(p, "int"):
+            kind = PTX_LANE
+        if kind != PTX_LANE && !word(p, "f32"): fail(p, "expected int, *f32 or f32")
+        advance(p)
+    need(p, "ASSIGN")
+    if !annotated && word(p, "gpu_tid"): kind = PTX_LANE
+    if kind == PTX_LANE:
+        lane(p)
+        bind(p, name, kind, 0)
+    else if kind == PTX_BUFFER:
+        let raw = lookup(p)
+        if raw < 0 || p.kinds[raw] != PTX_RAW:
+            fail(p, "expected *char parameter")
+            ret
+        advance(p)
+        need(p, "AS")
+        need(p, "STAR")
+        if !word(p, "f32"): fail(p, "only as *f32 is supported")
+        advance(p)
+        bind(p, name, kind, p.registers[raw])
+    else:
+        let reg = expression(p, 1, 0)
+        bind(p, name, kind, reg)
+
+unsafe fn kernel_body(p:*PtxCompiler):
+    while take(p, "NEWLINE"): continue
+    need(p, "KERNEL")
+    need(p, "FN")
+    let entry = p.token
+    p.entry = entry
+    if entry.width > 120: fail(p, "kernel name exceeds 120 bytes")
+    need(p, "IDENT")
+    need(p, "LPAREN")
+    while p.error == 0:
+        if p.buffers >= 8 || lookup(p) >= 0 || word(p, "gpu_tid"):
+            fail(p, "expected up to eight distinct buffer names")
+            ret
+        let name = p.token
+        need(p, "IDENT")
+        need(p, "COLON")
+        need(p, "STAR")
+        let kind = PTX_BUFFER
+        if word(p, "char"):
+            kind = PTX_RAW
+        else if !word(p, "f32"):
+            fail(p, "expected *f32 or *char parameter")
+        advance(p)
+        p.buffers += 1
+        bind(p, name, kind, p.buffers)
+        if !take(p, "COMMA"): break
+    need(p, "RPAREN")
+    need(p, "ARROW")
+    if !word(p, "int"): fail(p, "expected int return type")
+    advance(p)
+    block(p)
+    need(p, "UNSAFE")
+    block(p)
+    // Encode ABI version and arity in the symbol. A wrong launch cannot resolve it.
+    put(p, ".version 7.0\n.target sm_75\n.address_size 64\n\n.visible .entry tn1_b")
+    number(p, p.buffers)
+    put(p, "_")
+    spelling(p, entry)
+    put(p, "(\n")
+    let i = 1
+    while i <= p.buffers:
+        put(p, "    .param .u64 buf")
+        number(p, i)
+        put(p, ",\n")
+        i += 1
+    put(p, "    .param .u32 count\n)\n{\n    .reg .pred %done;\n    .reg .b32 %r<3>;\n    .reg .b64 %rd<9>;\n    .reg .f32 %f<4096>;\n")
+    put(p, "    mov.u32 %r0, %ctaid.x;\n    mov.u32 %r1, %ntid.x;\n    mov.u32 %r2, %tid.x;\n    mad.lo.u32 %r0, %r0, %r1, %r2;\n")
+    put(p, "    ld.param.u32 %r1, [count];\n    setp.ge.u32 %done, %r0, %r1;\n    @%done ret;\n    mul.wide.u32 %rd0, %r0, 4;\n")
+    i = 1
+    while i <= p.buffers:
+        put(p, "    ld.param.u64 %rd")
+        number(p, i)
+        put(p, ", [buf")
+        number(p, i)
+        put(p, "];\n    add.u64 %rd")
+        number(p, i)
+        put(p, ", %rd")
+        number(p, i)
+        put(p, ", %rd0;\n")
+        i += 1
+    while p.error == 0 && !at(p, "RET"):
+        statement(p)
+        lines(p)
+    if p.stores == 0: fail(p, "kernel must store a result")
+    need(p, "RET")
+    if !at(p, "NUMBER") || !lexer.word(&p.scan, p.token.offset, p.token.offset+p.token.width, "0"):
+        fail(p, "kernel must end with ret 0")
+    advance(p)
+    lines(p)
+    need(p, "DEDENT")
+    need(p, "DEDENT")
+    while take(p, "NEWLINE"): continue
+    need(p, "EOF")
+    put(p, "    ret;\n}\n")
+
+// Pass a fresh zeroed state. Caller owns output even on parse failure.
+unsafe fn compile(p:*PtxCompiler, source:str) -> bool:
+    if source == 0 || len(source) > PTX_LIMIT:
+        fail(p, "expected kernel source up to 1 MiB")
+        ret false
+    p.output = malloc(PTX_LIMIT+1)
+    if p.output == 0:
+        fail(p, "cannot allocate PTX output")
+        ret false
+    lexer.init(&p.scan, source, len(source))
+    advance(p)
+    kernel_body(p)
+    p.output[p.used] = 0 as char
+    ret p.error == 0
+
+fn compile_file(path:str, destination:str) -> int:
+    if strcmp(path, destination) == 0 || io.file_exists(destination) != 0:
+        say "Choose a new PTX output file"
+        ret 2
+    let size = io.file_size_bytes(path)
+    if size < 1 || size > PTX_LIMIT:
+        say "Expected nonempty kernel source up to 1 MiB"
+        ret 1
+    let source = io.read_all(path)
+    if source == 0: ret 1
+    unsafe:
+        state:PtxCompiler = PtxCompiler{}
+        let result = 1
+        if len(source) != size:
+            say "Invalid kernel source length"
+        else if !compile(&state, source):
+            say path, ":", state.token.line, ":", state.token.column, ": ", state.error
+        else if io.write_all_bytes(destination, state.output, state.used) == state.used:
+            result = 0
+        else:
+            say "Could not write PTX file"
+        if state.output != 0: free(state.output)
+        free(source)
+        ret result

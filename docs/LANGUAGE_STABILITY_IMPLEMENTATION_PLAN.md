@@ -310,6 +310,20 @@ nine new CPU cases matched. The new Qwen2.5 counting case diverged at
 output 3. CUDA decode led in 12 of 16 cases, but first-token time trailed
 in all 16.
 
+#### Native hardware interoperability before further GPU tuning
+
+- [x] Emit bounded FP32 [PTX from TezzNative](NATIVE_PTX.md) through the
+  bootstrap compiler and check equivalent output after rebuilding it.
+- [x] Load a module, retain device buffers, launch repeatedly and verify
+  results through the native NVIDIA driver on Windows and Linux x64 in WSL.
+- [x] Exercise in-memory compilation, wrong arity, invalid input, a partial
+  final block and the eight-buffer limit on an RTX 3060.
+- [ ] Extend kernel typing and indexing for packed weights, thread blocks,
+  shared memory, synchronization and reductions.
+- [ ] Port a production inference operation, validate against the existing
+  implementation and measure end-to-end token agreement and latency before
+  changing the default backend.
+
 #### Follow-up performance checks
 
 - [x] Match the 766-token Qwen2.5 case on CUDA and preserve the three

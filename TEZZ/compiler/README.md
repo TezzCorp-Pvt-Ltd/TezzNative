@@ -5,6 +5,13 @@ The experimental compiler in this directory can rebuild itself from
 still creates the executable. The production `tezzc` compiler, SDK and
 language features outside this subset still depend on TEZZC.
 
+## GPU kernels
+
+The bootstrap compiler also accepts `emit-ptx <kernel.tn> <new-file.ptx>`.
+The [PTX backend and NVIDIA driver guide](../../docs/NATIVE_PTX.md) covers
+offline compilation, native memory transfers, in-memory launches and tests.
+The optional driver module stays outside the compiler's import tree.
+
 ## Rebuild from source
 
 Run these commands from the repository root with fresh output names. The emitter refuses an existing destination.

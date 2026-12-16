@@ -105,6 +105,7 @@ plan lists the tests and fixes needed before each can join the table above.
 
 | Area | Available today and remaining limits |
 | --- | --- |
+| Native NVIDIA interoperability | [Compile TezzNative kernels to PTX](docs/NATIVE_PTX.md) offline or launch from source through the NVIDIA driver. One-dimensional FP32 kernels ran on an RTX 3060 under Windows x64 and Linux x64 in WSL. |
 | Type system and native execution | Class inheritance, virtual dispatch, generics, traits and scoped ownership. Hosted native output covers Windows and Linux x64 and ARM64. Windows x86 supports selected runtime imports and GUI workflows. |
 | Concurrency and networking | Typed futures, `async fn`, `await`, cancellation, actor supervision, TCP, UDP, TLS, HTTP/1.1 through HTTP/3 and WebSockets. HTTP/2 and HTTP/3 need compatible providers. Actor peers require a trusted stream. Durable delivery and dynamic module loading remain open. |
 | Standard library and tooling | UTF-8 strings, files, paths, JSON, subprocesses, clocks, math, project commands, publishing, doctor, build tools and VS Code language support. |

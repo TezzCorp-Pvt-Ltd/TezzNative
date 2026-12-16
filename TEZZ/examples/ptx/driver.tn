@@ -1,0 +1,68 @@
+// Run the same compiled kernel twice. Element 257 is a guard in the last block.
+import "io"
+import "../../lib/nvidia.tn"
+
+unsafe fn exercise(s:*NvidiaSession) -> int:
+    x:[f32;258]
+    y:[f32;258]
+    let i = 0
+    while i < 258:
+        x[i] = (i+1) as f32
+        y[i] = 3.0
+        i += 1
+    if nvidia.launch(s, 257) != -4: ret -10
+    if nvidia.upload(s, 0, &x[0], 259) != -1: ret -11
+    let rc = nvidia.upload(s, 0, &x[0], 258)
+    if rc != 0: ret rc
+    rc = nvidia.upload(s, 1, &y[0], 258)
+    if rc != 0: ret rc
+    if nvidia.launch(s, 259) != -1: ret -12
+    rc = nvidia.launch(s, 257)
+    if rc != 0: ret rc
+    rc = nvidia.launch(s, 257)
+    if rc != 0: ret rc
+    rc = nvidia.download(s, 1, &y[0], 258)
+    if rc != 0: ret rc
+    i = 0
+    while i < 257:
+        if y[i] != (4*(i+1)+3) as f32:
+            say "Mismatch at ", i, " got ", y[i]
+            ret -13
+        i += 1
+    if y[257] != 3.0: ret -14
+    ret 0
+
+unsafe fn run(image:str) -> int:
+    info:NvidiaDevice = NvidiaDevice{}
+    let rc = nvidia.probe(&info, 0)
+    if rc != 0: ret rc
+    say (&info.name[0]) as str, "  SM ", info.major, ".", info.minor, "  Driver ", info.driver, "  Bytes ", info.memory
+    s:NvidiaSession = NvidiaSession{}
+    // A mismatched ABI must fail before launch and leave the session reusable.
+    rc = nvidia.open(&s, 0, image, "axpy", 1, 258)
+    if rc != 500 || s.ctx != 0:
+        nvidia.close(&s)
+        if rc != 0: ret rc
+        ret -15
+    rc = nvidia.open(&s, 0, image, "axpy", 2, 258)
+    if rc != 0: ret rc
+    rc = exercise(&s)
+    let released = nvidia.close(&s)
+    if rc != 0: ret rc
+    if released != 0: ret released
+    ret nvidia.close(&s)
+
+fn main() -> int:
+    if args_count() != 1:
+        say "Usage: ptx-driver <axpy.ptx>"
+        ret 2
+    let image = io.read_all(arg(0))
+    if image == 0: ret 1
+    unsafe:
+        let rc = run(image)
+        free(image)
+        if rc != 0:
+            say "PTX driver failure ", rc
+            ret 1
+    say "PASS 257 values, untouched guard, two launches, arity and range checks"
+    ret 0
