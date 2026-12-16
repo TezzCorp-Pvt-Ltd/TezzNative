@@ -315,22 +315,26 @@ in all 16.
 
 ## TEZZOS boot and recovery
 
-[TEZZOS 0.1.16](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/commit/6c7c32322ebc7e0dcc23067231c2bbf83752c416)
+[TEZZOS 0.1.17](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/commit/bad6c66f7d40ad1a968a5f9f5d76d80eeb7bf8ca)
 uses the TEZZOS UEFI and BIOS loaders with a shared x64 kernel handoff.
-The [verification record](https://tezznative.org/download/tezzos/0.1.16/release.json)
+The [verification record](https://tezznative.org/download/tezzos/0.1.17/release.json)
 covers ten QEMU runs, including BIOS CD, raw disk and xHCI USB boot,
 UEFI recovery, restart, input hotplug, DHCP and local HTTP via USB RNDIS.
 Both downloads are unsigned. The 0.1.15 loader rejected a modified kernel in an earlier test. See the [boot requirements](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/blob/main/docs/tezzos_vfs_and_baremetal_boot.md).
 
-The Latitude 5480 returned Intel 8265 INIT ALIVE on 0.1.14. Version 0.1.16
-adds experimental passive discovery with `wifi scan`. Calibration, runtime
-firmware and discovery passed simulations. Wi-Fi joining is unavailable.
+On the Latitude 5480, the POCO F7 obtained a USB RNDIS link and TEZZOS
+received an IPv4 lease on 0.1.16. Run `net tether` before enabling USB
+tethering on the phone, then check `net`. In 0.1.17 the HTTP browser accepts
+responses up to 1 MiB and loaded a page over 80 KB through emulated RNDIS.
 
-Run `net tether` before switching on USB tethering on the POCO F7. The OS
-waits up to 30 seconds for the network interface. Run `battery` to check for
-a live reading on compatible Dell embedded controllers. The previous
-67,990 mWh reading describes the pack's design capacity. Physical boot,
-scanning, phone tethering and live charge still need verification on 0.1.16.
+The Intel 8265 reported INIT ALIVE but failed at scan stage 2 during NVM
+access. Version 0.1.17 changes command framing and NVM reads. Run `wifi scan`,
+then `wifi` to check the stage and interrupt status. Discovery passed simulation.
+Wi-Fi association and authentication remain unavailable.
+
+Run `battery` to check the revised Dell embedded controller read and retry
+logic. The 67,990 mWh design capacity does not indicate current charge.
+Physical scanning and a live charge reading still need verification on 0.1.17.
 
 ### Earlier physical and QEMU results
 
