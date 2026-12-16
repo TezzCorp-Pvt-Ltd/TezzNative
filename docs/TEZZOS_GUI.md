@@ -5,7 +5,7 @@ mounts TezzNative widgets in the framebuffer supplied by the TEZZOS UEFI loader
 or Limine on BIOS. Its `desktop` command uses the kernel allocator, timer,
 i8042 and USB HID input, and the kernel VFS. Notes can persist across boots
 when TEZZFS is mounted at `/home`.
-[TEZZOS integration guide](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/blob/main/docs/nova_desktop.md).
+[TEZZOS integration guide](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/blob/main/docs/tezz_desktop.md).
 
 The TEZZOS framebuffer compositor opens Notes and System in separate surfaces.
 Use F2 or the taskbar to open System, Alt+Tab to switch windows, and drag a
