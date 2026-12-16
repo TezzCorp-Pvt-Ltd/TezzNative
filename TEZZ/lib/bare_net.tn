@@ -1,0 +1,518 @@
+// Freestanding Ethernet + IPv4 client. All state belongs to one event loop.
+// Driver hooks have SysV C ABI under buildir --target hosted-c --freestanding.
+extern fn tezz_nic_send(frame:*u8, size:u32) -> i32
+extern fn tezz_nic_recv(frame:*u8, capacity:u32) -> i32
+extern fn tezz_nic_mac(out:*u8) -> void
+extern fn tezz_nic_link_up() -> i32
+extern fn tezz_nic_start() -> i32
+
+static let tx:[u8;1536]
+static let rx:[u8;1600]
+static let mac:[u8;6]
+static let metrics:[int;7]
+static let xid:int
+static let offer:int
+static let server:int
+static let retry:int
+static let expires:int
+static let next_poll:int
+static let link_due:int
+static let started:bool
+static let available:bool
+static let enabled:bool = true
+static let online:bool
+static let serial_no:int
+
+// One cancellable request. A state transition never waits for a packet.
+// 1 = DNS, 2 = SYN, 3 = request in flight, 4 = receiving.
+static let phase:int
+static let stamp:int
+static let message:str = "Ready"
+static let destination:int
+static let peer:int
+static let next_hop:int
+static let neighbor:[u8;6]
+static let arp_due:int
+static let deadline:int
+static let retry_at:int
+static let query_id:int
+static let hostname:[u8;254]
+static let host_len:int
+static let port:int
+static let local_port:int
+static let initial:int
+static let ack:int
+static let seq:int
+static let request:[u8;1024]
+static let request_len:int
+static let response:[u8;65537]
+static let used:int
+static let finished:bool
+
+fn info(index:int) -> int:
+    if index < 0 || index > 6: ret -1
+    ret metrics[index]
+
+fn revision() -> int: ret stamp
+fn status() -> str: ret message
+fn busy() -> bool: ret phase != 0
+fn is_enabled() -> bool: ret enabled
+fn ready() -> bool: ret finished
+fn size() -> int: ret used
+fn data() -> *u8:
+    unsafe: ret &response[0]
+
+fn _say(text:str) -> int:
+    message = text
+    stamp += 1
+    ret 0
+
+fn _fail(text:str) -> int:
+    phase = 0
+    finished = false
+    used = 0
+    _say(text)
+    ret -1
+
+fn _get(p:*u8, at:int) -> int:
+    unsafe: ret ((p[at] as int) << 8) | (p[at+1] as int)
+
+fn _long(p:*u8, at:int) -> int:
+    ret (_get(p,at) << 16) | _get(p,at+2)
+
+fn _put(at:int,v:int) -> int:
+    tx[at] = ((v >> 8) & 255) as u8
+    tx[at+1] = (v & 255) as u8
+    ret 0
+
+fn _put32(at:int,v:int) -> int:
+    _put(at,v >> 16)
+    ret _put(at+2,v)
+
+fn _copy(dst:*u8,src:*u8,n:int) -> int:
+    unsafe:
+        i:int = 0
+        while i < n:
+            dst[i] = src[i]
+            i += 1
+    ret 0
+
+fn _sum(p:*u8,n:int,seed:int) -> int:
+    unsafe:
+        i:int = 0
+        while i+1 < n:
+            seed += _get(p,i)
+            i += 2
+        if i < n: seed += (p[i] as int) << 8
+        while seed > 65535: seed = (seed & 65535) + (seed >> 16)
+        ret 65535 - seed
+
+fn _eth(kind:int,target:*u8,n:int) -> int:
+    unsafe:
+        i:int = 0
+        while i < 6:
+            if target == 0: tx[i] = 255 as u8
+            else: tx[i] = target[i]
+            tx[6+i] = mac[i]
+            i += 1
+        _put(12,kind)
+        i = 14
+        while i < n:
+            tx[i] = 0 as u8
+            i += 1
+    ret 0
+
+fn _send(n:int) -> int:
+    unsafe:
+        if tezz_nic_send(&tx[0],n as u32) != 0: ret -1
+    metrics[6] += 1
+    ret 0
+
+fn _pseudo(a:int,b:int,proto:int,n:int) -> int:
+    ret (a >> 16) + (a & 65535) + (b >> 16) + (b & 65535) + proto + n
+
+fn _ip(target:*u8,src:int,dst:int,proto:int,n:int) -> int:
+    _eth(2048,target,34+n)
+    tx[14] = 69 as u8
+    _put(16,20+n)
+    _put(18,metrics[6])
+    tx[22] = 64 as u8
+    tx[23] = proto as u8
+    _put32(26,src)
+    _put32(30,dst)
+    unsafe: ret _put(24,_sum(&tx[14],20,0))
+
+fn _udp(src:int,dst:int,n:int) -> int:
+    _put(34,src)
+    _put(36,dst)
+    _put(38,n+8)
+    ret 0
+
+fn _discover() -> int:
+    unsafe:
+        _ip(0 as *u8,0,4294967295,17,308)
+        _udp(68,67,300)
+        tx[42] = 1 as u8
+        tx[43] = 1 as u8
+        tx[44] = 6 as u8
+        _put32(46,xid)
+        _put(52,32768)
+        _copy(&tx[70],&mac[0],6)
+        _put32(278,0x63825363)
+        _put(282,0x3501)
+        tx[284] = 1 as u8
+        k:int = 285
+        if offer != 0:
+            tx[284] = 3 as u8
+            _put(k,0x3204)
+            _put32(k+2,offer)
+            _put(k+6,0x3604)
+            _put32(k+8,server)
+            k += 12
+        _put(k,0x3704)
+        _put32(k+2,0x01030633)
+        tx[k+6] = 255 as u8
+    ret _send(342)
+
+fn _reset(state:int) -> int:
+    if busy(): _fail("Network changed")
+    metrics[0] = state
+    metrics[1] = 0
+    metrics[2] = 0
+    metrics[3] = 0
+    metrics[4] = 0
+    retry = 0
+    offer = 0
+    server = 0
+    next_hop = 0
+    ret 0
+
+fn connect(want:bool) -> int:
+    enabled = want
+    next_poll = 0
+    link_due = 0
+    if !want: ret _reset(4)
+    ret _reset(0)
+
+fn _dhcp(p:*u8,n:int,now:int) -> int:
+    unsafe:
+        if n < 241 || _get(p,0) != 513 || p[2] != 6 || _long(p,4) != xid || _long(p,236) != 0x63825363: ret 0
+        i:int = 0
+        while i < 6:
+            if p[i+28] != mac[i]: ret 0
+            i += 1
+        kind:int = 0
+        gateway:int = 0
+        mask:int = 0
+        dns:int = 0
+        host:int = 0
+        lease:int = 3600
+        i = 240
+        while i < n:
+            code:int = p[i] as int
+            i += 1
+            if code == 255: break
+            if code == 0: continue
+            if i >= n: ret 0
+            length:int = p[i] as int
+            i += 1
+            if i+length > n: ret 0
+            if code == 53 && length == 1: kind = p[i] as int
+            if length >= 4:
+                if code == 54: host = _long(p,i)
+                if code == 1: mask = _long(p,i)
+                if code == 3: gateway = _long(p,i)
+                if code == 6: dns = _long(p,i)
+                if code == 51: lease = _long(p,i)
+            i += length
+        addr:int = _long(p,16)
+        if host == 0: ret 0
+        if kind == 6 && offer != 0 && host == server: ret _reset(2)
+        if addr == 0 || addr >= 3758096384: ret 0
+        if kind == 2 && offer == 0:
+            offer = addr
+            server = host
+            ret _discover()
+        if kind != 5 || addr != offer || server != host || lease == 0: ret 0
+        if metrics[1] != addr || metrics[2] != gateway: _reset(2)
+        metrics[0] = 3
+        metrics[1] = addr
+        metrics[2] = gateway
+        metrics[3] = dns
+        metrics[4] = mask
+        offer = 0
+        retry = now + lease*500
+        expires = now + lease*1000
+        ret 1
+
+fn _arp(addr:int,reply:*u8) -> int:
+    unsafe:
+        _eth(2054,reply,42)
+        _put32(14,0x00010800)
+        _put(18,0x0604)
+        _put(20,1)
+        _copy(&tx[22],&mac[0],6)
+        _put32(28,metrics[1])
+        if reply != 0:
+            _put(20,2)
+            _copy(&tx[32],reply,6)
+        _put32(38,addr)
+        ret _send(42)
+
+fn _tcp(flags:int,payload:int) -> int:
+    unsafe:
+        _ip(&neighbor[0],metrics[1],peer,6,20+payload)
+        _put(34,local_port)
+        _put(36,port)
+        _put32(38,seq)
+        if (flags & 16) != 0: _put32(42,ack)
+        _put(46,0x5000 | flags)
+        _put(48,16384)
+        if payload > 0: _copy(&tx[54],&request[0],payload)
+        _put(50,_sum(&tx[34],20+payload,_pseudo(metrics[1],peer,6,20+payload)))
+        ret _send(54+payload)
+
+fn cancel() -> int:
+    if phase >= 3: _tcp(20,0)
+    ret _fail("Stopped")
+
+fn consume() -> int:
+    finished = false
+    ret 0
+
+fn _begin(addr:int,mode:int,now:int) -> int:
+    if addr <= 0 || addr >= 3758096384: ret _fail("No usable IPv4 address")
+    peer = addr
+    destination = addr
+    if (addr & metrics[4]) != (metrics[1] & metrics[4]): destination = metrics[2]
+    if destination == 0: ret _fail("No gateway")
+    phase = mode
+    next_hop = 0
+    deadline = now+6000
+    arp_due = 0
+    retry_at = 0
+    if mode == 1: ret _say("Resolving name...")
+    ret _say("Connecting...")
+
+fn start(host:*u8,n:int,ip:int,remote_port:int,bytes:*u8,count:int,now:int) -> int:
+    unsafe:
+        if busy(): cancel()
+        consume()
+        used = 0
+        if metrics[0] != 3: ret _fail("Offline - open Network to connect")
+        if host == 0 || n < 1 || n > 253 || bytes == 0 || count < 1 || count > 1024 || remote_port < 1 || remote_port > 65535: ret _fail("Invalid request")
+        _copy(&hostname[0],host,n)
+        host_len = n
+        _copy(&request[0],bytes,count)
+        request_len = count
+        port = remote_port
+        serial_no += 1
+        initial = ((now*65537) ^ (serial_no*35983)) & 4294967295
+        local_port = 49152 + (initial & 16383)
+        query_id = (initial >> 10) & 65535
+        if ip != 0: ret _begin(ip,2,now)
+        ret _begin(metrics[3],1,now)
+
+fn _query() -> int:
+    unsafe:
+        length:int = host_len+18
+        _ip(&neighbor[0],metrics[1],peer,17,8+length)
+        _udp(local_port,53,length)
+        _put(42,query_id)
+        _put(44,256)
+        _put(46,1)
+        k:int = 54
+        i:int = 0
+        while i < host_len:
+            code:int = hostname[i] as int
+            if code == 46:
+                if i+54 == k || i+54-k > 63: ret _fail("Invalid DNS label")
+                tx[k] = (i+54-k) as u8
+                k = 55+i
+            else: tx[55+i] = code as u8
+            i += 1
+        if i+54 == k || i+54-k > 63: ret _fail("Invalid DNS label")
+        tx[k] = (i+54-k) as u8
+        _put32(56+i,65537)
+        check:int = _sum(&tx[34],8+length,_pseudo(metrics[1],peer,17,8+length))
+        if check == 0: check = 65535
+        _put(40,check)
+        ret _send(42+length)
+
+fn _dns(p:*u8,n:int,now:int) -> int:
+    unsafe:
+        if n < host_len+18 || _get(p,0) != query_id || (_get(p,2)&0xfa00) != 32768 || _get(p,4) != 1: ret 0
+        i:int = 0
+        while i < host_len:
+            start_label:int = i
+            while i < host_len && hostname[i] != 46:
+                if p[13+i] != hostname[i]: ret 0
+                i += 1
+            if (p[12+start_label] as int) != i-start_label: ret 0
+            i += 1
+        if p[13+host_len] != 0 || _long(p,14+host_len) != 65537: ret 0
+        if (_get(p,2)&15) != 0: ret _fail("DNS lookup failed")
+        answers:int = _get(p,6)
+        i = 18+host_len
+        while answers > 0 && i < n:
+            while i < n:
+                c:int = p[i] as int
+                i += 1
+                if c == 0: break
+                if c >= 192:
+                    i += 1
+                    break
+                if c > 63: ret 0
+                i += c
+            if i+10 > n: ret 0
+            size:int = _get(p,i+8)
+            if i+10+size > n: ret 0
+            if size == 4 && _long(p,i) == 65537: ret _begin(_long(p,i+10),2,now)
+            i += size+10
+            answers -= 1
+        ret _fail("No IPv4 address for this host")
+
+fn complete() -> int:
+    if phase >= 3:
+        _tcp(17,0)
+        seq = (seq+1)&4294967295
+    phase = 0
+    finished = true
+    response[used] = 0 as u8
+    ret _say("Received")
+
+fn _segment(p:*u8,n:int,now:int) -> int:
+    unsafe:
+        if n < 20 || _get(p,0) != port || _get(p,2) != local_port: ret 0
+        if _sum(p,n,_pseudo(peer,metrics[1],6,n)) != 0: ret 0
+        h:int = ((p[12] as int) >> 4)*4
+        if h < 20 || h > n: ret 0
+        flags:int = p[13] as int
+        remote:int = _long(p,4)
+        confirms:int = _long(p,8)
+        if (flags & 4) != 0:
+            if (phase == 2 && confirms == ((initial+1)&4294967295)) || (phase >= 3 && remote == ack): ret _fail("Connection refused or reset")
+            ret 0
+        if (flags & 16) == 0: ret 0
+        if phase == 2:
+            if (flags&2) == 0 || confirms != ((initial+1)&4294967295): ret 0
+            ack = (remote+1)&4294967295
+            seq = confirms
+            _tcp(16,0)
+            _tcp(24,request_len)
+            seq = (seq+request_len)&4294967295
+            phase = 3
+            deadline = now+10000
+            retry_at = now+800
+            ret _say("Waiting for response...")
+        if remote != ack || (flags&2) != 0: ret _tcp(16,0)
+        if confirms != seq: ret 0
+        phase = 4
+        if n == h && (flags&1) == 0: ret 0
+        if n-h > 65536-used:
+            _tcp(20,0)
+            ret _fail("Page exceeds the 64 KiB limit")
+        if n > h:
+            _copy(&response[used],p+h,n-h)
+            used += n-h
+            response[used] = 0 as u8
+            deadline = now+10000
+        ack = (ack+n-h+(flags&1))&4294967295
+        if (flags&1) != 0: ret complete()
+        ret _tcp(16,0)
+
+fn receive(frame:*u8,n:int,now:int) -> int:
+    unsafe:
+        if frame == 0 || n < 34 || n > 1514: ret 0
+        if !enabled: ret 0
+        metrics[5] += 1
+        kind:int = _get(frame,12)
+        local:int = metrics[1]
+        if kind == 2054 && n >= 42 && local != 0:
+            if _long(frame,14) != 0x00010800 || _get(frame,18) != 0x0604 || _long(frame,38) != local: ret 0
+            sender:int = _long(frame,28)
+            if _get(frame,20) == 1: ret _arp(sender,&frame[22])
+            if busy() && sender == destination && _get(frame,20) == 2:
+                _copy(&neighbor[0],&frame[22],6)
+                next_hop = sender
+            ret 0
+        if kind != 2048 || frame[14] != 69 || (_get(frame,20)&16383) != 0 || _sum(&frame[14],20,0) != 0: ret 0
+        bytes:int = _get(frame,16)-20
+        if bytes < 8 || bytes+34 > n: ret 0
+        src:int = _long(frame,26)
+        dst:int = _long(frame,30)
+        proto:int = frame[23] as int
+        p:*u8 = frame+34
+        if proto == 17:
+            if _get(p,4) != bytes: ret 0
+            if _get(p,6) != 0 && _sum(p,bytes,_pseudo(src,dst,17,bytes)) != 0: ret 0
+            if metrics[0] >= 2 && _get(p,0) == 67 && _get(p,2) == 68: ret _dhcp(p+8,bytes-8,now)
+            if phase == 1 && dst == local && src == peer && _get(p,0) == 53 && _get(p,2) == local_port: ret _dns(p+8,bytes-8,now)
+        if local == 0 || dst != local: ret 0
+        if proto == 6 && src == peer:
+            if phase >= 2: ret _segment(p,bytes,now)
+            // A length-delimited response can finish before the peer's FIN.
+            if phase == 0 && bytes >= 20 && _get(p,0) == port && _get(p,2) == local_port && (p[13] as int & 17) == 17:
+                if _long(p,8) == seq && _long(p,4) == ack && _sum(p,bytes,_pseudo(peer,local,6,bytes)) == 0:
+                    ack = (ack+1)&4294967295
+                    ret _tcp(16,0)
+        if proto == 1 && _get(p,0) == 2048 && _sum(p,bytes,0) == 0:
+            _ip(frame+6,local,src,1,bytes)
+            _copy(&tx[38],p+4,bytes-4)
+            _put(36,_sum(&tx[34],bytes,0))
+            ret _send(bytes+34)
+    ret 0
+
+fn _advance(now:int) -> int:
+    if phase == 0: ret 0
+    if now >= deadline:
+        if phase >= 3: _tcp(20,0)
+        ret _fail("Request timed out")
+    if next_hop != destination:
+        if now < arp_due: ret 0
+        arp_due = now+750
+        unsafe: ret _arp(destination,0 as *u8)
+    if now < retry_at: ret 0
+    retry_at = now+1000
+    if phase == 1: ret _query()
+    if phase == 2:
+        seq = initial
+        ret _tcp(2,0)
+    if phase == 3:
+        seq = (initial+1)&4294967295
+        _tcp(24,request_len)
+        seq = (seq+request_len)&4294967295
+    ret 0
+
+fn poll(now:int) -> int:
+    if !enabled || now < next_poll: ret 0
+    if !started:
+        started = true
+        available = tezz_nic_start() != 0
+        unsafe: tezz_nic_mac(&mac[0])
+    next_poll = now+100
+    if !available: ret 0
+    if now >= link_due:
+        link_due = now+100
+        online = tezz_nic_link_up() != 0
+    if !online:
+        if metrics[0] != 1: _reset(1)
+        ret 0
+    next_poll = now+4
+    if busy(): next_poll = now+1
+    if metrics[0] < 2 || (metrics[0] == 3 && now >= expires): _reset(2)
+    if now >= retry:
+        unsafe: xid = (xid+1+(now << 8)+_long(&mac[2],0))&4294967295
+        offer = 0
+        retry = now+4000
+        _discover()
+    leases:int = 0
+    unsafe:
+        budget:int = 8
+        while budget > 0:
+            n:int = tezz_nic_recv(&rx[0],1600 as u32) as int
+            if n <= 0: break
+            if receive(&rx[0],n,now) == 1: leases += 1
+            budget -= 1
+    _advance(now)
+    ret leases

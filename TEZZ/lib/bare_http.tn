@@ -1,0 +1,316 @@
+// Bounded HTTP/1 client over bare_net. Every parser receives an explicit end.
+import "bare_net"
+
+static let url:[u8;256]
+static let wire:[u8;1024]
+static let cursor:int
+static let authority:int
+static let next_url:[u8;256]
+static let redirects:int
+static let body:int
+static let length:int
+static let chunks:bool
+static let html:bool
+static let status_text:[u8;96]
+static let seen:int
+static let header_scan:int
+static let chunk_pos:int
+static let chunk_end:int
+static let code:int
+static let active:bool
+static let result:str = "Ready"
+static let updated:int
+static let valid:bool
+
+fn status() -> str: ret result
+fn revision() -> int: ret updated
+fn busy() -> bool: ret active
+fn success() -> bool: ret valid
+fn is_html() -> bool: ret html
+fn size() -> int: ret length
+fn data() -> *u8:
+    unsafe: ret bare_net.data()+body
+fn address() -> str:
+    unsafe: ret (&url[0]) as str
+
+fn _report(s:str) -> int:
+    updated += 1
+    result = s
+    ret 0
+
+fn _error(s:str) -> int:
+    if bare_net.busy(): bare_net.cancel()
+    bare_net.consume()
+    active = false
+    valid = false
+    length = 0
+    _report(s)
+    ret -1
+
+fn stop() -> int: ret _error("Stopped")
+
+fn _lower(v:int) -> int:
+    if v >= 65 && v <= 90: ret v+32
+    ret v
+
+fn prefix(p:*u8,n:int,s:str) -> bool:
+    unsafe:
+        q:*u8 = s as *u8
+        i:int = 0
+        while q[i] != 0:
+            if i >= n || _lower(p[i] as int) != (q[i] as int): ret false
+            i += 1
+        ret true
+
+fn _append(s:str) -> int:
+    unsafe:
+        q:*u8 = s as *u8
+        i:int = 0
+        while q[i] != 0:
+            wire[cursor] = q[i]
+            cursor += 1
+            i += 1
+    ret 0
+
+fn _open(s:str,now:int) -> int:
+    unsafe:
+        if active && bare_net.busy(): bare_net.cancel()
+        valid = false
+        body = 0
+        length = -1
+        header_scan = 0
+        q:*u8 = s as *u8
+        n:int = 0
+        if q == 0: ret _error("Enter a URL")
+        while n < 256 && q[n] != 0 && q[n] != 35:
+            if q[n] < 33 || q[n] > 126 || q[n] == 92: ret _error("Invalid URL character")
+            url[n] = q[n]
+            n += 1
+        if n == 256: ret _error("URL too long")
+        url[n] = 0 as u8
+        next_url[0] = 0 as u8
+        p:*u8 = &url[0]
+        if prefix(p,n,"https:"): ret _error("HTTPS requires TLS. No connection made.")
+        if !prefix(p,n,"http://"): ret _error("Use http:// followed by a host")
+        i:int = 7
+        numeric:bool = true
+        while i < n && p[i] != 47 && p[i] != 58 && p[i] != 63:
+            c:int = _lower(p[i] as int)
+            if c != 46 && (c < 48 || c > 57):
+                if c != 45 && (c < 97 || c > 122): ret _error("Invalid host")
+                numeric = false
+            i += 1
+        host:int = i-7
+        if host == 0: ret _error("Missing host")
+        ip:int = 0
+        if numeric:
+            j:int = 7
+            parts:int = 0
+            while j < i:
+                b:int = 0
+                first:int = j
+                while j < i && p[j] != 46:
+                    b = b*10+(p[j] as int)-48
+                    j += 1
+                    if b > 255 || j-first > 3: ret _error("Invalid IPv4 address")
+                if j == first || parts == 4: ret _error("Invalid IPv4 address")
+                ip = ip*256+b
+                parts += 1
+                j += 1
+            if parts != 4 || ip == 0 || p[i-1] == 46: ret _error("Invalid IPv4 address")
+        port:int = 80
+        if i < n && p[i] == 58:
+            port = 0
+            i += 1
+            while i < n && p[i] != 47 && p[i] != 63:
+                if p[i] < 48 || p[i] > 57: ret _error("Invalid port")
+                port = port*10+(p[i] as int)-48
+                if port > 65535: ret _error("Invalid port")
+                i += 1
+            if port == 0: ret _error("Invalid port")
+        authority = i
+        cursor = 0
+        _append("GET ")
+        if p[i] != 47: _append("/")
+        _append((p+i) as str)
+        _append(" HTTP/1.1\r\nHost: ")
+        i = 7
+        while i < authority:
+            wire[cursor] = p[i]
+            cursor += 1
+            i += 1
+        _append("\r\nUser-Agent: TEZZOS/0.1.3\r\nAccept: text/html, text/plain\r\nConnection: close\r\n\r\n")
+        if bare_net.start(p+7,host,ip,port,&wire[0],cursor,now) < 0: ret _error(bare_net.status())
+        active = true
+        seen = bare_net.revision()
+        ret _report(bare_net.status())
+
+fn get(s:str,now:int) -> int:
+    redirects = 0
+    ret _open(s,now)
+
+// Resolve supported absolute, network-path, root and directory relative links.
+// The caller provides a 256-byte destination. Reject unsupported schemes.
+fn resolve(ref:*u8,n:int,dst:*u8) -> int:
+    unsafe:
+        if ref == 0 || dst == 0 || n < 1 || n > 255 || ref[0] == 35: ret -1
+        k:int = 0
+        if prefix(ref,n,"http://") || prefix(ref,n,"https://"): k = 0
+        else if ref[0] == 47:
+            k = authority
+            if n > 1 && ref[1] == 47: k = 5
+        else:
+            i:int = 0
+            while i < n && ref[i] != 47 && ref[i] != 63:
+                if ref[i] == 58: ret -1
+                i += 1
+            i = authority
+            k = authority
+            while url[i] != 0 && url[i] != 63:
+                if url[i] == 47: k = i+1
+                i += 1
+            if ref[0] == 63: k = i
+        if k+n > 255: ret -1
+        i:int = 0
+        while i < k:
+            dst[i] = url[i]
+            i += 1
+        if k == authority && ref[0] != 47 && ref[0] != 63:
+            if k+n >= 255: ret -1
+            dst[k] = 47 as u8
+            k += 1
+        i = 0
+        while i < n:
+            if ref[i] < 33 || ref[i] > 126: ret -1
+            dst[k+i] = ref[i]
+            i += 1
+        dst[k+n] = 0 as u8
+        ret k+n
+
+fn _headers(p:*u8,n:int) -> int:
+    if p == 0 || n < 16 || n > 8196: ret -1
+    length = -1
+    chunks = false
+    html = true
+    unsafe:
+        if (!prefix(p,n,"http/1.1 ") && !prefix(p,n,"http/1.0 ")): ret -1
+        i:int = 0
+        code = 0
+        while i < n && p[i] != 13:
+            if i >= 9 && i < 12:
+                if p[i] < 48 || p[i] > 57: ret -1
+                code = code*10+(p[i] as int)-48
+            if p[i] < 32 || p[i] > 126: ret -1
+            if i < 95: status_text[i] = p[i]
+            i += 1
+        if code < 100 || code > 599: ret -1
+        if i < 95: status_text[i] = 0 as u8
+        status_text[95] = 0 as u8
+        i += 2
+        while i < n-2:
+            first:int = i
+            while i < n && p[i] != 13: i += 1
+            if i+1 >= n || p[i+1] != 10: ret -1
+            v:int = first
+            while v < i && p[v] != 58: v += 1
+            if v == i: ret -1
+            v += 1
+            while v < i && (p[v] == 32 || p[v] == 9): v += 1
+            end:int = i
+            while end > v && (p[end-1] == 32 || p[end-1] == 9): end -= 1
+            if prefix(p+first,i-first,"content-length:"):
+                if length >= 0 || v == end: ret -1
+                length = 0
+                while v < end:
+                    if p[v] < 48 || p[v] > 57: ret -1
+                    length = length*10+(p[v] as int)-48
+                    if length > 65536-n: ret -1
+                    v += 1
+            else if prefix(p+first,i-first,"transfer-encoding:"):
+                if chunks || end-v != 7 || !prefix(p+v,end-v,"chunked"): ret -1
+                chunks = true
+            else if prefix(p+first,i-first,"content-type:"):
+                html = prefix(p+v,end-v,"text/html")
+            else if prefix(p+first,i-first,"content-encoding:"):
+                if !prefix(p+v,end-v,"identity"): ret -1
+            else if prefix(p+first,i-first,"location:"):
+                if resolve(p+v,end-v,&next_url[0]) < 0: ret -1
+            i += 2
+        if chunks && length >= 0: ret -1
+        body = n
+        chunk_pos = n
+        chunk_end = n
+        if code == 204 || code == 304: length = 0
+        ret 0
+
+fn _chunked(p:*u8,n:int) -> int:
+    unsafe:
+        while chunk_pos < n:
+            i:int = chunk_pos
+            count:int = 0
+            while i < n && p[i] != 13 && p[i] != 59:
+                digit:int = _lower(p[i] as int)-48
+                if digit >= 49 && digit <= 54: digit -= 39
+                else if digit < 0 || digit > 9: ret -1
+                count = count*16+digit
+                if count > 65536: ret -1
+                i += 1
+            if i == chunk_pos: ret -1
+            while i < n && p[i] != 13: i += 1
+            if i+4+count > n: ret 0
+            if p[i+1] != 10: ret -1
+            i += 2
+            if count == 0:
+                while i+1 < n:
+                    if p[i] == 13 && p[i+1] == 10:
+                        length = chunk_end-body
+                        ret 1
+                    while i < n && p[i] != 13: i += 1
+                    i += 2
+                ret 0
+            if p[i+count] != 13 || p[i+count+1] != 10: ret -1
+            stop_at:int = i+count
+            while i < stop_at:
+                p[chunk_end] = p[i]
+                chunk_end += 1
+                i += 1
+            chunk_pos = i+2
+        ret 0
+
+fn poll(now:int) -> int:
+    unsafe:
+        if !active: ret 0
+        if !bare_net.busy() && !bare_net.ready(): ret _error(bare_net.status())
+        if seen != bare_net.revision():
+            seen = bare_net.revision()
+            _report(bare_net.status())
+        p:*u8 = bare_net.data()
+        n:int = bare_net.size()
+        if body == 0:
+            while header_scan+4 <= n:
+                k:int = header_scan
+                header_scan += 1
+                if k > 8192: ret _error("Header too large")
+                if p[k] == 13 && p[k+1] == 10 && p[k+2] == 13 && p[k+3] == 10:
+                    if _headers(p,k+4) < 0: ret _error("Invalid or unsupported HTTP headers")
+                    break
+        if body == 0:
+            if bare_net.ready(): ret _error("Incomplete headers")
+            ret 0
+        if chunks:
+            part:int = _chunked(p,n)
+            if part < 0: ret _error("Invalid HTTP chunk")
+        else if length < 0 && bare_net.ready(): length = n-body
+        if length < 0 || n-body < length:
+            if bare_net.ready(): ret _error("Incomplete response")
+            ret 0
+        if bare_net.busy(): bare_net.complete()
+        bare_net.consume()
+        active = false
+        if code == 301 || code == 302 || code == 303 || code == 307 || code == 308:
+            if next_url[0] == 0: ret _error("Redirect has no destination")
+            if redirects >= 4: ret _error("Too many redirects")
+            redirects += 1
+            ret _open((&next_url[0]) as str,now)
+        valid = true
+        ret _report((&status_text[0]) as str)
