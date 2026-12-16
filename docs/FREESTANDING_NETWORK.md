@@ -11,7 +11,7 @@ The [bare_net](../TEZZ/lib/bare_net.tn) and [bare_http](../TEZZ/lib/bare_http.tn
 
 ## Kernel interface
 
-Provide these five driver hooks with the target ABI. The x64 TEZZOS kernel uses the freestanding hosted-C backend and SysV ABI for these hooks.
+Provide the NIC and TLS hooks with the target ABI. The x64 TEZZOS kernel uses the freestanding hosted-C backend and SysV ABI for these hooks.
 
 | Hook | Contract |
 | --- | --- |
@@ -20,6 +20,13 @@ Provide these five driver hooks with the target ABI. The x64 TEZZOS kernel uses 
 | `tezz_nic_link_up() -> i32` | Return nonzero when the link is active. |
 | `tezz_nic_recv(frame:*u8, capacity:u32) -> i32` | Copy one Ethernet frame without its FCS. Never exceed capacity. Return its length or zero when idle. |
 | `tezz_nic_send(frame:*u8, size:u32) -> i32` | Copy the frame before returning. Return zero on queueing or a negative value on failure. Never wait for a free descriptor. |
+| `tezz_tls_begin(host:*u8,n:u32,request:*u8,count:u32) -> i32` | Prepare channel zero for TLS. Copy the DNS name and request. Return zero on success or a negative error. |
+| `tezz_tls_feed(src:*u8,n:u32,dst:*u8,capacity:u32) -> i32` | Process all ciphertext and queue any outgoing records. The first call supplies zero input. Return the authenticated plaintext count within capacity or a negative error. |
+| `tezz_tls_output(dst:*u8,capacity:u32) -> i32` | Drain up to capacity bytes of queued ciphertext for TCP. Return the number copied. |
+| `tezz_tls_closed() -> i32` | Return nonzero only after authenticated closure. |
+| `tezz_tls_end() -> void` | Wipe connection state after completion, failure or cancellation. |
+
+For HTTPS call `bare_http.get("https://example.com/", now)`. The TEZZOS driver uses BearSSL with TLS 1.2, SNI and certificate validation against embedded roots. The driver requires a UTC clock and hardware randomness. Only DNS hostnames over IPv4 are supported for HTTPS. Relative redirects preserve the scheme. Automatic redirects from HTTPS to HTTP fail. Check `bare_http.verified_https()` after completion to distinguish an authenticated result from plain HTTP. An HTTPS message framed by connection closure requires TLS close_notify.
 
 ## Concurrent TCP exchanges
 
@@ -37,4 +44,4 @@ From the TEZZOS checkout, run `tezzc run scratch/test_native_network.tn --bc` an
 
 ## Scope
 
-This experimental client supports ARP, DHCPv4, ICMP echo replies, DNS A queries and bounded TCP exchanges. HTTP GET supports content length, connection close and chunked responses, up to four redirects and one active page at a time. The response limit includes headers. Use public test data on an isolated network. TLS, server identity verification, general sockets, globally routed IPv6, DNS AAAA, IPv6 extension headers and Wi-Fi transport remain open.
+This experimental client supports ARP, DHCPv4, ICMP echo replies, DNS A queries and bounded TCP exchanges. HTTP GET supports content length, connection close and chunked responses, up to four redirects and one active page at a time. The response limit includes headers. Use public test data. TLS 1.3, general sockets, globally routed IPv6, DNS AAAA, IPv6 extension headers and Wi-Fi transport remain open.

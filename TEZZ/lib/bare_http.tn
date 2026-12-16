@@ -5,6 +5,7 @@ static let url:[u8;256]
 static let wire:[u8;1024]
 static let cursor:int
 static let authority:int
+static let secure:bool
 static let next_url:[u8;256]
 static let redirects:int
 static let body:int
@@ -26,6 +27,7 @@ fn status() -> str: ret result
 fn revision() -> int: ret updated
 fn busy() -> bool: ret active
 fn success() -> bool: ret valid
+fn verified_https() -> bool: ret valid && secure
 fn is_html() -> bool: ret html
 fn size() -> int: ret length
 fn data() -> *u8:
@@ -90,9 +92,11 @@ fn _open(s:str,now:int) -> int:
         url[n] = 0 as u8
         next_url[0] = 0 as u8
         p:*u8 = &url[0]
-        if prefix(p,n,"https:"): ret _error("HTTPS requires TLS. No connection made.")
-        if !prefix(p,n,"http://"): ret _error("Use http:// followed by a host")
-        i:int = 7
+        secure = prefix(p,n,"https://")
+        if !secure && !prefix(p,n,"http://"): ret _error("Enter an http:// or https:// URL")
+        start:int = 7
+        if secure: start = 8
+        i:int = start
         numeric:bool = true
         six:bool = i < n && p[i] == 91
         if six:
@@ -108,8 +112,9 @@ fn _open(s:str,now:int) -> int:
                 if c != 45 && (c < 97 || c > 122): ret _error("Invalid host")
                 numeric = false
             i += 1
-        host:int = i-7
+        host:int = i-start
         if host == 0: ret _error("Missing host")
+        if secure && (six || numeric): ret _error("HTTPS requires a DNS hostname")
         ip:int = 0
         if numeric:
             j:int = 7
@@ -127,6 +132,7 @@ fn _open(s:str,now:int) -> int:
                 j += 1
             if parts != 4 || ip == 0 || p[i-1] == 46: ret _error("Invalid IPv4 address")
         port:int = 80
+        if secure: port = 443
         if i < n && p[i] == 58:
             port = 0
             i += 1
@@ -142,13 +148,15 @@ fn _open(s:str,now:int) -> int:
         if p[i] != 47: _append("/")
         _append((p+i) as str)
         _append(" HTTP/1.1\r\nHost: ")
-        i = 7
+        i = start
         while i < authority:
             wire[cursor] = p[i]
             cursor += 1
             i += 1
         _append("\r\nUser-Agent: TEZZOS/0.1.8\r\nAccept: text/html, text/plain\r\nConnection: close\r\n\r\n")
-        if six:
+        if secure:
+            if bare_net.start_https(p+start,host,port,&wire[0],cursor,now) < 0: ret _error(bare_net.status())
+        else if six:
             if bare_net.channel_start6(0,p+8,host-2,port,&wire[0],cursor,now) < 0: ret _error(bare_net.status())
         else if bare_net.start(p+7,host,ip,port,&wire[0],cursor,now) < 0: ret _error(bare_net.status())
         active = true
@@ -168,7 +176,9 @@ fn resolve(ref:*u8,n:int,dst:*u8) -> int:
         if prefix(ref,n,"http://") || prefix(ref,n,"https://"): k = 0
         else if ref[0] == 47:
             k = authority
-            if n > 1 && ref[1] == 47: k = 5
+            if n > 1 && ref[1] == 47:
+                k = 5
+                if secure: k = 6
         else:
             i:int = 0
             while i < n && ref[i] != 47 && ref[i] != 63:
@@ -310,7 +320,9 @@ fn poll(now:int) -> int:
         if chunks:
             part:int = _chunked(p,n)
             if part < 0: ret _error("Invalid HTTP chunk")
-        else if length < 0 && bare_net.ready(): length = n-body
+        else if length < 0 && bare_net.ready():
+            if !bare_net.clean_eof(): ret _error("Incomplete HTTPS response")
+            length = n-body
         if length < 0 || n-body < length:
             if bare_net.ready(): ret _error("Incomplete response")
             ret 0
@@ -319,6 +331,7 @@ fn poll(now:int) -> int:
         active = false
         if code == 301 || code == 302 || code == 303 || code == 307 || code == 308:
             if next_url[0] == 0: ret _error("Redirect has no destination")
+            if secure && !prefix(&next_url[0],256,"https://"): ret _error("Blocked HTTPS downgrade")
             if redirects >= 4: ret _error("Too many redirects")
             redirects += 1
             ret _open((&next_url[0]) as str,now)

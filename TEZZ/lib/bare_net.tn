@@ -5,6 +5,13 @@ extern fn tezz_nic_recv(frame:*u8, capacity:u32) -> i32
 extern fn tezz_nic_mac(out:*u8) -> void
 extern fn tezz_nic_link_up() -> i32
 extern fn tezz_nic_start() -> i32
+// Optional HTTPS transport for the browser's channel zero. TLS owns the
+// original request. TCP only retains a ciphertext segment for retransmission.
+extern fn tezz_tls_begin(host:*u8,n:u32,request:*u8,count:u32) -> i32
+extern fn tezz_tls_feed(src:*u8,n:u32,dst:*u8,capacity:u32) -> i32
+extern fn tezz_tls_output(dst:*u8,capacity:u32) -> i32
+extern fn tezz_tls_closed() -> i32
+extern fn tezz_tls_end() -> void
 
 static let tx:[u8;1536]
 static let rx:[u8;1600]
@@ -48,6 +55,8 @@ struct BareChannel:
     request_len:int
     used:int
     finished:bool
+    secure:bool
+    clean_eof:bool
     ipv6:bool
     remote6:[u8;16]
 
@@ -85,6 +94,7 @@ fn data() -> *u8: ret channel_data(0)
 fn cancel() -> int: ret channel_cancel(0)
 fn consume() -> int: ret channel_consume(0)
 fn complete() -> int: ret channel_complete(0)
+fn clean_eof() -> bool: ret !streams[0].secure || streams[0].clean_eof
 fn start(host:*u8,n:int,ip:int,remote_port:int,bytes:*u8,count:int,now:int) -> int:
     ret channel_start(0,host,n,ip,remote_port,bytes,count,now)
 
@@ -98,6 +108,7 @@ fn _say(s:int,text:str) -> int:
     ret 0
 
 fn _fail(s:int,text:str) -> int:
+    if streams[s].secure: tezz_tls_end()
     streams[s].phase = 0
     streams[s].finished = false
     streams[s].used = 0
@@ -569,11 +580,23 @@ fn channel_start(s:int,host:*u8,n:int,ip:int,remote_port:int,bytes:*u8,count:int
 fn channel_start6(s:int,host:*u8,n:int,remote_port:int,bytes:*u8,count:int,now:int) -> int:
     ret _open_channel(s,host,n,0,remote_port,bytes,count,now,true)
 
+fn start_https(host:*u8,n:int,port:int,bytes:*u8,count:int,now:int) -> int:
+    if start(host,n,0,port,bytes,count,now) < 0: ret -1
+    streams[0].secure = true
+    streams[0].request_len = 0
+    rc:int = tezz_tls_begin(host,n as u32,bytes,count as u32) as int
+    if rc == -2: ret _fail(0,"HTTPS needs a valid UTC clock")
+    if rc == -3: ret _fail(0,"HTTPS needs hardware randomness (RDRAND)")
+    if rc != 0: ret _fail(0,"TLS initialization failed")
+    ret 0
+
 fn _open_channel(s:int,host:*u8,n:int,ip:int,remote_port:int,bytes:*u8,count:int,now:int,six:bool) -> int:
     if !_valid(s): ret -1
     unsafe:
         if channel_busy(s): channel_cancel(s)
         channel_consume(s)
+        streams[s].secure = false
+        streams[s].clean_eof = false
         streams[s].used = 0
         if !six && metrics[0] != 3: ret _fail(s,"Offline - open Network to connect")
         if host == 0 || n < 1 || n > 253 || bytes == 0 || count < 1 || count > 1024 || remote_port < 1 || remote_port > 65535: ret _fail(s,"Invalid request")
@@ -663,6 +686,7 @@ fn _dns(s:int,p:*u8,n:int,now:int) -> int:
 
 fn channel_complete(s:int) -> int:
     if !_valid(s): ret -1
+    if streams[s].secure: tezz_tls_end()
     if streams[s].phase >= 3:
         _tcp(s,17,0)
         streams[s].seq = (streams[s].seq+1)&4294967295
@@ -670,6 +694,37 @@ fn channel_complete(s:int) -> int:
     streams[s].finished = true
     responses[_base_offset(s)+streams[s].used] = 0 as u8
     ret _say(s,"Received")
+
+fn _tls_segment(p:*u8,n:int,fin:int,now:int) -> int:
+    unsafe:
+        used:int = streams[0].used
+        count:int = tezz_tls_feed(p,n as u32,&responses[used],(1048576-used) as u32) as int
+        if count < 0:
+            _tcp(0,20,0)
+            if count == -100: ret _fail(0,"Page exceeds the 1 MiB limit")
+            if count == -54: ret _fail(0,"Certificate date invalid - check UTC clock")
+            if count == -56: ret _fail(0,"Certificate hostname mismatch")
+            if count == -62: ret _fail(0,"Untrusted certificate")
+            if count <= -32 && count >= -63: ret _fail(0,"Certificate validation failed")
+            ret _fail(0,"TLS handshake or record failed")
+        streams[0].used += count
+        responses[used+count] = 0 as u8
+        streams[0].ack = (streams[0].ack+n+fin)&4294967295
+        streams[0].phase = 4
+        streams[0].deadline = now+15000
+        streams[0].clean_eof = tezz_tls_closed() != 0
+        amount:int = tezz_tls_output(&streams[0].request[0],536 as u32) as int
+        if amount > 0:
+            streams[0].request_len = amount
+            _tcp(0,24,amount)
+            streams[0].seq = (streams[0].seq+amount)&4294967295
+            streams[0].phase = 3
+            streams[0].retry_at = now+800
+        if fin != 0 || streams[0].clean_eof:
+            if streams[0].used == 0: ret _fail(0,"TLS connection closed before response")
+            ret channel_complete(0)
+        if amount == 0 && n > 0: ret _tcp(0,16,0)
+        ret 0
 
 fn _segment(s:int,p:*u8,n:int,now:int) -> int:
     unsafe:
@@ -689,6 +744,9 @@ fn _segment(s:int,p:*u8,n:int,now:int) -> int:
             streams[s].ack = (remote+1)&4294967295
             streams[s].seq = confirms
             _tcp(s,16,0)
+            if streams[s].secure:
+                _say(s,"Verifying HTTPS connection...")
+                ret _tls_segment(p,0,0,now)
             _tcp(s,24,streams[s].request_len)
             streams[s].seq = (streams[s].seq+streams[s].request_len)&4294967295
             streams[s].phase = 3
@@ -697,6 +755,9 @@ fn _segment(s:int,p:*u8,n:int,now:int) -> int:
             ret _say(s,"Waiting for response...")
         if remote != streams[s].ack || (flags&2) != 0: ret _tcp(s,16,0)
         if confirms != streams[s].seq: ret 0
+        if streams[s].secure:
+            if streams[s].phase == 4 && n == h && (flags&1) == 0: ret 0
+            ret _tls_segment(p+h,n-h,flags&1,now)
         streams[s].phase = 4
         if n == h && (flags&1) == 0: ret 0
         capacity:int = 65536
@@ -786,7 +847,7 @@ fn _advance(s:int,now:int) -> int:
         streams[s].seq = streams[s].initial
         ret _tcp(s,2,0)
     if streams[s].phase == 3:
-        streams[s].seq = (streams[s].initial+1)&4294967295
+        streams[s].seq = (streams[s].seq-streams[s].request_len)&4294967295
         _tcp(s,24,streams[s].request_len)
         streams[s].seq = (streams[s].seq+streams[s].request_len)&4294967295
     ret 0
