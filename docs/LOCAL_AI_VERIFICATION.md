@@ -1,5 +1,87 @@
 # Local AI verification
 
+## CUDA prompt attention and Q8 replay
+
+December 16, 2026. The RTX 3060 rerun matched all 32 greedy llama.cpp
+output IDs in **16 of 16** cases. On Qwen3 Observatory, output 2 is now
+1249, and the remaining 30 tokens match. The other four Qwen3 cases
+retained their continuations. We tested the same model hashes and prompt
+IDs as the [previous round](#arm64-q8-generation-and-wide-cuda-projections).
+
+The unchanged Snapdragon X Elite package reproduced all 22 original
+continuations and 12 previous holdouts. That gives **38/38 exact** on
+the original set. Combining the previous ARM64 timings with the new CUDA
+timings gives 34 higher decode medians in 38 cases. The CPU replay checked
+IDs only. The closest GPU win was 307.1 versus 306.7 tokens/s, within
+ordinary timing variation.
+
+### RTX 3060 results
+
+Four timed rounds followed warm-up, using six host threads and a 1024-token
+context. First-token time measures generation after loading the model and
+includes loopback for llama.cpp. Decode measures the remaining 31 intervals.
+The previous column comes from a separate run. Model-specific profiles
+apply across all prompts for that model.
+
+| Model and input tokens | Previous first token (ms) | Current first token (ms) | llama.cpp first token (ms) | Current decode (tokens/s) | llama.cpp decode (tokens/s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen2.5, 766 | 134.6 | 130.9 | 59.5 | 285.0 | 282.2 |
+| Qwen3, 438 Observatory | 116.1 | 94.5 | 42.9 | 206.8 | 184.9 |
+| Qwen3, 766 | 212.3 | 165.2 | 69.9 | 185.0 | 138.7 |
+| TinyLlama, 768 | 263.6 | 202.5 | 86.1 | 174.6 | 191.8 |
+
+TezzNative decoded faster in both TinyMoE cases and all ten Qwen cases.
+TinyLlama improved from 198.9, 195.4, 198.1 and 173.1 to 201.3, 200.8,
+200.1 and 174.6 tokens/s. llama.cpp reached 214.2, 214.7, 214.5 and
+191.8 tokens/s. All 16 first-token medians favored llama.cpp. On the long
+Qwen3 case, decode fell from 190.5 to 185.0 tokens/s as first-token time
+improved. These results do not establish an overall speed advantage.
+
+### Profiles and memory
+
+- Qwen3 uses `--cuda-q8-profile adaptive-mma`. CUDA graph capture selects
+  integer Q8 projections for initial prefixes of at least 128 tokens and
+  mixed arithmetic for shorter ones. A graph retains that choice for its
+  lifetime. The selection uses the initial position only.
+- TinyLlama uses `--cuda-q8-profile warp-mma`. A warp shares one wide
+  feed-forward dot product. Each lane combines two four-byte products
+  before applying the block scale.
+- Both profiles opt in to `TEZZ_CUDA_PROMPT_MMA=1`. A warp computes 16
+  causal queries per tile using FP16 operands and FP32 accumulation.
+  The softmax denominator uses the same rounded probabilities as the
+  value multiplication. Oversized inputs retry with the existing kernel.
+  This path requires fast attention, FP16 support on SM80 or later, head
+  width 64 or 128, at least 128 rows and a single page spanning at most
+  1024 active positions. Other shapes retain the existing dispatch.
+- Qwen2.5 retains `--cuda-q8-profile compact`. Enabling the new attention
+  path changed its long continuation during development.
+- Projections with at least 512 outputs can reuse quantized activations
+  when workspace is available. Long-prompt peak generation tensor memory
+  rose from 105.1 to 109.1 MiB for Qwen2.5 and 263.3 to 267.5 MiB for
+  Qwen3. TinyLlama stayed at 174.7 MiB. These counters exclude model
+  weights. The 95 percent VRAM setting is a ceiling.
+
+### Additional ARM64 cases
+
+We tested three new prompts on Stories15M, Stories42M and Qwen2.5 using
+the previous CPU profile and four measured rounds. Eight of nine matched
+all 32 IDs and decoded faster. On the duck-counting prompt, Qwen2.5
+generated ID 20 at position 3 while llama.cpp generated 15. The report
+retains the rankings and excludes that run from speed wins. Agreement with
+the reference measures reproducibility and does not establish answer quality.
+A separate single-row prefill trial matched the counting case but lost six
+other Qwen2.5 continuations across the 15 prompts, so the CPU profile
+remains unchanged.
+
+Download the [Windows x64 CUDA decoder](https://tezznative.org/download/language-stability/q8-prompt-20261216/tezznative-q8-win-x64.zip),
+[Windows ARM64 CPU decoder](https://tezznative.org/download/language-stability/q8-prompt-20261216/tezznative-q8-win-arm64.zip)
+and [SHA-256 manifest](https://tezznative.org/download/language-stability/q8-prompt-20261216/release.json).
+Each package includes commands and runtime requirements. Supply your own
+GGUF files. Run `python benchmarks/references/check_cuda_q8.py` to verify
+the [saved samples](../benchmarks/references/results/q8-prompt.json).
+The ARM64 replay arrays follow the preceding report in this order, using
+the two pinned groups, six CPU groups and three holdouts.
+
 ## ARM64 Q8 generation and wide CUDA projections
 
 December 15, 2026. We repeated the 38 cases from the [grouped attention

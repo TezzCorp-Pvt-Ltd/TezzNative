@@ -306,6 +306,13 @@ those decoded faster. Twelve additional ARM64 checks matched separately.
 CUDA Qwen3 still diverges at output 2 on Observatory. Long GPU prompts
 and all four TinyLlama decode cases still trail the reference.
 
+The [December 16 CUDA rerun](LOCAL_AI_VERIFICATION.md#cuda-prompt-attention-and-q8-replay)
+matched all 16 continuations, including Qwen3 Observatory. The unchanged
+ARM64 decoder reproduced 22 original and 12 holdout sequences. Eight of
+nine new CPU cases matched. The new Qwen2.5 counting case diverged at
+output 3. CUDA decode led in 12 of 16 cases, but first-token time trailed
+in all 16.
+
 ## TEZZOS boot and recovery
 
 A user booted the 0.1.0 x64 image via UEFI on an Intel i5-6300U laptop.

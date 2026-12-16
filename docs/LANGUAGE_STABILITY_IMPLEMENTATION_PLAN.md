@@ -303,6 +303,13 @@ those decoded faster. Twelve additional ARM64 checks matched separately.
 CUDA Qwen3 still diverges at output 2 on Observatory. Long GPU prompts
 and all four TinyLlama decode cases still trail the reference.
 
+The [December 16 CUDA rerun](LOCAL_AI_VERIFICATION.md#cuda-prompt-attention-and-q8-replay)
+matched all 16 continuations, including Qwen3 Observatory. The unchanged
+ARM64 decoder reproduced 22 original and 12 holdout sequences. Eight of
+nine new CPU cases matched. The new Qwen2.5 counting case diverged at
+output 3. CUDA decode led in 12 of 16 cases, but first-token time trailed
+in all 16.
+
 #### Follow-up performance checks
 
 - [x] Match the 766-token Qwen2.5 case on CUDA and preserve the three
@@ -322,8 +329,10 @@ and all four TinyLlama decode cases still trail the reference.
   long Qwen inputs. Measure the effect on peak workspace.
 - [x] Match all ten remaining ARM64 continuations with a single arithmetic
   profile and check twelve additional cases.
-- [ ] Match the CUDA Qwen3 Observatory continuation while retaining the
+- [x] Match the CUDA Qwen3 Observatory continuation while retaining the
   other four Qwen3 matches.
+- [ ] Match the new ARM64 Qwen2.5 counting prompt without losing any
+  previous continuation.
 - [ ] Close the TinyLlama throughput gap across all four matched prompts.
 
 The [pinned comparisons](LOCAL_AI_VERIFICATION.md#pinned-decoder-checks)

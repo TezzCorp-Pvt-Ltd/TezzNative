@@ -603,6 +603,71 @@ def check_execution(folder, pins):
         validate_additional_cpu(extra, baseline, True, (32,) * 4, pin)
 
 
+def check_prompt(folder, pins):
+    """Check the CUDA rerun against the same prompts and reference continuations."""
+    previous = json.loads((folder / "q8-execution.json").read_text())
+    trial = json.loads((folder / "q8-prompt.json").read_text())
+    runtime = {
+        "generate.exe": "c32d5b061bbecc7c49344772731a71b90531535c1138caffb8e43269a57d4cf6",
+        "tzcpu.dll": "0ad06cc3dae1e704d1c5d7e55d67b92f9eba9f0b469284ac4ffa8c3106145c53",
+        "tzgpu.dll": "07673e0acfd21275eb4ba501b2864652845ec2df65677001b47f9882c46c50b2",
+        "tnrt.dll": "b1eb4b0c7eabc03ea81367205623e0dee5f48a3b97ec11ace4eb20e96817e7cf"
+    }
+    check_pinned_profiles(dict(trial, arm64=previous["arm64"]), pins,
+                          {"arm64": previous["arm64"]["runtime"], "x64": runtime})
+    cpu = [previous["arm64"]["qwen2"], previous["arm64"]["llama"]]
+    cpu.extend(previous["cpu"][name] for name in ("additional_arm64", "stories15", "stories42", "15", "42", "qwen"))
+    cpu.extend(previous["holdout"][name] for name in ("15", "42", "qwen"))
+    expected = [row["reference_generated_ids"] for group in cpu for row in group["results"]]
+    require(len(expected) == 34 and trial["arm_replay"] == expected, "ARM64 replay changed")
+    extra = {
+        "15": ((32, 32, 32), "10eb285c76eded4bdbaebbc046d81bc21ee9b1759b48d9c5a30bc9743283336c"),
+        "42": ((32, 32, 32), "19fbb37dccd030cebef1687463a854576089f236fbb95daeed609cab37dbb131"),
+        "qwen": ((32, 32, 2), "2dad9566aacbd33e9496a95df3db639447b59cf09b6701883541a7855c5e4ce6"),
+    }
+    for name, (prefixes, pin) in extra.items():
+        group = trial["additional_arm64"][name]
+        require(group["cpu_generation_q8"] and group["cpu_generation_rms_f32"], "wrong CPU generation mode")
+        validate_additional_cpu(group, dict(previous["holdout"][name], runs=4), True, prefixes, pin)
+    singles = trial["arm_single_row_qwen"]
+    qwen = [previous["arm64"]["qwen2"], previous["cpu"]["additional_arm64"], previous["cpu"]["qwen"],
+            previous["holdout"]["qwen"], trial["additional_arm64"]["qwen"]]
+    controls = [row["reference_generated_ids"] for group in qwen for row in group["results"]]
+    require(hashlib.sha256(json.dumps(singles).encode()).hexdigest() ==
+            "6c5bf5d4e1df0e3693fa74a72ba81967c37bba124e6c5b58c96ce1553605db77" and
+            sum(a == b for a, b in zip(singles, controls, strict=True)) == 9 and singles[-1] == controls[-1],
+            "single-row trial drift")
+    groups = [trial["x64"]["llama"]]
+    for name, integer, ffn, attention in (("compact", "1", "0", "0"),
+                                          ("qwen3", "prefill", "0", "1"),
+                                          ("tinyllama", "0", "warp", "1")):
+        baseline, group = previous[name], trial[name]
+        flags = dict(baseline["cuda_flags"], TEZZ_CUDA_Q8_INT8=integer,
+                     TEZZ_CUDA_Q8_WIDE_FFN=ffn, TEZZ_CUDA_PROMPT_MMA=attention)
+        require(group["cuda_flags"] == flags and group["alternate_profile"] is None,
+                "wrong prompt arithmetic profile")
+        for key in ("model_sha256", "device", "llama_cpp_version", "threads", "context", "runs",
+                    "tezznative_cuda_vram_percent", "require_cuda_graph", "reference_flash_attention",
+                    "weight_int8", "tezznative_kv", "reference_kv", "prefill_rows"):
+            require(group[key] == baseline[key], f"changed CUDA setting: {key}")
+        require(len(group["results"]) == len(baseline["results"]), "missing CUDA rerun")
+        for row, control in zip(group["results"], baseline["results"]):
+            for key in ("prompt", "prompt_ids", "reference_generated_ids"):
+                require(row[key] == control[key], f"changed reference input or output: {key}")
+            check_samples(row, len(row["prompt_ids"]), group["prefill_rows"])
+        groups.append(group)
+    rows = [row for group in groups for row in group["results"]]
+    require(len(rows) == 16 and all(len(row["generated_ids"]) == row["reference_matching_prefix"] == 32
+                                   and row["generated_ids"] == row["reference_generated_ids"]
+                                   for row in rows), "CUDA prompt token drift")
+    wins = sum(row["tezznative"]["decode_tokens_per_second"] > row["llama_cpp"]["decode_tokens_per_second"]
+               for row in rows)
+    first = sum(row["tezznative"]["first_token_ns"] < row["llama_cpp"]["loopback_first_token_ns"]
+                for row in rows)
+    require((wins, first) == (12, 0), "incorrect CUDA comparison")
+    print(f"Verified CUDA prompts. 16/16 exact, {wins}/16 faster decode, {first}/16 faster first token.")
+
+
 def main():
     pins = json.loads((HERE / "gguf-pins.json").read_text())
     folder = HERE / "results"
@@ -630,6 +695,7 @@ def main():
     check_prefill(folder, pins)
     check_attention(folder, pins)
     check_execution(folder, pins)
+    check_prompt(folder, pins)
     longer = json.loads((folder / "cuda-q8-128.json").read_text())
     check_pair(qwen["sha256"], longer, prompts, 128, 5)
     for short, long, right in zip(dense[0]["results"][:2], longer["results"], current["qwen2"]["results"],

@@ -100,12 +100,19 @@ class PinnedDecodeTests(unittest.TestCase):
     def test_q8_presets_reproduce_recorded_precision(self):
         trials = json.loads((verifier.HERE / "results/q8-extended.json").read_text())
         for name, key in (("mixed", "mixed"), ("mixed-mma", "qwen3"), ("wide-mma", "qwen3"),
-                          ("integer", "integer"), ("compact", "compact")):
+                          ("integer", "integer"), ("compact", "compact"),
+                          ("adaptive-mma", "qwen3"), ("warp-mma", "qwen3")):
             with self.subTest(profile=name), patch.dict(os.environ, {}, clear=True):
                 args = SimpleNamespace(cuda_q8_profile=name, device="cuda", archive="test.tnmodel",
                                        weight_int8=False, kv_fp16=False, prefill_rows=None)
                 compare_moe.configure_q8(args)
-                flags = dict(trials[key]["cuda_flags"], TEZZ_CUDA_Q8_WIDE_FFN="1" if name == "wide-mma" else "0")
+                flags = dict(trials[key]["cuda_flags"], TEZZ_CUDA_Q8_WIDE_FFN="0", TEZZ_CUDA_PROMPT_MMA="0")
+                if name == "wide-mma":
+                    flags["TEZZ_CUDA_Q8_WIDE_FFN"] = "1"
+                if name == "warp-mma":
+                    flags.update(TEZZ_CUDA_Q8_WIDE_FFN="warp", TEZZ_CUDA_PROMPT_MMA="1")
+                if name == "adaptive-mma":
+                    flags.update(TEZZ_CUDA_Q8_INT8="prefill", TEZZ_CUDA_PROMPT_MMA="1")
                 self.assertEqual(dict(os.environ), flags)
                 self.assertEqual(args.prefill_rows, trials[key]["prefill_rows"])
                 self.assertEqual(args.kv_fp16, trials[key]["tezznative_kv"] == "f16")
@@ -199,6 +206,20 @@ class PinnedDecodeTests(unittest.TestCase):
             ("tinyllama/cuda_flags/TEZZ_CUDA_Q8_WIDE_FFN", "0"),
             ("tinyllama/results/1/tezznative_alternate/first_token_ns", 0),
             ("qwen3/results/2/reference_matching_prefix", 32),
+        ))
+
+    def test_prompt_evidence(self):
+        self.check_evidence("q8-prompt.json", "q8-execution.json", check_cuda_q8.check_prompt, (
+            ("x64/runtime/tzgpu.dll", "unverified"),
+            ("arm_replay/33/31", -1),
+            ("additional_arm64/15/results/0/generated_ids/5", -1),
+            ("qwen3/cuda_flags/TEZZ_CUDA_Q8_INT8", "0"),
+            ("qwen3/results/2/generated_ids/1", 334),
+            ("qwen3/results/2/reference_generated_ids/1", 334),
+            ("qwen3/results/2/prompt_ids/1", -1),
+            ("tinyllama/cuda_flags/TEZZ_CUDA_PROMPT_MMA", "0"),
+            ("tinyllama/results/3/samples/tezznative/lru/1/graph_recoveries", 1),
+            ("compact/results/4/tezznative/first_token_ns", 0),
         ))
 
     def test_divergence_replay(self):

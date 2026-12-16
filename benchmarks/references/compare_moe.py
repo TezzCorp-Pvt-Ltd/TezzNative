@@ -64,10 +64,12 @@ def configure_q8(args):
         args.prefill_rows = 1024
     os.environ.update(
         TEZZ_CUDA_FAST_ATTENTION="1", TEZZ_CUDA_Q8_FP16="1", TEZZ_CUDA_Q8_MIXED="1",
-        TEZZ_CUDA_Q8_INT8="1" if compact or args.cuda_q8_profile == "integer" else "0",
+        TEZZ_CUDA_Q8_INT8=("prefill" if args.cuda_q8_profile == "adaptive-mma" else
+                           "1" if compact or args.cuda_q8_profile == "integer" else "0"),
         TEZZ_CUDA_Q8_MMA={"mixed": "0", "mixed-mma": "1", "wide-mma": "1", "integer": "1",
-                          "compact": "fp16-scale"}[args.cuda_q8_profile],
-        TEZZ_CUDA_Q8_WIDE_FFN="1" if args.cuda_q8_profile == "wide-mma" else "0",
+                          "adaptive-mma": "1", "warp-mma": "1", "compact": "fp16-scale"}[args.cuda_q8_profile],
+        TEZZ_CUDA_Q8_WIDE_FFN={"wide-mma": "1", "warp-mma": "warp"}.get(args.cuda_q8_profile, "0"),
+        TEZZ_CUDA_PROMPT_MMA="1" if args.cuda_q8_profile in ("adaptive-mma", "warp-mma") else "0",
         NVIDIA_TF32_OVERRIDE="0",
     )
 
@@ -264,7 +266,7 @@ def main():
     parser.add_argument("--lookup", type=int, choices=range(1, 16), metavar="1..15",
                         help="enable prompt lookup in both engines with this maximum draft length")
     parser.add_argument("--context", type=int)
-    parser.add_argument("--cuda-q8-profile", choices=("mixed", "mixed-mma", "wide-mma", "integer", "compact"),
+    parser.add_argument("--cuda-q8-profile", choices=("mixed", "mixed-mma", "wide-mma", "adaptive-mma", "warp-mma", "integer", "compact"),
                         help="set CUDA precision for all prompts, defaulting to 1024 prefill rows")
     parser.add_argument("--kv-fp16", action="store_true",
                         help="use FP16 KV storage in TezzNative and retain the FP32 reference")
@@ -349,7 +351,8 @@ def main():
                       "reference_kv": "f32",
                       "cuda_flags": {name: os.environ.get(name) for name in (
                           "TEZZ_CUDA_FAST_ATTENTION", "TEZZ_CUDA_Q8_FP16", "TEZZ_CUDA_Q8_INT8",
-                          "TEZZ_CUDA_Q8_MIXED", "TEZZ_CUDA_Q8_MMA", "TEZZ_CUDA_Q8_WIDE_FFN", "NVIDIA_TF32_OVERRIDE"
+                          "TEZZ_CUDA_Q8_MIXED", "TEZZ_CUDA_Q8_MMA", "TEZZ_CUDA_Q8_WIDE_FFN",
+                          "TEZZ_CUDA_PROMPT_MMA", "NVIDIA_TF32_OVERRIDE"
                       )} if args.device == "cuda" else None,
                       "model_sha256": checksum, "context": args.context,
                       "expert_cache_bytes": args.expert_cache_bytes if args.archive is None else None,
