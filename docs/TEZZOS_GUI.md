@@ -2,7 +2,7 @@
 
 TEZZ KERNAL, the x64 kernel in [TEZZOS](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS),
 mounts TezzNative widgets in the framebuffer supplied by the TEZZOS UEFI loader
-or Limine on BIOS. Its `desktop` command uses the kernel allocator, timer,
+or the [TEZZOS BIOS loader](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/blob/main/boot/bios.s). Its `desktop` command uses the kernel allocator, timer,
 i8042 and USB HID input, and the kernel VFS. Notes can persist across boots
 when TEZZFS is mounted at `/home`.
 [TEZZOS integration guide](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/blob/main/docs/tezz_desktop.md).

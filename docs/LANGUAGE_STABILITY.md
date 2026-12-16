@@ -315,6 +315,21 @@ in all 16.
 
 ## TEZZOS boot and recovery
 
+[TEZZOS 0.1.15](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/commit/a793c8ff55379eae5e04f06e84dd1f6377a4f773)
+uses the TEZZOS UEFI and BIOS loaders with a shared x64 kernel handoff.
+The [verification record](https://tezznative.org/download/tezzos/0.1.15/release.json)
+covers ten QEMU runs, including BIOS CD, raw disk and xHCI USB boot,
+UEFI recovery, restart, input hotplug, DHCP and local HTTP via USB RNDIS.
+Both downloads are unsigned. A modified BIOS kernel payload failed its
+checksum before kernel entry. See the [boot requirements](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/blob/main/docs/tezzos_vfs_and_baremetal_boot.md).
+
+The Latitude 5480 returned Intel 8265 INIT ALIVE on 0.1.14. Wi-Fi scanning
+and joining remain unavailable. The phone advertised media mode and the
+battery provided design capacity only. Live charge, physical tethering and
+a physical boot of 0.1.15 still need verification.
+
+### Earlier physical and QEMU results
+
 A user booted the 0.1.0 x64 image via UEFI on an Intel i5-6300U laptop.
 The photos show a 1366 by 768 framebuffer, PS/2 detection, shell input
 and a saved session note. The user reported jerky scrolling, duplicate
@@ -334,7 +349,7 @@ Wi-Fi connections are unavailable.
 ### Previous 0.1.0 results
 
 [TEZZOS 12eaf66](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/commit/12eaf6695266034fc8d955dac0f801e4250f1d8b)
-ran on x64 QEMU Q35 with 512 MiB RAM. The standard ISO passed Limine
+ran on x64 QEMU Q35 with 512 MiB RAM. The standard ISO passed legacy
 BIOS and UEFI boot. The release-signed ISO passed owner-enrolled Secure
 Boot as a CD with xHCI input and as a disk with i8042. Desktop checks
 included resize cancellation, preserved text, task switching and return
