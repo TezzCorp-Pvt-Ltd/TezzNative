@@ -27,7 +27,7 @@ The network poll advances four channels on a single event loop. Channel 0 backs 
 
 - `bare_net.channel_start(s, host, n, ip, port, bytes, count, now)` uses the first `n` bytes of the host name. Set `ip` to zero for DNS A resolution or pass a numeric IPv4 address.
 - `bare_net.channel_start6(s, host, n, port, bytes, count, now)` accepts an unbracketed hexadecimal link-local IPv6 literal. Check `bare_net.ipv6_ready()` first. This path works independently of DHCPv4.
-- Each channel accepts 1–1024 request bytes and owns a separate 64 KiB response buffer. Check `channel_busy(s)`, `channel_ready(s)` and `channel_status(s)`. Read `channel_size(s)` bytes from `channel_data(s)` before reusing the channel. A peer FIN completes the exchange. Call `channel_complete(s)` for a length-delimited response, `channel_consume(s)` after reading or `channel_cancel(s)` to stop.
+- Each channel accepts 1–1024 request bytes. Channel zero can receive 1 MiB including HTTP headers and framing. Channels one through three each have 64 KiB. Each buffer reserves a separate trailing NUL. Check `channel_busy(s)`, `channel_ready(s)` and `channel_status(s)`. Read `channel_size(s)` bytes from `channel_data(s)` before reusing the channel. A peer FIN completes the exchange. Call `channel_complete(s)` for a length-delimited response, `channel_consume(s)` after reading or `channel_cancel(s)` to stop.
 
 ## IPv6 on a local link
 

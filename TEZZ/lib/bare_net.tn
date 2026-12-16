@@ -52,7 +52,13 @@ struct BareChannel:
     remote6:[u8;16]
 
 static let streams:[BareChannel;4]
-static let responses:[u8;262148]
+static let responses:[u8;1245188]
+
+// Browser channel has 1 MiB. Each other channel keeps 64 KiB.
+// Reserve a trailing NUL in every independent slice.
+fn _base_offset(s:int) -> int:
+    if s == 0: ret 0
+    ret 1048577+(s-1)*65537
 
 fn _valid(s:int) -> bool: ret s >= 0 && s < 4
 fn channel_busy(s:int) -> bool: ret _valid(s) && streams[s].phase != 0
@@ -67,7 +73,7 @@ fn channel_status(s:int) -> str:
 fn channel_data(s:int) -> *u8:
     unsafe:
         if !_valid(s): ret 0 as *u8
-        ret &responses[s*65537]
+        ret &responses[_base_offset(s)]
 
 fn revision() -> int: ret streams[0].stamp
 fn status() -> str: ret channel_status(0)
@@ -662,7 +668,7 @@ fn channel_complete(s:int) -> int:
         streams[s].seq = (streams[s].seq+1)&4294967295
     streams[s].phase = 0
     streams[s].finished = true
-    responses[s*65537+streams[s].used] = 0 as u8
+    responses[_base_offset(s)+streams[s].used] = 0 as u8
     ret _say(s,"Received")
 
 fn _segment(s:int,p:*u8,n:int,now:int) -> int:
@@ -693,13 +699,16 @@ fn _segment(s:int,p:*u8,n:int,now:int) -> int:
         if confirms != streams[s].seq: ret 0
         streams[s].phase = 4
         if n == h && (flags&1) == 0: ret 0
-        if n-h > 65536-streams[s].used:
+        capacity:int = 65536
+        if s == 0: capacity = 1048576
+        if n-h > capacity-streams[s].used:
             _tcp(s,20,0)
-            ret _fail(s,"Page exceeds the 64 KiB limit")
+            if s == 0: ret _fail(s,"Page exceeds the 1 MiB limit")
+            ret _fail(s,"Response exceeds the 64 KiB limit")
         if n > h:
-            _copy(&responses[s*65537+streams[s].used],p+h,n-h)
+            _copy(&responses[_base_offset(s)+streams[s].used],p+h,n-h)
             streams[s].used += n-h
-            responses[s*65537+streams[s].used] = 0 as u8
+            responses[_base_offset(s)+streams[s].used] = 0 as u8
             streams[s].deadline = now+10000
         streams[s].ack = (streams[s].ack+n-h+(flags&1))&4294967295
         if (flags&1) != 0: ret channel_complete(s)
