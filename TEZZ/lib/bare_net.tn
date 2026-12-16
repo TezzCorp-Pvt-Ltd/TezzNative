@@ -1,4 +1,4 @@
-// Freestanding Ethernet + IPv4 client. All state belongs to one event loop.
+// Freestanding Ethernet + IPv4 and link-local IPv6 client. All state belongs to one event loop.
 // Driver hooks have SysV C ABI under buildir --target hosted-c --freestanding.
 extern fn tezz_nic_send(frame:*u8, size:u32) -> i32
 extern fn tezz_nic_recv(frame:*u8, capacity:u32) -> i32
@@ -23,55 +23,79 @@ static let enabled:bool = true
 static let online:bool
 static let serial_no:int
 
-// One cancellable request. A state transition never waits for a packet.
-// 1 = DNS, 2 = SYN, 3 = request in flight, 4 = receiving.
-static let phase:int
-static let stamp:int
-static let message:str = "Ready"
-static let destination:int
-static let peer:int
-static let next_hop:int
-static let neighbor:[u8;6]
-static let arp_due:int
-static let deadline:int
-static let retry_at:int
-static let query_id:int
-static let hostname:[u8;254]
-static let host_len:int
-static let port:int
-static let local_port:int
-static let initial:int
-static let ack:int
-static let seq:int
-static let request:[u8;1024]
-static let request_len:int
-static let response:[u8;65537]
-static let used:int
-static let finished:bool
+// Four independent cancellable exchanges. The browser owns channel zero.
+// phase 1 = DNS, 2 = SYN, 3 = request in flight, 4 = receiving.
+struct BareChannel:
+    phase:int
+    stamp:int
+    message:str
+    destination:int
+    peer:int
+    next_hop:int
+    neighbor:[u8;6]
+    arp_due:int
+    deadline:int
+    retry_at:int
+    query_id:int
+    hostname:[u8;254]
+    host_len:int
+    port:int
+    local_port:int
+    initial:int
+    ack:int
+    seq:int
+    request:[u8;1024]
+    request_len:int
+    used:int
+    finished:bool
+    ipv6:bool
+    remote6:[u8;16]
+
+static let streams:[BareChannel;4]
+static let responses:[u8;262148]
+
+fn _valid(s:int) -> bool: ret s >= 0 && s < 4
+fn channel_busy(s:int) -> bool: ret _valid(s) && streams[s].phase != 0
+fn channel_ready(s:int) -> bool: ret _valid(s) && streams[s].finished
+fn channel_size(s:int) -> int:
+    if !_valid(s): ret -1
+    ret streams[s].used
+fn channel_status(s:int) -> str:
+    if !_valid(s): ret "Invalid channel"
+    if streams[s].stamp == 0: ret "Ready"
+    ret streams[s].message
+fn channel_data(s:int) -> *u8:
+    unsafe:
+        if !_valid(s): ret 0 as *u8
+        ret &responses[s*65537]
+
+fn revision() -> int: ret streams[0].stamp
+fn status() -> str: ret channel_status(0)
+fn busy() -> bool: ret channel_busy(0)
+fn is_enabled() -> bool: ret enabled
+fn ready() -> bool: ret channel_ready(0)
+fn size() -> int: ret channel_size(0)
+fn data() -> *u8: ret channel_data(0)
+fn cancel() -> int: ret channel_cancel(0)
+fn consume() -> int: ret channel_consume(0)
+fn complete() -> int: ret channel_complete(0)
+fn start(host:*u8,n:int,ip:int,remote_port:int,bytes:*u8,count:int,now:int) -> int:
+    ret channel_start(0,host,n,ip,remote_port,bytes,count,now)
 
 fn info(index:int) -> int:
     if index < 0 || index > 6: ret -1
     ret metrics[index]
 
-fn revision() -> int: ret stamp
-fn status() -> str: ret message
-fn busy() -> bool: ret phase != 0
-fn is_enabled() -> bool: ret enabled
-fn ready() -> bool: ret finished
-fn size() -> int: ret used
-fn data() -> *u8:
-    unsafe: ret &response[0]
-
-fn _say(text:str) -> int:
-    message = text
-    stamp += 1
+fn _say(s:int,text:str) -> int:
+    streams[s].message = text
+    streams[s].stamp += 1
     ret 0
 
-fn _fail(text:str) -> int:
-    phase = 0
-    finished = false
-    used = 0
-    _say(text)
+fn _fail(s:int,text:str) -> int:
+    streams[s].phase = 0
+    streams[s].finished = false
+    streams[s].used = 0
+    _say(s,text)
     ret -1
 
 fn _get(p:*u8, at:int) -> int:
@@ -123,6 +147,7 @@ fn _eth(kind:int,target:*u8,n:int) -> int:
     ret 0
 
 fn _send(n:int) -> int:
+    if !available || !online || !enabled: ret -1
     unsafe:
         if tezz_nic_send(&tx[0],n as u32) != 0: ret -1
     metrics[6] += 1
@@ -175,7 +200,18 @@ fn _discover() -> int:
     ret _send(342)
 
 fn _reset(state:int) -> int:
-    if busy(): _fail("Network changed")
+    if state != 2:
+        state6 = 0
+        due6 = 0
+    s:int = 0
+    while s < 4:
+        if state == 2 && streams[s].ipv6:
+            s += 1
+            continue
+        if channel_busy(s): _fail(s,"Network changed")
+        streams[s].next_hop = 0
+        streams[s].local_port = 0
+        s += 1
     metrics[0] = state
     metrics[1] = 0
     metrics[2] = 0
@@ -184,7 +220,6 @@ fn _reset(state:int) -> int:
     retry = 0
     offer = 0
     server = 0
-    next_hop = 0
     ret 0
 
 fn connect(want:bool) -> int:
@@ -259,101 +294,341 @@ fn _arp(addr:int,reply:*u8) -> int:
         _put32(38,addr)
         ret _send(42)
 
-fn _tcp(flags:int,payload:int) -> int:
+// IPv6 link-local endpoint. Use the hardware address for a stable EUI-64
+// interface identifier. Only use the tentative address after DAD completes.
+static let local6:[u8;16]
+static let state6:int
+static let due6:int
+
+fn ipv6_ready() -> bool: ret state6 == 2
+fn ipv6_address(dst:*u8) -> int:
+    if dst == 0 || !ipv6_ready(): ret -1
+    unsafe: ret _copy(dst,&local6[0],16)
+
+fn _same(a:*u8,b:*u8,n:int) -> bool:
     unsafe:
-        _ip(&neighbor[0],metrics[1],peer,6,20+payload)
-        _put(34,local_port)
-        _put(36,port)
-        _put32(38,seq)
-        if (flags & 16) != 0: _put32(42,ack)
-        _put(46,0x5000 | flags)
-        _put(48,16384)
-        if payload > 0: _copy(&tx[54],&request[0],payload)
-        _put(50,_sum(&tx[34],20+payload,_pseudo(metrics[1],peer,6,20+payload)))
-        ret _send(54+payload)
+        i:int = 0
+        while i < n:
+            if a[i] != b[i]: ret false
+            i += 1
+        ret true
 
-fn cancel() -> int:
-    if phase >= 3: _tcp(20,0)
-    ret _fail("Stopped")
+fn _zero6(a:*u8) -> bool:
+    unsafe: ret _long(a,0) == 0 && _long(a,4) == 0 && _long(a,8) == 0 && _long(a,12) == 0
 
-fn consume() -> int:
-    finished = false
+fn _link6(a:*u8) -> bool:
+    unsafe: ret _long(a,0) == 0xfe800000 && _long(a,4) == 0
+
+// Accept uncompressed or :: compressed hexadecimal forms without zone IDs.
+fn parse6(p:*u8,n:int,dst:*u8) -> int:
+    unsafe:
+        if p == 0 || dst == 0 || n < 2 || n > 39: ret -1
+        gap:int = -1
+        used:int = 0
+        i:int = 0
+        if p[0] == 58:
+            if p[1] != 58: ret -1
+            gap = 0
+            i = 2
+        while i < n:
+            if used >= 16: ret -1
+            v:int = 0
+            begin:int = i
+            while i < n && p[i] != 58:
+                digit:int = p[i] as int
+                if digit >= 48 && digit <= 57: digit -= 48
+                else if digit >= 97 && digit <= 102: digit -= 87
+                else if digit >= 65 && digit <= 70: digit -= 55
+                else: ret -1
+                if i-begin >= 4: ret -1
+                v = v*16+digit
+                i += 1
+            if i == begin: ret -1
+            dst[used] = (v>>8) as u8
+            dst[used+1] = (v&255) as u8
+            used += 2
+            if i < n:
+                i += 1
+                if i == n: ret -1
+                if p[i] == 58:
+                    if gap >= 0: ret -1
+                    gap = used
+                    i += 1
+        if gap >= 0:
+            if used >= 16: ret -1
+            i = 15
+            while i >= gap:
+                if i >= gap+16-used: dst[i] = dst[i-16+used]
+                else: dst[i] = 0 as u8
+                i -= 1
+        else if used != 16: ret -1
+        ret 0
+
+fn _pseudo6(a:*u8,b:*u8,proto:int,n:int) -> int:
+    ret 65535-_sum(a,16,65535-_sum(b,16,n+proto))
+
+fn _ip6(target:*u8,src:*u8,dst:*u8,proto:int,n:int,hops:int) -> int:
+    unsafe:
+        _eth(0x86dd,target,54+n)
+        tx[14] = 96 as u8
+        _put(18,n)
+        tx[20] = proto as u8
+        tx[21] = hops as u8
+        if src != 0: _copy(&tx[22],src,16)
+        _copy(&tx[38],dst,16)
     ret 0
 
-fn _begin(addr:int,mode:int,now:int) -> int:
-    if addr <= 0 || addr >= 3758096384: ret _fail("No usable IPv4 address")
-    peer = addr
-    destination = addr
-    if (addr & metrics[4]) != (metrics[1] & metrics[4]): destination = metrics[2]
-    if destination == 0: ret _fail("No gateway")
-    phase = mode
-    next_hop = 0
-    deadline = now+6000
-    arp_due = 0
-    retry_at = 0
-    if mode == 1: ret _say("Resolving name...")
-    ret _say("Connecting...")
-
-fn start(host:*u8,n:int,ip:int,remote_port:int,bytes:*u8,count:int,now:int) -> int:
+fn _icmp6(n:int) -> int:
     unsafe:
-        if busy(): cancel()
-        consume()
-        used = 0
-        if metrics[0] != 3: ret _fail("Offline - open Network to connect")
-        if host == 0 || n < 1 || n > 253 || bytes == 0 || count < 1 || count > 1024 || remote_port < 1 || remote_port > 65535: ret _fail("Invalid request")
-        _copy(&hostname[0],host,n)
-        host_len = n
-        _copy(&request[0],bytes,count)
-        request_len = count
-        port = remote_port
+        _put(56,0)
+        _put(56,_sum(&tx[54],n,_pseudo6(&tx[22],&tx[38],58,n)))
+        ret _send(54+n)
+
+fn _solicit6(target:*u8,dad:bool) -> int:
+    unsafe:
+        group:[u8;16]
+        eth:[u8;6]
+        i:int = 0
+        while i < 16:
+            group[i] = 0 as u8
+            i += 1
+        group[0] = 255 as u8
+        group[1] = 2 as u8
+        group[11] = 1 as u8
+        group[12] = 255 as u8
+        _copy(&group[13],target+13,3)
+        eth[0] = 51 as u8
+        eth[1] = 51 as u8
+        _copy(&eth[2],&group[12],4)
+        if dad: _ip6(&eth[0],0 as *u8,&group[0],58,24,255)
+        else: _ip6(&eth[0],&local6[0],&group[0],58,32,255)
+        tx[54] = 135 as u8
+        _copy(&tx[62],target,16)
+        if dad: ret _icmp6(24)
+        _put(78,257)
+        _copy(&tx[80],&mac[0],6)
+        ret _icmp6(32)
+
+fn _address6(out:*u8,hw:*u8) -> int:
+    unsafe:
+        out[0] = 254 as u8
+        out[1] = 128 as u8
+        i:int = 2
+        while i < 8:
+            out[i] = 0 as u8
+            i += 1
+        _copy(out+8,hw,3)
+        out[8] = ((out[8] as int)^2) as u8
+        out[11] = 255 as u8
+        out[12] = 254 as u8
+        _copy(out+13,hw+3,3)
+    ret 0
+
+fn _tick6(now:int) -> int:
+    unsafe:
+        if state6 == 2 || state6 == 3 || now < due6: ret 0
+        if state6 == 0:
+            _address6(&local6[0],&mac[0])
+            due6 = now+1000
+            if _solicit6(&local6[0],true) == 0: state6 = 1
+        else: state6 = 2
+    ret 0
+
+fn _receive6(frame:*u8,n:int,now:int) -> int:
+    unsafe:
+        if state6 == 0 || state6 == 3 || n < 62 || (frame[14] as int)>>4 != 6: ret 0
+        count:int = _get(frame,18)
+        if count < 8 || count+54 > n || _same(frame+6,&mac[0],6): ret 0
+        src:*u8 = frame+22
+        dst:*u8 = frame+38
+        p:*u8 = frame+54
+        mine:bool = _same(dst,&local6[0],16)
+        if src[0] == 255: ret 0
+        if frame[20] == 6 && mine && ipv6_ready():
+            s:int = _get(p,2)&3
+            if streams[s].ipv6 && _same(src,&streams[s].remote6[0],16): ret _dispatch(s,p,count,now)
+            ret 0
+        if frame[20] != 58 || p[1] != 0 || _sum(p,count,_pseudo6(src,dst,58,count)) != 0: ret 0
+        if p[0] == 128 && mine && ipv6_ready() && _link6(src):
+            _ip6(frame+6,&local6[0],src,58,count,64)
+            _copy(&tx[54],p,count)
+            tx[54] = 129 as u8
+            ret _icmp6(count)
+        if frame[21] != 255 || count < 24 || (p[0] != 135 && p[0] != 136): ret 0
+        target:*u8 = p+8
+        if !_link6(target): ret 0
+        dad:bool = _zero6(src)
+        if p[0] == 136 && dad: ret 0
+        if p[0] == 135 && (dad || !mine):
+            if _long(dst,0) != 0xff020000 || _long(dst,4) != 0 || _long(dst,8) != 1 || dst[12] != 255 || !_same(dst+13,target+13,3): ret 0
+        if p[0] == 136 && !mine:
+            if _long(dst,0) != 0xff020000 || _long(dst,4) != 0 || _long(dst,8) != 0 || _long(dst,12) != 1 || ((p[4] as int)&64) != 0: ret 0
+        addr:*u8 = 0 as *u8
+        k:int = 24
+        while k < count:
+            if k+2 > count: ret 0
+            size:int = (p[k+1] as int)*8
+            if size == 0 || k+size > count: ret 0
+            if p[k] == 1 && dad: ret 0
+            if p[k] == 2 && size == 8 && p[0] == 136: addr = p+k+2
+            k += size
+        if _same(target,&local6[0],16):
+            if state6 == 1:
+                if p[0] == 136 || dad: state6 = 3
+                ret 0
+            if p[0] != 135: ret 0
+            if dad:
+                all:[u8;16]
+                group:[u8;6]
+                parse6("ff02::1" as *u8,7,&all[0])
+                group[0] = 51 as u8
+                group[1] = 51 as u8
+                _copy(&group[2],&all[12],4)
+                _ip6(&group[0],&local6[0],&all[0],58,32,255)
+                tx[58] = 32 as u8
+            else:
+                _ip6(frame+6,&local6[0],src,58,32,255)
+                tx[58] = 96 as u8
+            tx[54] = 136 as u8
+            _copy(&tx[62],&local6[0],16)
+            _put(78,513)
+            _copy(&tx[80],&mac[0],6)
+            ret _icmp6(32)
+        if !mine || addr == 0 || ((p[4] as int)&64) == 0 || !_same(addr,frame+6,6) || !_same(src,target,16): ret 0
+        i:int = 0
+        while i < 4:
+            if streams[i].ipv6 && streams[i].phase == 2 && _same(target,&streams[i].remote6[0],16):
+                _copy(&streams[i].neighbor[0],addr,6)
+                streams[i].next_hop = 1
+            i += 1
+    ret 0
+
+fn _tcp_seed(s:int,n:int) -> int:
+    unsafe:
+        if streams[s].ipv6: ret _pseudo6(&local6[0],&streams[s].remote6[0],6,n)
+    ret _pseudo(metrics[1],streams[s].peer,6,n)
+
+fn _tcp(s:int,flags:int,payload:int) -> int:
+    unsafe:
+        offset:int = 34
+        if streams[s].ipv6:
+            offset = 54
+            _ip6(&streams[s].neighbor[0],&local6[0],&streams[s].remote6[0],6,20+payload,64)
+        else: _ip(&streams[s].neighbor[0],metrics[1],streams[s].peer,6,20+payload)
+        _put(offset,streams[s].local_port)
+        _put(offset+2,streams[s].port)
+        _put32(offset+4,streams[s].seq)
+        if (flags & 16) != 0: _put32(offset+8,streams[s].ack)
+        _put(offset+12,0x5000 | flags)
+        _put(offset+14,16384)
+        if payload > 0: _copy(&tx[offset+20],&streams[s].request[0],payload)
+        _put(offset+16,_sum(&tx[offset],20+payload,_tcp_seed(s,20+payload)))
+        ret _send(offset+20+payload)
+
+fn channel_cancel(s:int) -> int:
+    if !_valid(s): ret -1
+    if streams[s].phase >= 3: _tcp(s,20,0)
+    ret _fail(s,"Stopped")
+
+fn channel_consume(s:int) -> int:
+    if !_valid(s): ret -1
+    streams[s].finished = false
+    ret 0
+
+fn _begin(s:int,addr:int,mode:int,now:int) -> int:
+    if addr <= 0 || addr >= 3758096384: ret _fail(s,"No usable IPv4 address")
+    streams[s].peer = addr
+    streams[s].destination = addr
+    if (addr & metrics[4]) != (metrics[1] & metrics[4]): streams[s].destination = metrics[2]
+    if streams[s].destination == 0: ret _fail(s,"No gateway")
+    streams[s].phase = mode
+    streams[s].next_hop = 0
+    streams[s].deadline = now+6000
+    streams[s].arp_due = 0
+    streams[s].retry_at = 0
+    if mode == 1: ret _say(s,"Resolving name...")
+    ret _say(s,"Connecting...")
+
+fn channel_start(s:int,host:*u8,n:int,ip:int,remote_port:int,bytes:*u8,count:int,now:int) -> int:
+    ret _open_channel(s,host,n,ip,remote_port,bytes,count,now,false)
+
+fn channel_start6(s:int,host:*u8,n:int,remote_port:int,bytes:*u8,count:int,now:int) -> int:
+    ret _open_channel(s,host,n,0,remote_port,bytes,count,now,true)
+
+fn _open_channel(s:int,host:*u8,n:int,ip:int,remote_port:int,bytes:*u8,count:int,now:int,six:bool) -> int:
+    if !_valid(s): ret -1
+    unsafe:
+        if channel_busy(s): channel_cancel(s)
+        channel_consume(s)
+        streams[s].used = 0
+        if !six && metrics[0] != 3: ret _fail(s,"Offline - open Network to connect")
+        if host == 0 || n < 1 || n > 253 || bytes == 0 || count < 1 || count > 1024 || remote_port < 1 || remote_port > 65535: ret _fail(s,"Invalid request")
+        _copy(&streams[s].hostname[0],host,n)
+        streams[s].host_len = n
+        _copy(&streams[s].request[0],bytes,count)
+        streams[s].request_len = count
+        streams[s].port = remote_port
         serial_no += 1
-        initial = ((now*65537) ^ (serial_no*35983)) & 4294967295
-        local_port = 49152 + (initial & 16383)
-        query_id = (initial >> 10) & 65535
-        if ip != 0: ret _begin(ip,2,now)
-        ret _begin(metrics[3],1,now)
+        streams[s].initial = ((now*65537) ^ (serial_no*35983)) & 4294967295
+        streams[s].local_port = 49152 + ((streams[s].initial & 4095) << 2) + s
+        streams[s].ipv6 = six
+        if six:
+            if parse6(host,n,&streams[s].remote6[0]) < 0: ret _fail(s,"Invalid IPv6 address")
+            if !_link6(&streams[s].remote6[0]): ret _fail(s,"Only link-local IPv6 is available")
+            if !ipv6_ready(): ret _fail(s,"IPv6 address not ready")
+            if _same(&local6[0],&streams[s].remote6[0],16): ret _fail(s,"Loopback unavailable")
+            streams[s].phase = 2
+            streams[s].destination = 1
+            streams[s].next_hop = 0
+            streams[s].deadline = now+6000
+            streams[s].arp_due = 0
+            streams[s].retry_at = 0
+            ret _say(s,"Connecting over IPv6...")
+        streams[s].query_id = (streams[s].initial >> 10) & 65535
+        if ip != 0: ret _begin(s,ip,2,now)
+        ret _begin(s,metrics[3],1,now)
 
-fn _query() -> int:
+fn _query(s:int) -> int:
     unsafe:
-        length:int = host_len+18
-        _ip(&neighbor[0],metrics[1],peer,17,8+length)
-        _udp(local_port,53,length)
-        _put(42,query_id)
+        length:int = streams[s].host_len+18
+        _ip(&streams[s].neighbor[0],metrics[1],streams[s].peer,17,8+length)
+        _udp(streams[s].local_port,53,length)
+        _put(42,streams[s].query_id)
         _put(44,256)
         _put(46,1)
         k:int = 54
         i:int = 0
-        while i < host_len:
-            code:int = hostname[i] as int
+        while i < streams[s].host_len:
+            code:int = streams[s].hostname[i] as int
             if code == 46:
-                if i+54 == k || i+54-k > 63: ret _fail("Invalid DNS label")
+                if i+54 == k || i+54-k > 63: ret _fail(s,"Invalid DNS label")
                 tx[k] = (i+54-k) as u8
                 k = 55+i
             else: tx[55+i] = code as u8
             i += 1
-        if i+54 == k || i+54-k > 63: ret _fail("Invalid DNS label")
+        if i+54 == k || i+54-k > 63: ret _fail(s,"Invalid DNS label")
         tx[k] = (i+54-k) as u8
         _put32(56+i,65537)
-        check:int = _sum(&tx[34],8+length,_pseudo(metrics[1],peer,17,8+length))
+        check:int = _sum(&tx[34],8+length,_pseudo(metrics[1],streams[s].peer,17,8+length))
         if check == 0: check = 65535
         _put(40,check)
         ret _send(42+length)
 
-fn _dns(p:*u8,n:int,now:int) -> int:
+fn _dns(s:int,p:*u8,n:int,now:int) -> int:
     unsafe:
-        if n < host_len+18 || _get(p,0) != query_id || (_get(p,2)&0xfa00) != 32768 || _get(p,4) != 1: ret 0
+        if n < streams[s].host_len+18 || _get(p,0) != streams[s].query_id || (_get(p,2)&0xfa00) != 32768 || _get(p,4) != 1: ret 0
         i:int = 0
-        while i < host_len:
+        while i < streams[s].host_len:
             start_label:int = i
-            while i < host_len && hostname[i] != 46:
-                if p[13+i] != hostname[i]: ret 0
+            while i < streams[s].host_len && streams[s].hostname[i] != 46:
+                if p[13+i] != streams[s].hostname[i]: ret 0
                 i += 1
             if (p[12+start_label] as int) != i-start_label: ret 0
             i += 1
-        if p[13+host_len] != 0 || _long(p,14+host_len) != 65537: ret 0
-        if (_get(p,2)&15) != 0: ret _fail("DNS lookup failed")
+        if p[13+streams[s].host_len] != 0 || _long(p,14+streams[s].host_len) != 65537: ret 0
+        if (_get(p,2)&15) != 0: ret _fail(s,"DNS lookup failed")
         answers:int = _get(p,6)
-        i = 18+host_len
+        i = 18+streams[s].host_len
         while answers > 0 && i < n:
             while i < n:
                 c:int = p[i] as int
@@ -367,59 +642,70 @@ fn _dns(p:*u8,n:int,now:int) -> int:
             if i+10 > n: ret 0
             size:int = _get(p,i+8)
             if i+10+size > n: ret 0
-            if size == 4 && _long(p,i) == 65537: ret _begin(_long(p,i+10),2,now)
+            if size == 4 && _long(p,i) == 65537: ret _begin(s,_long(p,i+10),2,now)
             i += size+10
             answers -= 1
-        ret _fail("No IPv4 address for this host")
+        ret _fail(s,"No IPv4 address for this host")
 
-fn complete() -> int:
-    if phase >= 3:
-        _tcp(17,0)
-        seq = (seq+1)&4294967295
-    phase = 0
-    finished = true
-    response[used] = 0 as u8
-    ret _say("Received")
+fn channel_complete(s:int) -> int:
+    if !_valid(s): ret -1
+    if streams[s].phase >= 3:
+        _tcp(s,17,0)
+        streams[s].seq = (streams[s].seq+1)&4294967295
+    streams[s].phase = 0
+    streams[s].finished = true
+    responses[s*65537+streams[s].used] = 0 as u8
+    ret _say(s,"Received")
 
-fn _segment(p:*u8,n:int,now:int) -> int:
+fn _segment(s:int,p:*u8,n:int,now:int) -> int:
     unsafe:
-        if n < 20 || _get(p,0) != port || _get(p,2) != local_port: ret 0
-        if _sum(p,n,_pseudo(peer,metrics[1],6,n)) != 0: ret 0
+        if n < 20 || _get(p,0) != streams[s].port || _get(p,2) != streams[s].local_port: ret 0
+        if _sum(p,n,_tcp_seed(s,n)) != 0: ret 0
         h:int = ((p[12] as int) >> 4)*4
         if h < 20 || h > n: ret 0
         flags:int = p[13] as int
         remote:int = _long(p,4)
         confirms:int = _long(p,8)
         if (flags & 4) != 0:
-            if (phase == 2 && confirms == ((initial+1)&4294967295)) || (phase >= 3 && remote == ack): ret _fail("Connection refused or reset")
+            if (streams[s].phase == 2 && confirms == ((streams[s].initial+1)&4294967295)) || (streams[s].phase >= 3 && remote == streams[s].ack): ret _fail(s,"Connection refused or reset")
             ret 0
         if (flags & 16) == 0: ret 0
-        if phase == 2:
-            if (flags&2) == 0 || confirms != ((initial+1)&4294967295): ret 0
-            ack = (remote+1)&4294967295
-            seq = confirms
-            _tcp(16,0)
-            _tcp(24,request_len)
-            seq = (seq+request_len)&4294967295
-            phase = 3
-            deadline = now+10000
-            retry_at = now+800
-            ret _say("Waiting for response...")
-        if remote != ack || (flags&2) != 0: ret _tcp(16,0)
-        if confirms != seq: ret 0
-        phase = 4
+        if streams[s].phase == 2:
+            if (flags&2) == 0 || confirms != ((streams[s].initial+1)&4294967295): ret 0
+            streams[s].ack = (remote+1)&4294967295
+            streams[s].seq = confirms
+            _tcp(s,16,0)
+            _tcp(s,24,streams[s].request_len)
+            streams[s].seq = (streams[s].seq+streams[s].request_len)&4294967295
+            streams[s].phase = 3
+            streams[s].deadline = now+10000
+            streams[s].retry_at = now+800
+            ret _say(s,"Waiting for response...")
+        if remote != streams[s].ack || (flags&2) != 0: ret _tcp(s,16,0)
+        if confirms != streams[s].seq: ret 0
+        streams[s].phase = 4
         if n == h && (flags&1) == 0: ret 0
-        if n-h > 65536-used:
-            _tcp(20,0)
-            ret _fail("Page exceeds the 64 KiB limit")
+        if n-h > 65536-streams[s].used:
+            _tcp(s,20,0)
+            ret _fail(s,"Page exceeds the 64 KiB limit")
         if n > h:
-            _copy(&response[used],p+h,n-h)
-            used += n-h
-            response[used] = 0 as u8
-            deadline = now+10000
-        ack = (ack+n-h+(flags&1))&4294967295
-        if (flags&1) != 0: ret complete()
-        ret _tcp(16,0)
+            _copy(&responses[s*65537+streams[s].used],p+h,n-h)
+            streams[s].used += n-h
+            responses[s*65537+streams[s].used] = 0 as u8
+            streams[s].deadline = now+10000
+        streams[s].ack = (streams[s].ack+n-h+(flags&1))&4294967295
+        if (flags&1) != 0: ret channel_complete(s)
+        ret _tcp(s,16,0)
+
+fn _dispatch(s:int,p:*u8,bytes:int,now:int) -> int:
+    unsafe:
+        if streams[s].phase >= 2: ret _segment(s,p,bytes,now)
+        // A length-delimited response can finish before the peer's FIN.
+        if streams[s].phase == 0 && bytes >= 20 && _get(p,0) == streams[s].port && _get(p,2) == streams[s].local_port && (p[13] as int & 17) == 17:
+            if _long(p,8) == streams[s].seq && _long(p,4) == streams[s].ack && _sum(p,bytes,_tcp_seed(s,bytes)) == 0:
+                streams[s].ack = (streams[s].ack+1)&4294967295
+                ret _tcp(s,16,0)
+    ret 0
 
 fn receive(frame:*u8,n:int,now:int) -> int:
     unsafe:
@@ -427,14 +713,19 @@ fn receive(frame:*u8,n:int,now:int) -> int:
         if !enabled: ret 0
         metrics[5] += 1
         kind:int = _get(frame,12)
+        if kind == 0x86dd: ret _receive6(frame,n,now)
         local:int = metrics[1]
         if kind == 2054 && n >= 42 && local != 0:
             if _long(frame,14) != 0x00010800 || _get(frame,18) != 0x0604 || _long(frame,38) != local: ret 0
             sender:int = _long(frame,28)
             if _get(frame,20) == 1: ret _arp(sender,&frame[22])
-            if busy() && sender == destination && _get(frame,20) == 2:
-                _copy(&neighbor[0],&frame[22],6)
-                next_hop = sender
+            if _get(frame,20) == 2:
+                i:int = 0
+                while i < 4:
+                    if channel_busy(i) && !streams[i].ipv6 && sender == streams[i].destination:
+                        _copy(&streams[i].neighbor[0],&frame[22],6)
+                        streams[i].next_hop = sender
+                    i += 1
             ret 0
         if kind != 2048 || frame[14] != 69 || (_get(frame,20)&16383) != 0 || _sum(&frame[14],20,0) != 0: ret 0
         bytes:int = _get(frame,16)-20
@@ -447,15 +738,12 @@ fn receive(frame:*u8,n:int,now:int) -> int:
             if _get(p,4) != bytes: ret 0
             if _get(p,6) != 0 && _sum(p,bytes,_pseudo(src,dst,17,bytes)) != 0: ret 0
             if metrics[0] >= 2 && _get(p,0) == 67 && _get(p,2) == 68: ret _dhcp(p+8,bytes-8,now)
-            if phase == 1 && dst == local && src == peer && _get(p,0) == 53 && _get(p,2) == local_port: ret _dns(p+8,bytes-8,now)
+            id:int = _get(p,2)&3
+            if streams[id].phase == 1 && dst == local && src == streams[id].peer && _get(p,0) == 53 && _get(p,2) == streams[id].local_port: ret _dns(id,p+8,bytes-8,now)
         if local == 0 || dst != local: ret 0
-        if proto == 6 && src == peer:
-            if phase >= 2: ret _segment(p,bytes,now)
-            // A length-delimited response can finish before the peer's FIN.
-            if phase == 0 && bytes >= 20 && _get(p,0) == port && _get(p,2) == local_port && (p[13] as int & 17) == 17:
-                if _long(p,8) == seq && _long(p,4) == ack && _sum(p,bytes,_pseudo(peer,local,6,bytes)) == 0:
-                    ack = (ack+1)&4294967295
-                    ret _tcp(16,0)
+        if proto == 6:
+            s:int = _get(p,2)&3
+            if !streams[s].ipv6 && src == streams[s].peer: ret _dispatch(s,p,bytes,now)
         if proto == 1 && _get(p,0) == 2048 && _sum(p,bytes,0) == 0:
             _ip(frame+6,local,src,1,bytes)
             _copy(&tx[38],p+4,bytes-4)
@@ -463,25 +751,27 @@ fn receive(frame:*u8,n:int,now:int) -> int:
             ret _send(bytes+34)
     ret 0
 
-fn _advance(now:int) -> int:
-    if phase == 0: ret 0
-    if now >= deadline:
-        if phase >= 3: _tcp(20,0)
-        ret _fail("Request timed out")
-    if next_hop != destination:
-        if now < arp_due: ret 0
-        arp_due = now+750
-        unsafe: ret _arp(destination,0 as *u8)
-    if now < retry_at: ret 0
-    retry_at = now+1000
-    if phase == 1: ret _query()
-    if phase == 2:
-        seq = initial
-        ret _tcp(2,0)
-    if phase == 3:
-        seq = (initial+1)&4294967295
-        _tcp(24,request_len)
-        seq = (seq+request_len)&4294967295
+fn _advance(s:int,now:int) -> int:
+    if streams[s].phase == 0: ret 0
+    if now >= streams[s].deadline:
+        if streams[s].phase >= 3: _tcp(s,20,0)
+        ret _fail(s,"Request timed out")
+    if streams[s].next_hop != streams[s].destination:
+        if now < streams[s].arp_due: ret 0
+        streams[s].arp_due = now+750
+        unsafe:
+            if streams[s].ipv6: ret _solicit6(&streams[s].remote6[0],false)
+            ret _arp(streams[s].destination,0 as *u8)
+    if now < streams[s].retry_at: ret 0
+    streams[s].retry_at = now+1000
+    if streams[s].phase == 1: ret _query(s)
+    if streams[s].phase == 2:
+        streams[s].seq = streams[s].initial
+        ret _tcp(s,2,0)
+    if streams[s].phase == 3:
+        streams[s].seq = (streams[s].initial+1)&4294967295
+        _tcp(s,24,streams[s].request_len)
+        streams[s].seq = (streams[s].seq+streams[s].request_len)&4294967295
     ret 0
 
 fn poll(now:int) -> int:
@@ -499,7 +789,7 @@ fn poll(now:int) -> int:
         if metrics[0] != 1: _reset(1)
         ret 0
     next_poll = now+4
-    if busy(): next_poll = now+1
+    if busy() || channel_busy(1) || channel_busy(2) || channel_busy(3): next_poll = now+1
     if metrics[0] < 2 || (metrics[0] == 3 && now >= expires): _reset(2)
     if now >= retry:
         unsafe: xid = (xid+1+(now << 8)+_long(&mac[2],0))&4294967295
@@ -514,5 +804,9 @@ fn poll(now:int) -> int:
             if n <= 0: break
             if receive(&rx[0],n,now) == 1: leases += 1
             budget -= 1
-    _advance(now)
+    s:int = 0
+    _tick6(now)
+    while s < 4:
+        _advance(s,now)
+        s += 1
     ret leases
