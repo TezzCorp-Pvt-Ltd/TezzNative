@@ -315,12 +315,14 @@ in all 16.
 
 ## TEZZOS boot and recovery
 
-[TEZZOS 0.1.20](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/commit/ebb7f371643e746432ad1327bdbbc4a6d50390a6)
+[TEZZOS 0.1.21](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/commit/921ac31ad3e2df25ad6265ebb905fe914bf11f13)
 uses the TEZZOS UEFI and BIOS loaders with a shared x64 kernel handoff.
-The [verification record](https://tezznative.org/download/tezzos/0.1.20/release.json)
+The [verification record](https://tezznative.org/download/tezzos/0.1.21/release.json)
 covers BIOS and UEFI CD boot, UEFI USB boot, DHCP reconnect, emulated
 RNDIS tethering and a successful TLS 1.2 request to example.com in QEMU.
-The final run also rejected hostname, expiration and trust errors.
+The VM rejected hostname and expiration errors. The self-signed
+certificate test timed out in the combined run and correctly rejected
+the certificate when repeated on a fresh boot.
 Both images are unsigned.
 See the [boot requirements](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/blob/main/docs/tezzos_vfs_and_baremetal_boot.md).
 
@@ -329,16 +331,16 @@ received an IPv4 lease on 0.1.16. Run `net tether` before enabling USB
 tethering on the phone, then check `net`. Press F5 to try HTTPS with
 a UTC hardware clock and RDRAND. The browser has no JavaScript engine.
 
-The last Latitude 5480 test reached 38 permitted channels before the
-Intel 8265 stopped at stage 4 after two calibration records. TEZZOS
-0.1.20 supports larger records and sparse calibration groups. The
-driver passed simulated open and WPA2 Personal joins with CCMP.
-Physical scanning, association and DHCP still need verification.
+The Latitude 5480 on 0.1.20 discovered six networks before an Intel
+8265 region notification stopped the scan. TEZZOS 0.1.21 refreshes
+channel permissions before enabling selection. Simulated region updates,
+open and WPA2 Personal joins and desktop password submission passed.
+The region refresh, association and DHCP still need a physical test.
 
-In normal mode, press F1. Run `wifi scan`, wait several seconds and
-run `wifi`. Enter `wifi join N` with a listed number, then enter a
-WPA2 test password only at the hidden prompt. Check `net` for an
-Intel 8265 Wi-Fi IPv4 lease. Run `wifi off` to disconnect.
+In normal mode press **F6** and select **Wi-Fi**. Select the network,
+enter the password if prompted and click **Connect**. Look for
+**Connected** and an IPv4 address. Choose **Disconnect** to stop.
+A **Scan only** entry explains the restriction when selected.
 
 Run `battery` to check BAT0 charge, remaining and full capacity, and voltage.
 
