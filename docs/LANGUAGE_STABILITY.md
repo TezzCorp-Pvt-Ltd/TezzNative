@@ -315,11 +315,13 @@ in all 16.
 
 ## TEZZOS boot and recovery
 
-[TEZZOS 0.1.18](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/commit/9e034e66d8e6f9ba3690647534a553103ea5301b)
+[TEZZOS 0.1.19](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/commit/46a75e90154c32cec34c3e47a2f688a8826c4a51)
 uses the TEZZOS UEFI and BIOS loaders with a shared x64 kernel handoff.
-The [verification record](https://tezznative.org/download/tezzos/0.1.18/release.json)
+The [verification record](https://tezznative.org/download/tezzos/0.1.19/release.json)
 covers BIOS and UEFI CD boot, UEFI USB boot, DHCP reconnect, emulated
-RNDIS tethering and TLS 1.2 browsing in QEMU. Both images are unsigned.
+RNDIS tethering and a successful TLS 1.2 request to example.com in QEMU.
+The certificate rejection suite stopped when wrong.host.badssl.com timed out.
+Both images are unsigned.
 See the [boot requirements](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/blob/main/docs/tezzos_vfs_and_baremetal_boot.md).
 
 On the Latitude 5480, the POCO F7 obtained a USB RNDIS link and TEZZOS
@@ -327,14 +329,16 @@ received an IPv4 lease on 0.1.16. Run `net tether` before enabling USB
 tethering on the phone, then check `net`. Press F5 to try HTTPS with
 a UTC hardware clock and RDRAND. The browser has no JavaScript engine.
 
-The Intel 8265 returned type 0x5A01 for NVM section 1 at stage 8.
-The new driver accepts this reply and checks the low byte of the ID.
+The 0.1.18 Latitude test read 38 channels before the Intel 8265 returned
+status 0x0100 with no MAC override data for NVM section 11. The driver
+now continues to radio configuration and uses the hardware MAC fallback.
 Run `wifi scan`, then `wifi` to check the results. Passive discovery
 passed simulation. Wi-Fi association and authentication remain unavailable.
 
 Run `battery` to check BAT0 charge, remaining and full capacity, and voltage.
-The Dell driver now follows the firmware's primary pack selection sequence.
-Physical scanning and live charge readings still need verification on 0.1.18.
+The previous selector transaction timed out with the input buffer full.
+The driver now times each write separately and identifies the failed step.
+Physical scanning and live charge readings still need verification on 0.1.19.
 
 ### Earlier physical and QEMU results
 
