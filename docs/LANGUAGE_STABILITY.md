@@ -315,12 +315,12 @@ in all 16.
 
 ## TEZZOS boot and recovery
 
-[TEZZOS 0.1.19](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/commit/46a75e90154c32cec34c3e47a2f688a8826c4a51)
+[TEZZOS 0.1.20](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/commit/ebb7f371643e746432ad1327bdbbc4a6d50390a6)
 uses the TEZZOS UEFI and BIOS loaders with a shared x64 kernel handoff.
-The [verification record](https://tezznative.org/download/tezzos/0.1.19/release.json)
+The [verification record](https://tezznative.org/download/tezzos/0.1.20/release.json)
 covers BIOS and UEFI CD boot, UEFI USB boot, DHCP reconnect, emulated
 RNDIS tethering and a successful TLS 1.2 request to example.com in QEMU.
-The certificate rejection suite stopped when wrong.host.badssl.com timed out.
+The final run also rejected hostname, expiration and trust errors.
 Both images are unsigned.
 See the [boot requirements](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/blob/main/docs/tezzos_vfs_and_baremetal_boot.md).
 
@@ -329,16 +329,18 @@ received an IPv4 lease on 0.1.16. Run `net tether` before enabling USB
 tethering on the phone, then check `net`. Press F5 to try HTTPS with
 a UTC hardware clock and RDRAND. The browser has no JavaScript engine.
 
-The 0.1.18 Latitude test read 38 channels before the Intel 8265 returned
-status 0x0100 with no MAC override data for NVM section 11. The driver
-now continues to radio configuration and uses the hardware MAC fallback.
-Run `wifi scan`, then `wifi` to check the results. Passive discovery
-passed simulation. Wi-Fi association and authentication remain unavailable.
+The last Latitude 5480 test reached 38 permitted channels before the
+Intel 8265 stopped at stage 4 after two calibration records. TEZZOS
+0.1.20 supports larger records and sparse calibration groups. The
+driver passed simulated open and WPA2 Personal joins with CCMP.
+Physical scanning, association and DHCP still need verification.
+
+In normal mode, press F1. Run `wifi scan`, wait several seconds and
+run `wifi`. Enter `wifi join N` with a listed number, then enter a
+WPA2 test password only at the hidden prompt. Check `net` for an
+Intel 8265 Wi-Fi IPv4 lease. Run `wifi off` to disconnect.
 
 Run `battery` to check BAT0 charge, remaining and full capacity, and voltage.
-The previous selector transaction timed out with the input buffer full.
-The driver now times each write separately and identifies the failed step.
-Physical scanning and live charge readings still need verification on 0.1.19.
 
 ### Earlier physical and QEMU results
 
