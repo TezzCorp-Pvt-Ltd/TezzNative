@@ -315,14 +315,14 @@ in all 16.
 
 ## TEZZOS boot and recovery
 
-[TEZZOS 0.1.21](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/commit/921ac31ad3e2df25ad6265ebb905fe914bf11f13)
+[TEZZOS 0.1.22](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/commit/f51746eec5f5788156439caf1edbe8992f0d1e3d)
 uses the TEZZOS UEFI and BIOS loaders with a shared x64 kernel handoff.
-The [verification record](https://tezznative.org/download/tezzos/0.1.21/release.json)
+The [verification record](https://tezznative.org/download/tezzos/0.1.22/release.json)
 covers BIOS and UEFI CD boot, UEFI USB boot, DHCP reconnect, emulated
 RNDIS tethering and a successful TLS 1.2 request to example.com in QEMU.
-The VM rejected hostname and expiration errors. The self-signed
-certificate test timed out in the combined run and correctly rejected
-the certificate when repeated on a fresh boot.
+The combined HTTPS suite timed out on the hostname check and then
+on the expiration check during a retry. Separate boots rejected
+wrong-host, expired and self-signed certificates as expected.
 Both images are unsigned.
 See the [boot requirements](https://github.com/TezzCorp-Pvt-Ltd/TEZZ-OS/blob/main/docs/tezzos_vfs_and_baremetal_boot.md).
 
@@ -331,11 +331,16 @@ received an IPv4 lease on 0.1.16. Run `net tether` before enabling USB
 tethering on the phone, then check `net`. Press F5 to try HTTPS with
 a UTC hardware clock and RDRAND. The browser has no JavaScript engine.
 
-The Latitude 5480 on 0.1.20 discovered six networks before an Intel
-8265 region notification stopped the scan. TEZZOS 0.1.21 refreshes
-channel permissions before enabling selection. Simulated region updates,
-open and WPA2 Personal joins and desktop password submission passed.
-The region refresh, association and DHCP still need a physical test.
+The Latitude 5480 now lists networks but reported a channel-time denial
+on join. TEZZOS 0.1.22 waits for the Intel 8265 firmware to grant the
+matching reservation and retries a missing or denied start. A simulated
+access point passed open, WPA2 Personal and WPA3 Personal association.
+Both protected modes passed encrypted DHCP tests with the TEZZOS stack.
+The physical radio still needs association and DHCP verification.
+
+WPA3 Personal is experimental and supports SAE group 19 with CCMP-128
+and protected management frames. Enterprise networks, roaming, key
+rotation and saved profiles are unsupported.
 
 In normal mode press **F6** and select **Wi-Fi**. Select the network,
 enter the password if prompted and click **Connect**. Look for
