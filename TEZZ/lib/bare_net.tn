@@ -56,6 +56,7 @@ struct BareChannel:
     used:int
     finished:bool
     secure:bool
+    datagram:bool
     clean_eof:bool
     ipv6:bool
     remote6:[u8;16]
@@ -552,7 +553,7 @@ fn _tcp(s:int,flags:int,payload:int) -> int:
 
 fn channel_cancel(s:int) -> int:
     if !_valid(s): ret -1
-    if streams[s].phase >= 3: _tcp(s,20,0)
+    if !streams[s].datagram && streams[s].phase >= 3: _tcp(s,20,0)
     ret _fail(s,"Stopped")
 
 fn channel_consume(s:int) -> int:
@@ -575,10 +576,31 @@ fn _begin(s:int,addr:int,mode:int,now:int) -> int:
     ret _say(s,"Connecting...")
 
 fn channel_start(s:int,host:*u8,n:int,ip:int,remote_port:int,bytes:*u8,count:int,now:int) -> int:
-    ret _open_channel(s,host,n,ip,remote_port,bytes,count,now,false)
+    ret _open_channel(s,host,n,ip,remote_port,bytes,count,now,false,false)
+
+// Request/reply UDP for SDK channels 1..3. Resolve the next hop normally,
+// send the application datagram once and accept only a matching endpoint.
+fn udp_request(s:int,host:*u8,n:int,ip:int,remote_port:int,bytes:*u8,count:int,now:int) -> int:
+    if s < 1 || s > 3: ret -1
+    ret _open_channel(s,host,n,ip,remote_port,bytes,count,now,false,true)
+
+fn _datagram(s:int,now:int) -> int:
+    unsafe:
+        n:int = streams[s].request_len
+        peer:int = streams[s].peer
+        _ip(&streams[s].neighbor[0],metrics[1],peer,17,n+8)
+        _udp(streams[s].local_port,streams[s].port,n)
+        _copy(&tx[42],&streams[s].request[0],n)
+        check:int = _sum(&tx[34],8+n,_pseudo(metrics[1],peer,17,8+n))
+        if check == 0: check = 65535
+        _put(40,check)
+        if _send(n+42) < 0: ret _fail(s,"UDP send failed")
+        streams[s].phase = 4
+        streams[s].deadline = now+6000
+        ret _say(s,"Waiting for UDP reply...")
 
 fn channel_start6(s:int,host:*u8,n:int,remote_port:int,bytes:*u8,count:int,now:int) -> int:
-    ret _open_channel(s,host,n,0,remote_port,bytes,count,now,true)
+    ret _open_channel(s,host,n,0,remote_port,bytes,count,now,true,false)
 
 fn start_https(host:*u8,n:int,port:int,bytes:*u8,count:int,now:int) -> int:
     if start(host,n,0,port,bytes,count,now) < 0: ret -1
@@ -590,12 +612,13 @@ fn start_https(host:*u8,n:int,port:int,bytes:*u8,count:int,now:int) -> int:
     if rc != 0: ret _fail(0,"TLS initialization failed")
     ret 0
 
-fn _open_channel(s:int,host:*u8,n:int,ip:int,remote_port:int,bytes:*u8,count:int,now:int,six:bool) -> int:
+fn _open_channel(s:int,host:*u8,n:int,ip:int,remote_port:int,bytes:*u8,count:int,now:int,six:bool,datagram:bool) -> int:
     if !_valid(s): ret -1
     unsafe:
         if channel_busy(s): channel_cancel(s)
         channel_consume(s)
         streams[s].secure = false
+        streams[s].datagram = datagram
         streams[s].clean_eof = false
         streams[s].used = 0
         if !six && metrics[0] != 3: ret _fail(s,"Offline - open Network to connect")
@@ -687,7 +710,7 @@ fn _dns(s:int,p:*u8,n:int,now:int) -> int:
 fn channel_complete(s:int) -> int:
     if !_valid(s): ret -1
     if streams[s].secure: tezz_tls_end()
-    if streams[s].phase >= 3:
+    if !streams[s].datagram && streams[s].phase >= 3:
         _tcp(s,17,0)
         streams[s].seq = (streams[s].seq+1)&4294967295
     streams[s].phase = 0
@@ -777,6 +800,7 @@ fn _segment(s:int,p:*u8,n:int,now:int) -> int:
 
 fn _dispatch(s:int,p:*u8,bytes:int,now:int) -> int:
     unsafe:
+        if streams[s].datagram: ret 0
         if streams[s].phase >= 2: ret _segment(s,p,bytes,now)
         // A length-delimited response can finish before the peer's FIN.
         if streams[s].phase == 0 && bytes >= 20 && _get(p,0) == streams[s].port && _get(p,2) == streams[s].local_port && (p[13] as int & 17) == 17:
@@ -817,6 +841,10 @@ fn receive(frame:*u8,n:int,now:int) -> int:
             if _get(p,6) != 0 && _sum(p,bytes,_pseudo(src,dst,17,bytes)) != 0: ret 0
             if metrics[0] >= 2 && _get(p,0) == 67 && _get(p,2) == 68: ret _dhcp(p+8,bytes-8,now)
             id:int = _get(p,2)&3
+            if streams[id].datagram && streams[id].phase == 4 && local != 0 && dst == local && src == streams[id].peer && _get(p,0) == streams[id].port && _get(p,2) == streams[id].local_port:
+                _copy(channel_data(id),p+8,bytes-8)
+                streams[id].used = bytes-8
+                ret channel_complete(id)
             if streams[id].phase == 1 && dst == local && src == streams[id].peer && _get(p,0) == 53 && _get(p,2) == streams[id].local_port: ret _dns(id,p+8,bytes-8,now)
         if local == 0 || dst != local: ret 0
         if proto == 6:
@@ -832,7 +860,7 @@ fn receive(frame:*u8,n:int,now:int) -> int:
 fn _advance(s:int,now:int) -> int:
     if streams[s].phase == 0: ret 0
     if now >= streams[s].deadline:
-        if streams[s].phase >= 3: _tcp(s,20,0)
+        if !streams[s].datagram && streams[s].phase >= 3: _tcp(s,20,0)
         ret _fail(s,"Request timed out")
     if streams[s].next_hop != streams[s].destination:
         if now < streams[s].arp_due: ret 0
@@ -844,6 +872,7 @@ fn _advance(s:int,now:int) -> int:
     streams[s].retry_at = now+1000
     if streams[s].phase == 1: ret _query(s)
     if streams[s].phase == 2:
+        if streams[s].datagram: ret _datagram(s,now)
         streams[s].seq = streams[s].initial
         ret _tcp(s,2,0)
     if streams[s].phase == 3:
