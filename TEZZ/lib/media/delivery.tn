@@ -1,0 +1,43 @@
+// Host adapter contracts. A provider must be granted and verified before
+// the host advertises its bit. A successful OS probe alone grants nothing.
+import "media.audio"
+import "media.fences"
+
+enum DeliveryPath:
+  DELIVERY_PCM = 16
+
+// Versions use major * 65536 + minor. Zero means absent. The low four
+// mask bits match MediaPath. dma_paths marks operations that transfer
+// ownership of a mapping, including coherent mappings.
+struct DeliveryOffer:
+  media_version:int
+  completion_version:int
+  handback_version:int
+  available:int
+  dma_paths:int
+
+fn _compatible(version:int,required:int) -> bool:
+  ret version >= required && version/65536 == required/65536
+
+// Filter before opening a queue or sink. Never change the owner of live
+// work on a version change. Drain the existing provider first.
+fn eligible(offer:DeliveryOffer,verified:int) -> int:
+  if offer.available < 0 || offer.available > 31 || verified < 0 || verified > 31: ret 0
+  if offer.dma_paths < 0 || offer.dma_paths > 31: ret 0
+  mask:int = offer.available & verified
+  if !_compatible(offer.media_version,65536):
+    mask = mask & (MEDIA_COPY | MEDIA_CURSOR | MEDIA_3D)
+  if !_compatible(offer.completion_version,65536):
+    mask = mask & DELIVERY_PCM
+  if !_compatible(offer.handback_version,65536):
+    mask = mask & (31-offer.dma_paths)
+  ret mask
+
+fn route(offer:DeliveryOffer,verified:int,device:int) -> int:
+  if device != AUDIO_SPEAKER && device != AUDIO_HEADPHONES: ret AUDIO_DISCONNECTED
+  if (eligible(offer,verified) & DELIVERY_PCM) == 0: ret AUDIO_DISCONNECTED
+  ret device
+
+unsafe fn open_queue(queue:*MediaQueue,offer:DeliveryOffer,verified:int) -> int:
+  let paths = eligible(offer,verified) & 15
+  ret media.fences.open(queue,paths,paths)

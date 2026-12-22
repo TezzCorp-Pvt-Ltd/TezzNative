@@ -1,0 +1,67 @@
+import "core.transfer"
+
+static let fs:FileSpace
+static let store:StreamStore
+
+unsafe fn publish_file(grant:int, value:u8) -> int:
+  let stage = core.files.file_stage(&fs,1,grant)
+  let id = core.files.file_staged(&fs,1,stage)
+  if id < 1 || core.streams.stream_discard(&store,id) != 0: ret -1
+  if core.streams.stream_write(&store,id,0,&value,1) != 1: ret -1
+  if core.streams.stream_flush(&store,id) != 0: ret -1
+  ret core.files.file_publish(&fs,1,stage)
+
+// Drop midway. There must be no reservation or retained reader on return.
+unsafe fn abandon(src:int, dst:int) -> int:
+  let start = core.transfer.begin_transfer(&fs,&store,1,src,dst,false)
+  if result_is_err(start): ret 1
+  let job = result_value(move(start))
+  if job.step() != TRANSFER_FLUSH: ret 2
+  ret 0
+
+fn main() -> int:
+  unsafe:
+    let rights = FILE_CREATE | FILE_READ | FILE_DELETE | FILE_REPLACE
+    let src = core.files.file_pick(&fs,1,1,"/old",rights)
+    let dst = core.files.file_pick(&fs,1,1,"/new",rights)
+    let id = publish_file(src,37 as u8)
+    if id < 1: ret 1
+    if result_is_ok(core.transfer.begin_transfer(&fs,&store,1,src,src,false)): ret 2
+    if result_is_ok(core.transfer.begin_transfer(&fs,&store,2,src,dst,true)): ret 3
+    let ro = core.files.file_pick(&fs,1,1,"/old",FILE_READ)
+    if result_is_ok(core.transfer.begin_transfer(&fs,&store,1,ro,dst,true)): ret 4
+    for i = 0; i < 24; i++:
+      if abandon(src,dst) != 0 || core.files.file_stat(&fs,1,dst) != FILE_MISSING: ret 5
+    let race = core.transfer.begin_transfer(&fs,&store,1,src,dst,true)
+    if result_is_err(race): ret 6
+    let pending = result_value(move(race))
+    let newer = publish_file(dst,23 as u8)
+    if newer <= 0 || pending.step() != TRANSFER_FAILED || pending.status().error != FILE_CONFLICT: ret 7
+    if core.files.file_stat(&fs,1,src) != id || core.files.file_stat(&fs,1,dst) != newer: ret 8
+    let pin = core.files.file_open(&fs,1,dst)
+    if pin < 1: ret 9
+    let next = core.transfer.begin_transfer(&fs,&store,1,src,dst,true)
+    if result_is_err(next): ret 10
+    let move_job = result_value(move(next))
+    if move_job.status().phase != TRANSFER_RENAME || move_job.step() != TRANSFER_DONE: ret 11
+    if core.files.file_stat(&fs,1,dst) != id || core.files.file_stat(&fs,1,src) > 0: ret 12
+    let old = core.files.file_reader(&fs,1,pin)
+    byte:u8 = 0 as u8
+    if old != newer || core.streams.stream_read(&store,old,0,&byte,1) != 1 || byte != 23: ret 13
+    if core.files.file_close(&fs,1,pin) != 0 || core.transfer.reclaim_files(&fs,&store) != 0: ret 14
+    if core.streams.stream_length(&store,old) != 0: ret 15
+    let reader = core.files.file_open(&fs,1,dst)
+    let trash = core.files.file_trash(&fs,1,reader)
+    if trash <= 0 || core.transfer.restart_files(&fs,&store) != 0: ret 16
+    let token = core.files.file_trash_pick(&fs,1,1,id)
+    if token < 1 || core.files.file_restore(&fs,1,token) != id: ret 17
+    let restored = core.files.file_pick(&fs,1,1,"/new",FILE_READ|FILE_DELETE)
+    if core.files.file_stat(&fs,1,restored) != id: ret 18
+    if core.streams.stream_read(&store,id,0,&byte,1) != 1 || byte != 37: ret 19
+    let held = core.files.file_open(&fs,1,restored)
+    let again = core.files.file_trash(&fs,1,held)
+    if again <= 0 || core.files.file_purge(&fs,1,again) != 0: ret 20
+    if core.transfer.reclaim_files(&fs,&store) != 0 || core.streams.stream_length(&store,id) != 1: ret 21
+    if core.files.file_close(&fs,1,held) != 0 || core.transfer.restart_files(&fs,&store) != 0: ret 22
+    if core.streams.stream_length(&store,id) != 0: ret 23
+  ret 42

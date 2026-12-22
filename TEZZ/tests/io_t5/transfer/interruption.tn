@@ -1,0 +1,121 @@
+import "core.transfer"
+
+static let fs:FileSpace
+static let store:StreamStore
+static let original:[u8;257]
+
+unsafe fn seed_file(grant:int, count:int) -> int:
+  let reserve = core.files.file_stage(&fs,4,grant)
+  let id = core.files.file_staged(&fs,4,reserve)
+  if id <= 0 || core.streams.stream_discard(&store,id) != 0: ret -1
+  if core.streams.stream_write(&store,id,0,&original[0],count) != count: ret -2
+  if core.streams.stream_flush(&store,id) != 0: ret -3
+  ret core.files.file_publish(&fs,4,reserve)
+
+unsafe fn matches_file(volume:int, path:str, length:int) -> bool:
+  let grant = core.files.file_pick(&fs,4,volume,path,FILE_READ)
+  let id = core.files.file_stat(&fs,4,grant)
+  if length == 0: ret id == FILE_MISSING
+  if core.streams.stream_length(&store,id) != length: ret false
+  got:[u8;257]
+  if core.streams.stream_read(&store,id,0,&got[0],length) != length: ret false
+  for i = 0; i < length; i++:
+    if got[i] != original[i]: ret false
+  ret true
+
+// A fresh namespace per case. Crash recovery preserves only published bytes.
+unsafe fn interrupted(which:int) -> int:
+  core.files.file_replace_media(&fs,1)
+  core.files.file_replace_media(&fs,2)
+  if core.transfer.restart_files(&fs,&store) != 0: ret 1
+  let read = core.files.file_pick(&fs,4,1,"/in",FILE_READ|FILE_CREATE|FILE_DELETE)
+  let write = core.files.file_pick(&fs,4,2,"/out",FILE_READ|FILE_CREATE|FILE_REPLACE)
+  let src = seed_file(read,257)
+  if src < 1: ret 2
+  expect:int = 0
+  if which == 7 || which == 10:
+    if seed_file(write,13) < 1: ret 3
+    expect = 13
+  let opened = core.transfer.begin_transfer(&fs,&store,4,read,write,true)
+  if result_is_err(opened): ret 4
+  let tx = result_value(move(opened))
+  if tx.step() != TRANSFER_COPY: ret 5
+  if !matches_file(2,"/out",expect): ret 6
+  if which == 1:
+    if tx.cancel() != TRANSFER_FAILED || tx.status().error != STREAM_CANCELLED: ret 7
+  if which == 2: core.files.file_revoke(&fs,4,read)
+  if which == 3: core.files.file_revoke(&fs,4,write)
+  if which == 4: core.files.file_media(&fs,1,false)
+  if which == 5: core.files.file_media(&fs,2,false)
+  if which == 6:
+    // Source owns three pages, stage one. The next allocation must fail.
+    if core.streams.stream_limits(&store,0,0,4) != 0: ret 8
+  if which == 7 || which == 8 || which == 9 || which == 10:
+    for i = 0; i < 10; i++:
+      if tx.step() == TRANSFER_PUBLISH: break
+    if tx.status().phase != TRANSFER_PUBLISH || !matches_file(2,"/out",expect): ret 9
+    if which == 7: core.transfer.restart_files(&fs,&store)
+    if which == 8:
+      let other = core.files.file_pick(&fs,4,2,"/out",FILE_CREATE)
+      if seed_file(other,17) < 1: ret 10
+      expect = 17
+    if which == 9: core.files.file_replace_media(&fs,2)
+    if which == 10: tx.cancel()
+  if which == 11:
+    // The old stage ID has been reused before cleanup runs.
+    core.files.file_revoke(&fs,4,write)
+    let other = core.files.file_pick(&fs,4,2,"/out",FILE_CREATE)
+    if seed_file(other,19) < 1: ret 11
+    expect = 19
+  if which == 12:
+    // Same length and bytes, different revision. Preserve the source.
+    if core.streams.stream_write(&store,src,0,&original[0],1) != 1: ret 12
+  if which == 13: core.streams.stream_restart(&store)
+  if tx.step() != TRANSFER_FAILED || tx.status().error >= 0: ret 13
+  if which == 6 && tx.status().error != STREAM_FULL: ret 14
+  if tx.status().published || tx.status().removed: ret 15
+  core.streams.stream_limits(&store,0,0,0)
+  core.files.file_media(&fs,1,true)
+  core.files.file_media(&fs,2,true)
+  if core.transfer.restart_files(&fs,&store) != 0: ret 16
+  if !matches_file(1,"/in",257) || !matches_file(2,"/out",expect): ret 17
+  ret 0
+
+unsafe fn retained(which:int) -> int:
+  core.files.file_replace_media(&fs,1)
+  core.files.file_replace_media(&fs,2)
+  let read = core.files.file_pick(&fs,4,1,"/in",FILE_READ|FILE_CREATE|FILE_DELETE)
+  let write = core.files.file_pick(&fs,4,2,"/out",FILE_CREATE)
+  if seed_file(read,257) < 1: ret 18
+  let opened = core.transfer.begin_transfer(&fs,&store,4,read,write,true)
+  if result_is_err(opened): ret 19
+  let tx = result_value(move(opened))
+  for i = 0; i < 12; i++:
+    if tx.step() == TRANSFER_REMOVE: break
+  if tx.status().phase != TRANSFER_REMOVE || !matches_file(2,"/out",257): ret 20
+  expect:int = 257
+  if which == 1: tx.cancel()
+  if which == 2: core.files.file_revoke(&fs,4,read)
+  if which == 3: core.files.file_revoke(&fs,4,write)
+  if which == 4: core.transfer.restart_files(&fs,&store)
+  if which == 5:
+    let other = core.files.file_pick(&fs,4,2,"/out",FILE_REPLACE)
+    if seed_file(other,21) < 1: ret 21
+    expect = 21
+  if tx.step() != TRANSFER_RETAINED: ret 22
+  let status = tx.status()
+  if !status.published || status.removed || status.error >= 0: ret 23
+  if core.transfer.restart_files(&fs,&store) != 0: ret 24
+  if !matches_file(1,"/in",257) || !matches_file(2,"/out",expect): ret 25
+  ret 0
+
+fn main() -> int:
+  for i = 0; i < len(original); i++: original[i] = (i*13+7) as u8
+  unsafe:
+    for k = 1; k <= 13; k++:
+      let outcome = interrupted(k)
+      if outcome != 0: ret outcome
+    for n = 1; n <= 5; n++:
+      let result = retained(n)
+      if result != 0: ret result
+  ret 42

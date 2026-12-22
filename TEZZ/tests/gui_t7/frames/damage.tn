@@ -1,0 +1,90 @@
+import "gui.frames"
+
+static let screen:GuiRetainedSurface
+static let pixels:[u8;3072]
+
+// Paint only the reported clips, clearing each before replaying every
+// intersecting row in stacking order. Use style values as solid colors.
+unsafe fn repaint() -> int:
+  if !gui.frames.matches(&screen,64,48): ret -1
+  let info = gui.frames.stats(&screen)
+  row:GuiFrameItem
+  area:int = 0
+  for i = 0; i < info.regions; i++:
+    let r = gui.frames.dirty(&screen,i)
+    if r.x < 0 || r.y < 0 || r.w < 1 || r.h < 1 || r.x+r.w > 64 || r.y+r.h > 48: ret -2
+    area += r.w*r.h
+    for y = r.y; y < r.y+r.h; y++:
+      for x = r.x; x < r.x+r.w; x++:
+        pixels[y*64+x] = 0
+    for j = 0; j < info.count; j++:
+      if gui.frames.read(&screen,j,&row) < 0: ret -3
+      for py = r.y; py < r.y+r.h; py++:
+        if py < row.y || py >= row.y+row.h: continue
+        for px = r.x; px < r.x+r.w; px++:
+          if px >= row.x && px < row.x+row.w: pixels[py*64+px] = row.style as u8
+  if area != info.pixels: ret -4
+  ret gui.frames.present(&screen,info.serial,info.serial)
+
+// Independent whole-image oracle. An unchanged third row occludes a moving
+// button. The final frame brings the base layer in front of that button.
+unsafe fn scene(serial:int,left:int,count:int,name:str,caption:str,font:int) -> bool:
+  if gui.frames.begin(&screen,serial,count,0) != 0: ret false
+  if serial == 6:
+    if gui.frames.item(&screen,serial,0,2,2,left,8,10,10,font,4,"Go","Open") != 0: ret false
+    if gui.frames.item(&screen,serial,1,1,1,4,4,44,28,16,8,caption,name) != 0: ret false
+  else:
+    if gui.frames.item(&screen,serial,0,1,1,4,4,44,28,16,8,caption,name) != 0: ret false
+    if gui.frames.item(&screen,serial,1,2,2,left,8,10,10,font,4,"Go","Open") != 0: ret false
+  if count == 3:
+    if gui.frames.item(&screen,serial,2,3,1,18,12,8,12,16,16,"Top","Top") != 0: ret false
+  if gui.frames.submit(&screen,serial,serial) != 0 || repaint() != 0: ret false
+  for y = 0; y < 48; y++:
+    for x = 0; x < 64; x++:
+      color:int = 0
+      if x >= 4 && x < 48 && y >= 4 && y < 32: color = 8
+      if x >= left && x < left+10 && y >= 8 && y < 18 && serial != 6: color = 4
+      if count == 3 && x >= 18 && x < 26 && y >= 12 && y < 24: color = 16
+      if pixels[y*64+x] as int != color: ret false
+  ret true
+
+unsafe fn expect(regions:int,area:int,hits:int,misses:int) -> bool:
+  let info = gui.frames.stats(&screen)
+  let end = gui.frames.dirty(&screen,regions)
+  ret info.regions == regions && info.pixels == area && info.hits == hits && info.misses == misses && end.w == 0
+
+unsafe fn strips(serial:int,style:int) -> bool:
+  if gui.frames.begin(&screen,serial,9,0) != 0: ret false
+  for i = 0; i < 9; i++:
+    if gui.frames.item(&screen,serial,i,i+1,4,i*7,44,2,4,18,style,"","Progress") != 0: ret false
+  if gui.frames.submit(&screen,serial,serial) != 0 || repaint() != 0: ret false
+  for j = 0; j < 3072; j++:
+    expected:int = 0
+    if j >= 44*64 && (j%64)%7 < 2 && j%64 < 58: expected = style
+    if pixels[j] as int != expected: ret false
+  ret true
+
+fn main() -> int:
+  unsafe:
+    if gui.frames.open(&screen,2,64,48,0) != 0 || gui.frames.matches(&screen,64,48): ret 1
+    if !scene(1,8,3,"Before","Base",16) || !expect(1,3072,0,3): ret 2
+    if !scene(2,8,3,"After","Base",16) || !expect(0,0,3,0): ret 3
+    row:GuiFrameItem
+    if gui.frames.read(&screen,0,&row) != 0 || row.label[0] != 'A': ret 4
+    if !scene(3,14,3,"After","Base",16) || !expect(1,160,3,0): ret 5
+    let clip = gui.frames.dirty(&screen,0)
+    if clip.x != 8 || clip.y != 8 || clip.w != 16 || clip.h != 10: ret 6
+    if !scene(4,32,3,"After","Base",16) || !expect(2,200,3,0): ret 7
+    if !scene(5,32,2,"After","New",20) || !expect(1,44*28,0,2): ret 8
+    if !scene(6,32,2,"After","New",20) || !expect(1,44*28,0,2): ret 9
+    if !strips(7,8) || !strips(8,16) || !expect(1,3072,9,0): ret 10
+    if gui.frames.resize(&screen,64,48) != 0 || gui.frames.matches(&screen,64,48): ret 11
+    if !strips(9,16) || !expect(1,3072,0,9): ret 12
+    if gui.frames.matches(&screen,64,47) || gui.frames.resize(&screen,0,48) != GUI_FRAME_INVALID: ret 13
+    if !gui.frames.matches(&screen,64,48) || gui.frames.resize(&screen,32,24) != 0: ret 14
+    if gui.frames.read(&screen,0,&row) != GUI_FRAME_INVALID: ret 15
+    if gui.frames.begin(&screen,10,1,10) != 0: ret 16
+    if gui.frames.item(&screen,10,0,1,1,0,0,33,24,16,0,"","Title") != GUI_FRAME_INVALID: ret 17
+    if gui.frames.submit(&screen,10,10) != GUI_FRAME_INVALID: ret 18
+    if gui.frames.close(&screen) != 0: ret 19
+  ret 42

@@ -1,0 +1,47 @@
+import "core.picked"
+
+static let fs:FileSpace
+static let store:StreamStore
+
+fn main() -> int:
+  unsafe:
+    let grant = core.files.file_pick(&fs,9,1,"/draft",FILE_READ|FILE_CREATE|FILE_REPLACE)
+    let data = PickedBuffer{}
+    data.bytes[0] = 17
+    for i = 0; i < 25; i++:
+      let abandoned = core.picked.open_picked_writer(&fs,&store,9,grant)
+      if result_is_err(abandoned): ret 1
+      let draft = result_value(move(abandoned))
+      if draft.write(&data,256) != 256 || core.files.file_stat(&fs,9,grant) != FILE_MISSING: ret 2
+      // Scope exit without finish must reclaim the stage and its pages.
+    if core.streams.stream_limits(&store,0,0,1) != 0: ret 3
+    let blocked = core.picked.open_picked_writer(&fs,&store,9,grant)
+    if result_is_err(blocked): ret 4
+    let part = result_value(move(blocked))
+    if part.write(&data,256) != STREAM_FULL || part.finish() != FILE_STALE: ret 5
+    if core.files.file_stat(&fs,9,grant) != FILE_MISSING: ret 6
+    let lost = core.picked.open_picked_writer(&fs,&store,9,grant)
+    if result_is_err(lost): ret 7
+    let expired = result_value(move(lost))
+    if expired.write(&data,1) != 1 || core.files.file_revoke(&fs,9,grant) != 0: ret 8
+    let pick = core.files.file_pick(&fs,9,1,"/draft",FILE_READ|FILE_CREATE|FILE_REPLACE)
+    let next = core.picked.open_picked_writer(&fs,&store,9,pick)
+    if result_is_err(next): ret 9
+    let good = result_value(move(next))
+    if good.write(&data,1) != 1: ret 10
+    if expired.finish() != FILE_STALE || good.finish() != 0: ret 11
+    if core.streams.stream_limits(&store,0,0,0) != 0: ret 12
+    let competing = core.files.file_pick(&fs,9,1,"/draft",FILE_REPLACE)
+    let lhs = core.picked.open_picked_writer(&fs,&store,9,pick)
+    let rhs = core.picked.open_picked_writer(&fs,&store,9,competing)
+    if result_is_err(lhs) || result_is_err(rhs): ret 13
+    let a = result_value(move(lhs))
+    let b = result_value(move(rhs))
+    if a.write(&data,10) != 10 || b.write(&data,2) != 2: ret 14
+    if b.finish() != 0 || a.finish() != FILE_CONFLICT: ret 15
+    let final_pick = core.files.file_pick(&fs,9,1,"/draft",FILE_READ)
+    let opened = core.picked.open_picked_reader(&fs,&store,9,final_pick)
+    if result_is_err(opened): ret 16
+    let reader = result_value(move(opened))
+    if reader.length() != 2: ret 17
+  ret 42

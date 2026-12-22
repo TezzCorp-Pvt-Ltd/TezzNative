@@ -36,11 +36,28 @@ function compilerPath(config) {
     return binary;
 }
 
-function supportsCompilerServer(compiler) {
+function responds(compiler, args, expected) {
     return new Promise(resolve => {
-        execFile(compiler, ['lsp', '--capabilities'], { windowsHide: true, timeout: 4000 },
-            (error, stdout) => resolve(!error && stdout.trim() === 'tezz-lsp-v1'));
+        execFile(compiler, args, { windowsHide: true, timeout: 4000 },
+            (error, stdout) => resolve(!error && stdout.trim() === expected));
     });
+}
+
+async function profileEnvironment(server) {
+    const config = vscode.workspace.getConfiguration('tezznative');
+    const target = config.get('target', 'native');
+    const env = { ...process.env, TEZZ_EDITOR_TARGET: target };
+    if (target === 'native') return env;
+    const supported = await responds(server.command, [...server.args, '--profile-capabilities'],
+        'tezzos-x86_64 services=1.0,1.1');
+    if (!supported) {
+        vscode.window.showWarningMessage('TEZX checks are unavailable. Choose a T10 compiler in TezzNative settings.');
+    }
+    env.TEZZ_EDITOR_SERVICES = config.get('serviceVersion', '1.1');
+    env.TEZZ_EDITOR_PROVIDERS = config.get('providers', ['threads', 'async']).join(',') || 'none';
+    env.TEZZ_EDITOR_RIGHTS = config.get('rights', ['console']).join(',') || 'none';
+    env.TEZZ_EDITOR_ROLE = config.get('role', 'app');
+    return env;
 }
 
 async function startCompilerClient(context) {
@@ -49,12 +66,14 @@ async function startCompilerClient(context) {
     const compiler = compilerPath(config);
     const output = vscode.window.createOutputChannel('TezzNative Language Server');
     context.subscriptions.push(output);
-    const useCompiler = configuredServerPath === 'tezz_lsp' && await supportsCompilerServer(compiler);
+    const useCompiler = configuredServerPath === 'tezz_lsp' &&
+        await responds(compiler, ['lsp', '--capabilities'], 'tezz-lsp-v1');
     const serverOptions = {
         command: useCompiler ? compiler : resolveServerPath(configuredServerPath),
         args: useCompiler ? ['lsp'] : [],
         transport: TransportKind.stdio
     };
+    serverOptions.options = { env: await profileEnvironment(serverOptions) };
 
     const watchers = ['**/*.tn', '**/*.tng', '**/tezz.mod', '**/tezz.lock']
         .map(pattern => vscode.workspace.createFileSystemWatcher(pattern));
@@ -72,6 +91,14 @@ async function startCompilerClient(context) {
         clientOptions
     );
 
+    const profileKeys = ['target', 'serviceVersion', 'providers', 'rights', 'role'];
+    context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(event => {
+        if (!profileKeys.some(key => event.affectsConfiguration('tezznative.' + key))) return;
+        startup = startup.then(async () => {
+            serverOptions.options.env = await profileEnvironment(serverOptions);
+            await client.restart();
+        }).catch(error => console.error('TezzNative target update failed', error));
+    }));
     return client.start();
 }
 
@@ -90,6 +117,7 @@ async function activate(context) {
 }
 
 async function deactivate() {
+    await startup?.catch(() => {});
     await client?.stop();
 }
 

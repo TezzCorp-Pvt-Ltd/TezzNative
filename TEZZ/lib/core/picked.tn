@@ -1,0 +1,192 @@
+// Trusted picker adapter. Bind identity once and recheck the pinned grant
+// before every operation, including delivery of a completed read.
+import "core.transfer"
+import "core.files"
+import "core.streams"
+
+struct PickedBuffer:
+  bytes:[u8;256]
+
+struct PickedRef:
+  priv fs:*FileSpace
+  priv store:*StreamStore
+  priv who:int
+  priv token:int
+  priv id:int
+  priv epoch:int
+  priv revision:int
+  priv cursor:DataStream
+
+unsafe fn _picked_ref(fs:*FileSpace,store:*StreamStore,who:int,token:int,id:int,kind:int) -> PickedRef:
+  let opened = core.streams.stream_open(store,id,kind)
+  let epoch = core.streams.stream_generation(store,id)
+  let revision = core.streams.stream_revision(store,id)
+  ret PickedRef{fs:fs,store:store,who:who,token:token,id:id,epoch:epoch,revision:revision,cursor:result_value(opened)}
+
+unsafe fn _picked_check(p:*PickedRef,writing:bool) -> int:
+  if p.token <= 0: ret FILE_STALE
+  id:int = 0
+  if writing:
+    id = core.files.file_staged(p.fs,p.who,p.token)
+  else:
+    id = core.files.file_reader(p.fs,p.who,p.token)
+  if id < 0: ret id
+  if id != p.id || core.streams.stream_generation(p.store,id) != p.epoch: ret STREAM_STALE
+  if core.streams.stream_revision(p.store,id) != p.revision: ret FILE_CONFLICT
+  ret 0
+
+@scoped
+class PickedReader:
+  priv pin:PickedRef
+  priv pending:int
+
+  // Always collect, even if cancellation raced with completion. Do not
+  // release a byte to the caller when an expired grant already has a result.
+  fn _forget(self:*PickedReader) -> void:
+    if self.pending == 0: ret
+    unsafe:
+      scratch:[u8;256]
+      core.streams.stream_cancel(self.pin.store,self.pending)
+      core.streams.stream_collect(self.pin.store,self.pending,&scratch[0],256)
+    self.pending = 0
+
+  fn close(self:*PickedReader) -> void:
+    if self.pin.token == 0: ret
+    self._forget()
+    unsafe:
+      core.files.file_close(self.pin.fs,self.pin.who,self.pin.token)
+      core.transfer.reclaim_files(self.pin.fs,self.pin.store)
+    self.pin.token = 0
+
+  fn drop(self:*PickedReader) -> void:
+    self.close()
+
+  fn _check(self:*PickedReader) -> int:
+    unsafe:
+      let err = _picked_check(&self.pin,false)
+      if err != 0: self.close()
+      ret err
+
+  fn length(self:*PickedReader) -> int:
+    let err = self._check()
+    if err != 0: ret err
+    unsafe: ret core.streams.stream_length(self.pin.store,self.pin.id)
+
+  fn seek(self:*PickedReader,delta:int,origin:int) -> int:
+    let err = self._check()
+    if err != 0: ret err
+    unsafe: ret core.streams.stream_seek(self.pin.store,&self.pin.cursor,delta,origin)
+
+  fn read(self:*PickedReader,dst:*PickedBuffer,n:int) -> int:
+    let err = self._check()
+    if err != 0: ret err
+    if dst == 0 || n < 0 || n > 256: ret STREAM_INVALID
+    unsafe: ret core.streams.stream_receive(self.pin.store,&self.pin.cursor,&dst.bytes[0],n)
+
+  // The owner pumps the store queue. Positional requests leave seek alone.
+  fn submit(self:*PickedReader,pos:int,n:int) -> int:
+    let err = self._check()
+    if err != 0: ret err
+    if self.pending != 0: ret STREAM_BUSY
+    unsafe:
+      let id = core.streams.stream_submit(self.pin.store,&self.pin.cursor,STREAM_READ_AT,pos,0 as *u8,n)
+      if id > 0: self.pending = id
+      ret id
+
+  fn cancel(self:*PickedReader,ticket:int) -> int:
+    let err = self._check()
+    if err != 0: ret err
+    if ticket <= 0 || ticket != self.pending: ret STREAM_STALE
+    self._forget()
+    ret 0
+
+  fn poll(self:*PickedReader,ticket:int,dst:*PickedBuffer) -> int:
+    let err = self._check()
+    if err != 0: ret err
+    if ticket <= 0 || ticket != self.pending: ret STREAM_STALE
+    if dst == 0: ret STREAM_INVALID
+    unsafe:
+      let count = core.streams.stream_collect(self.pin.store,ticket,&dst.bytes[0],256)
+      if count != STREAM_PENDING: self.pending = 0
+      ret count
+
+@scoped
+class PickedWriter:
+  priv stage:PickedRef
+
+  fn abort(self:*PickedWriter) -> void:
+    if self.stage.token == 0: ret
+    unsafe:
+      core.files.file_abort(self.stage.fs,self.stage.who,self.stage.token)
+      core.transfer.reclaim_files(self.stage.fs,self.stage.store)
+    self.stage.token = 0
+
+  fn drop(self:*PickedWriter) -> void:
+    self.abort()
+
+  fn _fail(self:*PickedWriter,error:int) -> int:
+    self.abort()
+    ret error
+
+  fn seek(self:*PickedWriter,delta:int,origin:int) -> int:
+    unsafe:
+      let err = _picked_check(&self.stage,true)
+      if err != 0: ret self._fail(err)
+      let pos = core.streams.stream_seek(self.stage.store,&self.stage.cursor,delta,origin)
+      if pos < 0: ret self._fail(pos)
+      ret pos
+
+  // No yield between validation and completion. Retry only the suffix of
+  // a positive short write. A failed call poisons the whole transaction.
+  fn write(self:*PickedWriter,src:*PickedBuffer,n:int) -> int:
+    unsafe:
+      let err = _picked_check(&self.stage,true)
+      if err != 0: ret self._fail(err)
+      if src == 0 || n < 0 || n > 256: ret self._fail(STREAM_INVALID)
+      done:int = 0
+      while done < n:
+        let count = core.streams.stream_send(self.stage.store,&self.stage.cursor,&src.bytes[done],n-done)
+        if count < 0: ret self._fail(count)
+        if count == 0: ret self._fail(STREAM_INVALID)
+        done += count
+      self.stage.revision = core.streams.stream_revision(self.stage.store,self.stage.id)
+      ret done
+
+  fn finish(self:*PickedWriter) -> int:
+    unsafe:
+      let err = _picked_check(&self.stage,true)
+      if err != 0: ret self._fail(err)
+      let flushed = core.streams.stream_sync(self.stage.store,&self.stage.cursor)
+      if flushed < 0: ret self._fail(flushed)
+      let published = core.files.file_publish(self.stage.fs,self.stage.who,self.stage.token)
+      if published < 0: ret self._fail(published)
+      self.stage.token = 0
+      core.transfer.reclaim_files(self.stage.fs,self.stage.store)
+      ret 0
+
+// Both providers remain paired and live for the lifetime of the scoped owner.
+unsafe fn open_picked_reader(fs:*FileSpace,store:*StreamStore,who:int,grant:int) -> Result<PickedReader,int>:
+  if fs == 0 || store == 0: ret Err<PickedReader,int>(FILE_INVALID)
+  let reader = core.files.file_open(fs,who,grant)
+  if reader < 0: ret Err<PickedReader,int>(reader)
+  let id = core.files.file_reader(fs,who,reader)
+  if id < 0:
+    core.files.file_close(fs,who,reader)
+    ret Err<PickedReader,int>(id)
+  let pin = _picked_ref(fs,store,who,reader,id,STREAM_READER)
+  ret Ok<PickedReader,int>(PickedReader{pin:pin,pending:0})
+
+unsafe fn open_picked_writer(fs:*FileSpace,store:*StreamStore,who:int,grant:int) -> Result<PickedWriter,int>:
+  if fs == 0 || store == 0: ret Err<PickedWriter,int>(FILE_INVALID)
+  let temp = core.files.file_stage(fs,who,grant)
+  if temp < 0: ret Err<PickedWriter,int>(temp)
+  let id = core.files.file_staged(fs,who,temp)
+  if id < 0:
+    core.files.file_abort(fs,who,temp)
+    ret Err<PickedWriter,int>(id)
+  let err = core.streams.stream_discard(store,id)
+  if err < 0:
+    core.files.file_abort(fs,who,temp)
+    ret Err<PickedWriter,int>(err)
+  let stage = _picked_ref(fs,store,who,temp,id,STREAM_WRITER)
+  ret Ok<PickedWriter,int>(PickedWriter{stage:stage})

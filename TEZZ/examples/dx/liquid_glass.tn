@@ -1,0 +1,53 @@
+// A local appearance preview. No system preferences or files are changed.
+// Use the pointer, Tab / Shift+Tab and Space / Enter. Escape closes the demo.
+import "event"
+import "gui"
+import "gui_win"
+import "gui.session"
+import "time"
+import "./lib/liquid/appearance"
+
+unsafe fn resize(a:*Appearance,ui:*GuiSession,s:*GuiSurface) -> int:
+  if gui.gui_surface(s) != 0 || s.width < 340 || s.height < 340: ret -1
+  dpi:int = gui_win.fb_dpi()
+  if dpi < 96: dpi = 96
+  if dpi > 224: dpi = 224
+  if s.width*96 < 340*dpi: dpi = s.width*96/340
+  if s.height*96 < 340*dpi: dpi = s.height*96/340
+  ret liquid.appearance.layout(a,ui,s.width,s.height,dpi)
+
+fn main() -> int:
+  if gui_win.fb_init_dip("TezzNative | Appearance",800,540) != 0: ret 1
+  defer gui_win.fb_close()
+  if gui_win.fb_window_limits(340,340,0,0) != 0: ret 2
+  unsafe:
+    let ui = gui.session.create()
+    let scene = Appearance{}
+    defer liquid.appearance.close(&scene,&ui)
+    let surface = GuiSurface{}
+    if resize(&scene,&ui,&surface) != 0: ret 3
+    let e = GuiEvent{}
+    while gui_win.fb_is_open() != 0:
+      let now = time.monotonic_ns()/1000
+      density:bool = false
+      gui.gui_pump_input()
+      while gui.gui_event_next(&e) != 0:
+        if e.kind == TZ_EVENT_WINDOW:
+          if e.key == TZ_WINDOW_CLOSED || e.key == TZ_WINDOW_CLOSE_REQUEST: ret 0
+          if e.key == TZ_WINDOW_DPI_CHANGED: density = true
+        if liquid.appearance.dispatch(&scene,&ui,e,now) == 1: ret 0
+      let changed = gui_win.fb_sync_resize()
+      if changed < 0: ret 4
+      if changed > 0 || density:
+        if resize(&scene,&ui,&surface) != 0: ret 5
+      let all = scene.changed
+      let active = liquid.appearance.draw(&scene,&ui,&surface,now)
+      if active < 0: ret 6
+      if all:
+        if gui.gui_end(&surface) < 0: ret 7
+      else:
+        let rect = scene.panel
+        if gui.gui_present_region(rect.x,rect.y,rect.w,rect.h) < 0: ret 8
+      if active > 0: gui.gui_frame_sync(60)
+      else: gui.gui_wait_input()
+  ret 0

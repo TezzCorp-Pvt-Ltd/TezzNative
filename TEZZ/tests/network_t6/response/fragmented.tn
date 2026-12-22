@@ -1,0 +1,51 @@
+import "core.response"
+
+// Vary the transport read width independently of the caller's output room.
+// All bytes following the final CRLF must remain available to the caller.
+unsafe fn split(width:int,room:int) -> bool:
+  let state = HttpReply{}
+  let r = &state
+  let wire = "HTTP/1.1 103 Early Hints\r\nLink: <a>\r\n\r\nHTTP/1.1 200 OK\r\ntRaNsFeR-EnCoDiNg:\tCHUNKED \r\nContent-Encoding: identity\r\n\r\n3;foo=bar\r\nabc\r\nA;f ; ext=\"quoted text\"\r\ndefghijklm\r\n0\r\nX-Check: yes\r\n\r\nnext"
+  let expected = "abcdefghijklm"
+  pos:int = 0
+  body:int = 0
+  head:int = 0
+  buf:[u8;16]
+  let size = len(wire)
+  while pos < size:
+    n:int = width
+    if n > size-pos: n = size-pos
+    let event = core.response.response_feed(r,wire as *u8 + pos,n,&buf[0],room)
+    if r.consumed <= 0 || r.consumed > n || r.produced < 0 || r.produced > room: ret false
+    if r.produced > 0 && head != 1: ret false
+    for j = 0; j < r.produced; j++:
+      if body >= 13 || buf[j] != expected[body] as u8: ret false
+      body += 1
+    pos += r.consumed
+    if event == HTTP_HEADERS:
+      if r.status != 200 || !r.chunked || r.length != -1 || r.received != 0 || wire[pos] != 51 as char: ret false
+      head += 1
+    else if event == HTTP_DONE:
+      ret head == 1 && pos == size-4 && body == 13 && r.received == 13
+    else if event == HTTP_OUTPUT:
+      if r.produced != room: ret false
+    else if event != HTTP_MORE || r.consumed != n: ret false
+  ret false
+
+fn main() -> int:
+  unsafe:
+    for i = 1; i <= 16; i++:
+      if !split(i,i%5+1): ret i
+    if !split(1024,1) || !split(1024,16): ret 17
+    let state = HttpReply{}
+    let r = &state
+    let wire = "HTTP/1.1 302 Found\r\nLocation: https://example.test/a \t\r\n\r\nbody"
+    outbuf:[u8;4]
+    if core.response.response_feed(r,wire as *u8,len(wire),&outbuf[0],4) != HTTP_HEADERS: ret 18
+    if r.status != 302 || r.consumed != len(wire)-4 || r.produced != 0: ret 19
+    let expected = "https://example.test/a"
+    for i = 0; i <= len(expected); i++:
+      if r.location[i] != expected[i]: ret 20
+    if core.response.response_feed(r,wire as *u8 + r.consumed,4,&outbuf[0],4) != HTTP_MORE: ret 21
+    if r.produced != 4 || outbuf[3] != 121 || core.response.response_eof(r) != HTTP_DONE: ret 22
+  ret 42

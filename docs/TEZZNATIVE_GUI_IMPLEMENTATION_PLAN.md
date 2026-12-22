@@ -1,5 +1,9 @@
 # TezzNative GUI implementation plan
 
+The [glass and HD font extension](TEZX_T7_GLASS.md) adds portable rendering, input feedback and a hosted appearance preview before T8.
+
+The [T7 results](TEZX_T7_GUI.md) cover the portable subset tested on 21 December 2026. The native desktop rollout still depends on B3 and B4–B5.
+
 TezzNative will ship a first-party desktop UI stack. Applications write components,
 state, and event handlers in `.tn`, and use `.tcss` for visual design and layout.
 TezzNative owns the component API, layout, styles, event routing, accessibility

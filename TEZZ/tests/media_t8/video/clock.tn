@@ -1,0 +1,58 @@
+import "media.video"
+import "media.videotime"
+
+fn sample(id:int,pts:int,duration:int) -> VideoSample:
+  ret VideoSample{token:id,pts:pts,duration:duration}
+
+fn main() -> int:
+  unsafe:
+    let t = VideoTimeline{}
+    if media.videotime.reset(&t,0,48000,8) != VIDEO_INVALID: ret 1
+    let epoch = media.videotime.reset(&t,0,48000,1)
+    if epoch != 1: ret 2
+    // Decode order differs from display order, with unequal durations.
+    if media.videotime.push(&t,epoch,sample(2,25000,50000)) != 0: ret 3
+    if media.videotime.poll(&t,epoch,0).status != VIDEO_WAIT: ret 4
+    if media.videotime.push(&t,epoch,sample(1,0,25000)) != 0: ret 5
+    if media.videotime.push(&t,epoch,sample(3,74999,25000)) != VIDEO_CORRUPT: ret 6
+    let first = media.videotime.poll(&t,epoch,0)
+    if first.status != VIDEO_DISPLAY || first.sample.token != 1: ret 7
+    if media.videotime.push(&t,epoch,sample(4,0,1000)) != VIDEO_STALE: ret 8
+    if media.videotime.push(&t,epoch,sample(3,75000,16667)) != 0: ret 9
+    let early = media.videotime.poll(&t,epoch,1199)
+    if early.status != VIDEO_WAIT || early.audio_us != 24979 || early.wait_us != 21: ret 10
+    let second = media.videotime.poll(&t,epoch,1200)
+    if second.status != VIDEO_DISPLAY || second.sample.token != 2: ret 11
+    if media.videotime.finish(&t,epoch) != 0: ret 12
+    let late = media.videotime.poll(&t,epoch,4401)
+    if late.status != VIDEO_DROP || late.sample.token != 3: ret 13
+    if media.videotime.poll(&t,epoch,4401).status != VIDEO_END: ret 14
+    if media.videotime.poll(&t,epoch,0).status != VIDEO_INVALID: ret 15
+    if media.videotime.push(&t,epoch,sample(4,95000,10000)) != VIDEO_STALE: ret 16
+    let seek = media.videotime.reset(&t,34000,44100,0)
+    if seek != 2 || media.videotime.finish(&t,epoch) != VIDEO_STALE: ret 17
+    if media.videotime.poll(&t,epoch,4401).status != VIDEO_STALE: ret 18
+    if media.videotime.push(&t,seek,sample(2,25000,50000)) != 0: ret 19
+    if media.videotime.poll(&t,seek,0).status != VIDEO_DISPLAY: ret 20
+    if media.videotime.push(&t,seek,sample(1,95000,9223372036854775807)) != VIDEO_INVALID: ret 21
+    for i = 0; i < 8; i++:
+      if media.videotime.push(&t,seek,sample(i+1,100000+10000*(7-i),10000)) != 0: ret 22
+    if media.videotime.push(&t,seek,sample(9,200000,10000)) != VIDEO_CAPACITY: ret 23
+    for i = 0; i < 8; i++:
+      let out = media.videotime.poll(&t,seek,44100)
+      if out.status != VIDEO_DROP || out.sample.token != 8-i: ret 24
+    if media.videotime.audio_index(25000,44100) != 1103 || media.videotime.audio_index(75000,44100) != 3308: ret 25
+    if media.videotime.audio_us(44100000000000,44100) != 1000000000000000: ret 26
+    if media.videotime.audio_index(1000000000000000,384000) != 384000000000000: ret 27
+    let subs = VideoSubtitles{}
+    if media.videotime.add_cue(&subs,1,1000,3000,"hello",5) != 0: ret 28
+    if media.videotime.add_cue(&subs,2,1000,3000,"नमस्ते",18) != 0: ret 29
+    if media.videotime.add_cue(&subs,1,2000,4000,"late",4) != VIDEO_CORRUPT: ret 30
+    if media.videotime.add_cue(&subs,3,1000,4000,"é",1) != VIDEO_CORRUPT: ret 31
+    let c = media.videotime.cue_at(&subs,2,1000)
+    if c.track != 2 || strcmp((&c.text[0]) as str,"नमस्ते") != 0: ret 32
+    if media.videotime.cue_at(&subs,1,3000).track != 0 || media.videotime.cue_at(&subs,0,2000).track != 0: ret 33
+    for i = 0; i < 14; i++:
+      if media.videotime.add_cue(&subs,1,3000+i,3001+i,"a",1) != 0: ret 34
+    if media.videotime.add_cue(&subs,1,3014,3020,"b",1) != VIDEO_CAPACITY: ret 35
+    ret 42

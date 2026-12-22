@@ -1,0 +1,120 @@
+// A one-word progress mailbox. Only the worker owns the download and
+// scoped writer. The UI can service input while the worker is paused.
+import "core.atomic"
+import "core.download"
+import "core.picked"
+import "gui.session"
+import "tzgui.work"
+import "tzgui.app"
+import "task"
+
+struct TransferProbe:
+  grant:int
+  progress:int
+  resume:int
+  delivered:int
+  released:int
+
+static let fs:FileSpace
+static let store:StreamStore
+static let job:Download
+static let batch:PickedBuffer
+static let request:[char;1280]
+static let pixels:[u32;4096]
+
+fn sink(context:*char,pos:int,src:*u8,n:int) -> int:
+  if n < 1 || n > 2 || pos < 0 || pos > 4-n: ret -1
+  unsafe:
+    for i = 0; i < n; i++:
+      batch.bytes[(pos+i)%2] = src[i]
+  ret n
+
+unsafe fn feed(policy:*NetPolicy,data:str) -> int:
+  ret core.download.download_feed(&job,policy,data as *u8,len(data),0 as *char,sink)
+
+fn transfer(context:*char) -> int:
+  unsafe:
+    let t = context as *TransferProbe
+    let policy = core.endpoints.open_policy(NET_HOSTED)
+    let token = policy.grant(3,NET_HTTPS,"files.test",443,"/bytes")
+    let spec = FetchSpec{owner:3,token:token,protocol:NET_HTTPS,host:"files.test",port:443,path:"/bytes",max_bytes:4}
+    let opened = core.picked.open_picked_writer(&fs,&store,3,t.grant)
+    if result_is_err(opened): ret -1
+    let writer = result_value(move(opened))
+    if core.download.download_begin(&job,&policy,&spec) != FETCH_CONNECT: ret -2
+    if core.download.download_request(&job,&policy,&request[0],len(request)) <= 0: ret -3
+    if feed(&policy,"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nAB") != FETCH_MORE: ret -4
+    if job.bytes != 2 || writer.write(&batch,2) != 2: ret -5
+    core.atomic.store(&t.progress,job.bytes)
+    while result_value(core.atomic.load(&t.resume)) == 0:
+      if task.cancelled() != 0: ret -6
+      sleep_ms(1)
+    if task.cancelled() != 0: ret -7
+    if feed(&policy,"CD") != FETCH_COMPLETE || job.bytes != 4: ret -8
+    if writer.write(&batch,2) != 2 || writer.finish() != 0: ret -9
+    core.atomic.store(&t.progress,job.bytes)
+    ret job.bytes
+
+fn delivered(window:*TzAppWindow,result:int,context:*char) -> int:
+  unsafe:
+    let t = context as *TransferProbe
+    t.delivered += 1
+  if result != 4: ret -1
+  ret tzgui.app.app_close(window)
+
+fn released(context:*char) -> int:
+  unsafe:
+    let t = context as *TransferProbe
+    t.released += 1
+  ret 0
+
+unsafe fn drive(grant:int,cancel:bool) -> int:
+  let ui = gui.session.create()
+  let w = ui.open_window(64,64,"Save")
+  if w <= 0 || ui.add(w,1,GUI_CHECK,"Notify",0,0,64,32) != 0: ret 1
+  let t = TransferProbe{grant:grant}
+  let app = TzApp{}
+  let win = TzAppWindow{}
+  let dst = GuiSurface{addr:(&pixels[0]) as *char,width:64,height:64,pitch:256,bpp:32}
+  if tzgui.app.app_open_surface(&app,&win,&dst,sizeof(pixels),96) != 0: ret 2
+  defer tzgui.app.app_deinit(&app)
+  if tzgui.work.app_work(&win,0,transfer,delivered,(&t) as *char,released) <= 0: ret 3
+  for i = 0; i < 1500; i++:
+    if result_value(core.atomic.load(&t.progress)) == 2: break
+    if tzgui.app.app_step(&app) != 1: ret 4
+    sleep_ms(1)
+  if result_value(core.atomic.load(&t.progress)) != 2: ret 5
+  for k = 0; k < 10; k++:
+    if ui.press(w,3,4) != 1 || ui.release(w,3,4) != 1: ret 6
+    let state = ui.node(w,1)
+    if state.checked != (k%2 == 0) || !state.focused: ret 7
+    if tzgui.app.app_step(&app) != 1 || t.delivered != 0 || t.released != 0: ret 8
+  if cancel:
+    if ui.close_window(w) != 0 || tzgui.app.app_close(&win) != 0: ret 9
+  else:
+    core.atomic.store(&t.resume,1)
+  for i = 0; i < 1500; i++:
+    let active = tzgui.app.app_step(&app)
+    if active < 0: ret 10
+    if active == 0: break
+    sleep_ms(1)
+  if win.app != 0 || tzgui.app.app_deinit(&app) != 0 || t.released != 1: ret 11
+  if cancel:
+    if ui.focused(w) != GUI_STALE || t.delivered != 0 || core.files.file_stat(&fs,3,grant) != FILE_MISSING: ret 12
+  else:
+    if t.delivered != 1 || result_value(core.atomic.load(&t.progress)) != 4: ret 13
+    let opened = core.picked.open_picked_reader(&fs,&store,3,grant)
+    if result_is_err(opened): ret 14
+    let reader = result_value(move(opened))
+    if reader.length() != 4 || reader.read(&batch,4) != 4: ret 15
+    for i = 0; i < 4; i++:
+      if batch.bytes[i] as int != 65+i: ret 16
+  ret 0
+
+fn main() -> int:
+  unsafe:
+    let grant = core.files.file_pick(&fs,3,1,"/bytes",FILE_READ|FILE_CREATE|FILE_REPLACE)
+    if grant <= 0: ret 17
+    let closed = drive(grant,true)
+    if closed != 0: ret closed
+    ret drive(grant,false)

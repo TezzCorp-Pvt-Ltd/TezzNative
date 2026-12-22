@@ -303,27 +303,6 @@ those decoded faster. Twelve additional ARM64 checks matched separately.
 CUDA Qwen3 still diverges at output 2 on Observatory. Long GPU prompts
 and all four TinyLlama decode cases still trail the reference.
 
-The [December 16 CUDA rerun](LOCAL_AI_VERIFICATION.md#cuda-prompt-attention-and-q8-replay)
-matched all 16 continuations, including Qwen3 Observatory. The unchanged
-ARM64 decoder reproduced 22 original and 12 holdout sequences. Eight of
-nine new CPU cases matched. The new Qwen2.5 counting case diverged at
-output 3. CUDA decode led in 12 of 16 cases, but first-token time trailed
-in all 16.
-
-#### Native hardware interoperability before further GPU tuning
-
-- [x] Emit bounded FP32 [PTX from TezzNative](NATIVE_PTX.md) through the
-  bootstrap compiler and check equivalent output after rebuilding it.
-- [x] Load a module, retain device buffers, launch repeatedly and verify
-  results through the native NVIDIA driver on Windows and Linux x64 in WSL.
-- [x] Exercise in-memory compilation, wrong arity, invalid input, a partial
-  final block and the eight-buffer limit on an RTX 3060.
-- [ ] Extend kernel typing and indexing for packed weights, thread blocks,
-  shared memory, synchronization and reductions.
-- [ ] Port a production inference operation, validate against the existing
-  implementation and measure end-to-end token agreement and latency before
-  changing the default backend.
-
 #### Follow-up performance checks
 
 - [x] Match the 766-token Qwen2.5 case on CUDA and preserve the three
@@ -343,10 +322,8 @@ in all 16.
   long Qwen inputs. Measure the effect on peak workspace.
 - [x] Match all ten remaining ARM64 continuations with a single arithmetic
   profile and check twelve additional cases.
-- [x] Match the CUDA Qwen3 Observatory continuation while retaining the
+- [ ] Match the CUDA Qwen3 Observatory continuation while retaining the
   other four Qwen3 matches.
-- [ ] Match the new ARM64 Qwen2.5 counting prompt without losing any
-  previous continuation.
 - [ ] Close the TinyLlama throughput gap across all four matched prompts.
 
 The [pinned comparisons](LOCAL_AI_VERIFICATION.md#pinned-decoder-checks)

@@ -1,0 +1,44 @@
+import "core.memory"
+import "./os/process"
+import "./os/security"
+import "./os/thread"
+import "./os/async"
+
+struct Audit:
+  closes:int
+  status:int
+
+fn discard(context:*char, id:int) -> int:
+  unsafe:
+    let audit = context as *Audit
+    audit.closes += 1
+    audit.status = os.async.cancel(id)
+    ret audit.status
+
+fn run(audit:*Audit, id:int) -> Result<int,int>:
+  unsafe:
+    let owned = core.memory.adopt_handle(audit as *char,id,discard)?
+    if os.thread.sleep(1000) != 0: ret Err<int,int>(1)
+    // Waking this worker is a cooperative request to stop.
+    ret Err<int,int>(OS_CANCELLED)
+
+fn worker(token:int) -> int:
+  data:[u8;2] = "X"
+  id:int = os.async.write(token,data,0)
+  if id <= 0: ret 1
+  let audit = Audit{closes:0, status:OS_PENDING}
+  unsafe:
+    let result = run(&audit,id)
+    if !result_is_err(result) || result_error(result) != OS_CANCELLED: ret 2
+  if audit.closes != 1 || audit.status != 0: ret 3
+  if os.async.poll(id) != OS_HANDLE: ret 4
+  ret 42
+
+fn app_main(launch:*u8) -> int:
+  if os.process.services() != OS_SERVICE_1_1: ret 101
+  token:int = os.security.stdout(launch)
+  for i = 0; i < 8; i++:
+    child:int = os.thread.create(token)
+    if child <= 0 || os.thread.join(child,2) != OS_TIMEOUT: ret 102
+    if os.thread.wake(child) != 0 || os.thread.join(child,1000) != 42: ret 103
+  ret 42

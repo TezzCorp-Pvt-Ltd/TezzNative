@@ -1,0 +1,67 @@
+import "core.dma"
+import "core.atomic"
+
+struct DmaTrace:
+  map:*DmaMapping
+  calls:int
+  first:int
+  count:int
+  fail:int
+  bad:bool
+
+fn service(context:*char,action:int,start:int,length:int) -> int:
+  unsafe:
+    let t = context as *DmaTrace
+    t.calls = t.calls*10+action
+    if t.first != start || t.count != length: t.bad = true
+    if core.dma.cpu_owned(t.map) || core.dma.unbind(t.map) != DMA_BUSY: t.bad = true
+    if action == t.fail: ret -1
+    if action == DMA_RELEASE || action == DMA_ACQUIRE: ret core.atomic.fence()
+    ret 0
+
+fn main() -> int:
+  unsafe:
+    let m = DmaMapping{}
+    let t = DmaTrace{map:&m,first:64,count:128}
+    let ctx = (&t) as *char
+    if core.dma.cpu_owned(&m) || core.dma.unbind(&m) != DMA_INVALID: ret 1
+    if core.dma.bind(&m,1024,48,false,ctx,service) != DMA_INVALID: ret 2
+    if core.dma.bind(&m,1023,64,false,ctx,service) != DMA_INVALID: ret 3
+    if core.dma.bind(&m,1024,64,true,ctx,service) != DMA_INVALID: ret 4
+    if core.dma.bind(&m,1024,64,false,ctx,service) != 0 || !core.dma.cpu_owned(&m): ret 5
+    if core.dma.prepare(&m,1,9223372036854775807,DMA_FROM_DEVICE) != DMA_INVALID: ret 6
+    if core.dma.prepare(&m,0,0,DMA_TO_DEVICE) != DMA_INVALID || t.calls != 0: ret 7
+    t.fail = DMA_RELEASE
+    if core.dma.prepare(&m,127,2,DMA_TO_DEVICE) != DMA_PROVIDER || !core.dma.cpu_owned(&m) || t.calls != 13: ret 8
+    t.fail = 0
+    t.calls = 0
+    let first = core.dma.prepare(&m,127,2,DMA_TO_DEVICE)
+    if first <= 0 || core.dma.cpu_owned(&m) || t.calls != 13: ret 9
+    if core.dma.prepare(&m,127,2,DMA_TO_DEVICE) != DMA_BUSY || core.dma.unbind(&m) != DMA_BUSY: ret 10
+    if core.dma.cancel(&m,first+1) != DMA_STALE || t.calls != 13: ret 11
+    if core.dma.complete(&m,first) != 0 || t.calls != 134: ret 12
+    if core.dma.complete(&m,first) != DMA_STALE || !core.dma.cpu_owned(&m): ret 13
+    t.calls = 0
+    t.first = 960
+    t.count = 64
+    let second = core.dma.prepare(&m,1023,1,DMA_FROM_DEVICE)
+    if second <= first || t.calls != 23: ret 14
+    t.fail = DMA_QUIESCE
+    if core.dma.cancel(&m,second) != DMA_PROVIDER || core.dma.cpu_owned(&m) || t.calls != 236: ret 15
+    t.fail = DMA_INVALIDATE
+    if core.dma.cancel(&m,second) != DMA_PROVIDER || core.dma.cpu_owned(&m) || t.calls != 236645: ret 16
+    t.fail = 0
+    if core.dma.cancel(&m,second) != 0 || t.calls != 23664545: ret 17
+    if core.dma.unbind(&m) != 0 || core.dma.cpu_owned(&m): ret 18
+    t.first = 9223372036854775806
+    t.count = 1
+    t.calls = 0
+    if core.dma.bind(&m,9223372036854775807,1,true,ctx,service) != 0: ret 19
+    let third = core.dma.prepare(&m,t.first,1,DMA_BIDIRECTIONAL)
+    if third <= second || t.calls != 3: ret 20
+    if core.dma.complete(&m,first) != DMA_STALE || core.dma.cpu_owned(&m): ret 21
+    t.fail = DMA_ACQUIRE
+    if core.dma.complete(&m,third) != DMA_PROVIDER || core.dma.cpu_owned(&m): ret 22
+    t.fail = 0
+    if core.dma.complete(&m,third) != 0 || t.calls != 344 || core.dma.unbind(&m) != 0 || t.bad: ret 23
+    ret 42

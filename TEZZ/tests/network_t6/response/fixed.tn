@@ -1,0 +1,39 @@
+import "core.response"
+
+unsafe fn empty(wire:str,status:int,length:int) -> bool:
+  let state = HttpReply{}
+  let r = &state
+  let nil = 0 as *u8
+  if core.response.response_feed(r,nil,0,nil,0) != HTTP_MORE: ret false
+  if core.response.response_feed(r,wire as *u8,len(wire),nil,0) != HTTP_HEADERS: ret false
+  if r.consumed != len(wire) || r.status != status || r.length != length || r.chunked: ret false
+  if core.response.response_feed(r,nil,0,nil,0) != HTTP_DONE: ret false
+  ret r.received == 0 && core.response.response_eof(r) == HTTP_DONE
+
+fn main() -> int:
+  unsafe:
+    let state = HttpReply{}
+    let r = &state
+    let header = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
+    if core.response.response_feed(r,header as *u8,len(header),0 as *u8,0) != HTTP_HEADERS: ret 1
+    if r.status != 200 || r.length != 5: ret 2
+    data:[u8;5]
+    outbuf:[u8;7]
+    data[0] = 255 as u8
+    data[1] = 0 as u8
+    data[2] = 13 as u8
+    data[3] = 10 as u8
+    data[4] = 200 as u8
+    outbuf[5] = 79 as u8
+    if core.response.response_feed(r,&data[0],5,0 as *u8,0) != HTTP_OUTPUT || r.consumed != 0: ret 3
+    if core.response.response_feed(r,&data[0],5,&outbuf[0],2) != HTTP_OUTPUT: ret 4
+    if r.produced != 2 || r.consumed != 2 || r.received != 2: ret 5
+    if core.response.response_feed(r,&data[2],3,&outbuf[2],5) != HTTP_DONE: ret 6
+    if r.produced != 3 || r.consumed != 3 || r.received != 5 || outbuf[5] != 79: ret 7
+    for i = 0; i < 5; i++:
+      if data[i] != outbuf[i]: ret 8
+    if core.response.response_eof(r) != HTTP_DONE: ret 9
+    if !empty("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",200,0): ret 10
+    if !empty("HTTP/1.1 204 No Content\r\n\r\n",204,-1): ret 11
+    if !empty("HTTP/1.1 304 Not Modified\r\nContent-Length: 4294967296\r\n\r\n",304,4294967296): ret 12
+  ret 42

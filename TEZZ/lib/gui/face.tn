@@ -1,0 +1,241 @@
+// Offline antialiased UI face. All metrics are relative to the requested
+// line top. Ink bounds are half-open and can extend past the line box.
+import "gui"
+import "gui.viewport"
+import "gui.facedata"
+import "str.utf8"
+
+struct GuiFaceMetrics:
+  advance:int
+  baseline:int
+  left:int
+  top:int
+  right:int
+  bottom:int
+
+struct GuiFaceRun:
+  strike:str
+  pairs:str
+  pair_count:int
+  size:int
+  px:int
+
+struct GuiFaceGlyph:
+  offset:int
+  source_w:int
+  source_h:int
+  x:int
+  y:int
+  w:int
+  h:int
+  advance:int
+
+struct GuiFaceTarget:
+  pixels:*u32
+  offset:int
+  stride:int
+  left:int
+  top:int
+  right:int
+  bottom:int
+  ink:int
+
+unsafe fn _validate(text:str) -> int:
+  if text == 0: ret -1
+  size:int = 0
+  while size <= 4096 && text[size] != 0 as char: size += 1
+  if size > 4096: ret -1
+  i:int = 0
+  while i < size:
+    let c = str.utf8.decode((text as *char+i) as str,size-i)
+    if c.value < 32 || (c.value >= 127 && c.value <= 159) || c.value == 8232 || c.value == 8233: ret -1
+    i += c.size
+  ret size
+
+fn missing(text:str) -> int:
+  unsafe:
+    let size = _validate(text)
+    if size < 0: ret -1
+    i:int = 0
+    n:int = 0
+    while i < size:
+      let c = str.utf8.decode((text as *char+i) as str,size-i)
+      if gui.facedata.index(c.value) < 0: n += 1
+      i += c.size
+    ret n
+
+// Atlas records use little-endian base 55 and printable digits 37..91.
+unsafe fn _digit(data:str,index:int) -> int:
+  ret (data[index] as int)-37
+
+unsafe fn _pair(data:str,index:int) -> int:
+  ret _digit(data,index)+55*_digit(data,index+1)
+
+// Kern corrections are stored in 1/128 em. Accumulate all distances in
+// 1/2048 em and round only the resulting pen position for each glyph.
+unsafe fn _kern(face:*GuiFaceRun,a:int,b:int) -> int:
+  if a < 0 || a >= 95 || b >= 95: ret 0
+  lo:int = 0
+  hi:int = face.pair_count
+  while lo < hi:
+    let mid = (lo+hi)/2
+    let row = mid*5
+    let key = _pair(face.pairs,row)*95+_pair(face.pairs,row+2)
+    if key == a*95+b: ret (_digit(face.pairs,row+4)-36)*16
+    if key < a*95+b: lo = mid+1
+    else: hi = mid
+  ret 0
+
+fn _scale(value:int,px:int,source:int) -> int:
+  if value < 0: ret -((0-value)*px+source/2)/source
+  ret (value*px+source/2)/source
+
+unsafe fn _glyph(face:*GuiFaceRun,id:int,pen:int) -> GuiFaceGlyph:
+  let at = 2+id*12
+  let data = face.strike
+  let sw = _pair(data,at+3)
+  let sh = _pair(data,at+5)
+  let left = _scale(_digit(data,at+7)-10,face.px,face.size)
+  let top = _scale(_pair(data,at+8)-10,face.px,face.size)
+  ret GuiFaceGlyph{offset:_pair(data,at)+3025*_digit(data,at+2),source_w:sw,source_h:sh,x:pen+left,y:top,w:_scale(sw,face.px,face.size),h:_scale(sh,face.px,face.size),advance:_pair(data,at+10)}
+
+unsafe fn _decode(data:str,g:*GuiFaceGlyph,mask:*u8) -> void:
+  let total = g.source_w*g.source_h
+  cursor:int = g.offset
+  i:int = 0
+  while i < total:
+    let code = data[cursor] as int
+    cursor += 1
+    if code <= 91:
+      mask[i] = (code-37) as u8
+      i += 1
+    else:
+      count:int = code-93+2
+      value:int = 0
+      if code >= 110:
+        count -= 17
+        value = 54
+      for j = 0; j < count; j++:
+        mask[i] = value as u8
+        i += 1
+
+// Bilinear sampling at pixel centers for intermediate sizes. Coordinates
+// clamp to the glyph so filtering never reads a neighboring glyph.
+fn _coord(i:int,source:int,dest:int) -> int:
+  let p = ((2*i+1)*source*128)/dest-128
+  if p < 0: ret 0
+  if p > (source-1)*256: ret (source-1)*256
+  ret p
+
+unsafe fn _sample(mask:*u8,g:*GuiFaceGlyph,x:int,y:int) -> int:
+  if g.w == g.source_w && g.h == g.source_h: ret mask[y*g.source_w+x] as int
+  let u = _coord(x,g.source_w,g.w)
+  let v = _coord(y,g.source_h,g.h)
+  let fx = u & 255
+  let fy = v & 255
+  let tl = (v >> 8)*g.source_w+(u >> 8)
+  tr:int = tl
+  if fx != 0: tr += 1
+  stride:int = 0
+  if fy != 0: stride = g.source_w
+  let top = (mask[tl] as int)*(256-fx)+(mask[tr] as int)*fx
+  let bottom = (mask[tl+stride] as int)*(256-fx)+(mask[tr+stride] as int)*fx
+  ret (top*(256-fy)+bottom*fy+32768) >> 16
+
+fn _mix(bg:int,fg:int,a:int) -> int:
+  ret ((bg & 255)*(54-a)+(fg & 255)*a+27)/54
+
+unsafe fn _paint(dst:*GuiFaceTarget,data:str,g:*GuiFaceGlyph) -> void:
+  x0:int = g.x
+  x1:int = g.x+g.w
+  y0:int = g.y
+  y1:int = g.y+g.h
+  if x0 < dst.left: x0 = dst.left
+  if x1 > dst.right: x1 = dst.right
+  if y0 < dst.top: y0 = dst.top
+  if y1 > dst.bottom: y1 = dst.bottom
+  if x0 >= x1 || y0 >= y1: ret
+  mask:[u8;4096]
+  _decode(data,g,&mask[0])
+  let ink = dst.ink
+  for y = y0; y < y1; y++:
+    for x = x0; x < x1; x++:
+      let alpha = _sample(&mask[0],g,x-g.x,y-g.y)
+      if alpha == 0: continue
+      let i = dst.offset+y*dst.stride+x
+      if alpha == 54:
+        dst.pixels[i] = ink as u32
+      else:
+        let old = dst.pixels[i] as int
+        dst.pixels[i] = ((_mix(old>>16,ink>>16,alpha)<<16) | (_mix(old>>8,ink>>8,alpha)<<8) | _mix(old,ink,alpha)) as u32
+
+// The same layout loop supplies measurement, caret edges and painting.
+unsafe fn _line(text:str,px:int,weight:int,target:*GuiFaceTarget,offsets:*u16,count:int,out:*i32) -> GuiFaceMetrics:
+  let error = GuiFaceMetrics{advance:-1}
+  if px < 10 || px > 64 || weight < 100 || weight > 900: ret error
+  let size = _validate(text)
+  if size < 0: ret error
+  let data = gui.facedata.strike(px,weight)
+  let face = GuiFaceRun{strike:data,size:_digit(data,0),px:px,pairs:gui.facedata.pairs(weight),pair_count:gui.facedata.pair_count(weight)}
+  let result = GuiFaceMetrics{baseline:_scale(_digit(data,1),px,face.size)}
+  prev:int = -1
+  i:int = 0
+  units:int = 0
+  edge:int = 0
+  while i < size:
+    let c = str.utf8.decode((text as *char+i) as str,size-i)
+    id:int = gui.facedata.index(c.value)
+    if id < 0: id = gui.facedata.index(65533)
+    units += _kern(&face,prev,id)
+    let pen = (units*px+1024)/2048
+    if edge < count && (offsets[edge] as int) == i:
+      out[2*edge] = pen as i32
+      out[2*edge+1] = pen as i32
+      edge += 1
+    let g = _glyph(&face,id,pen)
+    if g.w > 0 && g.h > 0:
+      let empty = result.right == result.left
+      if empty || g.x < result.left: result.left = g.x
+      if empty || g.y < result.top: result.top = g.y
+      if empty || g.x+g.w > result.right: result.right = g.x+g.w
+      if empty || g.y+g.h > result.bottom: result.bottom = g.y+g.h
+      if target != 0: _paint(target,data,&g)
+    units += g.advance
+    prev = id
+    i += c.size
+  result.advance = (units*px+1024)/2048
+  if edge < count && (offsets[edge] as int) == size:
+    out[edge*2] = result.advance as i32
+    out[edge*2+1] = result.advance as i32
+    edge += 1
+  if edge != count: ret error
+  ret result
+
+fn metrics(text:str,px:int,weight:int) -> GuiFaceMetrics:
+  unsafe:
+    ret _line(text,px,weight,0 as *GuiFaceTarget,0 as *u16,0,0 as *i32)
+
+fn width(text:str,px:int,weight:int) -> int:
+  ret metrics(text,px,weight).advance
+
+fn edges(text:str,px:int,weight:int,family:str,offsets:*u16,count:int,out:*i32,context:*char) -> int:
+  if offsets == 0 || out == 0 || count < 1 || count > 4097: ret -1
+  unsafe:
+    ret _line(text,px,weight,0 as *GuiFaceTarget,offsets,count,out).advance
+
+// Caller owns the XRGB32 buffer and keeps text readable through NUL. Check
+// capacity and stride before offsetting any pixels. The target clip is absolute.
+unsafe fn draw(dst:*GuiSurface,capacity:int,clip:GuiPixelBox,x:int,y:int,text:str,ink:int,px:int,weight:int) -> int:
+  if dst == 0 || dst.addr == 0 || (dst.addr as int)%4 != 0 || dst.bpp != 32: ret -1
+  if dst.width < 1 || dst.height < 1 || dst.width > 8192 || dst.height > 8192: ret -1
+  if dst.pitch < dst.width*4 || dst.pitch%4 != 0 || dst.pitch > 2147483647: ret -1
+  if capacity < dst.pitch*dst.height || ink < 0 || ink > 0xffffff: ret -1
+  if x < -2147483647 || y < -2147483647 || x > 2147483647 || y > 2147483647: ret -1
+  if clip.x < 0 || clip.y < 0 || clip.w < 0 || clip.h < 0: ret -1
+  if clip.w > dst.width-clip.x || clip.h > dst.height-clip.y: ret -1
+  let stride = dst.pitch/4
+  let target = GuiFaceTarget{pixels:dst.addr as *u32,stride:stride,left:clip.x-x,top:clip.y-y,right:clip.x+clip.w-x,bottom:clip.y+clip.h-y,ink:ink}
+  target.offset = y*stride+x
+  let result = _line(text,px,weight,&target,0 as *u16,0,0 as *i32)
+  if result.advance < 0: ret -1
+  ret 0

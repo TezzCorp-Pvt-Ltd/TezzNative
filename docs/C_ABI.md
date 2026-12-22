@@ -4,6 +4,12 @@ Use `cheader` for layout checks. Add `--emit-native` to generate an implementati
 that C code can call. The [stability record](LANGUAGE_STABILITY.md#phase-2-verification)
 lists the tested compiler and platform combinations.
 
+`cheader`, `abidump` and `abiverify` accept standalone library modules
+without a `main` function. Executable builds still require an entry point.
+`tezzc imports file.tn` lists explicit direct imports, one per line,
+without loading the imported modules. The [T9 static library build](../TEZZ/tests/packages_t9/README.md#static-library)
+checks these edges before loading the dependency graph and verifying its ABI.
+
 ## Pointer layout on Windows x86
 
 The current compiler uses eight-byte TezzNative pointer slots on x86, x64

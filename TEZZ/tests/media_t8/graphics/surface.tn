@@ -1,0 +1,65 @@
+import "gui"
+import "gui.viewport"
+import "media.graphics"
+import "arena"
+
+fn main() -> int:
+  unsafe:
+    pixels:[u32;30]
+    z:[u32;30]
+    icon:[u32;4]
+    let dst = GuiSurface{addr:(&pixels[0]) as *char,width:4,height:5,pitch:24,bpp:32}
+    let depth = GuiSurface{addr:(&z[0]) as *char,width:4,height:5,pitch:24,bpp:32}
+    let cursor = GuiSurface{addr:(&icon[0]) as *char,width:2,height:2,pitch:8,bpp:32}
+    let full = GuiPixelBox{w:4,h:5}
+    for i = 0; i < 30; i++:
+      pixels[i] = i as u32
+      z[i] = 65536 as u32
+    let box = GuiPixelBox{w:3,h:4}
+    if media.graphics.blit(&dst,120,&dst,119,box,1,1) != DRAW_CAPACITY: ret 1
+    if media.graphics.blit(&dst,120,&dst,120,box,9223372036854775807,1) != DRAW_INVALID: ret 2
+    if media.graphics.blit(&dst,120,&dst,120,box,1,1) != 0: ret 3
+    for j = 0; j < 30; j++:
+      expected:int = j
+      if j >= 6 && j%6 >= 1 && j%6 <= 3: expected -= 7
+      if (pixels[j] as int) != expected: ret 4
+    if media.graphics.blit(&dst,120,&dst,120,GuiPixelBox{x:1,y:1,w:3,h:4},0,0) != 0: ret 5
+    if (pixels[20] as int) != 20: ret 6
+    let a = MediaVertex{x:0,y:0,depth:10}
+    let b = MediaVertex{x:4,y:0,depth:18}
+    let c = MediaVertex{x:4,y:4,depth:18}
+    let d = MediaVertex{x:0,y:4,depth:10}
+    if media.graphics.triangle(&dst,120,&dst,120,full,a,b,c,1) != DRAW_ALIAS: ret 7
+    if media.graphics.triangle(&dst,120,&depth,119,full,a,b,c,1) != DRAW_CAPACITY: ret 8
+    if media.graphics.triangle(&dst,120,&depth,120,full,a,d,c,0x200) != 0: ret 9
+    if media.graphics.triangle(&dst,120,&depth,120,full,a,b,c,0x100) != 0: ret 10
+    for y = 0; y < 4; y++:
+      for x = 0; x < 4; x++:
+        let index = y*6+x
+        if (z[index] as int) != 11+x*2: ret 11
+        color:int = 0x100
+        if y > x: color = 0x200
+        if (pixels[index] as int) != color: ret 12
+    // Only bottom-right sprite pixel is visible. Alpha 128 over 0x000100.
+    icon[3] = 0x80FF00FF as u32
+    if media.graphics.cursor(&cursor,15,&dst,120,-1,-1,full) != DRAW_CAPACITY: ret 13
+    if media.graphics.cursor(&cursor,16,&dst,120,-1,-1,full) != 0: ret 14
+    if (pixels[0] as int) != 0x800080 || (pixels[1] as int) != 0x100: ret 15
+    if media.graphics.cursor(&cursor,16,&dst,120,0,0,GuiPixelBox{x:2,w:2,h:5}) != 0: ret 16
+    if media.graphics.cursor(&cursor,16,&dst,120,9223372036854775807,0,full) != 0: ret 17
+    for k = 0; k < 30; k++:
+      if k%6 > 3 && ((pixels[k] as int) != k || z[k] != 65536): ret 18
+    // A one-plane arena cannot fund a 3D frame. Preserve the old scene
+    // and copy it to the remaining display buffer without depth storage.
+    storage:[u32;30]
+    let pool = Arena{buf:(&storage[0]) as *char,cap:sizeof(storage)}
+    let frame = GuiSurface{addr:arena.arena_alloc_aligned(&pool,120,4),width:4,height:5,pitch:24,bpp:32}
+    let unavailable = GuiSurface{addr:arena.arena_alloc_aligned(&pool,120,4),width:4,height:5,pitch:24,bpp:32}
+    if frame.addr == 0 || unavailable.addr != 0 || arena.arena_used(&pool) != 120: ret 19
+    storage[0] = 47 as u32
+    if media.graphics.triangle(&frame,120,&unavailable,0,full,a,b,c,1) != DRAW_INVALID || storage[0] != 47: ret 20
+    if media.graphics.blit(&dst,120,&frame,120,full,0,0) != 0: ret 21
+    for j = 0; j < 30; j++:
+      if j%6 < 4 && storage[j] != pixels[j]: ret 22
+    if arena.arena_reset(&pool) != 0 || arena.arena_remaining(&pool) != 120: ret 23
+  ret 42

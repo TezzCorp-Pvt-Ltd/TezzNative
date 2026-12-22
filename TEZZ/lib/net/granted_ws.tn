@@ -1,0 +1,113 @@
+// Hosted HTTP/1.1 WebSocket client. Runtime owns the upgrade, TLS, masks,
+// ping/pong, fragmentation, text validation and close handshake.
+import "core.endpoints"
+import "core.websocket"
+import "net"
+import "net.connector"
+
+fn _ws_error(rc:int) -> int:
+  if rc == -2: ret WS_TIMEOUT
+  if rc == -3: ret WS_PROTOCOL
+  if rc == -4: ret WS_LIMIT
+  if rc == -5: ret WS_UTF8
+  if rc == -125: ret WS_CANCELLED
+  ret NET_FAILED
+
+@scoped
+class GrantedWebSocket:
+  priv policy_id:int
+  priv who:int
+  priv grant:int
+  priv protocol:int
+  priv handle:int
+  priv limit:int
+  priv closing:bool
+
+  fn close(self:*GrantedWebSocket) -> void:
+    if self.handle > 0: net.ws_disconnect(self.handle)
+    self.handle = 0
+
+  fn drop(self:*GrantedWebSocket) -> void:
+    self.close()
+
+  fn _check(self:*GrantedWebSocket,p:*NetPolicy,who:int) -> int:
+    if self.handle <= 0: ret WS_CLOSED
+    unsafe:
+      if p == 0 || self.who != who || self.policy_id != p.identity(): ret NET_DENIED
+      if !p.hosted() || !p.active(who,self.grant,self.protocol):
+        self.close()
+        ret NET_STALE
+    ret 0
+
+  // Cancellation between operations releases the transport immediately.
+  // In a running task the runtime also reports cancellation during I/O.
+  fn cancel(self:*GrantedWebSocket) -> int:
+    if self.handle <= 0: ret WS_CLOSED
+    self.close()
+    ret WS_CANCELLED
+
+  fn send(self:*GrantedWebSocket,p:*NetPolicy,who:int,packet:*WsPacket) -> int:
+    let rc = self._check(p,who)
+    if rc != 0: ret rc
+    if self.closing: ret WS_CLOSED
+    if packet == 0: ret WS_INVALID
+    unsafe:
+      if packet.length < 0 || packet.length > len(packet.bytes): ret WS_LIMIT
+      if packet.opcode < WS_CLOSE && packet.length > self.limit: ret WS_LIMIT
+      let sent = net.ws_send(self.handle,packet.opcode,(&packet.bytes[0]) as *char,packet.length)
+      if sent < 0:
+        self.close()
+        ret _ws_error(sent)
+      if packet.opcode == WS_CLOSE: self.closing = true
+    ret 0
+
+  // Delivers a complete message or a close. No read-ahead queue. Unsuccessful
+  // calls leave the caller's packet untouched. A peer close is auto-echoed.
+  fn receive(self:*GrantedWebSocket,p:*NetPolicy,who:int,packet:*WsPacket) -> int:
+    let rc = self._check(p,who)
+    if rc != 0: ret rc
+    if packet == 0: ret WS_INVALID
+    let message = WebSocketMessage{}
+    let got = net.ws_receive(self.handle,self.limit,&message)
+    if got < 0:
+      self.close()
+      ret _ws_error(got)
+    defer net.ws_message_free(&message)
+    let check = self._check(p,who)
+    if check != 0: ret check
+    unsafe:
+      offset:int = 0
+      if message.opcode == WS_CLOSE && message.close_status != 0:
+        offset = 2
+        packet.bytes[0] = (message.close_status >> 8) as u8
+        packet.bytes[1] = (message.close_status & 255) as u8
+      packet.opcode = message.opcode
+      packet.length = message.length + offset
+      for i = 0; i < message.length; i++:
+        packet.bytes[offset+i] = message.data[i] as u8
+    if message.opcode == WS_CLOSE: self.close()
+    ret message.opcode
+
+// The trusted provider supplies the same policy and owner for every call.
+// Every new connection requires a fresh exact check before DNS.
+// Pass the unbracketed host. Authority is derived, never caller-overridable.
+// No redirects, compression, proxy, TLS downgrade or HTTP/2+ fallback.
+unsafe fn open_client(policy:*NetPolicy,who:int,grant:int,protocol:int,host:str,port:int,path:str,timeout_ms:int,limit:int) -> Result<GrantedWebSocket,int>:
+  if policy == 0 || (protocol != NET_WS && protocol != NET_WSS): ret Err<GrantedWebSocket,int>(NET_INVALID)
+  if timeout_ms <= 0 || timeout_ms > 2147483647 || limit < 1 || limit > 4096: ret Err<GrantedWebSocket,int>(WS_INVALID)
+  if !policy.hosted(): ret Err<GrantedWebSocket,int>(NET_UNAVAILABLE)
+  let rc = policy.check(who,grant,protocol,host,port,path,false)
+  if rc != 0: ret Err<GrantedWebSocket,int>(rc)
+  let policy_id = net.connector.policy_identity(policy)
+  if policy_id <= 0: ret Err<GrantedWebSocket,int>(NET_FAILED)
+  let authority = net.dns_endpoint_join(host,port)
+  if authority == 0: ret Err<GrantedWebSocket,int>(NET_FAILED)
+  defer free(authority)
+  secure:int = 0
+  if protocol == NET_WSS: secure = 1
+  let socket = net.ws_endpoint.tn_ws_connect(host,port,authority,path,secure,timeout_ms,0 as *WebSocketOptions)
+  if socket <= 0: ret Err<GrantedWebSocket,int>(NET_FAILED)
+  if policy.identity() != policy_id || policy.check(who,grant,protocol,host,port,path,false) != 0:
+    net.ws_disconnect(socket)
+    ret Err<GrantedWebSocket,int>(NET_STALE)
+  ret Ok<GrantedWebSocket,int>(GrantedWebSocket{policy_id:policy_id,who:who,grant:grant,protocol:protocol,handle:socket,limit:limit,closing:false})

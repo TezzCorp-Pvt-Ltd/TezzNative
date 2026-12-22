@@ -1,0 +1,470 @@
+// Synchronous, single-owner disposable provider. The broker supplies actor
+// identities. No host PID, environment, descriptor or address is imported.
+import "str.utf8"
+
+enum ProcessError:
+  PROC_INVALID = -1
+  PROC_DENIED = -2
+  PROC_LIMIT = -3
+  PROC_AGAIN = -4
+  PROC_STALE = -5
+  PROC_BROKEN_PIPE = -6
+  PROC_CLOSED = -7
+  PROC_BUSY = -8
+
+enum ProcessState:
+  PROC_RUNNING = 1
+  PROC_EXITED
+  PROC_FAILED
+  PROC_CANCELLED
+
+enum ProcessRole:
+  PROC_HOST = 1
+  PROC_APP
+  PROC_SERVICE
+
+// A binary value, also used as bounded UTF-8 text in the launch record.
+// A negative count on a read reports a transport error.
+struct ProcessBytes:
+  count:int
+  data:[u8;32]
+
+struct ProcessVariable:
+  key:ProcessBytes
+  value:ProcessBytes
+
+struct ProcessSpec:
+  image:ProcessBytes
+  role:int
+  argc:int
+  args:[ProcessBytes;4]
+  envc:int
+  env:[ProcessVariable;2]
+
+struct ProcessLaunch:
+  pid:int
+  stdin:int
+  stdout:int
+  stderr:int
+
+struct ProcessExit:
+  state:int
+  code:int
+
+struct ProcessMessage:
+  sender:int
+  tag:int
+  payload:ProcessBytes
+
+struct ProcessInbox:
+  priv peer:int
+  priv items:[ProcessMessage;2]
+  priv head:int
+  priv count:int
+
+struct ProcessChild:
+  priv launch:ProcessLaunch
+  priv spec:ProcessSpec
+  priv status:ProcessExit
+  priv timer:int
+  priv due:int
+
+struct ProcessPipe:
+  priv id:int
+  priv reader:int
+  priv writer:int
+  priv standard_for:int
+  priv data:[u8;32]
+  priv count:int
+  priv head:int
+
+struct ProcessRegion:
+  priv id:int
+  priv owner:int
+  priv peer:int
+  priv writable:bool
+  priv size:int
+  priv bytes:[u8;128]
+
+struct ProcessTable:
+  priv serial:int
+  priv closed:bool
+  priv now:int
+  priv children:[ProcessChild;4]
+  priv mail:[ProcessInbox;5]
+  priv pipes:[ProcessPipe;16]
+  priv regions:[ProcessRegion;2]
+
+// Copy a readable byte span, including embedded zeros for binary IPC.
+fn packet(data:str, count:int) -> ProcessBytes:
+  let value = ProcessBytes{}
+  if count < 0 || count > len(value.data) || (count > 0 && data == 0):
+    ret ProcessBytes{count:PROC_INVALID}
+  value.count = count
+  for i = 0; i < count; i++: value.data[i] = data[i] as u8
+  ret value
+
+fn _valid_text(value:ProcessBytes, key:bool) -> bool:
+  if value.count < 0 || value.count > len(value.data): ret false
+  for i = 0; i < value.count; i++:
+    let c = value.data[i] as int
+    if c == 0 || (key && c == 61): ret false
+  unsafe:
+    ret str.utf8.count((&value.data[0]) as str,value.count) >= 0
+
+fn _equal_bytes(a:ProcessBytes, b:ProcessBytes) -> bool:
+  if a.count != b.count: ret false
+  for i = 0; i < a.count; i++:
+    if a.data[i] != b.data[i]: ret false
+  ret true
+
+fn _valid_spec(spec:ProcessSpec) -> bool:
+  if spec.role != PROC_APP && spec.role != PROC_SERVICE: ret false
+  if spec.image.count <= 0 || !_valid_text(spec.image,false): ret false
+  if spec.argc < 0 || spec.argc > len(spec.args) || spec.envc < 0 || spec.envc > len(spec.env): ret false
+  for i = 0; i < spec.argc; i++:
+    if !_valid_text(spec.args[i],false): ret false
+  for k = 0; k < spec.envc; k++:
+    let item = spec.env[k]
+    if item.key.count == 0 || !_valid_text(item.key,true) || !_valid_text(item.value,false): ret false
+    for j = 0; j < k; j++:
+      if _equal_bytes(item.key,spec.env[j].key): ret false
+  ret true
+
+// Never pass unused capacity from caller-owned aggregates to another endpoint.
+fn _copy_packet(value:ProcessBytes) -> ProcessBytes:
+  let snapshot = ProcessBytes{count:value.count}
+  for i = 0; i < value.count; i++: snapshot.data[i] = value.data[i]
+  ret snapshot
+
+fn _copy_spec(spec:ProcessSpec) -> ProcessSpec:
+  let snapshot = ProcessSpec{image:_copy_packet(spec.image),role:spec.role,argc:spec.argc,envc:spec.envc}
+  for i = 0; i < spec.argc; i++: snapshot.args[i] = _copy_packet(spec.args[i])
+  for i = 0; i < spec.envc; i++:
+    snapshot.env[i].key = _copy_packet(spec.env[i].key)
+    snapshot.env[i].value = _copy_packet(spec.env[i].value)
+  ret snapshot
+
+// Host mailbox 0, child mailboxes 1..4. IDs are unique across object
+// kinds and never reused during a provider lifetime, including restart.
+unsafe fn _child(s:*ProcessTable, pid:int) -> int:
+  if pid <= PROC_HOST: ret PROC_STALE
+  for i = 0; i < len(s.children); i++:
+    if s.children[i].launch.pid == pid: ret i
+  ret PROC_STALE
+
+unsafe fn _live(s:*ProcessTable, pid:int) -> int:
+  if pid == PROC_HOST: ret 0
+  let index = _child(s,pid)
+  if index < 0 || s.children[index].status.state != PROC_RUNNING: ret PROC_STALE
+  ret index + 1
+
+unsafe fn _pipe_open(s:*ProcessTable, writer:int, reader:int, standard_for:int) -> int:
+  if s.serial == 9223372036854775807: ret PROC_LIMIT
+  for i = 0; i < len(s.pipes); i++:
+    if s.pipes[i].id != 0: continue
+    s.serial += 1
+    s.pipes[i] = ProcessPipe{id:s.serial,reader:reader,writer:writer,standard_for:standard_for}
+    ret s.serial
+  ret PROC_LIMIT
+
+unsafe fn _pipe_index(s:*ProcessTable, id:int) -> int:
+  if id > 0:
+    for i = 0; i < len(s.pipes); i++:
+      if s.pipes[i].id == id: ret i
+  ret PROC_STALE
+
+unsafe fn _detach_pipe(p:*ProcessPipe, actor:int) -> void:
+  if p.writer == actor: p.writer = 0
+  if p.reader == actor:
+    p.reader = 0
+    p.count = 0
+  if p.writer == 0 && p.reader == 0: *p = ProcessPipe{}
+
+unsafe fn _region(s:*ProcessTable, id:int) -> int:
+  if id > 0:
+    for i = 0; i < len(s.regions); i++:
+      if s.regions[i].id == id: ret i
+  ret PROC_STALE
+
+unsafe fn _end_child(s:*ProcessTable, index:int, status:ProcessExit) -> void:
+  let pid = s.children[index].launch.pid
+  s.children[index].status = status
+  s.children[index].timer = 0
+  s.mail[index+1] = ProcessInbox{}
+  for i = 0; i < len(s.mail); i++:
+    if s.mail[i].peer == pid: s.mail[i].peer = 0
+  for i = 0; i < len(s.pipes); i++:
+    if s.pipes[i].id != 0: _detach_pipe(&s.pipes[i],pid)
+  for i = 0; i < len(s.regions); i++:
+    if s.regions[i].owner == pid || s.regions[i].peer == pid:
+      s.regions[i] = ProcessRegion{}
+
+unsafe fn _proc_close_pipe(p:*ProcessPipe, actor:int) -> int:
+  if actor <= 0 || (p.writer != actor && p.reader != actor): ret PROC_DENIED
+  _detach_pipe(p,actor)
+  ret 0
+
+unsafe fn _proc_write(p:*ProcessPipe, actor:int, value:ProcessBytes) -> int:
+  if actor <= 0 || p.writer != actor: ret PROC_DENIED
+  if p.reader == 0: ret PROC_BROKEN_PIPE
+  let count = value.count
+  if count == 0: ret 0
+  if count > len(p.data) - p.count: count = len(p.data) - p.count
+  if count == 0: ret PROC_AGAIN
+  for i = 0; i < count; i++:
+    p.data[(p.head+p.count+i) % len(p.data)] = value.data[i]
+  p.count += count
+  ret count
+
+unsafe fn _proc_read(p:*ProcessPipe, actor:int, limit:int) -> ProcessBytes:
+  if actor <= 0 || p.reader != actor: ret ProcessBytes{count:PROC_DENIED}
+  if limit > 0 && p.count == 0 && p.writer != 0: ret ProcessBytes{count:PROC_AGAIN}
+  let value = ProcessBytes{count:p.count}
+  if value.count > limit: value.count = limit
+  for i = 0; i < value.count; i++:
+    value.data[i] = p.data[p.head]
+    p.head = (p.head + 1) % len(p.data)
+  p.count -= value.count
+  ret value
+
+unsafe fn _proc_send(inbox:*ProcessInbox, actor:int, receiver:int, tag:int, value:ProcessBytes) -> int:
+  if actor != PROC_HOST && receiver != PROC_HOST && inbox.peer != actor: ret PROC_DENIED
+  if inbox.count == len(inbox.items): ret PROC_AGAIN
+  let tail = (inbox.head + inbox.count) % len(inbox.items)
+  inbox.items[tail] = ProcessMessage{sender:actor,tag:tag,payload:_copy_packet(value)}
+  inbox.count += 1
+  ret 0
+
+unsafe fn _proc_receive(inbox:*ProcessInbox) -> ProcessMessage:
+  if inbox.count == 0: ret ProcessMessage{sender:PROC_AGAIN}
+  let message = inbox.items[inbox.head]
+  inbox.head = (inbox.head + 1) % len(inbox.items)
+  inbox.count -= 1
+  ret message
+
+unsafe fn _proc_poll_timer(child:*ProcessChild, id:int, cancel:bool, now:int) -> int:
+  if id <= 0 || child.timer != id: ret PROC_STALE
+  if !cancel && now < child.due: ret PROC_AGAIN
+  child.timer = 0
+  ret 0
+
+unsafe fn _proc_store(region:*ProcessRegion, actor:int, offset:int, value:ProcessBytes) -> int:
+  if actor != region.owner && (actor != region.peer || !region.writable): ret PROC_DENIED
+  if offset < 0 || offset > region.size || value.count < 0: ret PROC_INVALID
+  if value.count > len(value.data) || value.count > region.size - offset: ret PROC_INVALID
+  for i = 0; i < value.count; i++: region.bytes[offset+i] = value.data[i]
+  ret value.count
+
+unsafe fn _proc_load(region:*ProcessRegion, actor:int, offset:int, size:int) -> ProcessBytes:
+  if actor != region.owner && actor != region.peer: ret ProcessBytes{count:PROC_DENIED}
+  let value = ProcessBytes{count:size}
+  if offset < 0 || offset > region.size || size < 0 || size > len(value.data): ret ProcessBytes{count:PROC_INVALID}
+  if size > region.size - offset: ret ProcessBytes{count:PROC_INVALID}
+  for i = 0; i < size; i++: value.data[i] = region.bytes[offset+i]
+  ret value
+
+@scoped
+class ProcessHost:
+  priv state:ProcessTable
+
+  // Admission is atomic. A failed launch holds no child or pipe slots.
+  fn launch(self:*ProcessHost, actor:int, spec:ProcessSpec) -> ProcessLaunch:
+    if self.state.closed: ret ProcessLaunch{pid:PROC_CLOSED}
+    if actor != PROC_HOST: ret ProcessLaunch{pid:PROC_DENIED}
+    if !_valid_spec(spec): ret ProcessLaunch{pid:PROC_INVALID}
+    if self.state.serial == 0: self.state.serial = PROC_HOST
+    if self.state.serial > 9223372036854775803: ret ProcessLaunch{pid:PROC_LIMIT}
+    available:int = 0
+    for i = 0; i < len(self.state.pipes); i++:
+      if self.state.pipes[i].id == 0: available += 1
+    if available < 3: ret ProcessLaunch{pid:PROC_LIMIT}
+    for i = 0; i < len(self.state.children); i++:
+      if self.state.children[i].launch.pid != 0: continue
+      self.state.serial += 1
+      let pid = self.state.serial
+      let job = ProcessLaunch{pid:pid}
+      unsafe:
+        job.stdin = _pipe_open(&self.state,PROC_HOST,pid,pid)
+        job.stdout = _pipe_open(&self.state,pid,PROC_HOST,pid)
+        job.stderr = _pipe_open(&self.state,pid,PROC_HOST,pid)
+      self.state.children[i] = ProcessChild{launch:job,spec:_copy_spec(spec),status:ProcessExit{state:PROC_RUNNING}}
+      ret job
+    ret ProcessLaunch{pid:PROC_LIMIT}
+
+  fn describe(self:*ProcessHost, actor:int, pid:int) -> Result<ProcessSpec,int>:
+    if self.state.closed: ret Err<ProcessSpec,int>(PROC_CLOSED)
+    if actor != PROC_HOST && actor != pid: ret Err<ProcessSpec,int>(PROC_DENIED)
+    unsafe:
+      let index = _child(&self.state,pid)
+      if index < 0: ret Err<ProcessSpec,int>(index)
+      if actor != PROC_HOST && self.state.children[index].status.state != PROC_RUNNING:
+        ret Err<ProcessSpec,int>(PROC_STALE)
+      ret Ok<ProcessSpec,int>(self.state.children[index].spec)
+
+  fn status(self:*ProcessHost, actor:int, pid:int) -> ProcessExit:
+    if self.state.closed: ret ProcessExit{state:PROC_CLOSED}
+    if actor != PROC_HOST && actor != pid: ret ProcessExit{state:PROC_DENIED}
+    unsafe:
+      let index = _child(&self.state,pid)
+      if index < 0: ret ProcessExit{state:index}
+      ret self.state.children[index].status
+
+  // Only the broker injects faults and cancellations. A child may exit itself.
+  fn finish(self:*ProcessHost, actor:int, pid:int, state:int, code:int) -> int:
+    if self.state.closed: ret PROC_CLOSED
+    if actor != PROC_HOST && (actor != pid || state != PROC_EXITED): ret PROC_DENIED
+    if state != PROC_EXITED && state != PROC_FAILED && state != PROC_CANCELLED: ret PROC_INVALID
+    unsafe:
+      let index = _child(&self.state,pid)
+      if index < 0 || self.state.children[index].status.state != PROC_RUNNING: ret PROC_STALE
+      _end_child(&self.state,index,ProcessExit{state:state,code:code})
+    ret 0
+
+  // Drain stdout/stderr before reaping. Reaping closes any unread stdio.
+  fn reap(self:*ProcessHost, actor:int, pid:int) -> ProcessExit:
+    if actor != PROC_HOST: ret ProcessExit{state:PROC_DENIED}
+    let outcome = self.status(actor,pid)
+    if outcome.state < 0: ret outcome
+    if outcome.state == PROC_RUNNING: ret ProcessExit{state:PROC_AGAIN}
+    unsafe:
+      let index = _child(&self.state,pid)
+      self.state.children[index] = ProcessChild{}
+    for i = 0; i < len(self.state.pipes); i++:
+      if self.state.pipes[i].standard_for == pid: self.state.pipes[i] = ProcessPipe{}
+    ret outcome
+
+  fn pipe(self:*ProcessHost, actor:int, writer:int, reader:int) -> int:
+    if self.state.closed: ret PROC_CLOSED
+    if actor != PROC_HOST: ret PROC_DENIED
+    if writer == reader: ret PROC_INVALID
+    unsafe:
+      if _live(&self.state,writer) < 0 || _live(&self.state,reader) < 0: ret PROC_STALE
+      ret _pipe_open(&self.state,writer,reader,0)
+
+  fn close_pipe(self:*ProcessHost, actor:int, id:int) -> int:
+    if self.state.closed: ret PROC_CLOSED
+    unsafe:
+      let index = _pipe_index(&self.state,id)
+      if index < 0: ret index
+      ret _proc_close_pipe(&self.state.pipes[index],actor)
+
+  fn write(self:*ProcessHost, actor:int, id:int, value:ProcessBytes) -> int:
+    if self.state.closed: ret PROC_CLOSED
+    if value.count < 0 || value.count > len(value.data): ret PROC_INVALID
+    unsafe:
+      let index = _pipe_index(&self.state,id)
+      if index < 0: ret index
+      ret _proc_write(&self.state.pipes[index],actor,value)
+
+  fn read(self:*ProcessHost, actor:int, id:int, limit:int) -> ProcessBytes:
+    if self.state.closed: ret ProcessBytes{count:PROC_CLOSED}
+    if limit < 0: ret ProcessBytes{count:PROC_INVALID}
+    unsafe:
+      let index = _pipe_index(&self.state,id)
+      if index < 0: ret ProcessBytes{count:index}
+      ret _proc_read(&self.state.pipes[index],actor,limit)
+
+  // Child mail accepts the host and at most one broker-approved child.
+  // A zero peer revokes that route. Old messages keep their sender ID.
+  fn route(self:*ProcessHost, actor:int, receiver:int, peer:int) -> int:
+    if self.state.closed: ret PROC_CLOSED
+    if actor != PROC_HOST: ret PROC_DENIED
+    if peer == receiver || receiver == PROC_HOST || peer == PROC_HOST: ret PROC_INVALID
+    unsafe:
+      let index = _live(&self.state,receiver)
+      if index < 0 || (peer != 0 && _live(&self.state,peer) < 0): ret PROC_STALE
+      self.state.mail[index].peer = peer
+    ret 0
+
+  fn send(self:*ProcessHost, actor:int, receiver:int, tag:int, value:ProcessBytes) -> int:
+    if self.state.closed: ret PROC_CLOSED
+    if value.count < 0 || value.count > len(value.data) || tag < 0: ret PROC_INVALID
+    unsafe:
+      let index = _live(&self.state,receiver)
+      if index < 0 || _live(&self.state,actor) < 0: ret PROC_STALE
+      ret _proc_send(&self.state.mail[index],actor,receiver,tag,value)
+
+  fn receive(self:*ProcessHost, actor:int) -> ProcessMessage:
+    if self.state.closed: ret ProcessMessage{sender:PROC_CLOSED}
+    unsafe:
+      let index = _live(&self.state,actor)
+      if index < 0: ret ProcessMessage{sender:index}
+      ret _proc_receive(&self.state.mail[index])
+
+  // One one-shot timer per child. A poll consumes exactly one expiry.
+  fn advance(self:*ProcessHost, actor:int, now:int) -> int:
+    if self.state.closed: ret PROC_CLOSED
+    if actor != PROC_HOST: ret PROC_DENIED
+    if now < self.state.now: ret PROC_INVALID
+    self.state.now = now
+    ret 0
+
+  fn arm(self:*ProcessHost, actor:int, delay:int) -> int:
+    if self.state.closed: ret PROC_CLOSED
+    if delay < 0 || delay > 9223372036854775807 - self.state.now: ret PROC_INVALID
+    if self.state.serial == 9223372036854775807: ret PROC_LIMIT
+    unsafe:
+      let index = _live(&self.state,actor)
+      if index <= 0: ret PROC_STALE
+      if self.state.children[index-1].timer != 0: ret PROC_BUSY
+      self.state.serial += 1
+      self.state.children[index-1].timer = self.state.serial
+      self.state.children[index-1].due = self.state.now + delay
+      ret self.state.children[index-1].timer
+
+  fn poll_timer(self:*ProcessHost, actor:int, id:int, cancel:bool) -> int:
+    if self.state.closed: ret PROC_CLOSED
+    unsafe:
+      let index = _live(&self.state,actor)
+      if index <= 0: ret PROC_STALE
+      ret _proc_poll_timer(&self.state.children[index-1],id,cancel,self.state.now)
+
+  // A shared region belongs to one process pair. The owner always has
+  // write access. Either endpoint exiting invalidates the entire region.
+  fn share(self:*ProcessHost, actor:int, owner:int, peer:int, size:int, writable:bool) -> int:
+    if self.state.closed: ret PROC_CLOSED
+    if actor != PROC_HOST: ret PROC_DENIED
+    if owner == peer || size <= 0 || size > len(self.state.regions[0].bytes): ret PROC_INVALID
+    if self.state.serial == 9223372036854775807: ret PROC_LIMIT
+    unsafe:
+      if _live(&self.state,owner) < 0 || _live(&self.state,peer) < 0: ret PROC_STALE
+    for i = 0; i < len(self.state.regions); i++:
+      if self.state.regions[i].id != 0: continue
+      self.state.serial += 1
+      let id = self.state.serial
+      self.state.regions[i] = ProcessRegion{id:id,owner:owner,peer:peer,writable:writable,size:size}
+      ret id
+    ret PROC_LIMIT
+
+  fn revoke(self:*ProcessHost, actor:int, id:int) -> int:
+    if self.state.closed: ret PROC_CLOSED
+    unsafe:
+      let index = _region(&self.state,id)
+      if index < 0: ret index
+      if actor != PROC_HOST && actor != self.state.regions[index].owner: ret PROC_DENIED
+      self.state.regions[index] = ProcessRegion{}
+      ret 0
+
+  fn store(self:*ProcessHost, actor:int, id:int, offset:int, value:ProcessBytes) -> int:
+    if self.state.closed: ret PROC_CLOSED
+    unsafe:
+      let index = _region(&self.state,id)
+      if index < 0: ret index
+      ret _proc_store(&self.state.regions[index],actor,offset,value)
+
+  fn load(self:*ProcessHost, actor:int, id:int, offset:int, size:int) -> ProcessBytes:
+    if self.state.closed: ret ProcessBytes{count:PROC_CLOSED}
+    unsafe:
+      let index = _region(&self.state,id)
+      if index < 0: ret ProcessBytes{count:index}
+      ret _proc_load(&self.state.regions[index],actor,offset,size)
+
+  fn shutdown(self:*ProcessHost) -> void:
+    if !self.state.closed: self.state = ProcessTable{closed:true}
+
+  fn drop(self:*ProcessHost) -> void:
+    self.shutdown()
+
+fn open_host() -> ProcessHost:
+  ret ProcessHost{state:ProcessTable{serial:PROC_HOST}}

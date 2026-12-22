@@ -1,0 +1,191 @@
+// Caller-owned XRGB surfaces. The backdrop stays immutable for every clip
+// of the same scene. No global render state, device calls or heap storage.
+import "gui"
+import "gui.viewport"
+
+struct GuiGlass:
+  radius:int
+  dark:bool
+  reduced_transparency:bool
+  high_contrast:bool
+  blur:int
+  bend:int
+
+fn _min(a:int,b:int) -> int:
+  if a < b: ret a
+  ret b
+
+fn _max(a:int,b:int) -> int:
+  if a > b: ret a
+  ret b
+
+fn style(radius:int,dark:bool,reduced_transparency:bool,high_contrast:bool) -> GuiGlass:
+  let r = _max(0,_min(radius,8192))
+  ret GuiGlass{radius:r,dark:dark,reduced_transparency:reduced_transparency,high_contrast:high_contrast,blur:_min(7,2+r/3),bend:_min(6,r/4)}
+
+fn ink(g:GuiGlass) -> int:
+  if g.high_contrast:
+    if g.dark: ret 0xFFFFFF
+    ret 0
+  if g.dark: ret 0xF7FBFF
+  ret 0x081627
+
+// Invalidate any glass over this many extra pixels around damaged source
+// content. A geometry or style change invalidates both old and new bounds.
+fn halo(g:GuiGlass) -> int:
+  if g.high_contrast || g.reduced_transparency: ret 0
+  ret _max(g.blur,g.bend)
+
+unsafe fn _valid(s:*GuiSurface,capacity:int) -> bool:
+  if s == 0 || s.bpp != 32 || sizeof(int) != 8: ret false
+  if s.width < 1 || s.width > 8192 || s.height < 1 || s.height > 8192: ret false
+  if s.pitch < 4*s.width || s.pitch > 2147483647 || s.pitch%4 != 0: ret false
+  let base = s.addr as int
+  let span = s.pitch*s.height
+  ret base > 0 && base%4 == 0 && capacity >= span && base <= 9223372036854775807-span
+
+fn _inside(box:GuiPixelBox,w:int,h:int) -> bool:
+  ret box.x >= 0 && box.x <= w && box.y >= 0 && box.y <= h && box.w >= 0 && box.w <= w-box.x && box.h >= 0 && box.h <= h-box.y
+
+// Blend RGB channels with one rounding step. Weight is in [0,256].
+fn _mix(a:int,b:int,weight:int) -> int:
+  let red_blue = (a & 0xFF00FF)*(256-weight)+(b & 0xFF00FF)*weight+0x800080
+  let green = (a & 0x00FF00)*(256-weight)+(b & 0x00FF00)*weight+0x008000
+  ret ((red_blue >> 8) & 0xFF00FF) | ((green >> 8) & 0x00FF00)
+
+// Channel sums fit in 16 bits even for a solid white 15 by 15 footprint.
+fn _expand(c:int) -> int:
+  ret (c & 255) | ((c & 0xFF00) << 8) | ((c & 0xFF0000) << 16)
+
+fn _average(sum:int,samples:int) -> int:
+  let half = samples/2
+  let red = ((sum >> 32)+half)/samples
+  let green = (((sum >> 16) & 65535)+half)/samples
+  let blue = ((sum & 65535)+half)/samples
+  ret (red << 16) | (green << 8) | blue
+
+// Fixed-point distance at a corner. Start above the root and decrease
+// monotonically. Called only for nonzero positive corner coordinates.
+fn _distance(x:int,y:int) -> int:
+  let n = x*x+y*y
+  root:int = x+y
+  next:int = (root+n/root)/2
+  while next < root:
+    root = next
+    next = (root+n/root)/2
+  ret root
+
+// Only edge pixels reach this path. Depth is measured from the rounded
+// silhouette at pixel centres in 1/16 px. Positive normals point inward.
+unsafe fn _edge(src:*GuiSurface,x:int,y:int,box:GuiPixelBox,r:int,g:GuiGlass,fill:int) -> int:
+  let local_x = x-box.x
+  let local_y = y-box.y
+  let dx = _min(local_x,box.w-1-local_x)*16+8
+  let dy = _min(local_y,box.h-1-local_y)*16+8
+  depth:int = _min(dx,dy)
+  nx:int = 0
+  ny:int = 0
+  if dx < r && dy < r:
+    let d = _distance(r-dx,r-dy)
+    depth = r-d
+    if depth <= -8: ret -1
+    nx = (r-dx)*256/d
+    ny = (r-dy)*256/d
+  else if dx < dy:
+    nx = 256
+  else:
+    ny = 256
+  if local_x*2 >= box.w: nx = 0-nx
+  if local_y*2 >= box.h: ny = 0-ny
+  let data = src.addr as *u32
+  let stride = src.pitch/4
+  color:int = fill
+  if g.high_contrast:
+    if depth < 32: color = ink(g)
+  else if !g.reduced_transparency:
+    // A thin convex band reveals a displaced sample of the original
+    // scene. Its strength and displacement taper to zero inside the pane.
+    let band = (g.bend+3)*16
+    let reach = _max(0,band-_max(0,depth))
+    if g.bend > 0 && reach > 0:
+      let sx = _max(0,_min(src.width-1,x+nx*g.bend*reach/(band*256)))
+      let sy = _max(0,_min(src.height-1,y+ny*g.bend*reach/(band*256)))
+      color = _mix(color,data[sy*stride+sx] as int,120*reach/band)
+    // Brighter top-left rim, softer lower reflection, dark inner bevel.
+    let light = 136+(nx+ny*2)/9
+    if depth < 24:
+      color = _mix(color,0xFFFFFF,light*_min(16,24-depth)/16)
+    else if depth < 64:
+      color = _mix(color,0x092450,(64-depth)*(256-light)/280)
+  if depth < 8:
+    color = _mix(data[y*stride+x] as int,color,(depth+8)*16)
+  ret color
+
+// Fixed-size strips keep the scratch space independent of the frame size.
+// For each step down, subtract one old row and add one new row. For each
+// step across, subtract one old column and add one new column.
+unsafe fn paint(src:*GuiSurface,src_bytes:int,dst:*GuiSurface,dst_bytes:int,box:GuiPixelBox,clip:GuiPixelBox,g:GuiGlass) -> int:
+  if !_valid(src,src_bytes) || !_valid(dst,dst_bytes): ret -1
+  if src.width != dst.width || src.height != dst.height: ret -1
+  let a = src.addr as int
+  let b = dst.addr as int
+  if a < b+dst.pitch*dst.height && b < a+src.pitch*src.height: ret -1
+  if !_inside(box,src.width,src.height) || !_inside(clip,src.width,src.height): ret -1
+  if box.w == 0 || box.h == 0 || g.radius < 0 || g.radius > 8192: ret -1
+  if g.blur < 0 || g.blur > 7 || g.bend < 0 || g.bend > 6: ret -1
+  let left = _max(box.x,clip.x)
+  let top = _max(box.y,clip.y)
+  let right = _min(box.x+box.w,clip.x+clip.w)
+  let bottom = _min(box.y+box.h,clip.y+clip.h)
+  if left >= right || top >= bottom: ret 0
+  let input = src.addr as *u32
+  let output = dst.addr as *u32
+  let stride = src.pitch/4
+  let pitch = dst.pitch/4
+  let radius = _min(g.radius*16,_min(box.w,box.h)*8)
+  let strip = _max(4,g.bend+3)
+  let corner = (radius+15)/16
+  let solid = g.high_contrast || g.reduced_transparency
+  tint:int = 0xF4F9FF
+  if g.dark: tint = 0x081425
+  if g.high_contrast: tint = 0xFFFFFF-ink(g)
+  let d = g.blur*2+1
+  columns:[int;110]
+  indices:[int;110]
+  for start = left; start < right; start += 96:
+    let stop = _min(start+96,right)
+    let count = stop-start+2*g.blur
+    if !solid:
+      for i = 0; i < count; i++:
+        indices[i] = _max(0,_min(src.width-1,start+i-g.blur))
+        columns[i] = 0
+      for row = top-g.blur; row <= top+g.blur; row++:
+        let base = _max(0,_min(src.height-1,row))*stride
+        for i = 0; i < count; i++:
+          columns[i] += _expand(input[base+indices[i]] as int)
+    for y = top; y < bottom; y++:
+      sum:int = 0
+      if !solid:
+        if y > top:
+          let old = _max(0,y-1-g.blur)*stride
+          let fresh = _min(src.height-1,y+g.blur)*stride
+          for i = 0; i < count; i++:
+            let ix = indices[i]
+            columns[i] += _expand(input[fresh+ix] as int)-_expand(input[old+ix] as int)
+        for i = 0; i < d; i++:
+          sum += columns[i]
+      let dy = _min(y-box.y,box.y+box.h-1-y)
+      let shade = 18*(y-box.y)/box.h
+      opacity:int = 164-shade
+      if g.dark: opacity = 169+shade
+      for x = start; x < stop; x++:
+        color:int = tint
+        if !solid:
+          if x > start: sum += columns[x-start-1+d]-columns[x-start-1]
+          color = _mix(_average(sum,d*d),tint,opacity)
+        let dx = _min(x-box.x,box.x+box.w-1-x)
+        if dx < strip || dy < strip || (dx < corner && dy < corner):
+          color = _edge(src,x,y,box,radius,g,color)
+          if color < 0: continue
+        output[y*pitch+x] = color as u32
+  ret 0

@@ -1,0 +1,83 @@
+import "core.concurrency"
+
+static let released:int
+static let cancelled:int
+static let failed:int
+static let started:int
+
+fn release(f:WorkFrame, error:int) -> void:
+  released += 1
+  if error == POOL_CANCELLED: cancelled += 1
+  if error == 77 && f.input == 77: failed += 1
+
+fn compute(f:WorkFrame) -> WorkStep:
+  if f.pc == 0:
+    started += 1
+    if f.input == 77: ret WorkStep{op:STEP_FAIL,value:77}
+    if f.input < 0: ret WorkStep{op:STEP_WAIT,key:1,timeout:-1,pc:1}
+    ret WorkStep{op:STEP_YIELD,pc:1,value:f.input * 2}
+  ret WorkStep{op:STEP_RETURN,value:f.value}
+
+fn rejected(r:Result<int,int>, error:int) -> bool:
+  ret result_is_err(r) && result_error(r) == error
+
+fn main() -> int:
+  let request = core.concurrency.open_pool(17,1)
+  if !result_is_err(request) || result_error(request) != POOL_NO_THREADS: ret 1
+  let opened = core.concurrency.open_pool(17,0)
+  if result_is_err(opened): ret 2
+  let pool = result_value(move(opened))
+  if pool.capacity() != 8 || pool.run_one() != 0: ret 3
+  if pool.submit(-1,0,0,compute) != POOL_INVALID: ret 4
+  if pool.submit(LANE_INPUT,-1,0,compute) != POOL_INVALID: ret 5
+  for i = 1; i <= 8; i++:
+    if pool.submit_with_cleanup(LANE_INPUT,1,i,compute,release) != i: ret 6
+  if pool.submit_with_cleanup(LANE_INPUT,1,0,compute,release) != POOL_FULL: ret 7
+  if pool.interrupt(1,POOL_PENDING) != POOL_INVALID: ret 36
+  if !rejected(pool.join(1),POOL_PENDING) || pool.group_pending(1) != 8: ret 8
+  // One turn per task. A yielded continuation moves behind its peers.
+  for turn = 0; turn < 16; turn++:
+    if pool.run_one() != turn % 8 + 1: ret 9
+  if pool.group_pending(1) != 0 || started != 8 || released != 8: ret 10
+  if pool.submit(LANE_INPUT,1,9,compute) != POOL_FULL: ret 11
+  for i = 1; i <= 8; i++:
+    if pool.status(i) != WORK_FINISHED || pool.cancel(i) != 0: ret 12
+    let result = pool.join(i)
+    if result_is_err(result) || result_value(result) != 2 * i: ret 13
+    if !rejected(pool.join(i),POOL_INVALID): ret 14
+  for n = 0; n < 64; n++:
+    let id = pool.submit_with_cleanup(LANE_BACKGROUND,2,21,compute,release)
+    if id != n + 9 || pool.status(id - 1) != POOL_INVALID: ret 15
+    if pool.run_one() != id || pool.run_one() != id: ret 16
+    let result = pool.join(id)
+    if result_is_err(result) || result_value(result) != 42: ret 17
+  let blocked = pool.submit_with_cleanup(LANE_NETWORK,3,-1,compute,release)
+  let yielded = pool.submit_with_cleanup(LANE_AUDIO,3,9,compute,release)
+  let bad = pool.submit_with_cleanup(LANE_BACKGROUND,4,77,compute,release)
+  let queued = pool.submit_with_cleanup(LANE_GUI,3,0,compute,release)
+  if pool.run_one() != blocked || pool.run_one() != yielded: ret 18
+  if pool.status(blocked) != WORK_EVENT || pool.status(yielded) != WORK_READY: ret 19
+  if pool.cancel_group(3) != 3 || pool.cancel_group(3) != 0: ret 20
+  if pool.group_pending(3) != 0 || pool.group_pending(4) != 1: ret 21
+  if pool.run_one() != bad || pool.dispatch_gui(17) != 0: ret 22
+  if !rejected(pool.join(blocked),POOL_CANCELLED): ret 23
+  if !rejected(pool.join(yielded),POOL_CANCELLED): ret 24
+  if !rejected(pool.join(queued),POOL_CANCELLED): ret 25
+  if !rejected(pool.join(bad),77): ret 26
+  if cancelled != 3 || failed != 1 || released != 76 || started != 75: ret 27
+  let io = pool.submit_with_cleanup(LANE_NETWORK,5,-1,compute,release)
+  let waiting = pool.submit_with_cleanup(LANE_INPUT,5,4,compute,release)
+  if pool.run_one() != io || pool.shutdown() != 2 || pool.shutdown() != 0: ret 28
+  if pool.submit(LANE_INPUT,5,0,compute) != POOL_CLOSED: ret 29
+  if pool.run_one() != POOL_CLOSED || pool.signal(1,42) != POOL_CLOSED: ret 30
+  if !rejected(pool.join(io),POOL_CANCELLED) || !rejected(pool.join(waiting),POOL_CANCELLED): ret 31
+  if released != 78 || cancelled != 5 || started != 76: ret 32
+  // Dropping the owner also interrupts unjoined work exactly once.
+  {
+    let second = core.concurrency.open_pool(17,0)
+    if result_is_err(second): ret 33
+    let other = result_value(move(second))
+    if other.submit_with_cleanup(LANE_INPUT,0,0,compute,release) <= 0: ret 34
+  }
+  if released != 79 || cancelled != 6 || started != 76: ret 35
+  ret 42

@@ -1,0 +1,88 @@
+// Device-pixel font provider for TEZX, freestanding and borrowed surfaces.
+// Keep the same face for layout, editing and painting of a complete line.
+import "gui"
+import "gui.face"
+import "gui.viewport"
+
+enum GuiTypeRole:
+  GUI_TYPE_CAPTION = 1
+  GUI_TYPE_BODY
+  GUI_TYPE_ACTION
+  GUI_TYPE_HEADING
+  GUI_TYPE_TITLE
+
+struct GuiTypeStyle:
+  size:int
+  weight:int
+  line:int
+
+// Resolve density and the user's independent text scale once, before layout.
+// A zero size means the caller needs a different role or a scalable provider.
+fn style(role:int,dpi:int,percent:int) -> GuiTypeStyle:
+  if percent < 75 || percent > 200 || dpi < 96 || dpi > 384: ret GuiTypeStyle{}
+  dp:int = 15
+  weight:int = 400
+  if role == GUI_TYPE_CAPTION: dp = 13
+  else if role == GUI_TYPE_ACTION:
+    dp = 14
+    weight = 700
+  else if role == GUI_TYPE_HEADING:
+    dp = 18
+    weight = 700
+  else if role == GUI_TYPE_TITLE:
+    dp = 26
+    weight = 700
+  else if role != GUI_TYPE_BODY: ret GuiTypeStyle{}
+  let px = (dp*dpi*percent+4800)/9600
+  if px < 10 || px > 64: ret GuiTypeStyle{}
+  ret GuiTypeStyle{size:px,weight:weight,line:(px*3+1)/2}
+
+// A missing glyph redirects the entire line, preserving the provider's
+// shaping, visual order and caret placement across script boundaries.
+fn _alternate(text:str,px:int,context:*char) -> bool:
+  if context == 0 || text == 0: ret false
+  ret px < 10 || px > 64 || gui.face.missing(text) > 0
+
+fn _bounds(text:str,px:int,weight:int,family:str,out:*int,context:*char) -> int:
+  unsafe:
+    if _alternate(text,px,context):
+      let alt = context as *GuiSurfaceFont
+      let measure = alt.bounds
+      ret measure(text,px,weight,family,out,alt.context)
+    let m = gui.face.metrics(text,px,weight)
+    if m.advance >= 0 && out != 0:
+      out[0] = m.left
+      out[1] = m.top
+      out[2] = m.right
+      out[3] = m.bottom
+    ret m.advance
+
+fn _edges(text:str,px:int,weight:int,family:str,offsets:*u16,count:int,out:*i32,context:*char) -> int:
+  unsafe:
+    if _alternate(text,px,context):
+      let alt = context as *GuiSurfaceFont
+      let geometry = alt.edges
+      ret geometry(text,px,weight,family,offsets,count,out,alt.context)
+    ret gui.face.edges(text,px,weight,family,offsets,count,out,0 as *char)
+
+fn _paint(dst:*GuiSurface,text:str,family:str,s:*GuiSurfaceTextStyle,context:*char) -> int:
+  if dst == 0 || s == 0 || text == 0: ret -1
+  unsafe:
+    if !gui._surface_valid(dst): ret -1
+    if s.clip_left < 0 || s.clip_top < 0 || s.clip_right > dst.width || s.clip_bottom > dst.height: ret -1
+    if s.clip_left >= s.clip_right || s.clip_top >= s.clip_bottom: ret 0
+    if _alternate(text,s.pixel_size,context):
+      let alt = context as *GuiSurfaceFont
+      let paint = alt.paint
+      ret paint(dst,text,family,s,alt.context)
+    let clip = GuiPixelBox{x:s.clip_left,y:s.clip_top,w:s.clip_right-s.clip_left,h:s.clip_bottom-s.clip_top}
+    ret gui.face.draw(dst,dst.pitch*dst.height,clip,s.x,s.y,text,s.color,s.pixel_size,s.weight)
+
+fn provider() -> GuiSurfaceFont:
+  ret GuiSurfaceFont{paint:_paint,bounds:_bounds,edges:_edges}
+
+// The caller owns the complete, immutable fallback table and its context
+// until the last use of this provider. Never point the table back to itself.
+unsafe fn with_fallback(alt:*GuiSurfaceFont) -> GuiSurfaceFont:
+  if alt == 0 || alt.paint == 0 || alt.bounds == 0 || alt.edges == 0: ret GuiSurfaceFont{}
+  ret GuiSurfaceFont{paint:_paint,bounds:_bounds,edges:_edges,context:alt as *char}

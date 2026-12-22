@@ -1,0 +1,97 @@
+import "core.memory"
+
+struct Events:
+  data:[char;4]
+  calls:int
+  fail:int
+
+fn visit(ctx:*char, token:int) -> int:
+  unsafe:
+    let events = ctx as *Events
+    events.calls = events.calls * 10 + 1
+  ret token
+
+fn map_bytes(ctx:*char, token:int, size:int, writable:bool) -> *char:
+  unsafe:
+    let events = ctx as *Events
+    events.calls = events.calls * 10 + 2
+    if token != 0 || size != 4 || events.fail == 2: ret 0 as *char
+    events.data[3] = 42 as char
+    ret &events.data[0]
+
+fn unmap_bytes(ctx:*char, address:*char, size:int) -> int:
+  unsafe:
+    let events = ctx as *Events
+    if address != &events.data[0] || size != 4: events.calls = -1
+    events.calls = events.calls * 10 + 3
+    if events.fail == 3: ret 73
+    ret 0
+
+fn destroy(ctx:*char, token:int) -> int:
+  unsafe:
+    let events = ctx as *Events
+    if token != 0: events.calls = -1
+    events.calls = events.calls * 10 + 4
+    if events.fail == 4: ret 74
+    ret 0
+
+fn read_mapping(m:MappedBuffer) -> Result<int,int>:
+  if m.length() != 4 || m.write(0, 0 as char) != MEM_READ_ONLY: ret Err<int,int>(1)
+  if !result_is_err(m.read(-1)): ret Err<int,int>(2)
+  if m.read(3)? != 42: ret Err<int,int>(3)
+  // Propagating this bounds error must unmap before closing the descriptor.
+  let invalid = m.read(4)?
+  ret Ok<int,int>(invalid as int)
+
+fn scenario(events:*Events) -> Result<int,int>:
+  unsafe:
+    let missing = 0 as fn(*char,int)->int
+    let rejected = core.memory.adopt_handle(events as *char, 0, missing)
+    if !result_is_err(rejected) || result_error(rejected) != MEM_PROVIDER: ret Err<int,int>(21)
+    // Native token 0 is valid on some systems.
+    let h = core.memory.adopt_handle(events as *char, 0, destroy)?
+    if !h.is_open() || core.memory.use_handle(&h, visit)? != 0: ret Err<int,int>(4)
+    if events.fail == 1:
+      if h.close() != 0 || h.close() != 0 || h.is_open(): ret Err<int,int>(5)
+      if !result_is_err(core.memory.use_handle(&h, visit)): ret Err<int,int>(6)
+      ret Err<int,int>(MEM_CLOSED)
+    if events.fail == 5:
+      let invalid = core.memory.map_handle(move(h), 0, false, map_bytes, unmap_bytes)?
+      ret Err<int,int>(7)
+    if events.fail == 6:
+      let absent = 0 as fn(*char,*char,int)->int
+      let invalid = core.memory.map_handle(move(h), 4, false, map_bytes, absent)?
+      ret Err<int,int>(22)
+    let mapping = core.memory.map_handle(move(h), 4, events.fail != 0, map_bytes, unmap_bytes)?
+    if events.fail == 0: ret read_mapping(move(mapping))
+    if mapping.write(3, 21 as char) != 0 || mapping.read(3)? != 21: ret Err<int,int>(8)
+    if mapping.write(4, 0 as char) != MEM_RANGE: ret Err<int,int>(9)
+    let status = mapping.close()
+    if status != 70 + events.fail || mapping.close() != 0: ret Err<int,int>(10)
+    if mapping.length() != 0 || mapping.write(0, 0 as char) != MEM_CLOSED: ret Err<int,int>(11)
+    let closed = mapping.read(0)
+    if !result_is_err(closed) || result_error(closed) != MEM_CLOSED: ret Err<int,int>(12)
+    ret Ok<int,int>(42)
+
+fn main() -> int:
+  fail:int = 0
+  while fail < 7:
+    let events = Events{fail:fail}
+    unsafe:
+      let result = scenario(&events)
+      if fail == 3 || fail == 4:
+        if !result_is_ok(result) || result_value(result) != 42: ret 13
+      else:
+        if !result_is_err(result): ret 14
+        let err = result_error(result)
+        if fail == 1 && err != MEM_CLOSED: ret 15
+        if (fail == 2 || fail == 6) && err != MEM_PROVIDER: ret 16
+        if (fail == 0 || fail == 5) && err != MEM_RANGE: ret 17
+      if fail == 1 || fail == 5 || fail == 6:
+        if events.calls != 14: ret 18
+      else if fail == 2:
+        if events.calls != 124: ret 19
+      else:
+        if events.calls != 1234: ret 20
+    fail += 1
+  ret 42

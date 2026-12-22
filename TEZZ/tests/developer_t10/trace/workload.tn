@@ -1,0 +1,36 @@
+import "./probe"
+import "./os/security"
+import "./os/thread"
+import "arena"
+
+// The entry probe line identifies each frame in the symbol table.
+fn allocate(token:int,keep:bool) -> int:
+  if !probe.record(token,TRACE_ENTER,8,0): ret 1
+  data:[u8;128]
+  unsafe:
+    let pool = Arena{buf:(&data[0]) as *char,cap:128}
+    if arena.arena_alloc(&pool,96) == 0: ret 2
+    if !probe.record(token,TRACE_ALLOC,1,96): ret 3
+    if !keep:
+      if arena.arena_reset(&pool) != 0: ret 4
+      if !probe.record(token,TRACE_FREE,1,0): ret 5
+  if !probe.record(token,TRACE_EXIT,8,0): ret 6
+  ret 42
+
+fn worker(token:int) -> int:
+  if !probe.record(token,TRACE_ENTER,21,0): ret 7
+  let value = allocate(token,true)
+  if !probe.record(token,TRACE_EXIT,21,0): ret 8
+  ret value
+
+fn app_main(launch:*u8) -> int:
+  let token = os.security.stdout(launch)
+  if !probe.record(token,TRACE_ENTER,28,0): ret 9
+  if allocate(token,false) != 42: ret 10
+  if !probe.record(token,TRACE_WAIT,0,0): ret 11
+  let child = os.thread.create(token)
+  if child <= 0: ret 12
+  let value = os.thread.join(child,1000)
+  if !probe.record(token,TRACE_RESUME,0,0): ret 13
+  if !probe.record(token,TRACE_EXIT,28,0): ret 14
+  ret value

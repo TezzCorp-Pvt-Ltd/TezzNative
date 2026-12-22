@@ -1,5 +1,9 @@
 # TezzNative GUI Core
 
+For native software glass and antialiased text, see [Liquid glass and HD fonts](TEZX_T7_GLASS.md) and the [Appearance example](../TEZZ/examples/dx/liquid_glass.tn).
+
+The [T7 portable GUI report](TEZX_T7_GUI.md) describes the opt-in session, collection, text, viewport and retained frame APIs. See the [replay suite](../TEZZ/tests/gui_t7/README.md) for examples and hosted rendering checks.
+
 ## Desktop starter and tooling
 
 Run `tezz init my-desktop --template gui`, then change to the project directory.

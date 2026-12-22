@@ -1,0 +1,85 @@
+import "core.concurrency"
+import "core.supervisor"
+import "actor"
+
+static let released:int
+static let cancelled:int
+static let losses:int
+static let errors:int
+
+fn cleanup(f:WorkFrame, error:int) -> void:
+  released += 1
+  if error == POOL_CANCELLED: cancelled += 1
+  if error == POOL_WORKER_LOST && f.pc == 1: losses += 1
+  if error == 77: errors += 1
+
+fn work(f:WorkFrame) -> WorkStep:
+  if f.input == 1: ret WorkStep{op:STEP_WAIT,key:1,timeout:-1}
+  if f.input == 77: ret WorkStep{op:STEP_FAIL,value:77}
+  if f.input == 42 && f.pc == 0: ret WorkStep{op:STEP_YIELD,pc:1,value:f.input}
+  ret WorkStep{op:STEP_RETURN,value:f.value}
+
+fn spec(group:int, input:int, policy:int, limit:int) -> WorkerSpec:
+  ret WorkerSpec{lane:LANE_BACKGROUND,group:group,input:input,policy:policy,max_restarts:limit,step:work,cleanup:cleanup}
+
+fn main() -> int:
+  let opened = core.supervisor.open_supervisor(7)
+  if result_is_err(opened): ret 1
+  let manager = result_value(move(opened))
+  if manager.start(spec(0,0,9,0)) != POOL_INVALID: ret 2
+  // Start with all slots occupied. A retry must consume the old future first.
+  let id = manager.start(spec(1,42,actor.restart_transient(),1))
+  if id <= 0: ret 3
+  for i = 0; i < 7; i++:
+    if manager.start(spec(2,1,RESTART_NEVER,0)) <= 0: ret 4
+  if manager.start(spec(2,1,RESTART_NEVER,0)) != POOL_FULL: ret 5
+  if manager.pool.run_one() != id || manager.pool.interrupt(id,POOL_WORKER_LOST) != 1: ret 6
+  let retry = manager.poll(id)
+  if retry.action != SUPERVISOR_RESTARTED || retry.id != id || retry.restarts != 1: ret 7
+  if retry.ticket <= id || retry.error != POOL_WORKER_LOST || losses != 1: ret 8
+  if manager.pool.cancel(id) != POOL_INVALID || manager.stop(retry.ticket) != POOL_INVALID: ret 9
+  if manager.stop_group(2) != 7 || manager.stop_group(2) != 0: ret 10
+  if manager.pool.run_one() != retry.ticket: ret 11
+  let pending = manager.poll(id)
+  if pending.action != SUPERVISOR_PENDING || pending.ticket != retry.ticket: ret 12
+  if manager.pool.run_one() != retry.ticket: ret 13
+  let success = manager.poll(id)
+  if success.action != SUPERVISOR_SUCCEEDED || success.id != id || success.value != 42: ret 14
+  if success.restarts != 1 || released != 9 || cancelled != 7: ret 15
+
+  // Exhaustion escalates the original error. Reap both a blocked sibling
+  // and a completed sibling, while an unrelated group keeps progressing.
+  let bad = manager.start(spec(3,77,actor.restart_permanent(),1))
+  let blocked = manager.start(spec(3,1,RESTART_PERMANENT,2))
+  let completed = manager.start(spec(3,0,RESTART_NEVER,0))
+  let unrelated = manager.start(spec(4,42,RESTART_NEVER,0))
+  if manager.pool.run_one() != bad: ret 16
+  let again = manager.poll(bad)
+  if again.action != SUPERVISOR_RESTARTED || again.error != 77: ret 17
+  if manager.pool.run_one() != blocked || manager.pool.run_one() != completed: ret 18
+  if manager.pool.run_one() != unrelated || manager.pool.run_one() != again.ticket: ret 19
+  let report = manager.poll(bad)
+  if report.action != SUPERVISOR_ESCALATED || report.error != 77 || report.restarts != 1: ret 20
+  if manager.pool.status(blocked) != POOL_INVALID || manager.pool.status(completed) != POOL_INVALID: ret 21
+  if manager.pool.group_pending(3) != 0 || manager.pool.group_pending(4) != 1: ret 22
+  if manager.pool.run_one() != unrelated: ret 23
+  let outside = manager.poll(unrelated)
+  if outside.action != SUPERVISOR_SUCCEEDED || outside.value != 42: ret 24
+  if released != 14 || errors != 2 || cancelled != 8: ret 25
+
+  let a = manager.start(spec(5,77,actor.restart_never(),3))
+  let b = manager.start(spec(5,77,actor.restart_temporary(),3))
+  if manager.pool.run_one() != a || manager.pool.run_one() != b: ret 26
+  let never = manager.poll(a)
+  let temporary = manager.poll(b)
+  if never.action != SUPERVISOR_STOPPED || temporary.action != SUPERVISOR_STOPPED: ret 27
+  if never.error != 77 || temporary.error != 77 || errors != 4: ret 28
+  let stopped = manager.start(spec(5,42,RESTART_PERMANENT,3))
+  if manager.pool.cancel(stopped) != 1: ret 29
+  let notice = manager.poll(stopped)
+  if notice.action != SUPERVISOR_STOPPED || notice.error != POOL_CANCELLED: ret 30
+  if manager.stop(stopped) != POOL_INVALID || manager.pool.run_one() != 0: ret 31
+  let snapshot = manager.pool.metrics(LANE_BACKGROUND)
+  if result_is_err(snapshot) || result_value(snapshot).live_bytes != 0: ret 32
+  if released != 17 || cancelled != 9: ret 33
+  ret 42

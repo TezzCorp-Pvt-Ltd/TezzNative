@@ -1,0 +1,464 @@
+// Retained input state for a single UI thread. The host owns the pixels
+// and supplies layout in framebuffer coordinates. No native window imports.
+import "str.utf8"
+
+enum GuiSessionError:
+  GUI_INVALID = -1
+  GUI_STALE = -2
+  GUI_FULL = -3
+  GUI_BLOCKED = -4
+  GUI_BUSY = -5
+  GUI_UNHANDLED = -6
+
+enum GuiSessionRole:
+  GUI_WINDOW = 1
+  GUI_DIALOG
+  GUI_LABEL
+  GUI_BUTTON
+  GUI_CHECK
+  GUI_EDIT
+  GUI_LIST
+  GUI_TREE
+  GUI_TABLE
+  GUI_MENU
+  GUI_MENU_ITEM
+
+enum GuiSessionKey:
+  GUI_TAB = 1
+  GUI_BACKTAB
+  GUI_ENTER
+  GUI_SPACE
+  GUI_ESCAPE
+  GUI_UP
+  GUI_DOWN
+  GUI_LEFT
+  GUI_RIGHT
+  GUI_HOME
+  GUI_END
+  GUI_PAGE_UP
+  GUI_PAGE_DOWN
+
+// A value snapshot. A control's parent is zero for the window, or the
+// menu key for menu items. Names include a trailing zero byte.
+struct GuiNode:
+  window:int
+  key:int
+  parent:int
+  role:int
+  name:[char;64]
+  x:int
+  y:int
+  width:int
+  height:int
+  enabled:bool
+  focused:bool
+  checked:bool
+  expanded:bool
+
+struct GuiSessionWindow:
+  priv root:GuiNode
+  priv focus:int
+
+struct GuiSessionControl:
+  priv node:GuiNode
+  priv hidden:bool
+  priv accepts:bool
+
+struct GuiSessionState:
+  priv windows:[GuiSessionWindow;4]
+  priv controls:[GuiSessionControl;24]
+  priv count:int
+  priv serial:int
+  priv active:int
+  priv modal:int
+  priv menu:int
+  priv capture:int
+  priv payload:int
+  priv dropped:int
+  priv destination:int
+  priv target:int
+
+fn _size(width:int,height:int) -> bool:
+  ret width >= 1 && width <= 8192 && height >= 1 && height <= 8192
+
+fn _bounds(x:int,y:int,width:int,height:int) -> bool:
+  ret x >= -8192 && x <= 8192 && y >= -8192 && y <= 8192 && _size(width,height)
+
+unsafe fn _single_line(text:str,size:int) -> bool:
+  if text == 0 || size < 0: ret false
+  pos:int = 0
+  while pos < size:
+    let scalar = str.utf8.decode((text as *char + pos) as str,size-pos)
+    let code = scalar.value
+    if code < 32 || (code >= 127 && code <= 159) || code == 8232 || code == 8233: ret false
+    pos += scalar.size
+  ret true
+
+unsafe fn _name(node:*GuiNode,text:str) -> bool:
+  if text == 0: ret false
+  for i = 0; i < len(node.name); i++:
+    node.name[i] = text[i]
+    if text[i] == 0 as char: ret i > 0 && _single_line(text,i)
+  ret false
+
+fn _clip(n:GuiNode,width:int,height:int) -> GuiNode:
+  if n.x < 0:
+    n.width += n.x
+    n.x = 0
+  if n.y < 0:
+    n.height += n.y
+    n.y = 0
+  if n.x + n.width > width: n.width = width - n.x
+  if n.y + n.height > height: n.height = height - n.y
+  if n.width <= 0 || n.height <= 0: ret GuiNode{}
+  ret n
+
+@scoped
+class GuiSession:
+  priv s:GuiSessionState
+
+  fn _window(self:*GuiSession,w:int) -> int:
+    if w > 0:
+      for i = 0; i < len(self.s.windows); i++:
+        if self.s.windows[i].root.window == w: ret i
+    ret GUI_STALE
+
+  fn _slot(self:*GuiSession,w:int,key:int) -> int:
+    for i = 0; i < self.s.count; i++:
+      if self.s.controls[i].node.window == w && self.s.controls[i].node.key == key: ret i
+    ret GUI_STALE
+
+  fn _input(self:*GuiSession,w:int) -> int:
+    let i = self._window(w)
+    if i < 0: ret GUI_STALE
+    if w != self.s.active: ret GUI_BLOCKED
+    ret i
+
+  fn root(self:*GuiSession,w:int) -> GuiNode:
+    let i = self._window(w)
+    if i < 0: ret GuiNode{}
+    let n = self.s.windows[i].root
+    n.enabled = self.s.modal == 0 || self.s.modal == w
+    n.focused = self.s.active == w
+    ret n
+
+  fn node(self:*GuiSession,w:int,key:int) -> GuiNode:
+    let j = self._slot(w,key)
+    if j < 0 || self.s.controls[j].hidden: ret GuiNode{}
+    let n = self.s.controls[j].node
+    if n.parent != 0 && (w != self.s.active || self.s.menu != n.parent): ret GuiNode{}
+    let i = self._window(w)
+    let win = self.s.windows[i]
+    n.enabled = n.enabled && (self.s.modal == 0 || self.s.modal == w)
+    n.focused = w == self.s.active && win.focus == key
+    n.expanded = w == self.s.active && self.s.menu == key
+    ret _clip(n,win.root.width,win.root.height)
+
+  // Enumerate exactly the currently exposed children, in tab order.
+  fn child(self:*GuiSession,w:int,parent:int,position:int) -> GuiNode:
+    if position < 0: ret GuiNode{}
+    for j = 0; j < self.s.count; j++:
+      let c = self.s.controls[j].node
+      if c.window != w || c.parent != parent: continue
+      let n = self.node(w,c.key)
+      if n.key == 0: continue
+      if position == 0: ret n
+      position -= 1
+    ret GuiNode{}
+
+  fn focused(self:*GuiSession,w:int) -> int:
+    let i = self._window(w)
+    if i < 0: ret GUI_STALE
+    if w != self.s.active: ret 0
+    ret self.s.windows[i].focus
+
+  // Input loss, a new foreground window or Escape cancels the gesture.
+  fn cancel(self:*GuiSession,w:int) -> int:
+    let i = self._input(w)
+    if i < 0: ret i
+    self.s.capture = 0
+    self.s.payload = 0
+    if self.s.menu > 0:
+      self.s.windows[i].focus = self.s.menu
+      self.s.menu = 0
+    ret 0
+
+  fn activate(self:*GuiSession,w:int) -> int:
+    if self._window(w) < 0: ret GUI_STALE
+    if self.s.modal != 0 && w != self.s.modal: ret GUI_BLOCKED
+    if self.s.active != w:
+      if self.s.active > 0: self.cancel(self.s.active)
+      self.s.active = w
+    ret 0
+
+  fn open_window(self:*GuiSession,width:int,height:int,title:str) -> int:
+    if self.s.modal != 0: ret GUI_BLOCKED
+    if !_size(width,height): ret GUI_INVALID
+    let n = GuiNode{width:width,height:height,role:GUI_WINDOW}
+    unsafe:
+      if !_name(&n,title): ret GUI_INVALID
+    if self.s.serial == 9223372036854775807: ret GUI_FULL
+    for i = 0; i < len(self.s.windows); i++:
+      if self.s.windows[i].root.window != 0: continue
+      self.s.serial += 1
+      n.window = self.s.serial
+      n.key = n.window
+      self.s.windows[i] = GuiSessionWindow{root:n}
+      self.activate(n.window)
+      ret n.window
+    ret GUI_FULL
+
+  fn dialog(self:*GuiSession,owner:int,width:int,height:int,title:str) -> int:
+    let i = self._input(owner)
+    if i < 0: ret i
+    let w = self.open_window(width,height,title)
+    if w < 0: ret w
+    let j = self._window(w)
+    self.s.windows[j].root.role = GUI_DIALOG
+    self.s.windows[j].root.parent = owner
+    self.s.modal = w
+    ret w
+
+  fn close_window(self:*GuiSession,w:int) -> int:
+    let i = self._window(w)
+    if i < 0: ret GUI_STALE
+    if self.s.modal != 0 && self.s.modal != w: ret GUI_BLOCKED
+    if self.s.active == w:
+      self.cancel(w)
+      self.s.active = self.s.windows[i].root.parent
+      self.s.modal = 0
+    if self.s.destination == w:
+      self.s.dropped = 0
+      self.s.destination = 0
+      self.s.target = 0
+    self.s.windows[i] = GuiSessionWindow{}
+    // Compact in mounting order so slot reuse cannot reorder tab stops.
+    kept:int = 0
+    for j = 0; j < self.s.count; j++:
+      if self.s.controls[j].node.window == w: continue
+      if kept != j: self.s.controls[kept] = self.s.controls[j]
+      kept += 1
+    for j = kept; j < self.s.count; j++:
+      self.s.controls[j] = GuiSessionControl{}
+    self.s.count = kept
+    if self.s.active == 0:
+      for j = 0; j < len(self.s.windows); j++:
+        if self.s.windows[j].root.window > self.s.active: self.s.active = self.s.windows[j].root.window
+    ret 0
+
+  fn _add(self:*GuiSession,w:int,key:int,parent:int,role:int,name:str,x:int,y:int,width:int,height:int) -> int:
+    if self._window(w) < 0: ret GUI_STALE
+    if key <= 0 || self._slot(w,key) >= 0 || !_bounds(x,y,width,height): ret GUI_INVALID
+    if self.s.count == len(self.s.controls): ret GUI_FULL
+    let n = GuiNode{window:w,key:key,parent:parent,role:role,x:x,y:y,width:width,height:height,enabled:true}
+    unsafe:
+      if !_name(&n,name): ret GUI_INVALID
+    self.s.controls[self.s.count] = GuiSessionControl{node:n}
+    self.s.count += 1
+    ret 0
+
+  fn add(self:*GuiSession,w:int,key:int,role:int,name:str,x:int,y:int,width:int,height:int) -> int:
+    if role < GUI_LABEL || role > GUI_MENU: ret GUI_INVALID
+    ret self._add(w,key,0,role,name,x,y,width,height)
+
+  fn add_item(self:*GuiSession,w:int,menu:int,key:int,name:str,x:int,y:int,width:int,height:int) -> int:
+    let j = self._slot(w,menu)
+    if j < 0: ret GUI_STALE
+    if self.s.controls[j].node.role != GUI_MENU: ret GUI_INVALID
+    ret self._add(w,key,menu,GUI_MENU_ITEM,name,x,y,width,height)
+
+  fn _recheck(self:*GuiSession,w:int) -> void:
+    let i = self._window(w)
+    if self.s.active == w:
+      let menu = self.node(w,self.s.menu)
+      let captured = self.node(w,self.s.capture)
+      if (self.s.menu != 0 && !menu.enabled) || (self.s.capture != 0 && !captured.enabled): self.cancel(w)
+    let key = self.s.windows[i].focus
+    if key == 0: ret
+    let n = self.node(w,key)
+    if n.key == 0 || !self.s.controls[self._slot(w,key)].node.enabled:
+      if w == self.s.active && self.s.menu != 0: self.cancel(w)
+      else: self.s.windows[i].focus = 0
+
+  fn resize(self:*GuiSession,w:int,width:int,height:int) -> int:
+    let i = self._window(w)
+    if i < 0: ret GUI_STALE
+    if !_size(width,height): ret GUI_INVALID
+    self.s.windows[i].root.width = width
+    self.s.windows[i].root.height = height
+    self._recheck(w)
+    ret 0
+
+  fn place(self:*GuiSession,w:int,key:int,x:int,y:int,width:int,height:int) -> int:
+    let j = self._slot(w,key)
+    if j < 0: ret GUI_STALE
+    if !_bounds(x,y,width,height): ret GUI_INVALID
+    self.s.controls[j].node.x = x
+    self.s.controls[j].node.y = y
+    self.s.controls[j].node.width = width
+    self.s.controls[j].node.height = height
+    self._recheck(w)
+    ret 0
+
+  fn enable(self:*GuiSession,w:int,key:int,enabled:bool) -> int:
+    let j = self._slot(w,key)
+    if j < 0: ret GUI_STALE
+    self.s.controls[j].node.enabled = enabled
+    self._recheck(w)
+    ret 0
+
+  fn show(self:*GuiSession,w:int,key:int,visible:bool) -> int:
+    let j = self._slot(w,key)
+    if j < 0: ret GUI_STALE
+    self.s.controls[j].hidden = !visible
+    self._recheck(w)
+    ret 0
+
+  // Accessible focus and press share the ordinary input paths.
+  fn focus(self:*GuiSession,w:int,key:int) -> int:
+    let i = self._input(w)
+    if i < 0: ret i
+    if self._slot(w,key) < 0: ret GUI_STALE
+    let n = self.node(w,key)
+    if !n.enabled || n.role == GUI_LABEL || n.parent != self.s.menu: ret GUI_BLOCKED
+    self.s.windows[i].focus = key
+    ret key
+
+  fn _step(self:*GuiSession,w:int,reverse:bool) -> int:
+    let count = self.s.count
+    start:int = self._slot(w,self.focused(w))
+    if start < 0:
+      start = -1
+      if reverse: start = count
+    for step = 1; step <= count; step++:
+      index:int = (start + step) % count
+      if reverse: index = (start + count - step) % count
+      let n = self.s.controls[index].node
+      if n.window == w && n.parent == self.s.menu && self.focus(w,n.key) > 0: ret n.key
+    ret 0
+
+  fn tab(self:*GuiSession,w:int,reverse:bool) -> int:
+    let i = self._input(w)
+    if i < 0: ret i
+    self.cancel(w)
+    ret self._step(w,reverse)
+
+  fn invoke(self:*GuiSession,w:int,key:int) -> int:
+    let j = self._slot(w,key)
+    if j < 0: ret GUI_STALE
+    let role = self.s.controls[j].node.role
+    if role != GUI_BUTTON && role != GUI_CHECK && role != GUI_MENU && role != GUI_MENU_ITEM: ret GUI_UNHANDLED
+    let result = self.focus(w,key)
+    if result < 0: ret result
+    if role == GUI_CHECK: self.s.controls[j].node.checked = !self.s.controls[j].node.checked
+    if role == GUI_MENU:
+      self.s.menu = key
+      if self._step(w,false) == 0:
+        self.cancel(w)
+        ret GUI_BLOCKED
+    if role == GUI_MENU_ITEM: self.cancel(w)
+    ret key
+
+  fn key(self:*GuiSession,w:int,code:int) -> int:
+    let i = self._input(w)
+    if i < 0: ret i
+    if code == GUI_TAB || code == GUI_BACKTAB: ret self.tab(w,code == GUI_BACKTAB)
+    if code == GUI_ESCAPE:
+      if self.s.menu == 0 && self.s.capture == 0 && self.s.modal == w: ret self.close_window(w)
+      ret self.cancel(w)
+    let key = self.focused(w)
+    if key == 0: ret 0
+    if code == GUI_ENTER || code == GUI_SPACE: ret self.invoke(w,key)
+    if (code == GUI_UP || code == GUI_DOWN) && self.s.menu > 0: ret self._step(w,code == GUI_UP)
+    ret GUI_UNHANDLED
+
+  fn hit(self:*GuiSession,w:int,x:int,y:int) -> int:
+    let root = self.root(w)
+    if root.window == 0: ret GUI_STALE
+    if !root.enabled: ret GUI_BLOCKED
+    if x < 0 || y < 0 || x >= root.width || y >= root.height: ret 0
+    for j = self.s.count - 1; j >= 0; j--:
+      let c = self.s.controls[j]
+      let n = c.node
+      if n.window != w || c.hidden || n.role == GUI_LABEL: continue
+      if n.parent != self.s.menu || (n.parent > 0 && w != self.s.active): continue
+      if x >= n.x && y >= n.y && x < n.x + n.width && y < n.y + n.height:
+        if !n.enabled: ret 0
+        ret n.key
+    ret 0
+
+  fn press(self:*GuiSession,w:int,x:int,y:int) -> int:
+    if self.s.capture != 0: ret GUI_BUSY
+    let status = self.activate(w)
+    if status < 0: ret status
+    let key = self.hit(w,x,y)
+    if key <= 0:
+      self.cancel(w)
+      ret key
+    let result = self.focus(w,key)
+    if result > 0: self.s.capture = result
+    ret result
+
+  fn accept_drop(self:*GuiSession,w:int,key:int,accept:bool) -> int:
+    let j = self._slot(w,key)
+    if j < 0: ret GUI_STALE
+    if self.s.controls[j].node.role == GUI_LABEL: ret GUI_INVALID
+    self.s.controls[j].accepts = accept
+    ret 0
+
+  // Payloads are application tokens. A pending delivery is never overwritten.
+  fn drag(self:*GuiSession,w:int,token:int) -> int:
+    let i = self._input(w)
+    if i < 0: ret i
+    if token <= 0 || self.s.capture == 0 || self.s.menu != 0: ret GUI_INVALID
+    if self.s.dropped != 0 || self.s.payload != 0: ret GUI_BUSY
+    self.s.payload = token
+    ret self.s.capture
+
+  fn motion(self:*GuiSession,w:int,x:int,y:int) -> int:
+    if self.s.capture == 0: ret self.hit(w,x,y)
+    if self.s.payload == 0:
+      let i = self._input(w)
+      if i < 0: ret i
+      ret self.s.capture
+    let key = self.hit(w,x,y)
+    if key <= 0: ret key
+    if self.s.controls[self._slot(w,key)].accepts: ret key
+    ret 0
+
+  fn release(self:*GuiSession,w:int,x:int,y:int) -> int:
+    if self._window(w) < 0: ret GUI_STALE
+    let captured = self.s.capture
+    if captured == 0: ret 0
+    if self.s.payload != 0:
+      let target = self.motion(w,x,y)
+      if target > 0:
+        self.s.destination = w
+        self.s.target = target
+        self.s.dropped = self.s.payload
+      self.cancel(self.s.active)
+      ret target
+    if self.s.active != w: ret GUI_BLOCKED
+    self.s.capture = 0
+    if self.hit(w,x,y) != captured: ret 0
+    let result = self.invoke(w,captured)
+    if result == GUI_UNHANDLED: ret captured
+    ret result
+
+  fn take_drop(self:*GuiSession,w:int,key:int) -> int:
+    if self._slot(w,key) < 0: ret GUI_STALE
+    if self.s.destination != w || self.s.target != key: ret 0
+    let token = self.s.dropped
+    self.s.dropped = 0
+    self.s.destination = 0
+    self.s.target = 0
+    ret token
+
+  fn drop(self:*GuiSession) -> void:
+    self.s.count = 0
+    self.s.active = 0
+    for i = 0; i < len(self.s.windows); i++:
+      self.s.windows[i].root.window = 0
+
+fn create() -> GuiSession:
+  ret GuiSession{s:GuiSessionState{}}

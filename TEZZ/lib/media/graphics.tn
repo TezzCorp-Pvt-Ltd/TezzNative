@@ -1,0 +1,145 @@
+// Allocation-free software reference for the T7 XRGB32 surface. Pixel
+// coordinates are integral, stride and capacity are bytes, rectangles are
+// half-open. The caller retains exclusive write access through return.
+import "gui"
+import "gui.viewport"
+
+enum MediaDrawError:
+  DRAW_INVALID = -1
+  DRAW_CAPACITY = -2
+  DRAW_ALIAS = -3
+
+struct MediaVertex:
+  x:int
+  y:int
+  depth:int
+
+fn _min(a:int,b:int) -> int:
+  if a < b: ret a
+  ret b
+
+fn _max(a:int,b:int) -> int:
+  if a > b: ret a
+  ret b
+
+unsafe fn validate(s:*GuiSurface,capacity:int) -> int:
+  if s == 0 || s.bpp != 32 || s.addr == 0: ret DRAW_INVALID
+  if s.width < 1 || s.width > 8192 || s.height < 1 || s.height > 8192: ret DRAW_INVALID
+  if s.pitch < s.width*4 || s.pitch > 2147483647 || s.pitch%4 != 0: ret DRAW_INVALID
+  let base = s.addr as int
+  if base <= 0 || base%4 != 0 || base > 9223372036854775807-s.pitch*s.height: ret DRAW_INVALID
+  if capacity < s.pitch*s.height: ret DRAW_CAPACITY
+  ret 0
+
+unsafe fn _overlap(a:*GuiSurface,b:*GuiSurface) -> bool:
+  ret (a.addr as int) < (b.addr as int)+b.pitch*b.height && (b.addr as int) < (a.addr as int)+a.pitch*a.height
+
+unsafe fn _inside(s:*GuiSurface,r:GuiPixelBox) -> bool:
+  ret r.x >= 0 && r.y >= 0 && r.x <= s.width && r.y <= s.height && r.w >= 0 && r.h >= 0 && r.w <= s.width-r.x && r.h <= s.height-r.y
+
+// Overlap is supported for scrolling within one view. Two different views
+// of the same backing range would require a snapshot and are rejected.
+unsafe fn blit(src:*GuiSurface,src_bytes:int,dst:*GuiSurface,dst_bytes:int,area:GuiPixelBox,x:int,y:int) -> int:
+  let a = validate(src,src_bytes)
+  if a != 0: ret a
+  let b = validate(dst,dst_bytes)
+  if b != 0: ret b
+  if !_inside(src,area) || !_inside(dst,GuiPixelBox{x:x,y:y,w:area.w,h:area.h}): ret DRAW_INVALID
+  if area.w == 0 || area.h == 0: ret 0
+  let shared = _overlap(src,dst)
+  if shared && (src.addr != dst.addr || src.pitch != dst.pitch || src.width != dst.width || src.height != dst.height): ret DRAW_ALIAS
+  let input = src.addr as *u32
+  let output = dst.addr as *u32
+  let reverse = shared && (y > area.y || (y == area.y && x > area.x))
+  for j = 0; j < area.h; j++:
+    row:int = j
+    if reverse: row = area.h-1-j
+    let start = (row+area.y)*(src.pitch/4)+area.x
+    let to = (row+y)*(dst.pitch/4)+x
+    if reverse:
+      for i = area.w-1; i >= 0; i--: output[to+i] = input[start+i]
+    else:
+      for i = 0; i < area.w; i++: output[to+i] = input[start+i]
+  ret 0
+
+fn _channel(bg:int,fg:int,alpha:int) -> int:
+  ret ((bg & 255)*(255-alpha)+(fg & 255)*alpha+127)/255
+
+// Overlay straight-alpha ARGB on the composited scene. Restore the previous
+// cursor bounds from an unmodified scene before moving the cursor.
+unsafe fn cursor(sprite:*GuiSurface,sprite_bytes:int,dst:*GuiSurface,dst_bytes:int,x:int,y:int,clip:GuiPixelBox) -> int:
+  let a = validate(sprite,sprite_bytes)
+  if a != 0: ret a
+  let b = validate(dst,dst_bytes)
+  if b != 0: ret b
+  if sprite.width > 256 || sprite.height > 256 || !_inside(dst,clip): ret DRAW_INVALID
+  if _overlap(sprite,dst): ret DRAW_ALIAS
+  if x <= -sprite.width || y <= -sprite.height || x >= dst.width || y >= dst.height: ret 0
+  let left = _max(x,clip.x)
+  let top = _max(y,clip.y)
+  let right = _min(x+sprite.width,clip.x+clip.w)
+  let bottom = _min(y+sprite.height,clip.y+clip.h)
+  let input = sprite.addr as *u32
+  let output = dst.addr as *u32
+  for j = top; j < bottom; j++:
+    for i = left; i < right; i++:
+      let fg = input[(j-y)*(sprite.pitch/4)+i-x] as int
+      let alpha = (fg >> 24) & 255
+      if alpha == 0: continue
+      let k = j*(dst.pitch/4)+i
+      let bg = output[k] as int
+      let red = _channel(bg >> 16,fg >> 16,alpha)
+      let green = _channel(bg >> 8,fg >> 8,alpha)
+      output[k] = ((red << 16) | (green << 8) | _channel(bg,fg,alpha)) as u32
+  ret 0
+
+fn _vertex(p:MediaVertex) -> bool:
+  ret p.x >= -8192 && p.x <= 16384 && p.y >= -8192 && p.y <= 16384 && p.depth >= 0 && p.depth <= 65535
+
+// Sample pixel centres using twice the signed cross product. The top-left
+// convention gives shared edges to exactly one of two adjacent triangles.
+fn _edge(a:MediaVertex,b:MediaVertex,x2:int,y2:int) -> int:
+  ret (b.x-a.x)*(y2-2*a.y)-(b.y-a.y)*(x2-2*a.x)
+
+fn _inclusive(a:MediaVertex,b:MediaVertex) -> bool:
+  ret b.y < a.y || (b.y == a.y && b.x > a.x)
+
+// Screen-space, two-sided, flat colour. Clear the caller's independent
+// 32-bit depth plane to 65536. Smaller depths win, ties keep the first.
+unsafe fn triangle(dst:*GuiSurface,dst_bytes:int,z:*GuiSurface,z_bytes:int,clip:GuiPixelBox,p:MediaVertex,q:MediaVertex,r:MediaVertex,color:int) -> int:
+  let image = validate(dst,dst_bytes)
+  if image != 0: ret image
+  let depth = validate(z,z_bytes)
+  if depth != 0: ret depth
+  if dst.width != z.width || dst.height != z.height || !_inside(dst,clip): ret DRAW_INVALID
+  if color < 0 || color > 0xFFFFFF || !_vertex(p) || !_vertex(q) || !_vertex(r): ret DRAW_INVALID
+  if _overlap(dst,z): ret DRAW_ALIAS
+  b:MediaVertex = q
+  c:MediaVertex = r
+  area:int = _edge(p,b,c.x*2,c.y*2)
+  if area == 0: ret 0
+  if area < 0:
+    b = r
+    c = q
+    area = 0-area
+  let left = _max(clip.x,_min(p.x,_min(b.x,c.x)))
+  let top = _max(clip.y,_min(p.y,_min(b.y,c.y)))
+  let right = _min(clip.x+clip.w,_max(p.x,_max(b.x,c.x)))
+  let bottom = _min(clip.y+clip.h,_max(p.y,_max(b.y,c.y)))
+  let keep_a = _inclusive(b,c)
+  let keep_b = _inclusive(c,p)
+  let keep_c = _inclusive(p,b)
+  let pixels = dst.addr as *u32
+  let plane = z.addr as *u32
+  for y = top; y < bottom; y++:
+    for x = left; x < right; x++:
+      let u = _edge(b,c,2*x+1,2*y+1)
+      let v = _edge(c,p,2*x+1,2*y+1)
+      let w = _edge(p,b,2*x+1,2*y+1)
+      if u < 0 || (u == 0 && !keep_a) || v < 0 || (v == 0 && !keep_b) || w < 0 || (w == 0 && !keep_c): continue
+      let value = (u*p.depth+v*b.depth+w*c.depth+area/2)/area
+      let zi = y*(z.pitch/4)+x
+      if value < (plane[zi] as int):
+        plane[zi] = value as u32
+        pixels[y*(dst.pitch/4)+x] = color as u32
+  ret 0

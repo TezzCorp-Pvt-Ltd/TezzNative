@@ -1,0 +1,87 @@
+import "core.transfer"
+
+static let disk:StreamStore
+static let fs:FileSpace
+static let block:[u8;257]
+
+unsafe fn seed(grant:int, length:int) -> int:
+  let stage = core.files.file_stage(&fs,7,grant)
+  let id = core.files.file_staged(&fs,7,stage)
+  if id <= 0 || core.streams.stream_discard(&disk,id) != 0: ret -1
+  if core.streams.stream_resize(&disk,id,length) != 0: ret -2
+  if length > 0:
+    if core.streams.stream_write(&disk,id,0,&block[0],1) != 1: ret -3
+  if length > 512:
+    if core.streams.stream_write(&disk,id,123,&block[0],257) != 257: ret -4
+    if core.streams.stream_write(&disk,id,length-1,&block[8],1) != 1: ret -5
+  if core.streams.stream_flush(&disk,id) != 0: ret -6
+  ret core.files.file_publish(&fs,7,stage)
+
+unsafe fn round_trip(length:int, moving:bool) -> int:
+  let src = core.files.file_pick(&fs,7,1,"/song",FILE_CREATE|FILE_READ|FILE_DELETE|FILE_REPLACE)
+  let dst = core.files.file_pick(&fs,7,2,"/song",FILE_CREATE|FILE_READ|FILE_REPLACE)
+  let id = seed(src,length)
+  if id < 1: ret 1
+  // Keep the old destination readable while the new file is being copied.
+  let old = seed(dst,1)
+  let pinned = core.files.file_open(&fs,7,dst)
+  if pinned < 1 || old < 1: ret 2
+  if core.streams.stream_limits(&disk,29,13,0) != 0: ret 3
+  let start = core.transfer.begin_transfer(&fs,&disk,7,src,dst,moving)
+  if result_is_err(start): ret 4
+  let job = result_value(move(start))
+  steps:int = 0
+  copied:int = 0
+  verified:int = 0
+  while true:
+    let before = job.status()
+    if !before.published && core.files.file_stat(&fs,7,dst) != old: ret 5
+    let phase = job.step()
+    let now = job.status()
+    if now.length != length || now.copied < copied || now.verified < verified: ret 6
+    if now.copied > length || now.verified > now.copied: ret 7
+    copied = now.copied
+    verified = now.verified
+    steps += 1
+    if steps > 96 || now.error != 0: ret 8
+    if phase == TRANSFER_DONE:
+      if !now.published || now.removed != moving || copied != length || verified != length: ret 9
+      break
+  if core.streams.stream_limits(&disk,0,0,0) != 0: ret 10
+  let target = core.files.file_stat(&fs,7,dst)
+  if target <= 0 || target == old || target == id: ret 11
+  if core.files.file_reader(&fs,7,pinned) != old || core.streams.stream_length(&disk,old) != 1: ret 12
+  if core.files.file_close(&fs,7,pinned) != 0: ret 13
+  if core.transfer.restart_files(&fs,&disk) != 0: ret 14
+  let saved = core.files.file_pick(&fs,7,2,"/song",FILE_READ)
+  let original = core.files.file_pick(&fs,7,1,"/song",FILE_READ)
+  if core.files.file_stat(&fs,7,saved) != target: ret 15
+  if (core.files.file_stat(&fs,7,original) == id) == moving: ret 16
+  if core.streams.stream_length(&disk,target) != length: ret 17
+  if core.streams.stream_allocated(&disk,target) > 512: ret 18
+  out:[u8;259]
+  if length > 0:
+    if core.streams.stream_read(&disk,target,0,&out[0],1) != 1 || out[0] != block[0]: ret 19
+  if length > 512:
+    if core.streams.stream_read(&disk,target,122,&out[0],259) != 259: ret 20
+    if out[0] != 0 || out[258] != 0: ret 21
+    for i = 0; i < 257; i++:
+      if out[i+1] != block[i]: ret 22
+    if core.streams.stream_read(&disk,target,length-2,&out[0],2) != 2: ret 23
+    if out[0] != 0 || out[1] != block[8]: ret 24
+  ret 0
+
+fn main() -> int:
+  for i = 0; i < len(block); i++: block[i] = (17 + i*31) as u8
+  unsafe:
+    let empty = round_trip(0,false)
+    if empty != 0: ret empty
+    let single = round_trip(1,true)
+    if single != 0: ret single + 150
+    let large = round_trip(2147483667,false)
+    if large != 0: ret large + 60
+    let sparse = round_trip(4294967311,true)
+    if sparse != 0: ret sparse + 90
+    let limit = round_trip(9223372036854775807,true)
+    if limit != 0: ret limit + 120
+  ret 42

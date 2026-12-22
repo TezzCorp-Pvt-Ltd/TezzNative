@@ -1,0 +1,55 @@
+import "core.streams"
+
+static let disk:StreamStore
+
+fn main() -> int:
+  unsafe:
+    let s = &disk
+    invalid:*u8 = 0 as *u8
+    src:[u8;256]
+    dst:[u8;256]
+    let a = &src[0]
+    let b = &dst[0]
+    for i = 0; i < 256; i++: src[i] = (255 - i) as u8
+    let h = result_value(core.streams.stream_open(s,1,STREAM_DUPLEX))
+    let reader = result_value(core.streams.stream_open(s,1,STREAM_READER))
+    if core.streams.stream_submit(s,&reader,STREAM_WRITE_AT,0,a,1) != STREAM_DENIED: ret 1
+    if core.streams.stream_submit(s,&h,STREAM_READ_AT,0,invalid,257) != STREAM_INVALID: ret 2
+    if core.streams.stream_submit(s,&h,STREAM_SYNC,1,invalid,0) != STREAM_INVALID: ret 3
+    if core.streams.stream_submit(s,&h,STREAM_WRITE_AT,0,invalid,1) != STREAM_INVALID: ret 4
+    let put = core.streams.stream_submit(s,&h,STREAM_WRITE_AT,11,a,256)
+    let get = core.streams.stream_submit(s,&h,STREAM_READ_AT,11,invalid,256)
+    let save = core.streams.stream_submit(s,&h,STREAM_SYNC,0,invalid,0)
+    if put <= 0 || get <= put || save <= get: ret 5
+    src[0] = 9
+    if core.streams.stream_ready(s,put) != 0 || core.streams.stream_collect(s,get,b,256) != STREAM_PENDING: ret 6
+    if core.streams.stream_pump(s) != put || core.streams.stream_cancel(s,put) != 0: ret 7
+    if core.streams.stream_collect(s,put,invalid,0) != 256 || core.streams.stream_ready(s,put) != STREAM_STALE: ret 8
+    // Slot zero was recycled. The older read still runs before the new write.
+    let dirty = core.streams.stream_submit(s,&h,STREAM_WRITE_AT,11,a,1)
+    if dirty <= save || core.streams.stream_pump(s) != get || core.streams.stream_pump(s) != save: ret 9
+    if core.streams.stream_pump(s) != dirty || core.streams.stream_pump(s) != 0: ret 10
+    if core.streams.stream_collect(s,get,b,255) != STREAM_INVALID: ret 11
+    if core.streams.stream_ready(s,get) != 1 || core.streams.stream_collect(s,get,b,256) != 256: ret 12
+    for i = 0; i < 256; i++:
+      if dst[i] != 255 - i: ret 13
+    if core.streams.stream_collect(s,save,invalid,0) != 0 || core.streams.stream_collect(s,dirty,invalid,0) != 1: ret 14
+    if core.streams.stream_seek(s,&h,0,STREAM_POSITION) != 0: ret 15
+    if core.streams.stream_restart(s) != 0 || core.streams.stream_read(s,1,11,b,1) != 1 || dst[0] != 255: ret 16
+    let next = result_value(core.streams.stream_open(s,1,STREAM_DUPLEX))
+    ids:[int;8]
+    for i = 0; i < 8; i++:
+      ids[i] = core.streams.stream_submit(s,&next,STREAM_WRITE_AT,11,a,1)
+      if ids[i] <= dirty: ret 17
+    if core.streams.stream_submit(s,&next,STREAM_SYNC,0,invalid,0) != STREAM_BUSY: ret 18
+    for i = 0; i < 8; i++:
+      if core.streams.stream_cancel(s,ids[i]) != 1 || core.streams.stream_cancel(s,ids[i]) != 0: ret 19
+    if core.streams.stream_pump(s) != 0: ret 20
+    for i = 0; i < 8; i++:
+      if core.streams.stream_collect(s,ids[i],invalid,0) != STREAM_CANCELLED: ret 21
+    if core.streams.stream_read(s,1,11,b,1) != 1 || dst[0] != 255: ret 22
+    let queued = core.streams.stream_submit(s,&next,STREAM_WRITE_AT,0,a,1)
+    if core.streams.stream_discard(s,1) != 0 || core.streams.stream_pump(s) != queued: ret 23
+    if core.streams.stream_collect(s,queued,invalid,0) != STREAM_STALE || core.streams.stream_length(s,1) != 0: ret 24
+    if core.streams.stream_restart(s) != 0 || core.streams.stream_length(s,1) != 0: ret 25
+  ret 42

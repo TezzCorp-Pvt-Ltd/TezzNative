@@ -1,0 +1,107 @@
+// Replay a lost frame, acknowledge quiescence, and restart on a fresh
+// sound route. A fence alone never presents a T7 display list.
+import "media"
+import "core.concurrency"
+import "core.dma"
+import "gui"
+import "gui.frames"
+import "gui.viewport"
+
+static let screen:GuiRetainedSurface
+static let output:[u32;4096]
+static let scene:[u32;4096]
+static let yuv:[u8;6144]
+
+// The decoder owns the output until join. Only the row cursor crosses
+// a scheduling boundary. No partially converted frame is presented.
+fn decode(f:WorkFrame) -> WorkStep:
+  unsafe:
+    let status = media.video.decode420_rows(&yuv[0],sizeof(yuv),&output[0],sizeof(output),64,64,256,f.pc,8)
+    if status != 0: ret WorkStep{op:STEP_FAIL,value:status}
+    if f.pc == 56: ret WorkStep{op:STEP_RETURN,value:f.input}
+    ret WorkStep{op:STEP_YIELD,pc:f.pc+8}
+
+fn input(f:WorkFrame) -> WorkStep:
+  ret WorkStep{op:STEP_RETURN,value:f.input}
+
+fn restart_decode(ticket:int) -> bool:
+  let opened = core.concurrency.open_pool(23,0)
+  if result_is_err(opened): ret false
+  let pool = result_value(move(opened))
+  let stale = pool.submit(LANE_BACKGROUND,0,ticket,decode)
+  if stale < 1 || pool.run_one() != stale || pool.cancel(stale) != 1: ret false
+  let cancelled = pool.join(stale)
+  if !result_is_err(cancelled) || result_error(cancelled) != POOL_CANCELLED: ret false
+  let retry = pool.submit(LANE_BACKGROUND,0,ticket,decode)
+  let key = pool.submit(LANE_INPUT,0,42,input)
+  if retry < 1 || pool.run_one() != retry: ret false
+  if key < 1 || pool.run_one() != key: ret false
+  let event = pool.join(key)
+  if result_is_err(event) || result_value(event) != 42 || pool.status(retry) != WORK_READY: ret false
+  for step = 1; step < 8; step++:
+    if pool.run_one() != retry: ret false
+  let done = pool.join(retry)
+  ret !result_is_err(done) && result_value(done) == ticket && pool.run_one() == 0
+
+fn cache(context:*char,action:int,start:int,bytes:int) -> int:
+  unsafe:
+    if start != 0 || bytes != sizeof(output): ret -1
+    if action == DMA_QUIESCE && context[0] == 0 as char: ret -1
+  ret 0
+
+unsafe fn stage(serial:int,now:int) -> int:
+  if gui.frames.begin(&screen,serial,1,now) != 0: ret -1
+  if gui.frames.item(&screen,serial,0,9,GUI_FRAME_LABEL,1,1,60,20,12,0,"Clip","Clip") != 0: ret -2
+  ret gui.frames.submit(&screen,serial,now)
+
+fn main() -> int:
+  unsafe:
+    let audio = AudioStream{}
+    let source = media.audio.open(&audio,8000,1,AUDIO_SPEAKER,8000,1,128)
+    let sink = media.audio.status(&audio).sink
+    pcm:[i16;80]
+    played:[i16;80]
+    for i = 0; i < 80; i++: pcm[i] = (i*11) as i16
+    if source < 1 || media.audio.push(&audio,source,&pcm[0],80,80,true) != 80: ret 1
+    let t = VideoTimeline{}
+    let epoch = media.videotime.reset(&t,0,8000,0)
+    let sample = VideoSample{token:7,pts:10000,duration:20000}
+    if media.videotime.push(&t,epoch,sample) != 0: ret 2
+    if media.videotime.poll(&t,epoch,0).wait_us != 10000: ret 3
+    let heard = media.audio.refill(&audio,sink,&played[0],80,80)
+    if heard != 80 || played[79] != 869: ret 4
+    let due = media.videotime.poll(&t,epoch,heard)
+    if due.status != VIDEO_DISPLAY || due.sample.token != 7: ret 5
+    let q = MediaQueue{}
+    if media.fences.open(&q,MEDIA_VIDEO,MEDIA_VIDEO) != 0: ret 6
+    if gui.frames.open(&screen,2,64,64,0) != 0 || stage(1,due.audio_us) != 0: ret 7
+    let map = DmaMapping{}
+    stopped:char = 0 as char
+    if core.dma.bind(&map,sizeof(output),64,false,&stopped,cache) != 0: ret 8
+    let ticket = media.fences.reserve(&q,7,MEDIA_VIDEO,10000,2000)
+    let token = core.dma.prepare(&map,0,sizeof(output),DMA_FROM_DEVICE)
+    if token < 1 || ticket < 1 || media.fences.poll(&q,12000) != FENCE_TIMEOUT: ret 9
+    if gui.frames.discard(&screen,1,12000) != 0: ret 10
+    let mark = media.fences.lose(&q)
+    if core.dma.cancel(&map,token) != DMA_PROVIDER || core.dma.cpu_owned(&map): ret 11
+    stopped = 1 as char
+    if core.dma.cancel(&map,token) != 0 || !core.dma.cpu_owned(&map): ret 12
+    if media.fences.reset_after_drain(&q,mark) != 1 || core.dma.unbind(&map) != 0: ret 13
+    if media.audio.route(&audio,sink,AUDIO_HEADPHONES,48000,2) <= sink: ret 14
+    let current = media.videotime.reset(&t,due.audio_us,48000,0)
+    if media.videotime.push(&t,epoch,sample) != VIDEO_STALE: ret 15
+    if media.videotime.push(&t,current,sample) != 0 || media.videotime.poll(&t,current,0).status != VIDEO_DISPLAY: ret 16
+    let retry = media.fences.reserve(&q,7,MEDIA_VIDEO,13000,2000)
+    if media.fences.lookup(&q,retry).path != MEDIA_SOFTWARE: ret 17
+    for k = 0; k < len(yuv); k++:
+      yuv[k] = 128 as u8
+      if k < 4096: yuv[k] = 235 as u8
+    if !restart_decode(retry): ret 18
+    if media.fences.finish(&q,ticket,13001) != FENCE_STALE || media.fences.finish(&q,retry,13002) != 7: ret 19
+    let src = GuiSurface{addr:(&output[0]) as *char,width:64,height:64,pitch:256,bpp:32}
+    let dst = GuiSurface{addr:(&scene[0]) as *char,width:64,height:64,pitch:256,bpp:32}
+    if media.graphics.blit(&src,sizeof(output),&dst,sizeof(scene),GuiPixelBox{w:64,h:64},0,0) != 0: ret 20
+    if stage(2,13003) != 0 || gui.frames.present(&screen,2,13005) != 0: ret 21
+    if scene[4095] != 0xFFFFFF || gui.frames.stats(&screen).submit_to_present_us != 2: ret 22
+    if gui.frames.close(&screen) != 0 || media.fences.close(&q) != 0: ret 23
+    ret 42

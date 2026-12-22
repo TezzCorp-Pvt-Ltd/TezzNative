@@ -1,0 +1,54 @@
+import "core.pump"
+
+static let calls:int
+static let fault:int
+static let bytes:[u8;16]
+
+fn positioned(ctx:*char, op:int, pos:int, buffer:*u8, count:int) -> int:
+  calls += 1
+  if op == CHUNK_SOURCE:
+    if fault == 1: ret 0
+    if fault == 2: ret count + 1
+    if fault == 3: ret -90
+  else:
+    if fault == 4: ret 0
+    if fault == 5: ret count + 1
+    if fault == 6: ret -91
+  n:int = count
+  if n > 4: n = 4
+  if op != CHUNK_SOURCE && n > 2: n = 2
+  for i = 0; i < n; i++:
+    unsafe:
+      if op == CHUNK_WRITE:
+        if buffer[i] != 19: ret -92
+      else:
+        buffer[i] = 19
+        if op == CHUNK_VERIFY && fault == 7 && i == 1: buffer[i] = 20
+  ret n
+
+unsafe fn step(pos:int, limit:int, size:int, offset:int, verify:bool) -> int:
+  ret core.pump.transfer_chunk(0 as *char,positioned,pos,limit,&bytes[0],&bytes[offset],size,verify)
+
+fn main() -> int:
+  unsafe:
+    if step(0,0,8,8,false) != 0 || step(-1,0,8,8,false) != CHUNK_INVALID: ret 1
+    if step(1,0,8,8,true) != CHUNK_INVALID || step(0,1,0,8,true) != CHUNK_INVALID: ret 2
+    if step(0,1,8,7,true) != CHUNK_INVALID || step(0,1,8,0,false) != CHUNK_INVALID: ret 3
+    if step(0,1,65537,8,true) != CHUNK_INVALID || calls != 0: ret 4
+    for i = 1; i <= 7; i++:
+      calls = 0
+      fault = i
+      let actual = step(0,7,8,8,i == 7)
+      if i <= 3 && calls != 1: ret 5
+      if i > 3 && calls != 2: ret 6
+      expected:int = CHUNK_STALLED
+      if i == 3: expected = -90
+      if i == 6: expected = -91
+      if i == 7: expected = CHUNK_CORRUPT
+      if actual != expected: ret 7
+    fault = 0
+    let end = 9223372036854775807
+    if step(end - 5,end,8,8,false) != end - 3: ret 8
+    if step(end - 3,end,8,8,true) != end - 1: ret 9
+    if step(end - 1,end,8,8,true) != end: ret 10
+  ret 42

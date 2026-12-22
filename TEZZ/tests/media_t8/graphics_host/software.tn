@@ -1,0 +1,79 @@
+import "gui"
+import "gui.viewport"
+import "io"
+import "time"
+import "media.fences"
+import "media.graphics"
+import "media.video"
+
+static let src:[u32;12288]
+static let out:[u32;12288]
+static let depth:[u32;12288]
+static let sprite:[u32;256]
+static let planes:[u8;18432]
+
+unsafe fn software(op:int,dst:*GuiSurface) -> int:
+  let all = GuiPixelBox{w:128,h:96}
+  if op == MEDIA_COPY:
+    let origin = GuiSurface{addr:(&src[0]) as *char,width:128,height:96,pitch:512,bpp:32}
+    ret media.graphics.blit(&origin,sizeof(src),dst,sizeof(out),GuiPixelBox{x:3,y:4,w:112,h:73},12,9)
+  if op == MEDIA_CURSOR:
+    let icon = GuiSurface{addr:(&sprite[0]) as *char,width:16,height:16,pitch:64,bpp:32}
+    ret media.graphics.cursor(&icon,sizeof(sprite),dst,sizeof(out),21,43,all)
+  if op == MEDIA_3D:
+    let plane = GuiSurface{addr:(&depth[0]) as *char,width:128,height:96,pitch:512,bpp:32}
+    for i = 0; i < len(depth); i++: depth[i] = 65536 as u32
+    let a = MediaVertex{x:9,y:5,depth:10}
+    let b = MediaVertex{x:101,y:83,depth:10}
+    let c = MediaVertex{x:11,y:80,depth:10}
+    if media.graphics.triangle(dst,sizeof(out),&plane,sizeof(depth),all,a,b,c,0x37EABC) != 0: ret -1
+    let d = MediaVertex{x:23,y:91,depth:20}
+    let e = MediaVertex{x:39,y:10,depth:20}
+    let f = MediaVertex{x:124,y:32,depth:20}
+    ret media.graphics.triangle(dst,sizeof(out),&plane,sizeof(depth),all,d,e,f,0xD47809)
+  ret media.video.decode420(&planes[0],sizeof(planes),&out[0],sizeof(out),128,96,512)
+
+unsafe fn replay(op:int,path:str) -> int:
+  let q = MediaQueue{}
+  let dst = GuiSurface{addr:(&out[0]) as *char,width:128,height:96,pitch:512,bpp:32}
+  // Run a disabled host and a host declining the first request before queueing.
+  for mode = 0; mode < 2; mode++:
+    if media.fences.open(&q,mode*15,15) != 0: ret 1
+    elapsed:int = 0
+    first:int = 0
+    for k = 0; k < 11; k++:
+      for i = 0; i < len(out); i++: out[i] = 0x173451 as u32
+      let before = time.monotonic_ns()
+      let ticket = media.fences.reserve(&q,1,op,before/1000,1000000)
+      if ticket <= 0: ret 2
+      if mode == 1 && k == 0:
+        if media.fences.lookup(&q,ticket).path != op || media.fences.declined(&q,ticket,before/1000) != 0: ret 3
+      if media.fences.lookup(&q,ticket).path != MEDIA_SOFTWARE || software(op,&dst) != 0: ret 4
+      let after = time.monotonic_ns()
+      if media.fences.finish(&q,ticket,after/1000) != 1: ret 5
+      if k == 0: first = after-before
+      else: elapsed += after-before
+    say op," ",mode," ",first," ",elapsed/10
+    if media.fences.close(&q) != 0: ret 6
+    if mode == 0:
+      if io.write_all_bytes(path,dst.addr,sizeof(out)) != sizeof(out): ret 7
+    else:
+      let prev = io.file_open(path,"rb")
+      if prev == 0: ret 8
+      let n = io.file_read(prev,(&depth[0]) as *char,sizeof(depth))
+      io.file_close(prev)
+      if n != sizeof(depth): ret 9
+      for j = 0; j < len(out); j++:
+        if out[j] != depth[j]: ret 10
+  ret 0
+
+fn main() -> int:
+  unsafe:
+    for i = 0; i < len(src); i++: src[i] = ((0x654321+i*13579) & 0xFFFFFF) as u32
+    for i = 0; i < len(sprite); i++: sprite[i] = ((i << 24) | ((i*9867) & 0xFFFFFF)) as u32
+    for i = 0; i < len(planes); i++: planes[i] = ((i*53+i/127+7) & 255) as u8
+    if replay(MEDIA_COPY,"copy.rgb") != 0: ret 1
+    if replay(MEDIA_CURSOR,"cursor.rgb") != 0: ret 2
+    if replay(MEDIA_3D,"triangles.rgb") != 0: ret 3
+    if replay(MEDIA_VIDEO,"video.rgb") != 0: ret 4
+    ret 42

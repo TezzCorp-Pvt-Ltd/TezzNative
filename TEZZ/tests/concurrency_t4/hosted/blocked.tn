@@ -1,0 +1,40 @@
+import "task"
+import "io"
+import "core.atomic"
+
+fn read_one(fd:int) -> int:
+  if core.atomic.current_id() <= 0 || core.atomic.worker_id() != -1: ret -1
+  bytes:[char;1]
+  unsafe:
+    if io.pipe_read(fd, &bytes[0], 1) != 1: ret -2
+  ret bytes[0] as int
+
+async fn marker() -> int:
+  task.yield()
+  ret 42
+
+fn main() -> int:
+  let pipe = io.pipe_create()
+  if pipe.read_fd < 0 || pipe.write_fd < 0: ret 1
+  unsafe:
+    defer io.pipe_close_read(&pipe)
+    defer io.pipe_close_write(&pipe)
+    let blocked = offload(read_one(pipe.read_fd))
+    while blocked.status() == 0:
+      task.yield()
+    if blocked.status() != 1 || blocked.wait_timeout(5) != 0: ret 2
+    let queued = offload(read_one(pipe.read_fd))
+    if queued.status() != 0 || task.pending() != 1: ret 3
+    let m = marker()
+    if task.wait_timeout(m, 5000) != 1 || (await m) != 42: ret 4
+    if queued.cancel() != 1 || blocked.cancel() != 1 || blocked.wait_timeout(10) != 0: ret 5
+    // Cancellation cannot interrupt a blocking OS read. It must consume
+    // the first byte. The queued job must leave the second byte untouched.
+    if io.pipe_write(pipe.write_fd, "ab" as *char, 2) != 2: ret 6
+    let finished = await blocked
+    let skipped = await queued
+    if result_is_ok(finished) || result_error(finished) != -125: ret 7
+    if result_is_ok(skipped) || result_error(skipped) != -125: ret 8
+    let remaining = await offload(read_one(pipe.read_fd))
+    if !result_is_ok(remaining) || result_value(remaining) != 98: ret 9
+  ret task.shutdown()

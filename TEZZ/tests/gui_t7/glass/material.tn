@@ -1,0 +1,106 @@
+import "gui"
+import "gui.viewport"
+import "gui.glass"
+
+// Different pitched rows, extra guard words on both ends. The panel crosses
+// a rolling-sum strip boundary and covers a mix of coarse and fine detail.
+static let backdrop:[u32;3362]
+static let image:[u32;3250]
+static let tiles:[u32;3250]
+
+fn source(x:int,y:int) -> int:
+  let red = (x*23+y*19)%256
+  let green = (x*3+y*5)%256
+  let blue = ((x+y)%2)*255
+  ret (red << 16) | (green << 8) | blue
+
+// Independent per-channel convolution for the flat portion at y=14.
+// At this row the light material mixes 155/256 tint into a 13x13 mean.
+fn expected(x:int) -> int:
+  color:int = 0
+  for shift = 0; shift <= 16; shift += 8:
+    sum:int = 0
+    for row = 8; row <= 20; row++:
+      for col = x-6; col <= x+6; col++:
+        sum += (source(col,row) >> shift) & 255
+    let tint = (0xF4F9FF >> shift) & 255
+    let channel = ((sum+84)/169*101+tint*155+128)/256
+    color += channel << shift
+  ret color
+
+unsafe fn reject(src:*GuiSurface,dst:*GuiSurface,box:GuiPixelBox,g:GuiGlass) -> bool:
+  if gui.glass.paint(src,13439,dst,12992,box,box,g) >= 0: ret false
+  if gui.glass.paint(src,13440,dst,12991,box,box,g) >= 0: ret false
+  if gui.glass.paint(src,13440,src,13440,box,box,g) >= 0: ret false
+  let bad = dst[0]
+  bad.addr = (&backdrop[2]) as *char
+  if gui.glass.paint(src,13440,&bad,12992,box,box,g) >= 0: ret false
+  bad.addr = dst.addr
+  bad.pitch = 444
+  if gui.glass.paint(src,13440,&bad,12992,box,box,g) >= 0: ret false
+  bad.pitch = 449
+  if gui.glass.paint(src,13440,&bad,12992,box,box,g) >= 0: ret false
+  let outside = GuiPixelBox{x:111,w:2,h:28}
+  if gui.glass.paint(src,13440,dst,12992,box,outside,g) >= 0: ret false
+  let invalid = g
+  invalid.blur = 8
+  if gui.glass.paint(src,13440,dst,12992,box,box,invalid) >= 0: ret false
+  for i = 0; i < 3250; i++:
+    if image[i] as int != 0x211222: ret false
+  ret true
+
+fn main() -> int:
+  unsafe:
+    let s = GuiSurface{addr:(&backdrop[1]) as *char,width:112,height:28,pitch:480,bpp:32}
+    let d = GuiSurface{addr:(&image[1]) as *char,width:112,height:28,pitch:464,bpp:32}
+    let t = GuiSurface{addr:(&tiles[1]) as *char,width:112,height:28,pitch:464,bpp:32}
+    let box = GuiPixelBox{x:4,y:2,w:104,h:24}
+    let clip = GuiPixelBox{w:112,h:28}
+    let g = gui.glass.style(12,false,false,false)
+    if gui.glass.halo(g) != 6: ret 1
+    for i = 0; i < 3250; i++:
+      image[i] = 0x211222
+      tiles[i] = 0x211222
+    for y = 0; y < 28; y++:
+      for x = 0; x < 112; x++:
+        backdrop[1+y*120+x] = source(x,y) as u32
+    if !reject(&s,&d,box,g): ret 2
+    if gui.glass.paint(&s,13440,&d,12992,box,clip,g) != 0: ret 3
+    for x = 16; x <= 95; x++:
+      if image[1+14*116+x] as int != expected(x): ret 4
+    for n = 0; n < 4; n++:
+      let part = GuiPixelBox{x:56*(n%2),y:14*(n/2),w:56,h:14}
+      if gui.glass.paint(&s,13440,&t,12992,box,part,g) != 0: ret 5
+      if n == 0 && tiles[1+14*116+56] as int != 0x211222: ret 6
+    for j = 0; j < 3250; j++:
+      if image[j] != tiles[j]: ret 7
+      let row = (j-1)/116
+      let col = (j-1)%116
+      if j == 0 || col < 4 || col >= 108 || row < 2 || row >= 26:
+        if image[j] as int != 0x211222: ret 8
+    // A transparent rim bends the original backdrop towards the centre.
+    let flat = g
+    flat.bend = 0
+    if gui.glass.paint(&s,13440,&t,12992,box,clip,flat) < 0: ret 9
+    if tiles[1+3*116+40] == image[1+3*116+40]: ret 10
+    let solid = gui.glass.style(12,true,true,false)
+    if gui.glass.halo(solid) != 0: ret 11
+    if gui.glass.paint(&s,13440,&d,12992,box,clip,solid) < 0: ret 12
+    if image[1+14*116+30] != image[1+10*116+80]: ret 13
+    let hc = gui.glass.style(12,true,false,true)
+    if gui.glass.paint(&s,13440,&d,12992,box,clip,hc) < 0: ret 14
+    if image[1+14*116+30] != 0 || image[1+2*116+40] as int != 0xFFFFFF: ret 15
+    if image[1+2*116+4] as int != 0x211222: ret 16
+    let partial = image[1+5*116+7] as int
+    if partial == 0xFFFFFF || partial == source(7,5) || partial == 0x211222: ret 17
+    for y = 0; y < 28; y++:
+      for x = 0; x < 112; x++:
+        if backdrop[1+y*120+x] as int != source(x,y): ret 18
+    // Uniform extremes stress packed sums, edge clamping and legibility.
+    for mode = 0; mode <= 1; mode++:
+      let theme = gui.glass.style(25,mode == 1,false,false)
+      for i = 1; i <= 3360; i++:
+        backdrop[i] = (mode*0xFFFFFF) as u32
+      if gui.glass.paint(&s,13440,&d,12992,clip,clip,theme) < 0: ret 19
+      if gui.viewport.contrast(gui.glass.ink(theme),image[1+14*116+56] as int) < 4500: ret 20
+    ret 42

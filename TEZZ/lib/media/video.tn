@@ -1,0 +1,271 @@
+// Portable 8-bit progressive I420 and YUV4MPEG2. All byte counts and
+// strides include caller storage only. No allocations or host callbacks.
+
+enum VideoStatus:
+  VIDEO_INVALID = -1
+  VIDEO_CAPACITY = -2
+  VIDEO_CORRUPT = -3
+  VIDEO_UNSUPPORTED = -4
+  VIDEO_STALE = -5
+  VIDEO_END = -6
+  VIDEO_WAIT = 1
+  VIDEO_DISPLAY = 2
+  VIDEO_DROP = 3
+
+fn bytes420(width:int,height:int) -> int:
+  if width < 2 || width > 3840 || height < 2 || height > 2160: ret VIDEO_UNSUPPORTED
+  if (width & 1) != 0 || (height & 1) != 0: ret VIDEO_UNSUPPORTED
+  ret width*height*3/2
+
+fn _separate(a:int,n:int,b:int,m:int) -> bool:
+  // The desktop maps physical pages in the higher half. A negative
+  // signed address is valid there, but a range must never wrap to zero.
+  if a == 0 || b == 0 || n <= 0 || m <= 0: ret false
+  if a > 9223372036854775807-n || b > 9223372036854775807-m: ret false
+  if (a < 0 && a+n >= 0) || (b < 0 && b+m >= 0): ret false
+  ret a+n <= b || b+m <= a
+
+unsafe fn _validate(raw:*u8,bytes:int,rgb:*u32,capacity:int,width:int,height:int,pitch:int) -> int:
+  let n = bytes420(width,height)
+  if n < 0: ret n
+  if pitch < width*4 || pitch > 2147483647 || pitch%4 != 0 || (rgb as int)%4 != 0: ret VIDEO_INVALID
+  if bytes < n || capacity < pitch*height: ret VIDEO_CAPACITY
+  if !_separate(raw as int,n,rgb as int,pitch*height): ret VIDEO_INVALID
+  ret 0
+
+// BT.601 limited range, nearest chroma for each 2 x 2 block. Output
+// 0x00RRGGBB words, leaving row padding untouched. Check before writing.
+unsafe fn decode420(src:*u8,bytes:int,dst:*u32,capacity:int,width:int,height:int,pitch:int) -> int:
+  ret decode420_rows(src,bytes,dst,capacity,width,height,pitch,0,height)
+
+// Each call borrows the full planes, writing only [first, first+count).
+// A cooperative worker may yield or cancel between calls. Present only
+// complete frames and keep partially decoded storage private to the worker.
+unsafe fn decode420_rows(src:*u8,bytes:int,dst:*u32,capacity:int,width:int,height:int,pitch:int,first:int,count:int) -> int:
+  let ok = _validate(src,bytes,dst,capacity,width,height,pitch)
+  if ok != 0: ret ok
+  if first < 0 || first >= height || count < 1 || count > height-first: ret VIDEO_INVALID
+  // For all byte inputs the unbounded channel range after rounding is
+  // -277..534. Bias by 288 for a positive shift and one saturating lookup.
+  // Local storage keeps simultaneous calls independent.
+  clip:[u8;832]
+  for i = 0; i < 288; i++: clip[i] = 0 as u8
+  for i = 0; i < 256; i++: clip[i+288] = i as u8
+  for i = 544; i < 832; i++: clip[i] = 255 as u8
+  let area = width*height
+  for y = first; y < first+count; y++:
+    let row = y*(pitch/4)
+    let line = y*width
+    let uv = area+(y/2)*(width/2)
+    for x = 0; x < width; x += 2:
+      let d = (src[uv+(x>>1)] as int)-128
+      let e = (src[uv+area/4+(x>>1)] as int)-128
+      let bias = 288*256+128-298*16
+      let r = bias+409*e
+      let g = bias-100*d-208*e
+      let b = bias+516*d
+      for j = x; j < x+2; j++:
+        let luma = 298*(src[line+j] as int)
+        let red = clip[(luma+r)>>8] as int
+        let green = clip[(luma+g)>>8] as int
+        let blue = clip[(luma+b)>>8] as int
+        dst[row+j] = ((red<<16)|(green<<8)|blue) as u32
+  ret 0
+
+// Average unrounded chroma over the whole block and round only once.
+unsafe fn encode420(src:*u32,bytes:int,dst:*u8,capacity:int,width:int,height:int,pitch:int) -> int:
+  let ok = _validate(dst,capacity,src,bytes,width,height,pitch)
+  if ok != 0: ret ok
+  let area = width*height
+  for y = 0; y < height; y += 2:
+    for x = 0; x < width; x += 2:
+      cb:int = 0
+      cr:int = 0
+      for dy = 0; dy < 2; dy++:
+        let row = (y+dy)*(pitch/4)
+        for dx = 0; dx < 2; dx++:
+          let pixel = src[row+x+dx] as int
+          let r = (pixel >> 16)&255
+          let g = (pixel >> 8)&255
+          let b = pixel&255
+          dst[(y+dy)*width+x+dx] = (16+(66*r+129*g+25*b+128)/256) as u8
+          cb += 112*b-38*r-74*g
+          cr += 112*r-94*g-18*b
+      let uv = area+(y/2)*(width/2)+x/2
+      dst[uv] = ((131584+cb)/1024) as u8
+      dst[uv+area/4] = ((131584+cr)/1024) as u8
+  ret 0
+
+struct VideoFormat:
+  width:int
+  height:int
+  numerator:int
+  denominator:int
+
+struct VideoStream:
+  priv info:VideoFormat
+  priv header:int
+  priv count:int
+  priv stride:int
+
+fn _supported(f:VideoFormat) -> bool:
+  if bytes420(f.width,f.height) < 0: ret false
+  if f.denominator < 1 || f.denominator > 10000: ret false
+  ret f.numerator >= f.denominator && f.numerator <= f.denominator*240
+
+unsafe fn _literal(out:*u8,pos:int,text:str) -> int:
+  i:int = 0
+  while text[i] != 0 as char:
+    out[pos+i] = text[i] as u8
+    i += 1
+  ret pos+i
+
+unsafe fn _number(out:*u8,pos:int,n:int) -> int:
+  div:int = 1
+  while n/div >= 10: div *= 10
+  i:int = pos
+  while div > 0:
+    out[i] = (48+(n/div)%10) as u8
+    div = div/10
+    i += 1
+  ret i
+
+// Export the stream header once and append one independently encoded
+// packet per frame. Both return a byte count or a negative status.
+unsafe fn export_header(f:VideoFormat,out:*u8,capacity:int) -> int:
+  if !_supported(f): ret VIDEO_UNSUPPORTED
+  if out == 0: ret VIDEO_INVALID
+  scratch:[u8;80]
+  let data = &scratch[0]
+  i:int = _literal(data,0,"YUV4MPEG2 W")
+  i = _number(data,i,f.width)
+  i = _number(data,_literal(data,i," H"),f.height)
+  i = _number(data,_literal(data,i," F"),f.numerator)
+  i = _number(data,_literal(data,i,":"),f.denominator)
+  i = _literal(data,i," Ip A1:1 C420jpeg\n")
+  if i > capacity: ret VIDEO_CAPACITY
+  for k = 0; k < i; k++: out[k] = data[k]
+  ret i
+
+unsafe fn export_frame(f:VideoFormat,src:*u32,bytes:int,pitch:int,out:*u8,capacity:int) -> int:
+  if !_supported(f): ret VIDEO_UNSUPPORTED
+  let size = bytes420(f.width,f.height)+6
+  if out == 0: ret VIDEO_INVALID
+  if size > capacity: ret VIDEO_CAPACITY
+  if pitch < 0 || pitch > 2147483647 || !_separate(src as int,pitch*f.height,out as int,size): ret VIDEO_INVALID
+  let result = encode420(src,bytes,out+6,size-6,f.width,f.height,pitch)
+  if result != 0: ret result
+  _literal(out,0,"FRAME\n")
+  ret size
+
+unsafe fn _equal(data:*u8,first:int,last:int,value:str) -> bool:
+  for j = first; j < last; j++:
+    if value[j-first] == 0 as char || (value[j-first] as u8) != data[j]: ret false
+  ret value[last-first] == 0 as char
+
+unsafe fn _read(data:*u8,first:int,last:int) -> int:
+  if first >= last || last-first > 7: ret -1
+  n:int = 0
+  for j = first; j < last; j++:
+    let digit = (data[j] as int)-48
+    if digit < 0 || digit > 9: ret -1
+    n = 10*n+digit
+  ret n
+
+// Accept one bounded header plus total file length. Packets have the
+// six-byte FRAME marker and no frame tags. Validate each before decoding.
+unsafe fn demux(v:*VideoStream,src:*u8,available:int,total:int) -> int:
+  if v == 0: ret VIDEO_INVALID
+  *v = VideoStream{}
+  if src == 0 || available < 0 || total < available: ret VIDEO_INVALID
+  if available < 10 || !_equal(src,0,10,"YUV4MPEG2 "): ret VIDEO_CORRUPT
+  f:VideoFormat = VideoFormat{}
+  at:int = 10
+  flags:int = 0
+  while at < available && at < 256:
+    if src[at] == 10: break
+    if src[at] == 32:
+      at += 1
+      continue
+    let tag = src[at] as int
+    at += 1
+    let first = at
+    while at < available && at < 256 && src[at] != 10 && src[at] != 32:
+      if src[at] < 33 || src[at] > 126: ret VIDEO_CORRUPT
+      at += 1
+    if first == at: ret VIDEO_CORRUPT
+    bit:int = 0
+    if tag == 87:
+      bit = 1
+      f.width = _read(src,first,at)
+    else if tag == 72:
+      bit = 2
+      f.height = _read(src,first,at)
+    else if tag == 70:
+      bit = 4
+      colon:int = first
+      while colon < at && src[colon] != 58: colon += 1
+      f.numerator = _read(src,first,colon)
+      f.denominator = _read(src,colon+1,at)
+    else if tag == 73:
+      bit = 8
+      if !_equal(src,first,at,"p"): ret VIDEO_UNSUPPORTED
+    else if tag == 65:
+      bit = 16
+      if !_equal(src,first,at,"1:1") && !_equal(src,first,at,"0:0"): ret VIDEO_UNSUPPORTED
+    else if tag == 67:
+      bit = 32
+      if !_equal(src,first,at,"420jpeg") && !_equal(src,first,at,"420"): ret VIDEO_UNSUPPORTED
+    else if tag == 88:
+      if _equal(src,first,at,"YSCSS=420JPEG"): bit = 64
+      else if _equal(src,first,at,"COLORRANGE=LIMITED"): bit = 128
+      else: ret VIDEO_UNSUPPORTED
+    else: ret VIDEO_UNSUPPORTED
+    if (flags & bit) != 0: ret VIDEO_CORRUPT
+    flags = flags | bit
+  if at >= available || at >= 256 || (flags & 15) != 15: ret VIDEO_CORRUPT
+  if !_supported(f): ret VIDEO_UNSUPPORTED
+  let size = bytes420(f.width,f.height)+6
+  let payload = total-at-1
+  if payload < size || payload%size != 0: ret VIDEO_CORRUPT
+  if payload/size > 1000000000: ret VIDEO_UNSUPPORTED
+  *v = VideoStream{info:f,header:at+1,count:payload/size,stride:size}
+  ret 0
+
+fn format(v:VideoStream) -> VideoFormat:
+  ret v.info
+
+fn frames(v:VideoStream) -> int:
+  ret v.count
+
+fn packet_size(v:VideoStream) -> int:
+  ret v.stride
+
+fn offset(v:VideoStream,index:int) -> int:
+  if index < 0 || index >= v.count: ret VIDEO_END
+  ret v.header+index*v.stride
+
+// Return the floor of the exact rational timestamp. The count itself
+// denotes end-of-stream. Split the product to avoid cumulative rounding.
+fn time_us(v:VideoStream,index:int) -> int:
+  if index < 0 || index > v.count || v.count == 0: ret VIDEO_END
+  let ticks = index*v.info.denominator
+  let hz = v.info.numerator
+  ret (ticks/hz)*1000000+(ticks%hz)*1000000/hz
+
+fn seek(v:VideoStream,target_us:int) -> int:
+  if target_us < 0: ret VIDEO_INVALID
+  if target_us >= time_us(v,v.count): ret VIDEO_END
+  lo:int = 0
+  hi:int = v.count
+  while hi-lo > 1:
+    let mid = (hi+lo)/2
+    if time_us(v,mid) <= target_us: lo = mid
+    else: hi = mid
+  ret lo
+
+unsafe fn decode_frame(v:VideoStream,packet:*u8,bytes:int,dst:*u32,capacity:int,pitch:int) -> int:
+  if v.count == 0 || packet == 0: ret VIDEO_INVALID
+  if bytes != v.stride || !_equal(packet,0,6,"FRAME\n"): ret VIDEO_CORRUPT
+  if pitch < 0 || pitch > 2147483647 || !_separate(dst as int,pitch*v.info.height,packet as int,bytes): ret VIDEO_INVALID
+  ret decode420(packet+6,bytes-6,dst,capacity,v.info.width,v.info.height,pitch)

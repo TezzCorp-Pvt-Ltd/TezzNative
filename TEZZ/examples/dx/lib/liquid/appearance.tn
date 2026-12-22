@@ -1,0 +1,187 @@
+// The example owns two layers. Generate the wallpaper once per resize,
+// cache the glass when its material changes, and paint controls on top.
+import "gui"
+import "gui.viewport"
+import "gui.hd"
+import "gui.session"
+import "gui.glass"
+import "gui.glassux"
+import "gui.liquid"
+import "event"
+
+struct Appearance:
+  window:int
+  ux:GuiGlassUX
+  backdrop:GuiSurface
+  cache:GuiSurface
+  panel:GuiPixelBox
+  dpi:int
+  changed:bool
+  down:bool
+
+fn _ramp(a:int,b:int,level:int) -> int:
+  if level <= 0: ret a
+  if level >= 256: ret b
+  ret gui.glass._mix(a,b,level*level*(768-2*level)/65536)
+
+// The bright and dark bands make it possible to inspect both edge
+// refraction and the foreground contrast against the same background.
+unsafe fn _wallpaper(s:*GuiSurface) -> void:
+  let p = s.addr as *u32
+  for y = 0; y < s.height; y++:
+    let v = 900*y/s.height
+    for x = 0; x < s.width; x++:
+      let u = 1400*x/s.width
+      let a = v+(u-400)*(u-400)/1500-u/2
+      let b = v-(u-1050)*(u-1050)/2000+u/4
+      let c = v-(1400-u)*(1400-u)/2000
+      let fleck = ((x*31+y*47+(x*y)%71)%7)-3
+      tone:int = _ramp(0x112566,0x006396,u/5+v/4)
+      tone = _ramp(tone,0x57E4E7,270-(a+50)*(a+50)/390)
+      if a > -44:
+        tone = _ramp(tone,_ramp(0xAAF5FF,0x1652AA,(a+42)*3),(a+44)*64)
+        tone = _ramp(tone,0x0D194E,a*2)
+      if b > 30:
+        let pool = _ramp(0x241764,0x814CDA,(b-30)/2)
+        let edge = _ramp(0xF4BDF8,0x8D80FB,u/5)
+        tone = _ramp(tone,_ramp(edge,pool,(b-30)*2),b*3-90)
+      if c > 120:
+        let haze = _ramp(0x207DF3,0x30135D,(c-180)/2)
+        let ridge = _ramp(0x9FEBFC,0xFFA4D8,u/5)
+        tone = _ramp(tone,_ramp(ridge,haze,(c-120)*3),(c-120)*48)
+      if a > 130:
+        let inner = _ramp(0x494DF0,0x131341,(a-130)/2)
+        let rim = _ramp(0xB1A0FF,0x33DEE7,u/4)
+        tone = _ramp(tone,_ramp(rim,inner,(a-130)*4),(a-130)*48)
+      if fleck < 0: tone = gui.glass._mix(tone,0,0-fleck)
+      else: tone = gui.glass._mix(tone,0xFFFFFF,fleck)
+      p[y*(s.pitch/4)+x] = tone as u32
+
+unsafe fn _box(ui:*GuiSession,w:int,key:int,kind:int,label:str,v:*GuiViewport,x:int,y:int,width:int,height:int) -> int:
+  let b = gui.viewport.box(v,x,y,width,height)
+  if b.w <= 0 || b.h <= 0: ret -1
+  if ui.node(w,key).key == key: ret ui.place(w,key,b.x,b.y,b.w,b.h)
+  ret ui.add(w,key,kind,label,b.x,b.y,b.w,b.h)
+
+unsafe fn close(a:*Appearance,ui:*GuiSession) -> void:
+  if a.backdrop.addr != 0: free(a.backdrop.addr)
+  if a.cache.addr != 0: free(a.cache.addr)
+  if a.window > 0: ui.close_window(a.window)
+  *a = Appearance{}
+
+unsafe fn layout(a:*Appearance,ui:*GuiSession,width:int,height:int,dpi:int) -> int:
+  let v = gui.viewport.viewport(width,height,dpi)
+  if v.logical_width < 340 || v.logical_height < 340 || dpi > 224: ret -1
+  let bytes = width*height*4
+  let src = malloc(bytes)
+  if src == 0: ret -1
+  let cache = malloc(bytes)
+  if cache == 0:
+    free(src)
+    ret -1
+  if a.backdrop.addr != 0: free(a.backdrop.addr)
+  if a.cache.addr != 0: free(a.cache.addr)
+  a.backdrop = GuiSurface{addr:src,width:width,height:height,pitch:width*4,bpp:32}
+  a.cache = a.backdrop
+  a.cache.addr = cache
+  a.dpi = dpi
+  a.changed = true
+  a.down = false
+  if a.window == 0:
+    a.window = ui.open_window(width,height,"Appearance")
+  else:
+    ui.cancel(a.window)
+    a.ux = GuiGlassUX{}
+    gui.glassux.preferences(&a.ux,ui.node(a.window,5).checked,ui.node(a.window,4).checked,ui.node(a.window,6).checked)
+    if ui.resize(a.window,width,height) != 0: ret -2
+  let w = a.window
+  if w < 1: ret -3
+  let compact = v.logical_height < 440 || v.logical_width < 480
+  pane_w:int = 436
+  pane_h:int = 412
+  row:int = 54
+  pad:int = 28
+  heading:int = 26
+  first:int = 102
+  if compact:
+    pane_w = gui.glass._min(v.logical_width-20,396)
+    pane_h = 320
+    row = 44
+    pad = 15
+    heading = 12
+    first = 72
+  let x = (v.logical_width-pane_w)/2
+  let y = (v.logical_height-pane_h)/2
+  a.panel = gui.viewport.box(&v,x,y,pane_w,pane_h)
+  let left = x+pad
+  let tw = pane_w-2*pad
+  let inset = gui.viewport.pixels(15,dpi)*3/4*96/dpi
+  if _box(ui,w,1,GUI_LABEL,"Appearance",&v,left+inset,y+heading,tw-inset,36) != 0: ret -4
+  if _box(ui,w,2,GUI_LABEL,"Preview the look of your desktop.",&v,left+inset,y+heading+34,tw-inset,22) != 0: ret -5
+  if _box(ui,w,3,GUI_CHECK,"Dark mode",&v,left,y+first,tw,row) != 0: ret -6
+  if _box(ui,w,4,GUI_CHECK,"Reduce transparency",&v,left,y+first+row,tw,row) != 0: ret -7
+  if _box(ui,w,5,GUI_CHECK,"Reduce motion",&v,left,y+first+2*row,tw,row) != 0: ret -8
+  if _box(ui,w,6,GUI_CHECK,"High contrast",&v,left,y+first+3*row,tw,row) != 0: ret -9
+  let ay = y+pane_h-pad-48
+  let aw = (tw-8)/2
+  if _box(ui,w,7,GUI_BUTTON,"Reset",&v,left,ay,aw,48) != 0: ret -10
+  if _box(ui,w,8,GUI_BUTTON,"Done",&v,left+tw-aw,ay,aw,48) != 0: ret -11
+  _wallpaper(&a.backdrop)
+  ret 0
+
+// Return 1 when Done or Escape was invoked. Preferences only apply to
+// this window. Reset restores the default theme without reopening it.
+unsafe fn dispatch(a:*Appearance,ui:*GuiSession,e:GuiEvent,now:int) -> int:
+  let w = a.window
+  action:int = 0
+  if e.kind == TZ_EVENT_WINDOW && e.key == TZ_WINDOW_INPUT_CANCEL:
+    a.down = false
+    gui.glassux.cancel(&a.ux,ui,w,now)
+  else if e.kind == TZ_EVENT_KEY:
+    if e.key == 27: ret 1
+    if e.key == 9:
+      tab:int = GUI_TAB
+      if (e.mods & 1) != 0: tab = GUI_BACKTAB
+      gui.glassux.key(&a.ux,ui,w,tab,now)
+    if e.key == 13 || e.key == 32: action = gui.glassux.key(&a.ux,ui,w,GUI_ENTER,now)
+  else if e.kind == TZ_EVENT_BUTTON:
+    let down = (e.buttons & 1) != 0
+    if down && !a.down: gui.glassux.press(&a.ux,ui,w,e.x,e.y,now)
+    if !down && a.down: action = gui.glassux.release(&a.ux,ui,w,e.x,e.y,now)
+    a.down = down
+  else if e.kind == TZ_EVENT_POINTER:
+    gui.glassux.motion(&a.ux,ui,w,e.x,e.y,now)
+  if action == 8: ret 1
+  if action == 7:
+    for i = 3; i <= 6; i++:
+      if ui.node(w,i).checked: ui.invoke(w,i)
+    ui.focus(w,7)
+  if action >= 3 && action <= 7:
+    gui.glassux.preferences(&a.ux,ui.node(w,5).checked,ui.node(w,4).checked,ui.node(w,6).checked)
+    a.changed = true
+  ret 0
+
+unsafe fn draw(a:*Appearance,ui:*GuiSession,dst:*GuiSurface,now:int) -> int:
+  let w = a.window
+  let pending = gui.glassux.tick(&a.ux,ui,w,now)
+  if pending < 0: ret -1
+  let t = gui.liquid.theme(&a.ux,ui.node(w,3).checked,gui.viewport.pixels(32,a.dpi))
+  let bytes = a.cache.pitch*a.cache.height
+  let count = dst.pitch*dst.height
+  let box = a.panel
+  if a.changed:
+    let all = GuiPixelBox{w:a.cache.width,h:a.cache.height}
+    if gui.liquid.restore(&a.backdrop,bytes,&a.cache,bytes,all) != 0: ret -2
+    if gui.glass.paint(&a.backdrop,bytes,&a.cache,bytes,box,box,t.material) != 0: ret -3
+    if gui.liquid.restore(&a.cache,bytes,dst,count,all) != 0: ret -4
+    a.changed = false
+  else if gui.liquid.restore(&a.cache,bytes,dst,count,box) != 0: ret -5
+  for id = 1; id <= 8; id++:
+    role:int = GUI_TYPE_BODY
+    if id == 1: role = GUI_TYPE_TITLE
+    if id == 2: role = GUI_TYPE_CAPTION
+    if id >= 7: role = GUI_TYPE_ACTION
+    let typeface = gui.hd.style(role,a.dpi,100)
+    let r = gui.liquid.control(dst,count,box,ui,&a.ux,w,id,&t,typeface,id == 8,0 as str)
+    if r != 0: ret -10-id
+  ret pending

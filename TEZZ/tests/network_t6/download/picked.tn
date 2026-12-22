@@ -1,0 +1,70 @@
+import "core.download"
+import "core.picked"
+
+static let fs:FileSpace
+static let store:StreamStore
+static let job:Download
+static let request:[char;1280]
+static let batch:PickedBuffer
+static let buffered:int
+static let offset:int
+
+// One bounded input step per flush. No scoped writer pointer crosses the
+// callback boundary. Only the owner decides whether to publish this stage.
+fn buffer(ctx:*char,pos:int,src:*u8,n:int) -> int:
+  if pos != offset || n <= 0 || n > 256-buffered: ret -1
+  unsafe:
+    for i = 0; i < n; i++: batch.bytes[buffered+i] = src[i]
+  buffered += n
+  offset += n
+  ret n
+
+unsafe fn feed(p:*NetPolicy,wire:str) -> int:
+  ret core.download.download_feed(&job,p,wire as *u8,len(wire),0 as *char,buffer)
+
+unsafe fn save(grant:int,cap:int,previous:int) -> int:
+  offset = 0
+  buffered = 0
+  let p = core.endpoints.open_policy(NET_HOSTED)
+  let token = p.grant(3,NET_HTTPS,"files.test",443,"/bytes")
+  let s = FetchSpec{owner:3,token:token,protocol:NET_HTTPS,host:"files.test",port:443,path:"/bytes",max_bytes:cap}
+  let opened = core.picked.open_picked_writer(&fs,&store,3,grant)
+  if result_is_err(opened): ret -1
+  let writer = result_value(move(opened))
+  if core.download.download_begin(&job,&p,&s) != FETCH_CONNECT: ret -2
+  if core.download.download_request(&job,&p,&request[0],len(request)) <= 0: ret -3
+  if feed(&p,"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n100\r\n") != FETCH_MORE: ret -4
+  buf:[u8;256]
+  for i = 0; i < 256; i++: buf[i] = i as u8
+  if core.download.download_feed(&job,&p,&buf[0],256,0 as *char,buffer) != FETCH_MORE: ret -5
+  if buffered != 256 || writer.write(&batch,buffered) != 256: ret -6
+  buffered = 0
+  if core.files.file_stat(&fs,3,grant) != previous: ret -7
+  let event = feed(&p,"\r\n1\r\nX\r\n2\r\nYZ\r\n0\r\n\r\n")
+  if event < 0:
+    if offset != 256 || buffered != 0: ret -8
+    // Returning early drops the writer and aborts the invisible prefix.
+    ret event
+  if event != FETCH_COMPLETE || job.bytes != 259 || buffered != 3: ret -9
+  if writer.write(&batch,buffered) != buffered || writer.finish() != 0: ret -10
+  ret event
+
+fn main() -> int:
+  unsafe:
+    let grant = core.files.file_pick(&fs,3,1,"/bytes",FILE_READ|FILE_CREATE|FILE_REPLACE)
+    if grant <= 0 || core.streams.stream_limits(&store,0,7,0) != 0: ret 1
+    if save(grant,259,FILE_MISSING) != FETCH_COMPLETE: ret 2
+    let old = core.files.file_stat(&fs,3,grant)
+    if old <= 0 || save(grant,258,old) != FETCH_LIMIT: ret 3
+    if core.files.file_stat(&fs,3,grant) != old: ret 4
+    if core.transfer.restart_files(&fs,&store) != 0: ret 5
+    let valid = core.files.file_pick(&fs,3,1,"/bytes",FILE_READ)
+    let opened = core.picked.open_picked_reader(&fs,&store,3,valid)
+    if result_is_err(opened): ret 6
+    let reader = result_value(move(opened))
+    if reader.length() != 259 || reader.read(&batch,256) != 256: ret 7
+    for i = 0; i < 256; i++:
+      if batch.bytes[i] != i as u8: ret 8
+    if reader.read(&batch,256) != 3: ret 9
+    if batch.bytes[0] != 88 || batch.bytes[1] != 89 || batch.bytes[2] != 90: ret 10
+  ret 42

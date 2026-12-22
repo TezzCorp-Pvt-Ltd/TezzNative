@@ -1,5 +1,11 @@
 # TLS client contract
 
+The hosted [T6 fetch provider](TEZX_T6_NETWORKING.md#what-callers-can-use)
+separates the numeric peer selected by the resolver from the original host
+used for certificate verification. It preserves the configured TLS policy.
+Use the [loopback tests](../TEZZ/tests/network_t6/README.md) to check
+certificate rejection, address fallback and deadline handling.
+
 `tls.connect(host, port)` verifies the certificate chain and the requested DNS
 name or IP address. The secure default permits TLS 1.2 and newer. Windows uses
 Schannel and the Windows trust store; Linux uses OpenSSL and its default trust

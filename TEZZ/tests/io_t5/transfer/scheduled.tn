@@ -1,0 +1,53 @@
+import "core"
+
+static let fs:FileSpace
+static let store:StreamStore
+
+// Only integer tickets cross the wait. The owner checks the grant again
+// at delivery, even if the provider has already completed the request.
+fn io_wait(f:WorkFrame) -> WorkStep:
+  if f.pc == 0: ret WorkStep{op:STEP_WAIT,pc:1,key:1,timeout:20}
+  if f.signal != f.input: ret WorkStep{op:STEP_FAIL,value:STREAM_STALE}
+  ret WorkStep{op:STEP_RETURN,value:f.signal}
+
+fn main() -> int:
+  unsafe:
+    let initial = core.files.file_pick(&fs,2,1,"/input",FILE_CREATE)
+    let start = core.picked.open_picked_writer(&fs,&store,2,initial)
+    if result_is_err(start): ret 1
+    let writer = result_value(move(start))
+    let data = PickedBuffer{}
+    data.bytes[0] = 42
+    if writer.write(&data,4) != 4 || writer.finish() != 0: ret 2
+    if core.streams.stream_limits(&store,1,0,0) != 0: ret 3
+    let opened = core.concurrency.open_pool(3,0)
+    if result_is_err(opened): ret 4
+    let pool = result_value(move(opened))
+    for i = 0; i < 3; i++:
+      let grant = core.files.file_pick(&fs,2,1,"/input",FILE_READ)
+      let src = core.picked.open_picked_reader(&fs,&store,2,grant)
+      if result_is_err(src): ret 5
+      let reader = result_value(move(src))
+      data.bytes[0] = 91
+      let token = reader.submit(0,4)
+      if token < 1: ret 6
+      let waiter = pool.submit(LANE_BACKGROUND,0,token,io_wait)
+      if waiter < 1 || pool.run_one() != waiter || pool.status(waiter) != WORK_EVENT: ret 7
+      if pool.advance(5 + i * 5) != 0 || pool.run_one() != 0: ret 8
+      if reader.poll(token,&data) != STREAM_PENDING || data.bytes[0] != 91: ret 9
+      if i == 0:
+        if pool.cancel(waiter) != 1 || reader.cancel(token) != 0: ret 10
+        let cancelled = pool.join(waiter)
+        if result_is_ok(cancelled) || result_error(cancelled) != POOL_CANCELLED: ret 11
+        if core.streams.stream_pump(&store) != 0 || data.bytes[0] != 91: ret 12
+      else:
+        let completion = core.streams.stream_pump(&store)
+        if completion != token || pool.signal(1,completion) != 1 || pool.reset(1) != 0: ret 13
+        if i == 1 && core.files.file_revoke(&fs,2,grant) != 0: ret 14
+        if pool.run_one() != waiter: ret 15
+        let response = pool.join(waiter)
+        if result_is_err(response): ret 16
+        let count = reader.poll(result_value(response),&data)
+        if i == 1 && (count != FILE_STALE || data.bytes[0] != 91): ret 17
+        if i == 2 && (count != 1 || data.bytes[0] != 42): ret 18
+  ret 42

@@ -1,0 +1,95 @@
+import "gui.offscreen"
+import "gui"
+import "str"
+import "time"
+import "tzgui.testing"
+
+// Compare dirty reconstruction with a complete paint into an independent
+// surface, including a removed overlay, row padding and clip restoration.
+unsafe fn overlap() -> int:
+  a:[u32;2080]
+  b:[u32;2080]
+  let dirty = GuiSurface{addr:(&a[0]) as *char,width:64,height:32,pitch:260,bpp:32}
+  let clean = GuiSurface{addr:(&b[0]) as *char,width:64,height:32,pitch:260,bpp:32}
+  for i = 0; i < 2080; i++:
+    a[i] = 0x123456 as u32
+    b[i] = 0x654321 as u32
+  if gui.frames.open(&screen,2,64,32,0) != 0: ret 30
+  gui.gui_clip_set(&dirty,0,0,1,1)
+  defer gui.gui_clip_reset()
+  for step = 0; step < 3; step++:
+    let serial = step+1
+    count:int = 2
+    if step == 2: count = 1
+    if gui.frames.begin(&screen,serial,count,serial) != 0: ret 31
+    if gui.frames.item(&screen,serial,0,1,GUI_FRAME_LIST,0,1,64,30,13,0,"Long content","Row") != 0: ret 32
+    if count == 2 && gui.frames.item(&screen,serial,1,2,GUI_FRAME_PROGRESS,3+step*18,8,29,12,12,0,"50","Progress") != 0: ret 33
+    if gui.frames.submit(&screen,serial,serial) != 0: ret 34
+    if gui.offscreen.paint(&screen,&dirty,sizeof(a)-1,false) != GUI_FRAME_LIMIT: ret 35
+    if gui.offscreen.paint(&screen,&dirty,sizeof(a),false) != 0: ret 36
+    if gui.offscreen.paint(&screen,&clean,sizeof(b),true) != 0: ret 37
+    if gui.frames.present(&screen,serial,serial) != 0: ret 38
+    for i = 0; i < 2080; i++:
+      if i%65 == 64:
+        if a[i] != 0x123456 as u32 || b[i] != 0x654321 as u32: ret 39
+      else if a[i] != b[i]: ret 40
+  gui.gui_surface_fill(&dirty,0,0,64,32,0x119922)
+  if a[0] != 0x119922 as u32 || a[1] != b[1]: ret 41
+  ret gui.frames.close(&screen)
+
+unsafe fn describe(n:GuiNode) -> void:
+  say "node ",n.key," ",n.role," ",n.x," ",n.y," ",n.width," ",n.height," ",n.focused as int," ",n.checked as int," ",(&n.name[0]) as str
+
+unsafe fn replay(width:int,height:int,dpi:int,first:int,path:str) -> int:
+  let ui = gui.session.create()
+  let view = gui.viewport.viewport(width,height,dpi)
+  let w = arrange(&ui,&view)
+  if w <= 0 || gui.frames.open(&screen,2,width,height,0) != 0: ret 19
+  let bytes = width*height*4
+  let pixels = malloc(bytes)
+  if pixels == 0: ret 20
+  defer free(pixels)
+  let dst = GuiSurface{addr:pixels,width:width,height:height,pitch:width*4,bpp:32}
+  say "view ",width," ",height," ",dpi," ",bytes," ",sizeof(screen)+sizeof(ui)+sizeof(editor)
+  for step = 0; step < 2; step++:
+    let serial = first+step
+    let start = time.monotonic_ns()
+    if start < 0: ret 21
+    let status = interact(&ui,w,step)
+    if status != 0: ret status
+    let staged = stage(&ui,w,dpi,serial,start/1000)
+    if staged != 0: ret staged
+    let submit = time.monotonic_ns()
+    if gui.frames.submit(&screen,serial,submit/1000) != 0: ret 22
+    if gui.offscreen.paint(&screen,&dst,bytes,false) != 0: ret 23
+    let ready = time.monotonic_ns()
+    if gui.frames.present(&screen,serial,ready/1000) != 0: ret 24
+    let stats = gui.frames.stats(&screen)
+    if stats.input_to_submit_us != submit/1000-start/1000 || stats.submit_to_present_us != ready/1000-submit/1000: ret 25
+    say "frame ",step," ",submit-start," ",ready-submit," ",stats.pixels," ",stats.hits
+    describe(ui.root(w))
+    for i = 0; i < 6; i++:
+      describe(ui.child(w,0,i))
+  if tzgui.testing.screenshot_write(&dst,path) != 0: ret 26
+  if gui.gui_surface_fill(&dst,0,0,width,height,0) != 0: ret 27
+  if gui.offscreen.paint(&screen,&dst,bytes,true) != 0: ret 28
+  let reference = str.str_cat3(path,".full","")
+  if reference == 0: ret 29
+  defer free(reference)
+  if tzgui.testing.screenshot_write(&dst,reference) != 0: ret 29
+  if gui.frames.close(&screen) != 0 || ui.close_window(w) != 0: ret 43
+  ret 0
+
+fn main() -> int:
+  unsafe:
+    if gui.viewport.contrast(0x162F49,0xF0F6FA) < 4500 || gui.viewport.contrast(0xFFFFFF,0x006354) < 4500: ret 44
+    if gui.viewport.contrast(0x64788D,0xF0F6FA) < 3000 || gui.viewport.contrast(0x0052AE,0xF0F6FA) < 3000: ret 45
+    let ov = overlap()
+    if ov != 0: ret ov
+    let a = replay(1366,768,96,4,"desktop.ppm")
+    if a != 0: ret a
+    let b = replay(480,360,96,6,"compact.ppm")
+    if b != 0: ret b
+    let c = replay(1366,768,144,8,"scaled.ppm")
+    if c != 0: ret c
+    ret replay(801,601,120,10,"fractional.ppm")

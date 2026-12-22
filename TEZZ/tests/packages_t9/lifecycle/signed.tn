@@ -1,0 +1,141 @@
+// Test real TEZ2 packages in an ephemeral, owner-scoped TEZZFS home.
+// The bridge uses the same public grant renderer and verifier as Build 100.
+import "vfs"
+import "native_store"
+import "proc"
+import "service_supervisor"
+import "tezzfs_data"
+import "user_space"
+
+extern fn package_bridge(op:int,data:int,bytes:int,metadata:int,owner:int,device_right:int) -> int
+extern fn read_fixture(index:int,upgrade:int,dst:int,capacity:int,corrupt:int) -> int
+extern fn bridge_result() -> int
+extern fn report_fixture() -> int
+extern fn task_event(event:int) -> int
+
+static let staging:[u8;262144]
+
+fn verify(op:int,data:int,bytes:int,metadata:int) -> int:
+    device:int = 0
+    if proc.can_device(): device = 1
+    ret package_bridge(op,data,bytes,metadata,proc.uid(),device)
+
+fn write_fixture(path:str,index:int,upgrade:int,corrupt:int) -> bool:
+    unsafe:
+        ptr:int = (&staging[0]) as int
+        n:int = read_fixture(index,upgrade,ptr,sizeof(staging),corrupt)
+        ret n > 0 && vfs.replace_bytes(path,ptr,n) == n
+
+fn stage(index:int,upgrade:int,corrupt:int) -> bool:
+    ret write_fixture("/home/app.tez",index,upgrade,corrupt)
+
+fn act(op:int,name:str) -> int:
+    native_store.action(op,name)
+    ret native_store.code()
+
+fn release(name:str,expected:str) -> bool:
+    // Code 1 alone also covers an entry available for removal after a
+    // failed verification. Always require the verified version string.
+    ret user_space.same(native_store.action(11,name),expected) && native_store.code() == 1
+
+fn install(index:int,upgrade:int) -> bool:
+    ret stage(index,upgrade,0) && act(1,"/home/app.tez") == 0
+
+fn command(op:str,ms:int) -> bool:
+    service_supervisor.command(op,"local.reminder",ms)
+    ret service_supervisor.code() == 0
+
+fn poll(ms:int,phase:int) -> bool:
+    if service_supervisor.tick(ms) != 0: ret false
+    if service_supervisor.pid("local.reminder") != task_event(0): ret false
+    ret service_supervisor.health("local.reminder") == phase
+
+// Fault injection below the VFS access boundary. Normal callers cannot
+// write into either protected slot. Leave each selector untouched.
+fn inject(path:str,upgrade:int,corrupt:int) -> bool:
+    if !tezzfs_data.store_scope(true): ret false
+    written:bool = write_fixture(path,0,upgrade,corrupt)
+    if !tezzfs_data.store_scope(false): ret false
+    ret written
+
+fn revalidate(id:str) -> bool:
+    current:str = "/Users/alex/.tezz-apps/B/local.calculator"
+    prior:str = "/Users/alex/.tezz-apps/A/local.calculator"
+    before:int = native_store.revision()
+    if vfs.open(current) >= 0 || vfs.vfs_remove(prior) >= 0: ret false
+    // A damaged resource in the active generation cannot authorize launch
+    // or trigger silent selection of a different release.
+    if !inject(current,1,2) || act(13,id) >= 0 || bridge_result() != -1: ret false
+    if !inject(current,1,0) || !release(id,"1.0.1"): ret false
+    // Even a valid signature cannot substitute a different generation for
+    // the exact selector approved by the owner.
+    if !inject(prior,1,0) || act(12,id) >= 0 || bridge_result() != 0: ret false
+    if !inject(prior,0,0) || native_store.revision() != before: ret false
+    ret release(id,"1.0.1")
+
+fn application(index:int,id:str) -> int:
+    if !stage(index,0,1) || act(1,"/home/app.tez") >= 0 || bridge_result() != -1: ret 1
+    if native_store.exists(id) || !install(index,0) || !release(id,"1.0.0"): ret 2
+    if act(13,id) <= 0 || act(12,id) >= 0 || act(1,"/home/app.tez") >= 0: ret 3
+    if !stage(index,1,2) || act(1,"/home/app.tez") >= 0 || bridge_result() != -1: ret 4
+    if !release(id,"1.0.0") || !install(index,1) || vfs.mount_home() != 1: ret 5
+    if !release(id,"1.0.1") || act(13,id) <= 0 || install(index,0): ret 6
+    if index == 0 && !revalidate(id): ret 11
+    if !release(id,"1.0.1") || act(12,id) != 0 || vfs.mount_home() != 1: ret 7
+    if !release(id,"1.0.0") || act(13,id) <= 0 || install(index,1): ret 8
+    // The previous slot can be restored only by another explicit selection.
+    if !release(id,"1.0.0") || act(12,id) != 0 || !release(id,"1.0.1"): ret 9
+    if act(3,id) != 0 || native_store.exists(id) || act(13,id) >= 0: ret 10
+    ret 0
+
+fn service() -> int:
+    id:str = "local.reminder"
+    if !install(1,0) || !release(id,"1.0.0") || act(13,id) >= 0: ret 1
+    if !poll(0,0) || service_supervisor.enabled(id) || !command("run-service",1): ret 2
+    task_event(1)
+    if !poll(100,2) || !command("stop-service",101) || !poll(200,0): ret 3
+    if !command("enable",201) || service_supervisor.logout() != 0: ret 4
+    if vfs.mount_home() != 1 || !poll(0,1) || !service_supervisor.enabled(id): ret 5
+    // An upgrade retires the running instance and invalidates the previous
+    // login consent. Review the new generation independently.
+    if !install(1,1) || !poll(100,0) || service_supervisor.enabled(id): ret 6
+    if !release(id,"1.0.1") || !command("enable",101): ret 7
+    if !poll(10100,1) || !poll(10200,3) || !poll(11100,3) || !poll(11200,1): ret 8
+    task_event(1)
+    if !poll(11300,2): ret 9
+    task_event(2)
+    if !poll(11400,3) || !poll(15300,3) || !poll(15400,1): ret 10
+    task_event(-3)
+    if !poll(15500,4) || !poll(80000,4) || service_supervisor.retries(id) != 2: ret 11
+    // Exhausting the restart budget never selects older application bytes.
+    if !release(id,"1.0.1") || act(12,id) != 0 || !release(id,"1.0.0"): ret 12
+    if !poll(80100,0) || service_supervisor.enabled(id) || service_supervisor.logout() != 0: ret 13
+    if vfs.mount_home() != 1 || !poll(0,0) || service_supervisor.enabled(id): ret 14
+    if !command("enable",1) || !command("disable",2) || !poll(100,0): ret 15
+    if service_supervisor.logout() != 0 || vfs.mount_home() != 1 || !poll(0,0): ret 16
+    if !command("enable",1) || act(3,id) != 0 || !poll(100,0): ret 17
+    if native_store.exists(id) || service_supervisor.enabled(id) || command("run-service",101): ret 18
+    ret 0
+
+fn main() -> int:
+    if vfs.init() != 0 || tezzfs_data.provision("/data/alex","alex","TZ20030","us") != 0: ret 1
+    if vfs.mount_home() != 1 || native_store.bind(verify) != 0 || !native_store.services(): ret 2
+    note:str = "/home/alex/Documents/retain.txt"
+    if vfs.vfs_write_file(note,"owner data") != 10 || vfs.add_account("nova") != 1001: ret 3
+    other:int = proc.new_session(1001)
+    if other < 3 || proc.activate(other) != 2 || proc.uid() != 1001: ret 4
+    // Same packages, different profile. All real publisher grants name UID 1000.
+    for i = 0; i < 3; i += 1:
+        if !stage(i,0,0) || act(1,"/home/app.tez") >= 0 || bridge_result() != -2: ret 5
+    if native_store.revision() != 0 || command("enable",0): ret 6
+    if proc.activate(2) != other || proc.uid() != 1000: ret 7
+    if vfs.mount_home() != -3 || proc.retire(other) != 0: ret 8
+    rc:int = application(0,"local.calculator")
+    if rc != 0: ret 10+rc
+    rc = application(2,"local.textfind")
+    if rc != 0: ret 30+rc
+    rc = service()
+    if rc != 0: ret 50+rc
+    if vfs.mount_home() != 1 || !user_space.same(vfs.vfs_read_file(note),"owner data"): ret 70
+    if !user_space.same(native_store.entry(0),"") || vfs.writer_busy() != 0: ret 71
+    ret report_fixture()

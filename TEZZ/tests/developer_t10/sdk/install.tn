@@ -1,0 +1,33 @@
+// Private development host. The VFS and store operate only on RAM.
+import "vfs"
+import "native_store"
+import "proc"
+import "tezzfs_data"
+import "user_space"
+
+extern fn package_bridge(op:int,data:int,bytes:int,metadata:int,owner:int,device_right:int) -> int
+extern fn read_candidate(dst:int,capacity:int) -> int
+extern fn expected_id() -> str
+
+static let staging:[u8;262144]
+
+fn verify(op:int,data:int,bytes:int,metadata:int) -> int:
+  if op == 1: ret -6
+  ret package_bridge(op,data,bytes,metadata,proc.uid(),0)
+
+fn main() -> int:
+  if vfs.init() != 0 || tezzfs_data.provision("/data/alex","alex","TZ20030","us") != 0: ret 1
+  if vfs.mount_home() != 1 || proc.uid() != 1000 || native_store.bind(verify) != 0: ret 2
+  unsafe:
+    let ptr = (&staging[0]) as int
+    let n = read_candidate(ptr,sizeof(staging))
+    if n < 204 || vfs.replace_bytes("/home/app.tez",ptr,n) != n: ret 3
+  native_store.action(1,"/home/app.tez")
+  if native_store.code() != 0: ret 4
+  if vfs.mount_home() != 1: ret 5
+  let name = expected_id()
+  if !native_store.exists(name): ret 6
+  if !user_space.same(native_store.action(11,name),"1.0.0") || native_store.code() != 1: ret 7
+  native_store.action(3,name)
+  if native_store.code() != 0 || vfs.mount_home() != 1 || native_store.exists(name): ret 8
+  ret 0

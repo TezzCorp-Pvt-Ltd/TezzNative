@@ -689,10 +689,15 @@ The gate covers:
 Expected summary:
 
 ```text
-DX_SUMMARY passed=25 failed=0
+DX_SUMMARY passed=49 failed=0
 ```
 
 ## Diagnostics Contract
+
+For private TEZX projects, use the [T10 profile guide](../TEZZ/tests/developer_t10/editor/README.md)
+to select the services version, operation providers, application role and rights.
+The [SDK walkthrough](../TEZZ/tests/developer_t10/sdk/README.md) covers a clean
+project, an intentional fault, symbols and disposable installation.
 
 Compiler errors should include:
 
@@ -708,6 +713,11 @@ Snapshot tests should match stable substrings instead of absolute local paths.
 
 `tezzc fmt` must be idempotent. Running it twice on the same file should produce
 the same bytes. Formatter fixtures live under `TEZZ/tests/conformance/dx/fmt`.
+
+When a declaration references an imported record, run
+`tezzc fmt file.tn --with-imports` inside the trusted project. This resolves
+imports when parsing the original and reformatted source. Only the named file
+is formatted. Combine with `--check` for a read-only check.
 
 The compiler accepts two or four spaces per block level, and it accepts
 consistently used literal tabs. Lines in the same block align at the same

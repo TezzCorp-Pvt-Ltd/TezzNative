@@ -1,0 +1,532 @@
+// Disposable single-owner namespace. All handles belong to one FileSpace.
+// The trusted provider supplies who and authorizes picks. A path by itself
+// grants nothing. File object numbers are private backing-store indices.
+import "str.utf8"
+
+enum FileRight:
+  FILE_READ = 1
+  FILE_CREATE = 2
+  FILE_REPLACE = 4
+  FILE_DIRECTORY = 8
+  FILE_DELETE = 16
+
+enum FileError:
+  FILE_INVALID = -1
+  FILE_MISSING = -2
+  FILE_DENIED = -3
+  FILE_STALE = -4
+  FILE_FULL = -5
+  FILE_OFFLINE = -6
+  FILE_CONFLICT = -7
+  FILE_DIFFERENT_VOLUME = -8
+  FILE_BUSY = -9
+
+enum FileKind:
+  FILE_REGULAR = 1
+  FILE_FOLDER = 2
+
+struct FilePath:
+  bytes:[char;96]
+  length:int
+
+struct FileInfo:
+  id:int
+  volume:int
+  version:int
+  kind:int
+  path:FilePath
+
+struct FileCursor:
+  priv grant:int
+  priv change:int
+  priv index:int
+
+struct FilePick:
+  priv ticket:int
+  priv owner:int
+  priv rights:int
+  priv volume:int
+  priv parent:int
+  priv path:FilePath
+  priv version:int
+
+struct FileBorrow:
+  priv ticket:int
+  priv grant:int
+  priv id:int
+  priv version:int
+
+enum FileState:
+  FILE_FREE = 0
+  FILE_VISIBLE
+  FILE_STAGING
+  FILE_TRASHED
+  FILE_RETIRED
+
+struct FileNode:
+  priv state:int
+  priv info:FileInfo
+  priv parent:int
+  priv stage:int
+  priv grant:int
+  priv readers:int
+  priv trash_owner:int
+  priv trash_token:int
+
+struct FileSpace:
+  priv serial:int
+  priv offline:[bool;2]
+  priv changes:[int;2]
+  priv nodes:[FileNode;16]
+  priv picks:[FilePick;24]
+  priv readers:[FileBorrow;16]
+
+// Reject aliases and malformed UTF-8 before copying or resolving any component.
+// The caller owns readable input up to its terminator or the 96-byte bound.
+fn file_path_length(path:str) -> int:
+  if path == 0 || path[0] != 47 as char: ret FILE_INVALID
+  start:int = 1
+  for i = 1; i < 96; i++:
+    let b = path[i] as u8 as int
+    if b == 0 || b == 47:
+      if i == 1 && b == 0: ret 1
+      if i == start: ret FILE_INVALID
+      if path[start] == 46 as char:
+        if i == start+1 || (i == start+2 && path[start+1] == 46 as char): ret FILE_INVALID
+      if b == 0:
+        if str.utf8.count(path,i) < 0: ret FILE_INVALID
+        ret i
+      start = i + 1
+    else if b < 32 || b == 127 || b == 92 || b == 58: ret FILE_INVALID
+  ret FILE_INVALID
+
+unsafe fn _file_equal(a:*FilePath,b:*FilePath) -> bool:
+  if a.length != b.length: ret false
+  for i = 0; i < a.length; i++:
+    if a.bytes[i] != b.bytes[i]: ret false
+  ret true
+
+unsafe fn _file_find(fs:*FileSpace,volume:int,path:*FilePath) -> int:
+  for i = 0; i < len(fs.nodes); i++:
+    let item = &fs.nodes[i]
+    if item.state == FILE_VISIBLE && item.info.volume == volume && _file_equal(&item.info.path,path): ret i+1
+  ret 0
+
+unsafe fn _file_free(fs:*FileSpace) -> int:
+  for i = 0; i < len(fs.nodes); i++:
+    if fs.nodes[i].state == FILE_FREE: ret i+1
+  ret FILE_FULL
+
+// Trusted backing store only. Never reclaim a retired object until all
+// readers have closed. Invalid object numbers are never eligible either.
+unsafe fn file_retained(fs:*FileSpace,id:int) -> bool:
+  if id < 1 || id > len(fs.nodes): ret true
+  ret fs.nodes[id-1].state != FILE_FREE
+
+unsafe fn _file_issue(fs:*FileSpace) -> int:
+  if fs.serial == 9223372036854775807: ret FILE_FULL
+  fs.serial += 1
+  ret fs.serial
+
+// Only the picker runs this operation after approval. A grant is exact,
+// including the observed version (zero for a missing name or volume root).
+unsafe fn file_pick(fs:*FileSpace,who:int,volume:int,path:str,rights:int) -> int:
+  if who <= 0 || volume < 1 || volume > 2 || rights < 1 || rights > 31: ret FILE_INVALID
+  if fs.offline[volume-1]: ret FILE_OFFLINE
+  let size = file_path_length(path)
+  if size < 0: ret size
+  if (rights & FILE_DIRECTORY) != 0 && rights != FILE_DIRECTORY: ret FILE_INVALID
+  if size == 1 && rights != FILE_DIRECTORY: ret FILE_DENIED
+  let name = FilePath{}
+  parent:int = 0
+  for i = 0; i < size; i++:
+    if i != 0 && path[i] == 47 as char:
+      name.length = i
+      parent = _file_find(fs,volume,&name)
+      if parent == 0 || fs.nodes[parent-1].info.kind != FILE_FOLDER: ret FILE_MISSING
+    name.bytes[i] = path[i]
+  name.length = size
+  let id = _file_find(fs,volume,&name)
+  version:int = 0
+  if id != 0:
+    let meta = &fs.nodes[id-1].info
+    if (meta.kind == FILE_FOLDER) != (rights == FILE_DIRECTORY): ret FILE_DENIED
+    version = meta.version
+  else if rights == FILE_DIRECTORY && size != 1: ret FILE_MISSING
+  for i = 0; i < len(fs.picks); i++:
+    let g = &fs.picks[i]
+    if g.ticket != 0: continue
+    let ticket = _file_issue(fs)
+    if ticket < 0: ret ticket
+    g.ticket = ticket
+    g.owner = who
+    g.volume = volume
+    g.parent = parent
+    g.path = name
+    g.version = version
+    g.rights = rights
+    ret ticket
+  ret FILE_FULL
+
+unsafe fn _file_grant(fs:*FileSpace,who:int,grant:int,rights:int) -> int:
+  if grant <= 0: ret FILE_STALE
+  for i = 0; i < len(fs.picks); i++:
+    let g = &fs.picks[i]
+    if g.ticket != grant: continue
+    if g.owner != who || (g.rights & rights) != rights: ret FILE_DENIED
+    if fs.offline[g.volume-1]: ret FILE_OFFLINE
+    ret i
+  ret FILE_STALE
+
+unsafe fn _file_current(fs:*FileSpace,g:*FilePick) -> int:
+  let id = _file_find(fs,g.volume,&g.path)
+  if id == 0:
+    if g.version != 0: ret FILE_STALE
+    ret 0
+  if fs.nodes[id-1].info.version != g.version: ret FILE_CONFLICT
+  ret id
+
+unsafe fn file_access(fs:*FileSpace,who:int,grant:int,right:int) -> int:
+  let index = _file_grant(fs,who,grant,right)
+  if index < 0: ret index
+  let id = _file_current(fs,&fs.picks[index])
+  if id < 0: ret id
+  ret 0
+
+unsafe fn file_volume(fs:*FileSpace,who:int,grant:int) -> int:
+  let index = _file_grant(fs,who,grant,0)
+  if index < 0: ret index
+  ret fs.picks[index].volume
+
+// Capture a destination version before a delayed rename. The same grant
+// can rebind to its own later publication, unlike a stale foreign pick.
+unsafe fn file_stamp(fs:*FileSpace,who:int,grant:int) -> int:
+  let index = _file_grant(fs,who,grant,0)
+  if index < 0: ret index
+  let g = &fs.picks[index]
+  if (g.rights & (FILE_CREATE | FILE_REPLACE)) == 0: ret FILE_DENIED
+  let id = _file_current(fs,g)
+  if id < 0: ret id
+  ret g.version
+
+// Read-free final check for a just-published destination. A grant issued
+// after that publication cannot be substituted to authorize source removal.
+unsafe fn file_matches(fs:*FileSpace,who:int,grant:int,id:int) -> bool:
+  if id < 1 || id > len(fs.nodes): ret false
+  let index = _file_grant(fs,who,grant,0)
+  if index < 0: ret false
+  let g = &fs.picks[index]
+  ret g.version > grant && _file_current(fs,g) == id
+
+unsafe fn file_stat(fs:*FileSpace,who:int,grant:int) -> int:
+  let index = _file_grant(fs,who,grant,0)
+  if index < 0: ret index
+  let g = &fs.picks[index]
+  if (g.rights & (FILE_READ | FILE_REPLACE | FILE_DIRECTORY)) == 0: ret FILE_DENIED
+  let id = _file_current(fs,g)
+  if id == 0: ret FILE_MISSING
+  ret id
+
+unsafe fn file_metadata(fs:*FileSpace,who:int,grant:int,dst:*FileInfo) -> int:
+  let id = file_stat(fs,who,grant)
+  if id <= 0: ret id
+  *dst = fs.nodes[id-1].info
+  ret 0
+
+unsafe fn file_open(fs:*FileSpace,who:int,grant:int) -> int:
+  let index = _file_grant(fs,who,grant,FILE_READ)
+  if index < 0: ret index
+  let id = file_stat(fs,who,grant)
+  if id <= 0: ret id
+  for i = 0; i < len(fs.readers); i++:
+    let r = &fs.readers[i]
+    if r.ticket != 0: continue
+    let ticket = _file_issue(fs)
+    if ticket < 0: ret ticket
+    r.ticket = ticket
+    r.grant = grant
+    r.id = id
+    r.version = fs.nodes[id-1].info.version
+    fs.nodes[id-1].readers += 1
+    ret ticket
+  ret FILE_FULL
+
+// A reader pins the original immutable bytes, even across unlink. Checking
+// for removal additionally requires that the original name still matches.
+unsafe fn _file_reader(fs:*FileSpace,who:int,reader:int,rights:int,current:bool) -> int:
+  if reader <= 0: ret FILE_STALE
+  for i = 0; i < len(fs.readers); i++:
+    let r = &fs.readers[i]
+    if r.ticket != reader: continue
+    let index = _file_grant(fs,who,r.grant,rights)
+    if index < 0: ret index
+    if current:
+      if fs.nodes[r.id-1].info.version != r.version: ret FILE_STALE
+      if _file_current(fs,&fs.picks[index]) != r.id: ret FILE_STALE
+    ret i
+  ret FILE_STALE
+
+unsafe fn file_reader(fs:*FileSpace,who:int,reader:int) -> int:
+  let index = _file_reader(fs,who,reader,FILE_READ,false)
+  if index < 0: ret index
+  ret fs.readers[index].id
+
+unsafe fn file_check(fs:*FileSpace,who:int,reader:int) -> int:
+  let index = _file_reader(fs,who,reader,FILE_READ,true)
+  if index < 0: ret index
+  ret fs.readers[index].id
+
+unsafe fn _file_release(fs:*FileSpace,r:*FileBorrow) -> void:
+  let item = &fs.nodes[r.id-1]
+  item.readers -= 1
+  if item.state == FILE_RETIRED && item.readers == 0: item.state = FILE_FREE
+  r.ticket = 0
+
+unsafe fn file_close(fs:*FileSpace,who:int,reader:int) -> int:
+  let index = _file_reader(fs,who,reader,0,false)
+  if index < 0: ret index
+  _file_release(fs,&fs.readers[index])
+  ret 0
+
+unsafe fn _file_drop(item:*FileNode) -> void:
+  item.state = FILE_FREE
+  if item.readers != 0: item.state = FILE_RETIRED
+
+unsafe fn _file_destination(fs:*FileSpace,g:*FilePick) -> int:
+  let id = _file_current(fs,g)
+  if id < 0: ret id
+  if id == 0:
+    if (g.rights & FILE_CREATE) == 0: ret FILE_DENIED
+  else:
+    if fs.nodes[id-1].info.kind != FILE_REGULAR: ret FILE_DENIED
+    if (g.rights & FILE_REPLACE) == 0: ret FILE_DENIED
+  ret id
+
+// Reserve a private temporary object. The caller must clear this backing
+// slot before writing, verify the result and flush it before publishing.
+unsafe fn file_stage(fs:*FileSpace,who:int,grant:int) -> int:
+  let index = _file_grant(fs,who,grant,0)
+  if index < 0: ret index
+  let g = &fs.picks[index]
+  let old = _file_destination(fs,g)
+  if old < 0: ret old
+  for i = 0; i < len(fs.nodes); i++:
+    if fs.nodes[i].state == FILE_STAGING && fs.nodes[i].grant == grant: ret FILE_BUSY
+  let id = _file_free(fs)
+  if id < 0: ret id
+  let stage = _file_issue(fs)
+  if stage < 0: ret stage
+  let item = &fs.nodes[id-1]
+  item.state = FILE_STAGING
+  item.info.volume = g.volume
+  item.info.version = g.version
+  item.stage = stage
+  item.grant = grant
+  ret stage
+
+unsafe fn _file_stage(fs:*FileSpace,who:int,stage:int,current:bool) -> int:
+  for i = 0; i < len(fs.nodes); i++:
+    let item = &fs.nodes[i]
+    if item.state != FILE_STAGING || item.stage != stage: continue
+    let index = _file_grant(fs,who,item.grant,0)
+    if index < 0: ret index
+    if current:
+      if item.info.version != fs.picks[index].version: ret FILE_CONFLICT
+      let old = _file_destination(fs,&fs.picks[index])
+      if old < 0: ret old
+    ret i+1
+  ret FILE_STALE
+
+unsafe fn file_staged(fs:*FileSpace,who:int,stage:int) -> int:
+  ret _file_stage(fs,who,stage,true)
+
+unsafe fn file_abort(fs:*FileSpace,who:int,stage:int) -> int:
+  let id = _file_stage(fs,who,stage,false)
+  if id < 0: ret id
+  fs.nodes[id-1].state = FILE_FREE
+  ret 0
+
+// Invalidate all prior picks for this exact name, including absent-name
+// grants. This closes the create-delete-create ABA window.
+unsafe fn _file_change(fs:*FileSpace,volume:int,path:*FilePath,version:int) -> void:
+  fs.changes[volume-1] = version
+  for i = 0; i < len(fs.picks); i++:
+    let g = &fs.picks[i]
+    if g.ticket != 0 && g.volume == volume && _file_equal(&g.path,path): g.version = -1
+
+unsafe fn _file_commit(fs:*FileSpace,id:int,g:*FilePick,kind:int) -> int:
+  let old = _file_destination(fs,g)
+  if old < 0: ret old
+  if old == id || (old != 0 && kind == FILE_FOLDER): ret FILE_CONFLICT
+  let version = _file_issue(fs)
+  if version < 0: ret version
+  let item = &fs.nodes[id-1]
+  if item.state == FILE_VISIBLE: _file_change(fs,item.info.volume,&item.info.path,version)
+  if old > 0: _file_drop(&fs.nodes[old-1])
+  _file_change(fs,g.volume,&g.path,version)
+  item.info.id = id
+  item.info.volume = g.volume
+  item.info.version = version
+  item.info.kind = kind
+  item.info.path = g.path
+  item.parent = g.parent
+  item.state = FILE_VISIBLE
+  g.version = version
+  ret id
+
+unsafe fn file_publish(fs:*FileSpace,who:int,stage:int) -> int:
+  let id = _file_stage(fs,who,stage,true)
+  if id < 0: ret id
+  let index = _file_grant(fs,who,fs.nodes[id-1].grant,0)
+  if index < 0: ret index
+  ret _file_commit(fs,id,&fs.picks[index],FILE_REGULAR)
+
+unsafe fn file_rename(fs:*FileSpace,who:int,reader:int,destination:int) -> int:
+  let index = _file_reader(fs,who,reader,FILE_DELETE,true)
+  if index < 0: ret index
+  let id = fs.readers[index].id
+  let target = _file_grant(fs,who,destination,0)
+  if target < 0: ret target
+  let g = &fs.picks[target]
+  if g.volume != fs.nodes[id-1].info.volume: ret FILE_DIFFERENT_VOLUME
+  ret _file_commit(fs,id,g,FILE_REGULAR)
+
+unsafe fn file_remove(fs:*FileSpace,who:int,reader:int) -> int:
+  let index = _file_reader(fs,who,reader,FILE_DELETE,true)
+  if index < 0: ret index
+  let item = &fs.nodes[fs.readers[index].id-1]
+  let version = _file_issue(fs)
+  if version < 0: ret version
+  _file_change(fs,item.info.volume,&item.info.path,version)
+  _file_drop(item)
+  ret 0
+
+unsafe fn file_revoke(fs:*FileSpace,who:int,grant:int) -> int:
+  let index = _file_grant(fs,who,grant,0)
+  if index < 0: ret index
+  for i = 0; i < len(fs.readers); i++:
+    let r = &fs.readers[i]
+    if r.ticket != 0 && r.grant == grant: _file_release(fs,r)
+  for i = 0; i < len(fs.nodes); i++:
+    let item = &fs.nodes[i]
+    if item.state == FILE_STAGING && item.grant == grant: item.state = FILE_FREE
+  fs.picks[index].ticket = 0
+  ret 0
+
+unsafe fn _file_reset(fs:*FileSpace,volume:int) -> void:
+  for i = 0; i < len(fs.picks); i++:
+    let g = &fs.picks[i]
+    if g.ticket != 0 && g.volume == volume: file_revoke(fs,g.owner,g.ticket)
+  for i = 0; i < len(fs.nodes); i++:
+    if fs.nodes[i].info.volume == volume: fs.nodes[i].trash_token = 0
+
+// Disconnect or remount the same medium. Tickets never cross a mount.
+unsafe fn file_media(fs:*FileSpace,volume:int,online:bool) -> int:
+  if volume < 1 || volume > 2: ret FILE_INVALID
+  _file_reset(fs,volume)
+  fs.offline[volume-1] = !online
+  ret 0
+
+// Simulate inserting blank media in the same slot.
+unsafe fn file_replace_media(fs:*FileSpace,volume:int) -> int:
+  let opened = file_media(fs,volume,true)
+  if opened < 0: ret opened
+  for i = 0; i < len(fs.nodes); i++:
+    if fs.nodes[i].info.volume == volume: fs.nodes[i].state = FILE_FREE
+  ret 0
+
+unsafe fn file_restart(fs:*FileSpace) -> int:
+  _file_reset(fs,1)
+  _file_reset(fs,2)
+  ret 0
+
+// Directories are stable containers. Create with an exact create-only grant,
+// then request a distinct directory grant to enumerate immediate children.
+unsafe fn file_mkdir(fs:*FileSpace,who:int,grant:int) -> int:
+  let index = _file_grant(fs,who,grant,FILE_CREATE)
+  if index < 0: ret index
+  let g = &fs.picks[index]
+  if g.rights != FILE_CREATE: ret FILE_DENIED
+  let id = _file_free(fs)
+  if id < 0: ret id
+  ret _file_commit(fs,id,g,FILE_FOLDER)
+
+// A mutation on this volume invalidates active iterators. No new item is
+// returned until the caller explicitly begins a fresh traversal.
+unsafe fn file_begin(fs:*FileSpace,who:int,grant:int,cursor:*FileCursor) -> int:
+  let index = _file_grant(fs,who,grant,FILE_DIRECTORY)
+  if index < 0: ret index
+  let g = &fs.picks[index]
+  let id = _file_current(fs,g)
+  if id < 0: ret id
+  cursor.grant = grant
+  cursor.change = fs.changes[g.volume-1]
+  cursor.index = 0
+  ret 0
+
+unsafe fn file_next(fs:*FileSpace,who:int,cursor:*FileCursor,dst:*FileInfo) -> int:
+  let index = _file_grant(fs,who,cursor.grant,FILE_DIRECTORY)
+  if index < 0: ret index
+  let g = &fs.picks[index]
+  let parent = _file_current(fs,g)
+  if parent < 0: ret parent
+  if cursor.change != fs.changes[g.volume-1]: ret FILE_STALE
+  while cursor.index < len(fs.nodes):
+    let item = &fs.nodes[cursor.index]
+    cursor.index += 1
+    if item.state != FILE_VISIBLE || item.info.volume != g.volume || item.parent != parent: continue
+    *dst = item.info
+    ret 1
+  ret 0
+
+unsafe fn file_trash(fs:*FileSpace,who:int,reader:int) -> int:
+  let index = _file_reader(fs,who,reader,FILE_DELETE,true)
+  if index < 0: ret index
+  let item = &fs.nodes[fs.readers[index].id-1]
+  let token = _file_issue(fs)
+  if token < 0: ret token
+  _file_change(fs,item.info.volume,&item.info.path,token)
+  item.state = FILE_TRASHED
+  item.info.version = token
+  item.trash_owner = who
+  item.trash_token = token
+  ret token
+
+// Trusted picker reauthorizes an owner's existing Trash entry after restart.
+// A new ticket replaces any older one for this entry.
+unsafe fn file_trash_pick(fs:*FileSpace,who:int,volume:int,id:int) -> int:
+  if id < 1 || id > len(fs.nodes) || volume < 1 || volume > 2: ret FILE_INVALID
+  if fs.offline[volume-1]: ret FILE_OFFLINE
+  let item = &fs.nodes[id-1]
+  if item.state != FILE_TRASHED || item.info.volume != volume || item.trash_owner != who: ret FILE_DENIED
+  let token = _file_issue(fs)
+  if token < 0: ret token
+  item.trash_token = token
+  ret token
+
+unsafe fn _file_trashed(fs:*FileSpace,who:int,token:int) -> int:
+  if token <= 0: ret FILE_STALE
+  for i = 0; i < len(fs.nodes); i++:
+    let item = &fs.nodes[i]
+    if item.state != FILE_TRASHED || item.trash_token != token: continue
+    if item.trash_owner != who: ret FILE_DENIED
+    ret i+1
+  ret FILE_STALE
+
+unsafe fn file_restore(fs:*FileSpace,who:int,token:int) -> int:
+  let id = _file_trashed(fs,who,token)
+  if id < 0: ret id
+  let item = &fs.nodes[id-1]
+  if _file_find(fs,item.info.volume,&item.info.path) != 0: ret FILE_CONFLICT
+  let version = _file_issue(fs)
+  if version < 0: ret version
+  _file_change(fs,item.info.volume,&item.info.path,version)
+  item.state = FILE_VISIBLE
+  item.info.version = version
+  ret id
+
+unsafe fn file_purge(fs:*FileSpace,who:int,token:int) -> int:
+  let id = _file_trashed(fs,who,token)
+  if id < 0: ret id
+  _file_drop(&fs.nodes[id-1])
+  ret 0

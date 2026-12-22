@@ -1,0 +1,200 @@
+// RFC 6455 clients without extensions. No sockets, allocations or clock imports.
+// The transport provides monotonic milliseconds, enforces its endpoint grant
+// and generates an independent, unpredictable 32-bit mask for each write.
+import "str.utf8"
+
+enum WsKind:
+  WS_TEXT = 1
+  WS_BINARY = 2
+  WS_CLOSE = 8
+  WS_PING = 9
+  WS_PONG = 10
+
+enum WsError:
+  WS_PROTOCOL = -71
+  WS_LIMIT = -90
+  WS_UTF8 = -84
+  WS_BUSY = -11
+  WS_INVALID = -22
+  WS_CLOSED = -107
+  WS_TIMEOUT = -110
+  WS_CANCELLED = -125
+
+// Close packets include the two big-endian status bytes when present.
+struct WsPacket:
+  opcode:int
+  length:int
+  bytes:[u8;4096]
+
+struct WsFrame:
+  bytes:[u8;4104]
+
+struct WsReader:
+  priv limit:int
+  priv deadline:int
+  priv last:int
+  priv error:int
+  priv ready:int
+  priv kind:int
+  priv used:int
+  priv data:[u8;4096]
+  priv control:[u8;125]
+  priv opcode:int
+  priv final:bool
+  priv header:int
+  priv length:int
+  priv remaining:int
+
+fn _opcode(kind:int) -> bool:
+  ret kind == WS_TEXT || kind == WS_BINARY || kind == WS_CLOSE || kind == WS_PING || kind == WS_PONG
+
+unsafe fn _validate(opcode:int,bytes:*u8,n:int) -> int:
+  if !_opcode(opcode) || (opcode >= WS_CLOSE && n > 125): ret WS_PROTOCOL
+  if opcode == WS_CLOSE:
+    if n == 1: ret WS_PROTOCOL
+    if n >= 2:
+      code:int = (bytes[0] as int)*256 + (bytes[1] as int)
+      if code < 1000 || code == 1004 || code == 1005 || code == 1006: ret WS_PROTOCOL
+      if (code > 1014 && code < 3000) || code > 4999: ret WS_PROTOCOL
+      if n > 2 && str.utf8.count((&bytes[2]) as str,n-2) < 0: ret WS_UTF8
+  if opcode == WS_TEXT && str.utf8.count(bytes as str,n) < 0: ret WS_UTF8
+  ret 0
+
+// Encode one complete message. The output is valid only on success.
+unsafe fn ws_encode(packet:*WsPacket,mask:int,out:*WsFrame) -> int:
+  if packet == 0 || out == 0 || mask < 0 || mask > 4294967295: ret WS_INVALID
+  n:int = packet.length
+  if n < 0 || n > len(packet.bytes): ret WS_LIMIT
+  let err = _validate(packet.opcode,&packet.bytes[0],n)
+  if err != 0: ret err
+  out.bytes[0] = (128 + packet.opcode) as u8
+  head:int = 2
+  if n < 126:
+    out.bytes[1] = (128+n) as u8
+  else:
+    head = 4
+    out.bytes[1] = 254
+    out.bytes[2] = (n >> 8) as u8
+    out.bytes[3] = (n & 255) as u8
+  for i = 0; i < 4; i++:
+    out.bytes[head+i] = ((mask >> (24-i*8)) & 255) as u8
+  for j = 0; j < n; j++:
+    out.bytes[head+4+j] = (packet.bytes[j] ^ out.bytes[head+(j&3)]) as u8
+  ret head + 4 + n
+
+// Start a new stream. One absolute deadline covers all fragments and controls.
+unsafe fn ws_start(r:*WsReader,limit:int,now:int,deadline:int) -> int:
+  if r == 0 || limit < 1 || limit > len(r.data) || now < 0 || deadline <= now: ret WS_INVALID
+  r.limit = limit
+  r.last = now
+  r.deadline = deadline
+  r.error = 0
+  r.ready = 0
+  r.kind = 0
+  r.used = 0
+  r.header = 0
+  r.remaining = 0
+  ret 0
+
+unsafe fn _stop(r:*WsReader,error:int) -> int:
+  r.ready = 0
+  r.error = error
+  ret error
+
+// Check during idle periods too. Cancellation discards queued delivery.
+unsafe fn ws_tick(r:*WsReader,now:int,cancel:bool) -> int:
+  if r == 0 || r.limit == 0: ret WS_INVALID
+  if r.error != 0: ret r.error
+  if cancel: ret _stop(r,WS_CANCELLED)
+  if now < r.last: ret _stop(r,WS_INVALID)
+  if now >= r.deadline: ret _stop(r,WS_TIMEOUT)
+  r.last = now
+  ret r.ready
+
+unsafe fn _complete(r:*WsReader) -> int:
+  r.header = 0
+  if !r.final: ret 0
+  err:int = 0
+  if r.opcode >= WS_CLOSE:
+    r.ready = r.opcode
+    err = _validate(r.ready,&r.control[0],r.length)
+  else:
+    r.ready = r.kind
+    err = _validate(r.ready,&r.data[0],r.used)
+  if err != 0: ret _stop(r,err)
+  ret r.ready
+
+unsafe fn _size(r:*WsReader) -> int:
+  if r.opcode < WS_CLOSE && r.length > r.limit-r.used: ret _stop(r,WS_LIMIT)
+  r.remaining = r.length
+  if r.remaining == 0: ret _complete(r)
+  ret 0
+
+// Positive returns identify a completed packet. Stop reading until ws_take.
+// WS_BUSY leaves this byte unconsumed. A malformed stream is terminal.
+unsafe fn ws_push(r:*WsReader,byte:int,now:int) -> int:
+  let state = ws_tick(r,now,false)
+  if state < 0: ret state
+  if state > 0: ret WS_BUSY
+  if byte < 0 || byte > 255: ret WS_INVALID
+  if r.remaining > 0:
+    if r.opcode >= WS_CLOSE:
+      r.control[r.length-r.remaining] = byte as u8
+    else:
+      r.data[r.used] = byte as u8
+      r.used += 1
+    r.remaining -= 1
+    if r.remaining == 0: ret _complete(r)
+    ret 0
+  if r.header == 0:
+    r.final = (byte & 128) != 0
+    r.opcode = byte & 15
+    if (byte & 112) != 0: ret _stop(r,WS_PROTOCOL)
+    if r.opcode != 0 && !_opcode(r.opcode): ret _stop(r,WS_PROTOCOL)
+    if r.opcode >= WS_CLOSE:
+      if !r.final: ret _stop(r,WS_PROTOCOL)
+    else if r.opcode == 0:
+      if r.kind == 0: ret _stop(r,WS_PROTOCOL)
+    else:
+      if r.kind != 0: ret _stop(r,WS_PROTOCOL)
+      r.kind = r.opcode
+    r.header = 1
+    ret 0
+  if r.header == 1:
+    // Server frames are never masked. Control frames have no extended length.
+    if byte >= 128 || (r.opcode >= WS_CLOSE && byte >= 126): ret _stop(r,WS_PROTOCOL)
+    if byte < 126:
+      r.length = byte
+      ret _size(r)
+    r.header = 2
+    if byte == 127: r.header = 4
+    ret 0
+  if r.header == 4:
+    // All canonical 64-bit lengths exceed the reader's fixed capacity.
+    if byte >= 128: ret _stop(r,WS_PROTOCOL)
+    ret _stop(r,WS_LIMIT)
+  if r.header == 2:
+    r.length = byte * 256
+    r.header = 3
+    ret 0
+  r.length += byte
+  if r.length < 126: ret _stop(r,WS_PROTOCOL)
+  ret _size(r)
+
+unsafe fn ws_take(r:*WsReader,packet:*WsPacket,now:int) -> int:
+  if packet == 0: ret WS_INVALID
+  let op = ws_tick(r,now,false)
+  if op < 0: ret op
+  if op == 0: ret WS_BUSY
+  packet.opcode = op
+  if op >= WS_CLOSE:
+    packet.length = r.length
+    for i = 0; i < r.length; i++: packet.bytes[i] = r.control[i]
+  else:
+    packet.length = r.used
+    for j = 0; j < r.used; j++: packet.bytes[j] = r.data[j]
+    r.kind = 0
+    r.used = 0
+  r.ready = 0
+  if op == WS_CLOSE: r.error = WS_CLOSED
+  ret op

@@ -1,0 +1,42 @@
+// Hosted provider for checking a real dense file with the portable byte loop.
+// The test runner creates a fresh private working directory for every run.
+import "core.pump"
+import "io"
+
+struct DenseFiles:
+  source:*File
+  target:*File
+
+static let data:[u8;65536]
+static let check:[u8;65536]
+
+fn dense_io(context:*char, op:int, pos:int, buf:*u8, n:int) -> int:
+  unsafe:
+    let pair = context as *DenseFiles
+    file:*File = pair.target
+    if op == CHUNK_SOURCE: file = pair.source
+    if io.file_seek(file,pos,io.seek_set()) != 0: ret -5
+    if op == CHUNK_WRITE: ret io.file_write(file,buf as *char,n)
+    ret io.file_read(file,buf as *char,n)
+
+fn main() -> int:
+  let src = io.file_open("source.bin","rb")
+  if src == 0: ret 1
+  defer io.file_close(src)
+  let dst = io.file_open("stage.bin","w+b")
+  if dst == 0: ret 2
+  defer io.file_close(dst)
+  if io.file_seek(src,0,io.seek_end()) != 0: ret 3
+  let size = io.file_tell(src)
+  if size <= 0: ret 4
+  let files = DenseFiles{source:src,target:dst}
+  for pass = 0; pass < 2; pass++:
+    pos:int = 0
+    while pos < size:
+      unsafe:
+        let after = core.pump.transfer_chunk((&files) as *char,dense_io,pos,size,&data[0],&check[0],len(data),pass == 1)
+        if after <= pos || after > size: ret 5
+        pos = after
+    if io.file_flush(dst) != 0: ret 6
+    if io.file_seek(dst,0,io.seek_end()) != 0 || io.file_tell(dst) != size: ret 7
+  ret 42

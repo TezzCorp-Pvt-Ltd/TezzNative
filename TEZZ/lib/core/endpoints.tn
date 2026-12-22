@@ -1,0 +1,285 @@
+// Portable address parsing and single-owner network policy. No resolver,
+// socket or kernel imports. The provider, never the requesting application,
+// owns the policy and supplies the target, identity and approved grants.
+enum NetTarget:
+  NET_OFFLINE = 0
+  NET_PREVIEW = 1
+  NET_HOSTED = 2
+
+enum NetProtocol:
+  NET_TCP = 1
+  NET_UDP = 2
+  NET_HTTP = 3
+  NET_HTTPS = 4
+  NET_WS = 5
+  NET_WSS = 6
+
+enum NetFamily:
+  NET_DNS = 1
+  NET_IPV4 = 4
+  NET_IPV6 = 6
+
+enum NetError:
+  NET_INVALID = -1
+  NET_DENIED = -2
+  NET_STALE = -3
+  NET_FULL = -4
+  NET_UNAVAILABLE = -5
+  NET_LOOKUP = -6
+  NET_FAILED = -7
+  NET_TIMED_OUT = -8
+  NET_CANCELLED = -9
+
+// Network order, first four bytes for IPv4. Numeric text omits URL brackets.
+struct NetEndpoint:
+  family:int
+  port:int
+  address:[u8;16]
+  text:[char;46]
+
+fn _net_lower(b:int) -> int:
+  if b >= 65 && b <= 90: ret b+32
+  ret b
+
+fn _net_hex(b:int) -> int:
+  if b >= 48 && b <= 57: ret b-48
+  let c = _net_lower(b)
+  if c >= 97 && c <= 102: ret c-87
+  ret -1
+
+unsafe fn _net_v4(s:str,start:int,end:int,dst:*NetEndpoint,pos:int) -> bool:
+  cursor:int = start
+  for i = 0; i < 4; i++:
+    let begin = cursor
+    value:int = 0
+    while cursor < end && s[cursor] != 46 as char:
+      let digit = (s[cursor] as int)-48
+      if digit < 0 || digit > 9 || cursor-begin >= 3: ret false
+      if cursor != begin && s[begin] == 48 as char: ret false
+      value = value*10+digit
+      cursor += 1
+    if cursor == begin || value > 255: ret false
+    dst.address[pos+i] = value as u8
+    if i == 3: ret cursor == end
+    if cursor == end: ret false
+    cursor += 1
+  ret false
+
+unsafe fn _net_v6(s:str,end:int,dst:*NetEndpoint) -> bool:
+  pos:int = 0
+  cursor:int = 0
+  gap:int = -1
+  if s[0] == 58 as char:
+    if end < 2 || s[1] != 58 as char: ret false
+    gap = 0
+    cursor = 2
+  while cursor < end:
+    if pos >= 16: ret false
+    let begin = cursor
+    value:int = 0
+    dotted:bool = false
+    while cursor < end && s[cursor] != 58 as char:
+      if s[cursor] == 46 as char:
+        if pos > 12 || !_net_v4(s,begin,end,dst,pos): ret false
+        pos += 4
+        cursor = end
+        dotted = true
+        break
+      let digit = _net_hex(s[cursor] as int)
+      if digit < 0 || cursor-begin >= 4: ret false
+      value = value*16+digit
+      cursor += 1
+    if cursor == begin: ret false
+    if dotted: break
+    dst.address[pos] = (value >> 8) as u8
+    dst.address[pos+1] = (value & 255) as u8
+    pos += 2
+    if cursor == end: break
+    cursor += 1
+    if cursor == end: ret false
+    if s[cursor] == 58 as char:
+      if gap >= 0: ret false
+      gap = pos
+      cursor += 1
+  if gap < 0: ret pos == 16
+  if pos >= 16: ret false
+  let space = 16-pos
+  while pos > gap:
+    pos -= 1
+    dst.address[pos+space] = dst.address[pos]
+  for i = 0; i < space; i++:
+    dst.address[gap+i] = 0 as u8
+  ret true
+
+// A failure leaves the caller's endpoint unchanged.
+unsafe fn numeric_endpoint(host:str,port:int,dst:*NetEndpoint) -> int:
+  if dst == 0 || host == 0 || port < 1 || port > 65535: ret NET_INVALID
+  let item = NetEndpoint{family:NET_IPV4,port:port}
+  size:int = 0
+  while size < len(item.text) && host[size] != 0 as char:
+    if host[size] == 58 as char: item.family = NET_IPV6
+    item.text[size] = host[size]
+    size += 1
+  if size == 0 || size >= len(item.text): ret NET_INVALID
+  if item.family == NET_IPV4:
+    if !_net_v4(host,0,size,&item,0): ret NET_INVALID
+  else if !_net_v6(host,size,&item): ret NET_INVALID
+  *dst = item
+  ret 0
+
+// ASCII DNS wire labels only. Reject ambiguous legacy integer, octal and
+// hexadecimal addresses that a platform resolver could interpret as IPv4.
+fn host_family(host:str) -> int:
+  if host == 0: ret NET_INVALID
+  start:int = 0
+  numeric:bool = true
+  for i = 0; i < 254; i++:
+    let b = _net_lower(host[i] as u8 as int)
+    if b == 58:
+      unsafe:
+        let literal = NetEndpoint{}
+        if numeric_endpoint(host,1,&literal) < 0: ret NET_INVALID
+        ret literal.family
+    if b == 0 || b == 46:
+      if i == start || i-start > 63 || host[i-1] == 45 as char: ret NET_INVALID
+      if numeric:
+        hex:bool = i-start > 2 && host[start] == 48 as char && _net_lower(host[start+1] as int) == 120
+        for j = start; j < i; j++:
+          if hex && j == start+1: continue
+          let d = _net_hex(host[j] as int)
+          if d < 0 || (!hex && d > 9): numeric = false
+      if b == 0:
+        if !numeric: ret NET_DNS
+        unsafe:
+          let literal = NetEndpoint{}
+          if numeric_endpoint(host,1,&literal) < 0: ret NET_INVALID
+          ret literal.family
+      start = i+1
+    else if b == 45:
+      if i == start: ret NET_INVALID
+    else if (b < 97 || b > 122) && (b < 48 || b > 57): ret NET_INVALID
+  ret NET_INVALID
+
+struct NetGrant:
+  priv token:int
+  priv owner:int
+  priv protocol:int
+  priv port:int
+  priv host:[char;254]
+  priv resource:[char;512]
+
+fn _net_path(protocol:int,path:str) -> int:
+  if path == 0: ret NET_INVALID
+  if protocol == NET_TCP || protocol == NET_UDP:
+    if path[0] != 0 as char: ret NET_INVALID
+    ret 0
+  if path[0] != 47 as char || path[1] == 47 as char: ret NET_INVALID
+  for i = 1; i < 512; i++:
+    let b = path[i] as u8 as int
+    if b == 0: ret i
+    if b < 33 || b > 126 || b == 35 || b == 92: ret NET_INVALID
+  ret NET_INVALID
+
+struct NetPolicyState:
+  priv target:int
+  priv identity:int
+  priv serial:int
+  priv grants:[NetGrant;4]
+
+@scoped
+class NetPolicy:
+  priv state:NetPolicyState
+
+  fn hosted(self:*NetPolicy) -> bool:
+    ret self.state.target == NET_HOSTED
+
+  // A hosted provider assigns one non-repeating identity on first dial.
+  // Moving the policy preserves it. Never retain a borrowed policy pointer.
+  fn identify(self:*NetPolicy,issue:fn()->int) -> int:
+    if !self.hosted() || issue == 0: ret NET_UNAVAILABLE
+    if self.state.identity == 0:
+      let fresh = issue()
+      if fresh <= 0: ret NET_FULL
+      self.state.identity = fresh
+    ret self.state.identity
+
+  fn identity(self:*NetPolicy) -> int:
+    ret self.state.identity
+
+  // Only for continued use of a connection already checked in full.
+  fn active(self:*NetPolicy,who:int,token:int,protocol:int) -> bool:
+    if who <= 0 || token <= 0: ret false
+    for i = 0; i < len(self.state.grants); i++:
+      if self.state.grants[i].token == token:
+        ret self.state.grants[i].owner == who && self.state.grants[i].protocol == protocol
+    ret false
+
+  fn grant(self:*NetPolicy,who:int,protocol:int,host:str,port:int,path:str) -> int:
+    if who <= 0 || protocol < NET_TCP || protocol > NET_WSS || port < 1 || port > 65535: ret NET_INVALID
+    if self.state.target == NET_PREVIEW:
+      if protocol != NET_HTTPS || port != 443: ret NET_DENIED
+      for i = 0; i < len(self.state.grants); i++:
+        if self.state.grants[i].owner == who: ret NET_DENIED
+    else if !self.hosted(): ret NET_UNAVAILABLE
+    let n = _net_path(protocol,path)
+    if n < 0 || host_family(host) < 0: ret NET_INVALID
+    if self.state.serial == 9223372036854775807: ret NET_FULL
+    unsafe:
+      for i = 0; i < len(self.state.grants); i++:
+        if self.state.grants[i].token != 0: continue
+        self.state.serial += 1
+        self.state.grants[i].owner = who
+        self.state.grants[i].protocol = protocol
+        self.state.grants[i].port = port
+        for j = 0; j < len(self.state.grants[i].host); j++:
+          self.state.grants[i].host[j] = _net_lower(host[j] as int) as char
+          if host[j] == 0 as char: break
+        for j = 0; j <= n; j++:
+          self.state.grants[i].resource[j] = path[j]
+        self.state.grants[i].token = self.state.serial
+        ret self.state.grants[i].token
+    ret NET_FULL
+
+  fn check(self:*NetPolicy,who:int,token:int,protocol:int,host:str,port:int,path:str,redirect:bool) -> int:
+    if who <= 0 || token <= 0 || host == 0 || path == 0: ret NET_INVALID
+    if redirect && (!self.hosted() || protocol < NET_HTTP): ret NET_DENIED
+    unsafe:
+      for i = 0; i < len(self.state.grants); i++:
+        if self.state.grants[i].token != token: continue
+        if self.state.grants[i].owner != who || self.state.grants[i].protocol != protocol || self.state.grants[i].port != port: ret NET_DENIED
+        for j = 0; j < len(self.state.grants[i].host); j++:
+          if self.state.grants[i].host[j] != _net_lower(host[j] as int) as char: ret NET_DENIED
+          if host[j] == 0 as char: break
+        for j = 0; j < len(self.state.grants[i].resource); j++:
+          if self.state.grants[i].resource[j] != path[j]: ret NET_DENIED
+          if path[j] == 0 as char: ret 0
+    ret NET_STALE
+
+  // Resolve only on a hosted provider. Preview requests use the opaque
+  // fixed-resource GET operation and never see a resolver or socket.
+  fn resolution(self:*NetPolicy,who:int,token:int,protocol:int,host:str,port:int,path:str,redirect:bool) -> int:
+    if !self.hosted(): ret NET_UNAVAILABLE
+    let allowed = self.check(who,token,protocol,host,port,path,redirect)
+    if allowed < 0: ret allowed
+    ret host_family(host)
+
+  fn revoke(self:*NetPolicy,who:int,token:int) -> int:
+    if who <= 0 || token <= 0: ret NET_INVALID
+    for i = 0; i < len(self.state.grants); i++:
+      if self.state.grants[i].token != token: continue
+      if self.state.grants[i].owner != who: ret NET_DENIED
+      self.state.grants[i] = NetGrant{}
+      ret 0
+    ret NET_STALE
+
+  fn drop(self:*NetPolicy) -> void:
+    self.state.target = NET_OFFLINE
+    for i = 0; i < len(self.state.grants); i++:
+      self.state.grants[i].token = 0
+
+fn open_policy(target:int) -> NetPolicy:
+  ret NetPolicy{state:NetPolicyState{target:target}}
+
+unsafe fn policy_check(p:*NetPolicy,who:int,token:int,protocol:int,host:str,port:int,path:str,redirect:bool) -> int:
+  if p == 0: ret NET_INVALID
+  ret p.check(who,token,protocol,host,port,path,redirect)

@@ -1,0 +1,60 @@
+// Proleptic Gregorian calendar, whole POSIX seconds and explicit fixed offsets.
+// day zero is 0001-01-01. The Unix epoch is day 719162.
+struct CivilTime:
+  year:int
+  month:int
+  day:int
+  hour:int
+  minute:int
+  second:int
+  offset_minutes:int
+
+enum CalendarError:
+  INVALID_OFFSET = 1
+  INVALID_TIMESTAMP
+  INVALID_DATE
+  INVALID_TIME
+
+fn days_in_month(year:int, month:int) -> int:
+  if year < 1 || year > 9999 || month < 1 || month > 12: ret 0
+  if month == 2:
+    if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0): ret 29
+    ret 28
+  if month == 4 || month == 6 || month == 9 || month == 11: ret 30
+  ret 31
+
+fn _before_year(year:int) -> int:
+  let n = year - 1
+  ret 365 * n + n / 4 - n / 100 + n / 400
+
+fn to_unix(t:CivilTime) -> Result<int,CalendarError>:
+  if t.offset_minutes < -840 || t.offset_minutes > 840: ret Err<int,CalendarError>(INVALID_OFFSET)
+  if t.day < 1 || t.day > days_in_month(t.year,t.month): ret Err<int,CalendarError>(INVALID_DATE)
+  if t.hour < 0 || t.hour > 23 || t.minute < 0 || t.minute > 59 || t.second < 0 || t.second > 59:
+    ret Err<int,CalendarError>(INVALID_TIME)
+  let days = _before_year(t.year) + t.day - 1 - 719162
+  for m = 1; m < t.month; m++:
+    days += days_in_month(t.year,m)
+  ret Ok<int,CalendarError>(days * 86400 + t.hour * 3600 + (t.minute - t.offset_minutes) * 60 + t.second)
+
+fn from_unix(seconds:int, offset_minutes:int) -> Result<CivilTime,CalendarError>:
+  if offset_minutes < -840 || offset_minutes > 840: ret Err<CivilTime,CalendarError>(INVALID_OFFSET)
+  // Range check before shifting even the most extreme i64 input.
+  let shift = offset_minutes * 60
+  if seconds < -62135596800 - shift || seconds >= 253402300800 - shift:
+    ret Err<CivilTime,CalendarError>(INVALID_TIMESTAMP)
+  let local_seconds = seconds + shift + 62135596800
+  let days = local_seconds / 86400
+  let clock = local_seconds % 86400
+  year:int = 1
+  end:int = 10000
+  while end - year > 1:
+    let candidate = (year + end) / 2
+    if _before_year(candidate) <= days: year = candidate
+    else: end = candidate
+  let day = days - _before_year(year)
+  month:int = 1
+  while month < 12 && day >= days_in_month(year,month):
+    day -= days_in_month(year,month)
+    month += 1
+  ret Ok<CivilTime,CalendarError>(CivilTime{year:year, month:month, day:day + 1, hour:clock / 3600, minute:clock / 60 % 60, second:clock % 60, offset_minutes:offset_minutes})

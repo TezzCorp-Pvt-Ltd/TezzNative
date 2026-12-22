@@ -1,0 +1,225 @@
+// A trusted, single-owner provider binds a FileSpace to one StreamStore.
+// Only the provider sees backing IDs. Each step returns to the event loop.
+import "core.files"
+import "core.streams"
+import "core.pump"
+
+enum TransferPhase:
+  TRANSFER_RENAME = 1
+  TRANSFER_COPY
+  TRANSFER_FLUSH
+  TRANSFER_VERIFY
+  TRANSFER_PUBLISH
+  TRANSFER_REMOVE
+  TRANSFER_DONE
+  TRANSFER_FAILED
+  TRANSFER_RETAINED
+
+struct TransferStatus:
+  phase:int
+  error:int
+  length:int
+  copied:int
+  verified:int
+  published:bool
+  removed:bool
+
+struct TransferIO:
+  priv store:*StreamStore
+  priv source:int
+  priv target:int
+  priv stamp:int
+
+fn _transfer_io(ctx:*char, op:int, pos:int, buf:*u8, count:int) -> int:
+  unsafe:
+    let io = ctx as *TransferIO
+    if op == CHUNK_SOURCE: ret core.streams.stream_read(io.store,io.source,pos,buf,count)
+    if op == CHUNK_WRITE: ret core.streams.stream_write(io.store,io.target,pos,buf,count)
+    if op == CHUNK_VERIFY: ret core.streams.stream_read(io.store,io.target,pos,buf,count)
+  ret CHUNK_INVALID
+
+// Also collect abandoned stages after unmount, grant revocation or restart.
+// Never discard by a remembered object ID. Another operation may have reused it.
+unsafe fn reclaim_files(fs:*FileSpace, store:*StreamStore) -> int:
+  if fs == 0 || store == 0: ret FILE_INVALID
+  for id = 1; id <= 16; id++:
+    if core.files.file_retained(fs,id): continue
+    let err = core.streams.stream_discard(store,id)
+    if err != 0: ret err
+  ret 0
+
+unsafe fn restart_files(fs:*FileSpace, store:*StreamStore) -> int:
+  if fs == 0 || store == 0: ret FILE_INVALID
+  let err = core.streams.stream_restart(store)
+  if err != 0: ret err
+  core.files.file_restart(fs)
+  ret reclaim_files(fs,store)
+
+@scoped
+class FileTransfer:
+  priv fs:*FileSpace
+  priv io:TransferIO
+  priv who:int
+  priv destination:int
+  priv reader:int
+  priv temp:int
+  priv move_source:bool
+  priv source_epoch:int
+  priv source_revision:int
+  priv target_epoch:int
+  priv target_revision:int
+  priv progress:TransferStatus
+
+  fn status(self:*FileTransfer) -> TransferStatus:
+    ret self.progress
+
+  fn _finish(self:*FileTransfer, error:int) -> int:
+    self.progress.error = error
+    self.progress.phase = TRANSFER_DONE
+    if error != 0:
+      self.progress.phase = TRANSFER_FAILED
+      if self.progress.published: self.progress.phase = TRANSFER_RETAINED
+    unsafe:
+      if self.temp > 0: core.files.file_abort(self.fs,self.who,self.temp)
+      if self.reader > 0: core.files.file_close(self.fs,self.who,self.reader)
+      reclaim_files(self.fs,self.io.store)
+    self.temp = 0
+    self.reader = 0
+    ret self.progress.phase
+
+  fn cancel(self:*FileTransfer) -> int:
+    if self.reader == 0: ret self.progress.phase
+    ret self._finish(STREAM_CANCELLED)
+
+  fn drop(self:*FileTransfer) -> void:
+    self.cancel()
+
+  fn _validate(self:*FileTransfer) -> int:
+    unsafe:
+      let src = core.files.file_check(self.fs,self.who,self.reader)
+      if src < 0: ret src
+      if src != self.io.source: ret FILE_STALE
+      let store = self.io.store
+      if core.streams.stream_generation(store,src) != self.source_epoch: ret STREAM_STALE
+      if core.streams.stream_revision(store,src) != self.source_revision: ret FILE_CONFLICT
+      let stamp = core.files.file_stamp(self.fs,self.who,self.destination)
+      if stamp < 0: ret stamp
+      if stamp != self.io.stamp: ret FILE_CONFLICT
+      if self.progress.phase == TRANSFER_RENAME: ret 0
+      let dst = self.io.target
+      if self.progress.published:
+        if !core.files.file_matches(self.fs,self.who,self.destination,dst): ret FILE_STALE
+      else:
+        let staged = core.files.file_staged(self.fs,self.who,self.temp)
+        if staged < 0: ret staged
+        if staged != dst: ret FILE_STALE
+      if core.streams.stream_generation(store,dst) != self.target_epoch: ret STREAM_STALE
+      if core.streams.stream_revision(store,dst) != self.target_revision: ret FILE_CONFLICT
+    ret 0
+
+  fn _chunk(self:*FileTransfer, pos:int, verify:bool) -> int:
+    unsafe:
+      let store = self.io.store
+      // During verification skip only holes that BOTH providers report.
+      next_pos:int = core.streams.stream_next(store,self.io.source,pos)
+      if next_pos < 0: ret next_pos
+      if verify:
+        let other = core.streams.stream_next(store,self.io.target,pos)
+        if other < next_pos: next_pos = other
+      if next_pos < pos || next_pos > self.progress.length: ret CHUNK_STALLED
+      if next_pos > pos: ret next_pos
+      data:[u8;128]
+      check:[u8;128]
+      let remaining = 128 - pos % 128
+      ret core.pump.transfer_chunk((&self.io) as *char,_transfer_io,pos,self.progress.length,&data[0],&check[0],remaining,verify)
+
+  fn step(self:*FileTransfer) -> int:
+    if self.reader == 0: ret self.progress.phase
+    let error = self._validate()
+    if error != 0: ret self._finish(error)
+    let phase = self.progress.phase
+    unsafe:
+      if phase == TRANSFER_RENAME:
+        let id = core.files.file_rename(self.fs,self.who,self.reader,self.destination)
+        if id < 0: ret self._finish(id)
+        self.progress.published = true
+        self.progress.removed = true
+        ret self._finish(0)
+      let store = self.io.store
+      let dst = self.io.target
+      if phase == TRANSFER_COPY:
+        let pos = self._chunk(self.progress.copied,false)
+        if pos < 0: ret self._finish(pos)
+        self.progress.copied = pos
+        self.target_revision = core.streams.stream_revision(store,dst)
+        if pos == self.progress.length: self.progress.phase = TRANSFER_FLUSH
+      else if phase == TRANSFER_FLUSH:
+        if core.streams.stream_length(store,dst) != self.progress.length: ret self._finish(CHUNK_CORRUPT)
+        let err = core.streams.stream_flush(store,dst)
+        if err != 0: ret self._finish(err)
+        self.progress.phase = TRANSFER_VERIFY
+      else if phase == TRANSFER_VERIFY:
+        let pos = self._chunk(self.progress.verified,true)
+        if pos < 0: ret self._finish(pos)
+        self.progress.verified = pos
+        if pos == self.progress.length: self.progress.phase = TRANSFER_PUBLISH
+      else if phase == TRANSFER_PUBLISH:
+        let id = core.files.file_publish(self.fs,self.who,self.temp)
+        if id < 0: ret self._finish(id)
+        self.temp = 0
+        self.progress.published = true
+        if !self.move_source: ret self._finish(0)
+        self.io.stamp = core.files.file_stamp(self.fs,self.who,self.destination)
+        self.progress.phase = TRANSFER_REMOVE
+      else if phase == TRANSFER_REMOVE:
+        let err = core.files.file_remove(self.fs,self.who,self.reader)
+        if err != 0: ret self._finish(err)
+        self.progress.removed = true
+        ret self._finish(0)
+    ret self.progress.phase
+
+// Both providers must remain paired and live until the transfer is dropped.
+// A same-volume move changes only the name. A cross-volume move retains the
+// original until the fully verified destination is visible and revalidated.
+unsafe fn begin_transfer(fs:*FileSpace, store:*StreamStore, who:int, source:int, destination:int, move_source:bool) -> Result<FileTransfer,int>:
+  if fs == 0 || store == 0: ret Err<FileTransfer,int>(FILE_INVALID)
+  let source_volume = core.files.file_volume(fs,who,source)
+  if source_volume < 0: ret Err<FileTransfer,int>(source_volume)
+  let target_volume = core.files.file_volume(fs,who,destination)
+  if target_volume < 0: ret Err<FileTransfer,int>(target_volume)
+  let stamp = core.files.file_stamp(fs,who,destination)
+  if stamp < 0: ret Err<FileTransfer,int>(stamp)
+  if move_source:
+    let allowed = core.files.file_access(fs,who,source,FILE_DELETE)
+    if allowed < 0: ret Err<FileTransfer,int>(allowed)
+  let reader = core.files.file_open(fs,who,source)
+  if reader < 0: ret Err<FileTransfer,int>(reader)
+  let src = core.files.file_check(fs,who,reader)
+  if src < 0:
+    core.files.file_close(fs,who,reader)
+    ret Err<FileTransfer,int>(src)
+  if core.files.file_stat(fs,who,destination) == src:
+    core.files.file_close(fs,who,reader)
+    ret Err<FileTransfer,int>(FILE_CONFLICT)
+  let size = core.streams.stream_length(store,src)
+  let epoch = core.streams.stream_generation(store,src)
+  let revision = core.streams.stream_revision(store,src)
+  let io = TransferIO{store:store,source:src,stamp:stamp}
+  if move_source && source_volume == target_volume:
+    ret Ok<FileTransfer,int>(FileTransfer{fs:fs,io:io,who:who,reader:reader,destination:destination,temp:0,move_source:true,target_epoch:0,target_revision:0,source_epoch:epoch,source_revision:revision,progress:TransferStatus{phase:TRANSFER_RENAME,length:size}})
+  let stage = core.files.file_stage(fs,who,destination)
+  if stage < 0:
+    core.files.file_close(fs,who,reader)
+    ret Err<FileTransfer,int>(stage)
+  let dst = core.files.file_staged(fs,who,stage)
+  err:int = reclaim_files(fs,store)
+  if err == 0: err = core.streams.stream_discard(store,dst)
+  if err == 0: err = core.streams.stream_resize(store,dst,size)
+  if err != 0:
+    core.files.file_abort(fs,who,stage)
+    core.files.file_close(fs,who,reader)
+    ret Err<FileTransfer,int>(err)
+  io.target = dst
+  let dst_epoch = core.streams.stream_generation(store,dst)
+  let dst_revision = core.streams.stream_revision(store,dst)
+  ret Ok<FileTransfer,int>(FileTransfer{fs:fs,io:io,who:who,reader:reader,destination:destination,temp:stage,move_source:move_source,source_epoch:epoch,source_revision:revision,target_epoch:dst_epoch,target_revision:dst_revision,progress:TransferStatus{phase:TRANSFER_COPY,length:size}})

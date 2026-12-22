@@ -1,0 +1,222 @@
+// Visual feedback for one GuiSession window. Keep geometry, action routing
+// and accessibility in the session. Only the fades and input modality live here.
+import "gui.session"
+
+struct GuiGlassState:
+  hover:int
+  press:int
+  focus:int
+  position:int
+  enabled:bool
+  checked:bool
+
+struct GuiGlassFade:
+  priv start:int
+  priv since:int
+  priv on:bool
+
+struct GuiGlassFeedback:
+  priv id:int
+  priv hover:GuiGlassFade
+  priv press:GuiGlassFade
+  priv focus:GuiGlassFade
+  priv slide:GuiGlassFade
+
+struct GuiGlassUX:
+  reduced_motion:bool
+  reduced_transparency:bool
+  high_contrast:bool
+  priv window:int
+  priv clock:int
+  priv keyboard:bool
+  priv pointer:bool
+  priv x:int
+  priv y:int
+  priv count:int
+  priv tracks:[GuiGlassFeedback;24]
+
+fn _end(on:bool) -> int:
+  if on: ret 255
+  ret 0
+
+// Sample by elapsed time, even if input or display callbacks arrive in bursts.
+fn _level(f:GuiGlassFade,now:int,duration:int) -> int:
+  let age = now-f.since
+  let last = _end(f.on)
+  if age >= duration || f.start == last: ret last
+  let t = age*1000/duration
+  let curve = t*t*(3000-2*t)
+  ret f.start+(last-f.start)*curve/1000000000
+
+unsafe fn _update(f:*GuiGlassFade,on:bool,now:int,duration:int,floor:int,instant:bool) -> int:
+  if instant:
+    f.on = on
+    f.start = _end(on)
+    ret 0
+  if f.on != on:
+    f.start = _level(*f,now,duration)
+    if on && f.start < floor: f.start = floor
+    f.since = now
+    f.on = on
+  if f.start == _end(on) || now-f.since >= duration: ret 0
+  ret 1
+
+unsafe fn preferences(ux:*GuiGlassUX,reduced_motion:bool,reduced_transparency:bool,high_contrast:bool) -> void:
+  if ux == 0: ret
+  ux.reduced_motion = reduced_motion
+  ux.reduced_transparency = reduced_transparency
+  ux.high_contrast = high_contrast
+  if reduced_motion || high_contrast:
+    for i = 0; i < ux.count; i++:
+      let track = &ux.tracks[i]
+      track.hover.start = _end(track.hover.on)
+      track.press.start = _end(track.press.on)
+      track.focus.start = _end(track.focus.on)
+      track.slide.start = _end(track.slide.on)
+
+// Always obtain availability and checkbox state afresh, including while
+// a modal dialog covers the window. A closed window has no visible nodes.
+unsafe fn state(ux:*GuiGlassUX,ui:*GuiSession,w:int,id:int) -> GuiGlassState:
+  if ux == 0 || ui == 0: ret GuiGlassState{}
+  let n = ui.node(w,id)
+  let snapshot = GuiGlassState{enabled:n.enabled,checked:n.checked,position:_end(n.checked)}
+  if !n.enabled || w != ux.window: ret snapshot
+  let root = ui.root(w)
+  if !root.focused: ret snapshot
+  for i = 0; i < ux.count; i++:
+    let track = &ux.tracks[i]
+    if track.id != id: continue
+    snapshot.hover = _level(track.hover,ux.clock,120000)
+    snapshot.press = _level(track.press,ux.clock,80000)
+    if n.checked == track.slide.on: snapshot.position = _level(track.slide,ux.clock,120000)
+    if n.focused && ux.keyboard: snapshot.focus = _level(track.focus,ux.clock,90000)
+    break
+  ret snapshot
+
+unsafe fn _clear(ux:*GuiGlassUX) -> void:
+  ux.pointer = false
+  ux.keyboard = false
+  ux.count = 0
+
+unsafe fn _ready(ux:*GuiGlassUX,ui:*GuiSession,w:int,now:int) -> int:
+  if ux == 0 || ui == 0 || now < 0: ret GUI_INVALID
+  let root = ui.root(w)
+  if root.window == 0:
+    if ux.window == w: _clear(ux)
+    ret GUI_STALE
+  if ux.window != w:
+    if ux.window != 0:
+      let previous = ui.root(ux.window)
+      if previous.window != 0: ret GUI_BUSY
+    _clear(ux)
+    ux.window = w
+  else if now < ux.clock: ret GUI_INVALID
+  ux.clock = now
+  ret 0
+
+unsafe fn _track(ux:*GuiGlassUX,ui:*GuiSession,w:int,id:int) -> void:
+  if id <= 0: ret
+  for i = 0; i < ux.count; i++:
+    if ux.tracks[i].id == id: ret
+  // Unique live control keys are bounded by the session's 24 control slots.
+  if ux.count == len(ux.tracks): ret
+  // First hover on an already checked switch must never toggle it visually.
+  let checked = ui.node(w,id).checked
+  ux.tracks[ux.count] = GuiGlassFeedback{id:id,slide:GuiGlassFade{start:_end(checked),on:checked}}
+  ux.count += 1
+
+// An off-window motion query returns the capture owner for a press and
+// zero for ordinary hit testing. Moving away disarms the press without
+// transferring it to the control beneath the pointer.
+unsafe fn tick(ux:*GuiGlassUX,ui:*GuiSession,w:int,now_us:int) -> int:
+  let status = _ready(ux,ui,w,now_us)
+  if status < 0: ret status
+  let root = ui.root(w)
+  if !root.focused:
+    _clear(ux)
+    ret 0
+  hot:int = 0
+  down:int = 0
+  ring:int = 0
+  if ux.pointer:
+    hot = ui.motion(w,ux.x,ux.y)
+    down = ui.motion(w,-1,-1)
+    if down > 0 && ui.hit(w,ux.x,ux.y) != down:
+      hot = 0
+      down = 0
+  if ux.keyboard: ring = ui.focused(w)
+  _track(ux,ui,w,hot)
+  _track(ux,ui,w,ring)
+  let instant = ux.reduced_motion || ux.high_contrast
+  pending:int = 0
+  kept:int = 0
+  for i = 0; i < ux.count; i++:
+    let track = &ux.tracks[i]
+    let id = track.id
+    let n = ui.node(w,id)
+    if !n.enabled: continue
+    moving:int = _update(&track.hover,id == hot,now_us,120000,0,instant)
+    // A quick tap and keyboard navigation both need immediate feedback.
+    moving += _update(&track.press,id == down,now_us,80000,96,instant)
+    moving += _update(&track.focus,id == ring,now_us,90000,192,instant || id != ring)
+    moving += _update(&track.slide,n.checked,now_us,120000,0,instant)
+    if moving == 0 && id != hot && id != ring: continue
+    if i != kept: ux.tracks[kept] = *track
+    kept += 1
+    pending += moving
+  ux.count = kept
+  ret pending
+
+unsafe fn _pointer(ux:*GuiGlassUX,ui:*GuiSession,w:int,x:int,y:int,now_us:int,action:int) -> int:
+  let status = _ready(ux,ui,w,now_us)
+  if status < 0: ret status
+  result:int = 0
+  if action == 1: result = ui.press(w,x,y)
+  else if action == 2: result = ui.release(w,x,y)
+  else: result = ui.motion(w,x,y)
+  if result >= 0:
+    ux.pointer = true
+    ux.x = x
+    ux.y = y
+    if action == 1: ux.keyboard = false
+  tick(ux,ui,w,now_us)
+  ret result
+
+unsafe fn motion(ux:*GuiGlassUX,ui:*GuiSession,w:int,x:int,y:int,now_us:int) -> int:
+  ret _pointer(ux,ui,w,x,y,now_us,0)
+
+unsafe fn press(ux:*GuiGlassUX,ui:*GuiSession,w:int,x:int,y:int,now_us:int) -> int:
+  ret _pointer(ux,ui,w,x,y,now_us,1)
+
+unsafe fn release(ux:*GuiGlassUX,ui:*GuiSession,w:int,x:int,y:int,now_us:int) -> int:
+  ret _pointer(ux,ui,w,x,y,now_us,2)
+
+unsafe fn key(ux:*GuiGlassUX,ui:*GuiSession,w:int,code:int,now_us:int) -> int:
+  let status = _ready(ux,ui,w,now_us)
+  if status < 0: ret status
+  // Never invoke twice through a held click and a simultaneous keypress.
+  if (code == GUI_ENTER || code == GUI_SPACE) && ui.motion(w,-1,-1) > 0: ret GUI_BUSY
+  let result = ui.key(w,code)
+  if result >= 0:
+    ux.keyboard = true
+    ux.pointer = false
+  tick(ux,ui,w,now_us)
+  ret result
+
+// Assistive navigation can request visible focus without synthesizing keys.
+unsafe fn focus(ux:*GuiGlassUX,ui:*GuiSession,w:int,id:int,now_us:int) -> int:
+  let status = _ready(ux,ui,w,now_us)
+  if status < 0: ret status
+  if ui.motion(w,-1,-1) > 0: ret GUI_BUSY
+  let result = ui.focus(w,id)
+  if result > 0:
+    ux.keyboard = true
+    ux.pointer = false
+  tick(ux,ui,w,now_us)
+  ret result
+
+unsafe fn cancel(ux:*GuiGlassUX,ui:*GuiSession,w:int,now_us:int) -> int:
+  let status = _ready(ux,ui,w,now_us)
+  if status < 0: ret status
+  _clear(ux)
+  ret ui.cancel(w)

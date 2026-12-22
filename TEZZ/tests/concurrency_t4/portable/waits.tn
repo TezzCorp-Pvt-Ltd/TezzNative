@@ -1,0 +1,85 @@
+import "core.concurrency"
+
+static let timed_out:int
+static let lost:int
+
+fn cleanup(f:WorkFrame, error:int) -> void:
+  if error == POOL_TIMEOUT: timed_out += 1
+  if error == POOL_WORKER_LOST && f.pc == 1: lost += 1
+
+fn protected_read(f:WorkFrame) -> WorkStep:
+  if f.pc == 0: ret WorkStep{op:STEP_LOCK,pc:1,key:9,timeout:f.input}
+  if f.pc == 1: ret WorkStep{op:STEP_WAIT,pc:2,key:1,timeout:f.input}
+  if f.pc == 2: ret WorkStep{op:STEP_UNLOCK,pc:3,key:9,value:f.signal}
+  ret WorkStep{op:STEP_RETURN,value:f.value}
+
+fn read(f:WorkFrame) -> WorkStep:
+  if f.pc == 0: ret WorkStep{op:STEP_WAIT,pc:1,key:2,timeout:f.input}
+  ret WorkStep{op:STEP_RETURN,value:f.signal}
+
+fn bad_unlock(f:WorkFrame) -> WorkStep:
+  ret WorkStep{op:STEP_UNLOCK,key:9}
+
+fn reserved_error(f:WorkFrame) -> WorkStep:
+  ret WorkStep{op:STEP_FAIL,value:POOL_PENDING}
+
+fn rejected(r:Result<int,int>, error:int) -> bool:
+  ret result_is_err(r) && result_error(r) == error
+
+fn received(r:Result<int,int>, expected:int) -> bool:
+  ret result_is_ok(r) && result_value(r) == expected
+
+fn main() -> int:
+  let opened = core.concurrency.open_pool(12,0)
+  if result_is_err(opened): ret 1
+  let pool = result_value(move(opened))
+  let owner = pool.submit_with_cleanup(LANE_NETWORK,0,6,protected_read,cleanup)
+  let early = pool.submit_with_cleanup(LANE_INPUT,1,6,protected_read,cleanup)
+  let worker = pool.submit_with_cleanup(LANE_AUDIO,2,9,protected_read,cleanup)
+  let last = pool.submit_with_cleanup(LANE_BACKGROUND,3,-1,protected_read,cleanup)
+  for i = 1; i <= 4; i++:
+    if pool.run_one() != i: ret 2
+  if pool.run_one() != owner || pool.run_one() != 0: ret 3
+  if pool.status(owner) != WORK_EVENT || pool.status(early) != WORK_LOCK: ret 4
+  if pool.advance(5) != 0 || pool.advance(4) != POOL_INVALID: ret 5
+  if pool.advance(6) != 2 || pool.advance(6) != 0 || timed_out != 2: ret 6
+  if !rejected(pool.join(owner),POOL_TIMEOUT) || !rejected(pool.join(early),POOL_TIMEOUT): ret 7
+  if pool.status(worker) != WORK_READY || pool.status(last) != WORK_LOCK: ret 8
+  // Provider loss after grant but before resume must release the lock.
+  if pool.interrupt(worker,POOL_WORKER_LOST) != 1 || pool.interrupt(worker,77) != 0: ret 9
+  if lost != 1 || !rejected(pool.join(worker),POOL_WORKER_LOST): ret 10
+  if pool.run_one() != last || pool.status(last) != WORK_EVENT: ret 11
+  if pool.advance(100) != 0 || pool.run_one() != 0: ret 12
+  let invalid = pool.submit(LANE_INPUT,1,0,bad_unlock)
+  if pool.run_one() != invalid || !rejected(pool.join(invalid),POOL_INVALID): ret 13
+  let waiter = pool.submit(LANE_INPUT,1,-1,protected_read)
+  if pool.run_one() != waiter || pool.status(waiter) != WORK_LOCK: ret 14
+  if pool.signal(1,42) != 1 || pool.reset(1) != 0: ret 15
+  if pool.run_one() != last || pool.run_one() != waiter: ret 16
+  if pool.run_one() != last || !received(pool.join(last),42): ret 17
+  if pool.status(waiter) != WORK_EVENT || pool.cancel(waiter) != 1: ret 18
+  if !rejected(pool.join(waiter),POOL_CANCELLED): ret 19
+  // Cancellation releases the held lock. A zero timeout polls immediately.
+  let poll = pool.submit(LANE_INPUT,1,0,protected_read)
+  if pool.run_one() != poll || pool.status(poll) != WORK_READY: ret 20
+  if pool.run_one() != poll || !rejected(pool.join(poll),POOL_TIMEOUT): ret 21
+  let a = pool.submit(LANE_NETWORK,1,4,read)
+  let b = pool.submit(LANE_NETWORK,1,9,read)
+  if pool.run_one() != a || pool.run_one() != b || pool.run_one() != 0: ret 22
+  if pool.signal(2,21) != 2 || pool.signal(2,42) != 0: ret 23
+  if pool.advance(110) != 0: ret 24
+  let c = pool.submit(LANE_NETWORK,1,0,read)
+  if pool.run_one() != a || pool.run_one() != b: ret 25
+  if !received(pool.join(a),21) || !received(pool.join(b),21): ret 26
+  if pool.run_one() != c || pool.reset(2) != 0: ret 27
+  if pool.run_one() != c || !received(pool.join(c),42): ret 28
+  if pool.signal(0,0) != POOL_INVALID || pool.reset(5) != POOL_INVALID: ret 29
+  if pool.advance(9223372036854775806) != 0: ret 30
+  let overflow = pool.submit(LANE_NETWORK,1,2,read)
+  if pool.run_one() != overflow || !rejected(pool.join(overflow),POOL_INVALID): ret 31
+  let negative = pool.submit(LANE_NETWORK,1,-2,read)
+  if pool.run_one() != negative || !rejected(pool.join(negative),POOL_INVALID): ret 32
+  let bad = pool.submit(LANE_INPUT,1,0,reserved_error)
+  if pool.run_one() != bad || !rejected(pool.join(bad),POOL_INVALID): ret 33
+  if pool.status(bad) != POOL_INVALID: ret 34
+  ret 42

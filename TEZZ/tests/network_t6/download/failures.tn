@@ -1,0 +1,68 @@
+import "core.download"
+
+static let d:Download
+static let req:[char;1280]
+static let writes:int
+static let reject:bool
+
+fn output(ctx:*char,pos:int,buf:*u8,n:int) -> int:
+  if reject: ret n-1
+  if writes != pos || n > 256: ret -1
+  writes += n
+  ret n
+
+unsafe fn feed(p:*NetPolicy,wire:str) -> int:
+  ret core.download.download_feed(&d,p,wire as *u8,len(wire),0 as *char,output)
+
+unsafe fn reset(p:*NetPolicy,s:*FetchSpec) -> bool:
+  writes = 0
+  reject = false
+  if core.download.download_begin(&d,p,s) != FETCH_CONNECT: ret false
+  ret core.download.download_request(&d,p,&req[0],len(req)) > 0
+
+unsafe fn denied(p:*NetPolicy,s:*FetchSpec,wire:str,code:int) -> bool:
+  if !reset(p,s) || feed(p,wire) != code: ret false
+  ret writes == 0 && core.download.download_interrupt(&d) == code
+
+unsafe fn interrupted(p:*NetPolicy,s:*FetchSpec,wire:str) -> bool:
+  if !reset(p,s) || feed(p,wire) != FETCH_MORE || writes != 2: ret false
+  ret core.download.download_interrupt(&d) == FETCH_INTERRUPTED && d.retries == 0
+
+unsafe fn continuation(p:*NetPolicy,s:*FetchSpec,wire:str,code:int) -> bool:
+  if !reset(p,s): ret false
+  if feed(p,"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 6\r\n\r\nab") != FETCH_MORE: ret false
+  if core.download.download_interrupt(&d) != FETCH_CONNECT || d.retries != 1: ret false
+  if core.download.download_request(&d,p,&req[0],len(req)) <= 0: ret false
+  if feed(p,wire) != code: ret false
+  if code == FETCH_MORE:
+    ret writes == 4 && core.download.download_interrupt(&d) == FETCH_INTERRUPTED
+  ret writes == 2 && d.bytes == 2 && feed(p,"again") == code
+
+fn main() -> int:
+  unsafe:
+    let p = core.endpoints.open_policy(NET_HOSTED)
+    let token = p.grant(1,NET_HTTP,"localhost",80,"/a")
+    let next = p.grant(1,NET_HTTP,"localhost",80,"/b")
+    let s = FetchSpec{owner:1,token:token,protocol:NET_HTTP,host:"localhost",port:80,path:"/a",redirect_token:next,max_bytes:6}
+    if !denied(&p,&s,"HTTP/1.1 200 OK\r\n\r\nbody",FETCH_PROTOCOL): ret 1
+    if !denied(&p,&s,"HTTP/1.1 404 Missing\r\nContent-Length: 1\r\n\r\nx",FETCH_STATUS): ret 2
+    if !denied(&p,&s,"HTTP/1.1 206 Partial\r\nContent-Range: bytes 0-0/1\r\nContent-Length: 1\r\n\r\nx",FETCH_STATUS): ret 3
+    if !denied(&p,&s,"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n1234567",FETCH_LIMIT): ret 4
+    if !denied(&p,&s,"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Encoding: gzip\r\n\r\nx",FETCH_PROTOCOL): ret 5
+    if !denied(&p,&s,"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nextra",FETCH_PROTOCOL): ret 6
+    if !interrupted(&p,&s,"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nab"): ret 7
+    if !interrupted(&p,&s,"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nETag: W/\"v1\"\r\n\r\nab"): ret 8
+    if !interrupted(&p,&s,"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nETag: \"v1\"\r\n\r\n2\r\nab\r\n"): ret 9
+    if !continuation(&p,&s,"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 6\r\n\r\nabcdef",FETCH_VALIDATOR): ret 10
+    if !continuation(&p,&s,"HTTP/1.1 206 Partial\r\nContent-Range: bytes 2-5/6\r\nContent-Length: 4\r\nETag: \"v2\"\r\n\r\ncdef",FETCH_VALIDATOR): ret 11
+    if !continuation(&p,&s,"HTTP/1.1 206 Partial\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\nETag: \"v1\"\r\n\r\ndef",FETCH_VALIDATOR): ret 12
+    if !continuation(&p,&s,"HTTP/1.1 302 Found\r\nLocation: /b\r\n\r\n",FETCH_REDIRECT): ret 13
+    if !continuation(&p,&s,"HTTP/1.1 206 Partial\r\nContent-Range: bytes 2-5/6\r\nContent-Length: 4\r\nETag: \"v1\"\r\n\r\ncd",FETCH_MORE): ret 14
+    if !reset(&p,&s): ret 15
+    reject = true
+    if feed(&p,"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc") != FETCH_SINK: ret 16
+    if d.bytes != 0 || feed(&p,"abc") != FETCH_SINK: ret 17
+    if !reset(&p,&s) || feed(&p,"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n") != FETCH_MORE: ret 18
+    if feed(&p,"4\r\ndefg\r\n0\r\n\r\n") != FETCH_LIMIT || d.bytes != 3 || writes != 3: ret 19
+    if !reset(&p,&s) || feed(&p,"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n") != FETCH_COMPLETE: ret 20
+  ret 42

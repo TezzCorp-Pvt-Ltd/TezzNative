@@ -1,0 +1,319 @@
+// HTTP/1.1 GET response decoder. A new HttpReply{} owns the state of
+// exactly one request. Pause at final headers for redirect and resume policy.
+// The caller commits any streamed bytes only after successful completion.
+enum HttpEvent:
+  HTTP_MORE = 1
+  HTTP_HEADERS
+  HTTP_OUTPUT
+  HTTP_DONE
+
+enum HttpError:
+  HTTP_INVALID = -1
+  HTTP_LIMIT = -2
+  HTTP_FRAMING = -3
+  HTTP_UNSUPPORTED = -4
+  HTTP_TRUNCATED = -5
+  HTTP_RANGE_ERROR = -6
+
+enum HttpPhase:
+  RH_STATUS = 0
+  RH_FIELDS
+  RH_FIXED
+  RH_CLOSE
+  RH_CHUNK_SIZE
+  RH_CHUNK_DATA
+  RH_CHUNK_CR
+  RH_CHUNK_LF
+  RH_TRAILERS
+  RH_END
+
+struct HttpReply:
+  status:int
+  length:int
+  received:int
+  consumed:int
+  produced:int
+  etag:[char;129]
+  location:[char;1025]
+  range_start:int
+  range_end:int
+  range_total:int
+  chunked:bool
+  priv phase:int
+  priv encoding:bool
+  priv remaining:int
+  priv cr:bool
+  priv metadata:int
+  priv size:int
+  priv line:[u8;2048]
+
+fn _http_digit(b:int) -> bool:
+  ret b >= 48 && b <= 57
+
+fn _http_space(b:int) -> bool:
+  ret b == 32 || b == 9
+
+fn _http_token(b:int) -> bool:
+  if _http_digit(b) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122): ret true
+  if b == 33 || (b >= 35 && b <= 39) || b == 42 || b == 43 || b == 45 || b == 46: ret true
+  ret b == 94 || b == 95 || b == 96 || b == 124 || b == 126
+
+// Input must be readable to its NUL terminator or the 129-byte bound.
+fn response_strong(tag:str) -> bool:
+  if tag == 0 || tag[0] != 34 as char: ret false
+  for i = 1; i < 128; i++:
+    let b = tag[i] as u8 as int
+    if b == 34: ret tag[i+1] == 0 as char
+    if b < 33 || b == 127: ret false
+  ret false
+
+unsafe fn response_resume(r:*HttpReply,offset:int,total:int,etag:str) -> bool:
+  if r == 0 || r.phase < RH_FIXED || r.status != 206 || offset < 0 || total <= offset: ret false
+  if r.range_start != offset || r.range_total != total || r.range_end != total-1: ret false
+  if !response_strong(etag): ret false
+  for i = 0; i < len(r.etag); i++:
+    if r.etag[i] != etag[i]: ret false
+    if etag[i] == 0 as char: ret true
+  ret false
+
+unsafe fn _http_is(r:*HttpReply,first:int,last:int,lower:str) -> bool:
+  for i = first; i < last; i++:
+    b:int = r.line[i] as int
+    if b >= 65 && b <= 90: b += 32
+    if lower[i-first] != b as char: ret false
+  ret lower[last-first] == 0 as char
+
+unsafe fn _http_number(r:*HttpReply,first:int,last:int,base:int) -> int:
+  if first >= last: ret HTTP_FRAMING
+  value:int = 0
+  for i = first; i < last; i++:
+    let b = r.line[i] as int
+    d:int = b-48
+    if base == 16 && b >= 65 && b <= 70: d = b-55
+    else if base == 16 && b >= 97 && b <= 102: d = b-87
+    else if !_http_digit(b): ret HTTP_FRAMING
+    if value > (9223372036854775807-d) / base: ret HTTP_LIMIT
+    value = value*base + d
+  ret value
+
+unsafe fn _http_range(r:*HttpReply,first:int,last:int) -> int:
+  if r.range_total >= 0 || last-first < 9 || !_http_is(r,first,first+6,"bytes "): ret HTTP_RANGE_ERROR
+  let start = first+6
+  if r.status == 416:
+    if r.line[start] != 42 || r.line[start+1] != 47: ret HTTP_RANGE_ERROR
+    r.range_total = _http_number(r,start+2,last,10)
+    if r.range_total < 0: ret HTTP_RANGE_ERROR
+    ret 0
+  if r.status != 206: ret HTTP_RANGE_ERROR
+  dash:int = start
+  while dash < last && r.line[dash] != 45: dash += 1
+  slash:int = dash+1
+  while slash < last && r.line[slash] != 47: slash += 1
+  if slash >= last: ret HTTP_RANGE_ERROR
+  r.range_start = _http_number(r,start,dash,10)
+  r.range_end = _http_number(r,dash+1,slash,10)
+  r.range_total = _http_number(r,slash+1,last,10)
+  if r.range_start < 0 || r.range_end < r.range_start || r.range_total <= r.range_end: ret HTTP_RANGE_ERROR
+  ret 0
+
+unsafe fn _http_field(r:*HttpReply) -> int:
+  colon:int = 0
+  while colon < r.size && _http_token(r.line[colon] as int): colon += 1
+  if colon == 0 || colon >= r.size || r.line[colon] != 58: ret HTTP_FRAMING
+  first:int = colon+1
+  last:int = r.size
+  while first < last && _http_space(r.line[first] as int): first += 1
+  while last > first && _http_space(r.line[last-1] as int): last -= 1
+  // A trailer cannot amend framing, identity or a decision already taken.
+  let trailer = r.phase == RH_TRAILERS
+  if _http_is(r,0,colon,"content-length"):
+    if trailer || r.length >= 0 || r.chunked: ret HTTP_FRAMING
+    r.length = _http_number(r,first,last,10)
+    if r.length < 0: ret r.length
+  else if _http_is(r,0,colon,"transfer-encoding"):
+    if trailer || r.chunked || r.length >= 0: ret HTTP_FRAMING
+    if !_http_is(r,first,last,"chunked"): ret HTTP_UNSUPPORTED
+    r.chunked = true
+  else if _http_is(r,0,colon,"content-encoding"):
+    if trailer || r.encoding: ret HTTP_FRAMING
+    if !_http_is(r,first,last,"identity"): ret HTTP_UNSUPPORTED
+    r.encoding = true
+  else if _http_is(r,0,colon,"content-range"):
+    if trailer: ret HTTP_FRAMING
+    ret _http_range(r,first,last)
+  else if r.status == 206 && _http_is(r,0,colon,"content-type"):
+    if last-first >= 10 && _http_is(r,first,first+10,"multipart/"): ret HTTP_UNSUPPORTED
+  else if _http_is(r,0,colon,"etag"):
+    if trailer || first == last || r.etag[0] != 0 as char: ret HTTP_FRAMING
+    if last-first >= len(r.etag): ret HTTP_LIMIT
+    for i = first; i < last; i++: r.etag[i-first] = r.line[i] as char
+    r.etag[last-first] = 0 as char
+    if r.etag[0] == 87 as char && r.etag[1] == 47 as char:
+      if !response_strong((&r.etag[2]) as str): ret HTTP_FRAMING
+    else if !response_strong((&r.etag[0]) as str): ret HTTP_FRAMING
+  else if _http_is(r,0,colon,"location"):
+    if trailer || first == last || r.location[0] != 0 as char: ret HTTP_FRAMING
+    if last-first >= len(r.location): ret HTTP_LIMIT
+    for i = first; i < last; i++:
+      if r.line[i] <= 32 || r.line[i] >= 127: ret HTTP_FRAMING
+      r.location[i-first] = r.line[i] as char
+    r.location[last-first] = 0 as char
+  ret 0
+
+unsafe fn _http_status(r:*HttpReply) -> int:
+  if r.size < 13 || r.line[12] != 32: ret HTTP_FRAMING
+  if r.line[0] != 72 || r.line[1] != 84 || r.line[2] != 84 || r.line[3] != 80: ret HTTP_FRAMING
+  if !_http_is(r,4,9,"/1.1 "): ret HTTP_UNSUPPORTED
+  r.status = _http_number(r,9,12,10)
+  if r.status < 100 || r.status > 599: ret HTTP_FRAMING
+  if r.status == 101: ret HTTP_UNSUPPORTED
+  r.range_start = -1
+  r.range_end = -1
+  r.range_total = -1
+  r.length = -1
+  r.encoding = false
+  r.location[0] = 0 as char
+  r.etag[0] = 0 as char
+  r.phase = RH_FIELDS
+  ret 0
+
+unsafe fn _http_headers(r:*HttpReply) -> int:
+  if r.status < 200 || r.status == 204:
+    if r.length >= 0 || r.chunked: ret HTTP_FRAMING
+    if r.status < 200:
+      r.phase = RH_STATUS
+      ret 0
+  if r.status == 206:
+    if r.range_start < 0: ret HTTP_RANGE_ERROR
+    if r.length >= 0 && r.range_end-r.range_start+1 != r.length: ret HTTP_RANGE_ERROR
+  if r.status == 204 || r.status == 304 || r.length == 0: r.phase = RH_END
+  else if r.chunked: r.phase = RH_CHUNK_SIZE
+  else if r.length < 0: r.phase = RH_CLOSE
+  else:
+    r.phase = RH_FIXED
+    r.remaining = r.length
+  ret HTTP_HEADERS
+
+// Ignore chunk extensions only after checking token and quoted-string bounds.
+unsafe fn _http_chunk(r:*HttpReply) -> int:
+  i:int = 0
+  while i < r.size && r.line[i] != 59 && !_http_space(r.line[i] as int): i += 1
+  let size = _http_number(r,0,i,16)
+  if size < 0: ret size
+  while i < r.size:
+    while i < r.size && _http_space(r.line[i] as int): i += 1
+    if i == r.size || r.line[i] != 59: ret HTTP_FRAMING
+    i += 1
+    while i < r.size && _http_space(r.line[i] as int): i += 1
+    if i == r.size || !_http_token(r.line[i] as int): ret HTTP_FRAMING
+    while i < r.size && _http_token(r.line[i] as int): i += 1
+    if i == r.size: break
+    while i < r.size && _http_space(r.line[i] as int): i += 1
+    if i == r.size: ret HTTP_FRAMING
+    if r.line[i] == 59: continue
+    if r.line[i] != 61: ret HTTP_FRAMING
+    i += 1
+    while i < r.size && _http_space(r.line[i] as int): i += 1
+    if i == r.size: ret HTTP_FRAMING
+    if r.line[i] == 34:
+      i += 1
+      while i < r.size && r.line[i] != 34:
+        if r.line[i] == 92: i += 1
+        i += 1
+      if i >= r.size: ret HTTP_FRAMING
+      i += 1
+    else:
+      if !_http_token(r.line[i] as int): ret HTTP_FRAMING
+      while i < r.size && _http_token(r.line[i] as int): i += 1
+  if size > 9223372036854775807-r.received: ret HTTP_LIMIT
+  if r.status == 206 && size > r.range_end-r.range_start+1-r.received: ret HTTP_RANGE_ERROR
+  r.remaining = size
+  if size == 0: r.phase = RH_TRAILERS
+  else: r.phase = RH_CHUNK_DATA
+  ret 0
+
+unsafe fn _http_complete(r:*HttpReply) -> int:
+  if r.status == 206 && r.received != r.range_end-r.range_start+1: ret HTTP_TRUNCATED
+  r.phase = RH_END
+  ret HTTP_DONE
+
+unsafe fn _http_line(r:*HttpReply) -> int:
+  if r.phase == RH_STATUS: ret _http_status(r)
+  if r.phase == RH_CHUNK_SIZE: ret _http_chunk(r)
+  if r.size != 0: ret _http_field(r)
+  if r.phase == RH_TRAILERS: ret _http_complete(r)
+  ret _http_headers(r)
+
+unsafe fn _http_step(r:*HttpReply,src:*u8,n:int,dst:*u8,cap:int) -> int:
+  while r.consumed < n:
+    if r.phase == RH_END: ret HTTP_DONE
+    if r.phase == RH_FIXED || r.phase == RH_CLOSE || r.phase == RH_CHUNK_DATA:
+      if r.produced == cap: ret HTTP_OUTPUT
+      count:int = n-r.consumed
+      if count > cap-r.produced: count = cap-r.produced
+      if r.phase != RH_CLOSE && count > r.remaining: count = r.remaining
+      if count > 9223372036854775807-r.received: ret HTTP_LIMIT
+      if r.status == 206 && count > r.range_end-r.range_start+1-r.received: ret HTTP_RANGE_ERROR
+      for i = 0; i < count; i++: dst[r.produced+i] = src[r.consumed+i]
+      r.received += count
+      r.produced += count
+      r.consumed += count
+      if r.phase == RH_CLOSE: continue
+      r.remaining -= count
+      if r.remaining > 0: continue
+      if r.phase == RH_FIXED: ret _http_complete(r)
+      r.phase = RH_CHUNK_CR
+      continue
+    let b = src[r.consumed] as int
+    r.consumed += 1
+    if r.phase == RH_CHUNK_CR:
+      if b != 13: ret HTTP_FRAMING
+      r.phase = RH_CHUNK_LF
+      continue
+    if r.phase == RH_CHUNK_LF:
+      if b != 10: ret HTTP_FRAMING
+      r.phase = RH_CHUNK_SIZE
+      continue
+    if r.phase != RH_CHUNK_SIZE:
+      r.metadata += 1
+      if r.metadata > 16384: ret HTTP_LIMIT
+    if r.cr:
+      if b != 10: ret HTTP_FRAMING
+      r.cr = false
+      let event = _http_line(r)
+      r.size = 0
+      if event != 0: ret event
+    else if b == 13: r.cr = true
+    else:
+      if (b < 32 && b != 9) || b == 127: ret HTTP_FRAMING
+      if r.size >= len(r.line): ret HTTP_LIMIT
+      r.line[r.size] = b as u8
+      r.size += 1
+  if r.phase == RH_END: ret HTTP_DONE
+  ret HTTP_MORE
+
+// Buffers must be disjoint and readable/writable for n/cap bytes respectively.
+// Advance by consumed, drain produced and resubmit any unused input. Errors
+// poison the decoder, including after a previous chunk was already delivered.
+unsafe fn response_feed(r:*HttpReply,src:*u8,n:int,dst:*u8,cap:int) -> int:
+  if r == 0: ret HTTP_INVALID
+  r.consumed = 0
+  r.produced = 0
+  if r.phase < 0: ret r.phase
+  if n < 0 || cap < 0 || (src == 0 && n > 0) || (dst == 0 && cap > 0):
+    r.phase = HTTP_INVALID
+    ret HTTP_INVALID
+  let event = _http_step(r,src,n,dst,cap)
+  if event < 0: r.phase = event
+  ret event
+
+// Call only on a clean transport EOF, never a timeout or a broken transport.
+unsafe fn response_eof(r:*HttpReply) -> int:
+  if r == 0: ret HTTP_INVALID
+  r.consumed = 0
+  r.produced = 0
+  if r.phase < 0: ret r.phase
+  if r.phase == RH_END: ret HTTP_DONE
+  if r.phase == RH_CLOSE && _http_complete(r) == HTTP_DONE: ret HTTP_DONE
+  r.phase = HTTP_TRUNCATED
+  ret HTTP_TRUNCATED

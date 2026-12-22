@@ -1,0 +1,222 @@
+// Virtual collection controls. Keep the TzDataSource context and stable
+// row keys alive until rebinding or discarding the view. All callbacks are
+// synchronous on the session owner, with no reentrant mutations.
+import "gui.session"
+import "gui.viewport"
+import "tzgui.data"
+
+// A fixed projection for small trees. Flat sources require no per-row state.
+struct GuiTreeRows:
+  priv sorted:[int;64]
+  priv order:[int;64]
+  priv positions:[int;64]
+  priv parent:[int;64]
+  priv child:[int;65]
+  priv next:[int;64]
+  priv depth:[int;64]
+  priv expanded:[u8;64]
+  priv matches:[u8;64]
+
+struct GuiCollection:
+  priv window:int
+  priv key:int
+  priv role:int
+  priv source:TzDataSource
+  priv height:int
+  priv tree:GuiTreeRows
+  priv count:int
+  priv first:int
+  priv selected:int
+  priv column:int
+
+struct GuiRowRange:
+  count:int
+  first:int
+  visible:int
+  selected:int
+  column:int
+
+// Stable accessible identity is (window, control, row key, column).
+struct GuiCell:
+  window:int
+  control:int
+  key:int
+  column:int
+  parent:int
+  depth:int
+  branch:bool
+  expanded:bool
+  enabled:bool
+  selected:bool
+  focused:bool
+  bounds:GuiPixelBox
+  text:[char;64]
+
+// Build a short-lived borrowed index. Its arrays belong to the view and
+// never go to data_deinit. Rebinding or moving the view leaves no aliases.
+unsafe fn _index(v:*GuiCollection) -> TzDataIndex:
+  let idx = TzDataIndex{source:v.source,count:v.count,selected:v.selected,revision:1,sort_column:-1}
+  if v.role != GUI_TREE:
+    idx.virtual_rows = true
+    ret idx
+  idx.capacity = len(v.tree.order)
+  idx.sorted = &v.tree.sorted[0]
+  idx.order = &v.tree.order[0]
+  idx.positions = &v.tree.positions[0]
+  idx.parent = &v.tree.parent[0]
+  idx.child = &v.tree.child[0]
+  idx.next = &v.tree.next[0]
+  idx.depth = &v.tree.depth[0]
+  idx.expanded = &v.tree.expanded[0]
+  idx.matches = &v.tree.matches[0]
+  ret idx
+
+// Failed replacement preserves the current model and selection. The
+// caller supplies one column for lists and trees, up to 64 for tables.
+unsafe fn bind(v:*GuiCollection,ui:*GuiSession,w:int,key:int,source:TzDataSource,row_height:int) -> int:
+  if v == 0 || ui == 0 || row_height < 1 || row_height > 8192: ret GUI_INVALID
+  let n = ui.node(w,key)
+  if n.key == 0: ret GUI_STALE
+  if n.role != GUI_LIST && n.role != GUI_TREE && n.role != GUI_TABLE: ret GUI_INVALID
+  if n.role != GUI_TABLE && source.columns != 1: ret GUI_INVALID
+  if (n.role == GUI_TREE) != (source.parent != 0): ret GUI_INVALID
+  if source.columns > n.width: ret GUI_FULL
+  let next = GuiCollection{window:w,key:key,role:n.role,source:source,height:row_height,count:source.rows}
+  if n.role == GUI_TREE && source.rows > len(next.tree.order): ret GUI_FULL
+  if !tzgui.data._source_valid(&source): ret GUI_INVALID
+  if n.role == GUI_TREE:
+    let parent = source.parent
+    let idx = _index(&next)
+    for i = 0; i < source.rows; i++:
+      let above = parent(source.context,i)
+      if above < -1 || above >= i: ret GUI_INVALID
+      let id = tzgui.data.data_key(&idx,i)
+      if tzgui.data.data_locate(&idx,id) != i: ret GUI_INVALID
+      next.tree.sorted[i] = i
+      next.tree.parent[i] = above
+      next.tree.matches[i] = 1 as u8
+      if above >= 0: next.tree.depth[i] = next.tree.depth[above] + 1
+    next.count = tzgui.data._data_project(&idx)
+  *v = next
+  ret 0
+
+fn _page(n:GuiNode,height:int) -> int:
+  let rows = n.height / height
+  if rows == 0: ret 1
+  ret rows
+
+fn _first(count:int,page:int,first:int) -> int:
+  if count <= page: ret 0
+  if first > count - page: ret count - page
+  ret first
+
+unsafe fn rows(v:*GuiCollection,ui:*GuiSession) -> GuiRowRange:
+  if v == 0 || ui == 0 || v.height == 0: ret GuiRowRange{}
+  let n = ui.node(v.window,v.key)
+  if n.role != v.role || n.width < v.source.columns: ret GuiRowRange{}
+  let first = _first(v.count,_page(n,v.height),v.first)
+  visible:int = (n.height + v.height - 1) / v.height
+  if visible > v.count - first: visible = v.count - first
+  ret GuiRowRange{count:v.count,first:first,visible:visible,selected:v.selected,column:v.column}
+
+// Exactly one read callback per requested visible cell. The caller can
+// walk the current viewport without reading or allocating hidden rows.
+unsafe fn cell(v:*GuiCollection,ui:*GuiSession,slot:int,column:int,out:*GuiCell) -> int:
+  if v == 0 || ui == 0 || out == 0 || slot < 0 || column < 0 || column >= v.source.columns: ret GUI_INVALID
+  let n = ui.node(v.window,v.key)
+  if n.role != v.role: ret GUI_STALE
+  let range = rows(v,ui)
+  if slot >= range.visible: ret GUI_BLOCKED
+  let idx = _index(v)
+  let row = tzgui.data.data_row(&idx,range.first + slot)
+  let id = tzgui.data.data_key(&idx,row)
+  if id <= 0 || tzgui.data.data_locate(&idx,id) != row: ret GUI_INVALID
+  let c = GuiCell{window:v.window,control:v.key,key:id,column:column,enabled:n.enabled}
+  let bounds = GuiPixelBox{x:n.x,y:n.y + slot*v.height,w:n.width,h:v.height}
+  if bounds.h > n.height - slot*v.height: bounds.h = n.height - slot*v.height
+  c.bounds = gui.viewport.column(bounds,column,v.source.columns,0,false)
+  c.selected = v.selected == id && v.column == column
+  c.focused = n.focused && c.selected
+  if v.role == GUI_TREE:
+    c.depth = v.tree.depth[row]
+    c.parent = tzgui.data.data_key(&idx,v.tree.parent[row])
+    c.branch = v.tree.child[row+1] >= 0
+    c.expanded = v.tree.expanded[row] != 0
+  let size = tzgui.data.data_read(&idx,row,column,&c.text[0],len(c.text))
+  if !gui.session._single_line((&c.text[0]) as str,size): ret GUI_INVALID
+  *out = c
+  ret 0
+
+unsafe fn scroll(v:*GuiCollection,ui:*GuiSession,first:int) -> int:
+  if v == 0 || ui == 0 || first < 0 || v.height == 0: ret GUI_INVALID
+  let n = ui.node(v.window,v.key)
+  if n.role != v.role: ret GUI_STALE
+  if !n.enabled || n.width < v.source.columns: ret GUI_BLOCKED
+  v.first = _first(v.count,_page(n,v.height),first)
+  ret v.first
+
+unsafe fn _select(v:*GuiCollection,n:GuiNode,idx:*TzDataIndex,position:int,column:int) -> int:
+  let row = tzgui.data.data_row(idx,position)
+  let id = tzgui.data.data_key(idx,row)
+  if id <= 0 || tzgui.data.data_locate(idx,id) != row: ret GUI_INVALID
+  let page = _page(n,v.height)
+  if position < v.first: v.first = position
+  if position >= v.first + page: v.first = position - page + 1
+  v.first = _first(v.count,page,v.first)
+  v.selected = id
+  v.column = column
+  ret id
+
+// Dispatch on release after the session routes the click to this control.
+unsafe fn pick(v:*GuiCollection,ui:*GuiSession,x:int,y:int) -> int:
+  if v == 0 || ui == 0 || v.height == 0: ret GUI_INVALID
+  let n = ui.node(v.window,v.key)
+  if n.role != v.role: ret GUI_STALE
+  if !n.focused || n.width < v.source.columns: ret GUI_BLOCKED
+  if ui.hit(v.window,x,y) != v.key: ret 0
+  let range = rows(v,ui)
+  let slot = (y - n.y) / v.height
+  if slot >= range.visible: ret 0
+  // Inverse of the cumulative, floor-rounded column edges.
+  let column = ((x - n.x + 1)*v.source.columns - 1) / n.width
+  let idx = _index(v)
+  ret _select(v,n,&idx,range.first + slot,column)
+
+unsafe fn key(v:*GuiCollection,ui:*GuiSession,code:int) -> int:
+  if v == 0 || ui == 0 || v.height == 0: ret GUI_INVALID
+  let n = ui.node(v.window,v.key)
+  if n.role != v.role: ret GUI_STALE
+  if !n.focused || n.width < v.source.columns: ret GUI_BLOCKED
+  if code < GUI_UP || code > GUI_PAGE_DOWN: ret GUI_UNHANDLED
+  if v.role == GUI_LIST && (code == GUI_LEFT || code == GUI_RIGHT): ret GUI_UNHANDLED
+  if v.count == 0: ret 0
+  let idx = _index(v)
+  pos:int = tzgui.data.data_position(&idx,v.selected)
+  if v.selected != 0 && pos < 0: ret GUI_STALE
+  col:int = v.column
+  let page = _page(n,v.height)
+  if code == GUI_HOME: pos = 0
+  else if code == GUI_END: pos = v.count - 1
+  else if pos < 0: pos = _first(v.count,page,v.first)
+  else if code == GUI_UP: pos -= 1
+  else if code == GUI_DOWN: pos += 1
+  else if code == GUI_PAGE_UP: pos -= page
+  else if code == GUI_PAGE_DOWN: pos += page
+  else if v.role == GUI_TREE:
+    let row = tzgui.data.data_row(&idx,pos)
+    let child = v.tree.child[row+1]
+    let open = v.tree.expanded[row] != 0
+    let right = code == GUI_RIGHT
+    if child >= 0 && open != right:
+      let count = tzgui.data.data_expand(&idx,v.selected,right)
+      if count < 0: ret GUI_INVALID
+      v.count = count
+    else if right && child >= 0: pos = v.tree.positions[child]
+    else if !right && v.tree.parent[row] >= 0: pos = v.tree.positions[v.tree.parent[row]]
+  else if v.role == GUI_TABLE:
+    if code == GUI_LEFT && col > 0: col -= 1
+    if code == GUI_RIGHT && col + 1 < v.source.columns: col += 1
+  else: ret GUI_UNHANDLED
+  if pos < 0: pos = 0
+  if pos >= v.count: pos = v.count - 1
+  ret _select(v,n,&idx,pos,col)

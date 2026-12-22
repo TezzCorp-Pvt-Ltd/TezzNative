@@ -1,0 +1,303 @@
+// Portable, single-task storage. The caller supplies the storage or its provider.
+import "arena"
+
+enum CoreMemoryStatus:
+  MEM_RANGE = -1
+  MEM_LIMIT = -2
+  MEM_EXHAUSTED = -3
+  MEM_BUSY = -4
+  MEM_CLOSED = -5
+  MEM_PROVIDER = -6
+  MEM_READ_ONLY = -7
+
+fn checked_add(left:int, right:int) -> Result<int,int>:
+  if left < 0 || right < 0: ret Err<int,int>(MEM_RANGE)
+  if left > 9223372036854775807 - right: ret Err<int,int>(MEM_RANGE)
+  ret Ok<int,int>(left + right)
+
+fn checked_size(count:int, width:int) -> Result<int,int>:
+  if count < 0 || width <= 0: ret Err<int,int>(MEM_RANGE)
+  if count > 9223372036854775807 / width: ret Err<int,int>(MEM_RANGE)
+  ret Ok<int,int>(count * width)
+
+fn contains_range(total:int, start:int, count:int) -> bool:
+  if total < 0 || start < 0 || count < 0: ret false
+  ret start <= total && count <= total - start
+
+fn _addressable(bytes:int) -> bool:
+  ret bytes > 0 && (sizeof(*char) == 8 || bytes <= 2147483647)
+
+struct AllocationStats:
+  attempts:int
+  failures:int
+  live_blocks:int
+  live_bytes:int
+  peak_bytes:int
+
+// The allocator and its vectors each hold one reference. Keep this state in
+// stable provider or arena storage so moving the owner cannot invalidate it.
+struct AllocationState:
+  priv refs:int
+  priv pool:Arena
+  priv context:*char
+  priv obtain:fn(*char,int)->*char
+  priv release:fn(*char,*char,int)->void
+  priv budget:int
+  priv countdown:int
+  priv stats:AllocationStats
+
+unsafe fn _release_ref(a:*AllocationState) -> void:
+  a.refs -= 1
+  if a.refs == 0 && a.pool.buf == 0:
+    let release = a.release
+    release(a.context, a as *char, sizeof(AllocationState))
+
+@scoped
+class BoundedAllocator:
+  priv shared:*AllocationState
+
+  fn snapshot(self:*BoundedAllocator) -> AllocationStats:
+    ret self.shared.stats
+
+  fn drained(self:*BoundedAllocator) -> bool:
+    ret self.shared.stats.live_blocks == 0 && self.shared.stats.live_bytes == 0
+
+  fn rewind(self:*BoundedAllocator) -> int:
+    if self.shared.pool.buf == 0: ret MEM_PROVIDER
+    if !self.drained(): ret MEM_BUSY
+    unsafe:
+      ret arena.arena_reset(&self.shared.pool)
+
+  // A positive N forces exactly the Nth subsequent request to fail.
+  fn fail_on(self:*BoundedAllocator, n:int) -> int:
+    if n < 0: ret MEM_RANGE
+    self.shared.countdown = n
+    ret 0
+
+  fn drop(self:*BoundedAllocator) -> void:
+    unsafe:
+      _release_ref(self.shared)
+
+// Reserve the metadata once. Rewind applies only to the trailing payload.
+unsafe fn memory_arena(buffer:*char, bytes:int) -> Result<BoundedAllocator,int>:
+  if buffer == 0 || !_addressable(bytes): ret Err<BoundedAllocator,int>(MEM_RANGE)
+  let raw = Arena{buf:buffer, pos:0, cap:bytes, owns_buf:0}
+  let state = arena.arena_alloc_aligned(&raw, sizeof(AllocationState), 8) as *AllocationState
+  if state == 0 || raw.pos >= bytes: ret Err<BoundedAllocator,int>(MEM_EXHAUSTED)
+  let capacity = bytes - raw.pos
+  let pool = Arena{buf:buffer + raw.pos, pos:0, cap:capacity, owns_buf:0}
+  *state = AllocationState{refs:1, pool:pool, budget:capacity}
+  ret Ok<BoundedAllocator,int>(BoundedAllocator{shared:state})
+
+unsafe fn memory_provider(context:*char, obtain:fn(*char,int)->*char, release:fn(*char,*char,int)->void, budget:int) -> Result<BoundedAllocator,int>:
+  if !_addressable(budget): ret Err<BoundedAllocator,int>(MEM_RANGE)
+  if obtain == 0 || release == 0: ret Err<BoundedAllocator,int>(MEM_PROVIDER)
+  let p = obtain(context, sizeof(AllocationState))
+  if p == 0: ret Err<BoundedAllocator,int>(MEM_EXHAUSTED)
+  if ((p as int) & 7) != 0:
+    release(context, p, sizeof(AllocationState))
+    ret Err<BoundedAllocator,int>(MEM_PROVIDER)
+  let state = p as *AllocationState
+  *state = AllocationState{refs:1, context:context, obtain:obtain, release:release, budget:budget}
+  ret Ok<BoundedAllocator,int>(BoundedAllocator{shared:state})
+
+unsafe fn _allocation_error(a:*AllocationState, reason:int) -> Result<*char,int>:
+  if a.stats.failures < 9223372036854775807: a.stats.failures += 1
+  ret Err<*char,int>(reason)
+
+unsafe fn _obtain(a:*AllocationState, bytes:int) -> Result<*char,int>:
+  if a == 0 || !_addressable(bytes): ret Err<*char,int>(MEM_RANGE)
+  if a.stats.attempts < 9223372036854775807: a.stats.attempts += 1
+  if a.countdown > 0:
+    a.countdown -= 1
+    if a.countdown == 0: ret _allocation_error(a, MEM_EXHAUSTED)
+  if bytes > a.budget - a.stats.live_bytes: ret _allocation_error(a, MEM_LIMIT)
+  p:*char = 0 as *char
+  if a.pool.buf != 0:
+    p = arena.arena_alloc_aligned(&a.pool, bytes, 8)
+  else:
+    let obtain = a.obtain
+    p = obtain(a.context, bytes)
+    if ((p as int) & 7) != 0:
+      let release = a.release
+      release(a.context, p, bytes)
+      ret _allocation_error(a, MEM_PROVIDER)
+  if p == 0: ret _allocation_error(a, MEM_EXHAUSTED)
+  a.stats.live_blocks += 1
+  a.stats.live_bytes += bytes
+  if a.stats.live_bytes > a.stats.peak_bytes: a.stats.peak_bytes = a.stats.live_bytes
+  ret Ok<*char,int>(p)
+
+unsafe fn _release(a:*AllocationState, p:*char, bytes:int) -> void:
+  if p == 0: ret
+  if a.pool.buf == 0:
+    let release = a.release
+    release(a.context, p, bytes)
+  a.stats.live_blocks -= 1
+  a.stats.live_bytes -= bytes
+
+@scoped
+class BoundedVector<T:Sized + Copy>:
+  priv allocator:*AllocationState
+  priv data:*T
+  priv count:int
+  priv cap:int
+  priv limit:int
+
+  fn length(self:*BoundedVector<T>) -> int:
+    ret self.count
+
+  fn capacity(self:*BoundedVector<T>) -> int:
+    ret self.cap
+
+  fn get(self:*BoundedVector<T>, index:int) -> Result<T,int>:
+    if index < 0 || index >= self.count: ret Err<T,int>(MEM_RANGE)
+    unsafe:
+      ret Ok<T,int>(self.data[index])
+
+  fn set(self:*BoundedVector<T>, index:int, value:T) -> int:
+    if index < 0 || index >= self.count: ret MEM_RANGE
+    unsafe:
+      self.data[index] = value
+    ret 0
+
+  fn reserve(self:*BoundedVector<T>, needed:int) -> int:
+    if needed < 0: ret MEM_RANGE
+    if needed > self.limit: ret MEM_LIMIT
+    if needed <= self.cap: ret 0
+    let cap = self.cap
+    if cap == 0: cap = 1
+    while cap < needed:
+      if cap > self.limit / 2:
+        cap = self.limit
+      else:
+        cap = cap * 2
+    // The constructor checked limit * sizeof(T). Account for both allocations
+    // until the new storage is complete so allocation failure preserves data.
+    unsafe:
+      let block = _obtain(self.allocator, cap * sizeof(T))
+      if result_is_err(block): ret result_error(block)
+      let next = result_value(block) as *T
+      i:int = 0
+      while i < self.count:
+        next[i] = self.data[i]
+        i += 1
+      _release(self.allocator, self.data as *char, self.cap * sizeof(T))
+      self.data = next
+      self.cap = cap
+    ret 0
+
+  fn push(self:*BoundedVector<T>, value:T) -> int:
+    if self.count >= self.limit: ret MEM_LIMIT
+    let status = self.reserve(self.count + 1)
+    if status != 0: ret status
+    unsafe:
+      self.data[self.count] = value
+    self.count += 1
+    ret 0
+
+  fn pop(self:*BoundedVector<T>) -> Result<T,int>:
+    if self.count == 0: ret Err<T,int>(MEM_RANGE)
+    self.count -= 1
+    unsafe:
+      ret Ok<T,int>(self.data[self.count])
+
+  fn drop(self:*BoundedVector<T>) -> void:
+    unsafe:
+      _release(self.allocator, self.data as *char, self.cap * sizeof(T))
+      _release_ref(self.allocator)
+
+// Keep an independent reference to the stable state. The caller still owns
+// the backing buffer or provider context for the lifetime of all owners.
+unsafe fn bounded_vector<T:Sized + Copy>(a:*BoundedAllocator, limit:int) -> Result<BoundedVector<T>,int>:
+  if a == 0 || limit < 0: ret Err<BoundedVector<T>,int>(MEM_RANGE)
+  let bytes = checked_size(limit, sizeof(T))?
+  if bytes > 0 && !_addressable(bytes): ret Err<BoundedVector<T>,int>(MEM_RANGE)
+  if a.shared.refs == 9223372036854775807: ret Err<BoundedVector<T>,int>(MEM_LIMIT)
+  a.shared.refs += 1
+  ret Ok<BoundedVector<T>,int>(BoundedVector<T>{allocator:a.shared, data:0 as *T, count:0, cap:0, limit:limit})
+
+// Handles are opaque, including 0. Only the provider knows which values are
+// valid. Invalidate before calling it, even on an ambiguous close failure.
+@scoped
+class NativeHandle:
+  priv context:*char
+  priv token:int
+  priv destroy:fn(*char,int)->int
+  priv active:bool
+
+  fn is_open(self:*NativeHandle) -> bool:
+    ret self.active
+
+  fn close(self:*NativeHandle) -> int:
+    if !self.active: ret 0
+    self.active = false
+    let destroy = self.destroy
+    ret destroy(self.context, self.token)
+
+  fn drop(self:*NativeHandle) -> void:
+    self.close()
+
+// On success the caller relinquishes its native token. The provider's context
+// must remain valid until the owner (including a moved owner) has closed.
+unsafe fn adopt_handle(context:*char, token:int, destroy:fn(*char,int)->int) -> Result<NativeHandle,int>:
+  if destroy == 0: ret Err<NativeHandle,int>(MEM_PROVIDER)
+  ret Ok<NativeHandle,int>(NativeHandle{context:context, token:token, destroy:destroy, active:true})
+
+// Borrow only for this synchronous call. A provider must not close or retain
+// the token, reenter the owner, or publish the token to another task.
+unsafe fn use_handle(handle:*NativeHandle, visit:fn(*char,int)->int) -> Result<int,int>:
+  if handle == 0 || !handle.active: ret Err<int,int>(MEM_CLOSED)
+  if visit == 0: ret Err<int,int>(MEM_PROVIDER)
+  ret Ok<int,int>(visit(handle.context, handle.token))
+
+@scoped
+class MappedBuffer:
+  priv owner:NativeHandle
+  priv data:*char
+  priv bytes:int
+  priv writable:bool
+  priv unmap:fn(*char,*char,int)->int
+
+  fn length(self:*MappedBuffer) -> int:
+    ret self.bytes
+
+  fn read(self:*MappedBuffer, index:int) -> Result<char,int>:
+    if self.data == 0: ret Err<char,int>(MEM_CLOSED)
+    if index < 0 || index >= self.bytes: ret Err<char,int>(MEM_RANGE)
+    unsafe:
+      ret Ok<char,int>(self.data[index])
+
+  fn write(self:*MappedBuffer, index:int, value:char) -> int:
+    if self.data == 0: ret MEM_CLOSED
+    if !self.writable: ret MEM_READ_ONLY
+    if index < 0 || index >= self.bytes: ret MEM_RANGE
+    unsafe:
+      self.data[index] = value
+    ret 0
+
+  fn close(self:*MappedBuffer) -> int:
+    if self.data == 0: ret 0
+    let address = self.data
+    let bytes = self.bytes
+    unsafe:
+      self.data = 0 as *char
+    self.bytes = 0
+    let unmap = self.unmap
+    let status = unmap(self.owner.context, address, bytes)
+    let closed = self.owner.close()
+    if status != 0: ret status
+    ret closed
+
+  fn drop(self:*MappedBuffer) -> void:
+    self.close()
+
+// Passing ownership guarantees handle cleanup on every failure path. A
+// successful map must be a non-null contiguous region of the requested size.
+unsafe fn map_handle(handle:NativeHandle, bytes:int, writable:bool, map:fn(*char,int,int,bool)->*char, unmap:fn(*char,*char,int)->int) -> Result<MappedBuffer,int>:
+  if !handle.active: ret Err<MappedBuffer,int>(MEM_CLOSED)
+  if !_addressable(bytes): ret Err<MappedBuffer,int>(MEM_RANGE)
+  if map == 0 || unmap == 0: ret Err<MappedBuffer,int>(MEM_PROVIDER)
+  let p = map(handle.context, handle.token, bytes, writable)
+  if p == 0: ret Err<MappedBuffer,int>(MEM_PROVIDER)
+  ret Ok<MappedBuffer,int>(MappedBuffer{owner:move(handle), data:p, bytes:bytes, writable:writable, unmap:unmap})

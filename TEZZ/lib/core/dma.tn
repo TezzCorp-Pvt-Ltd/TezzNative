@@ -1,0 +1,118 @@
+// One descriptor per provider-owned mapping. Keep descriptor and mapping
+// alive, unique and externally serialized until unbind succeeds. Only the
+// provider knows addresses and device instructions. All spans use bytes.
+enum DmaAction:
+  DMA_CLEAN = 1
+  DMA_CLEAN_INVALIDATE
+  DMA_RELEASE
+  DMA_ACQUIRE
+  DMA_INVALIDATE
+  DMA_QUIESCE
+
+enum DmaDirection:
+  DMA_TO_DEVICE = 1
+  DMA_FROM_DEVICE
+  DMA_BIDIRECTIONAL
+
+enum DmaError:
+  DMA_INVALID = -1
+  DMA_BUSY = -2
+  DMA_PROVIDER = -3
+  DMA_STALE = -4
+  DMA_EXHAUSTED = -5
+
+struct DmaMapping:
+  priv context:*char
+  priv service:fn(*char,int,int,int)->int
+  priv capacity:int
+  priv line:int
+  priv generation:int
+  priv first:int
+  priv length:int
+  priv direction:int
+  priv coherent:bool
+  priv busy:bool
+  priv stopped:bool
+
+// A noncoherent mapping must begin and end at cache-line boundaries,
+// with no shared lines outside the mapping. The provider guarantees this
+// for the actual base. A coherent mapping uses line size 1.
+unsafe fn bind(m:*DmaMapping,bytes:int,line:int,coherent:bool,context:*char,service:fn(*char,int,int,int)->int) -> int:
+  if m == 0 || bytes <= 0 || service == 0: ret DMA_INVALID
+  if m.capacity != 0: ret DMA_BUSY
+  if line < 1 || line > 4096 || (line & (line-1)) != 0 || bytes%line != 0: ret DMA_INVALID
+  if coherent != (line == 1): ret DMA_INVALID
+  m.context = context
+  m.service = service
+  m.capacity = bytes
+  m.line = line
+  m.coherent = coherent
+  ret 0
+
+unsafe fn cpu_owned(m:*DmaMapping) -> bool:
+  ret m != 0 && m.capacity > 0 && !m.busy && m.direction == 0
+
+unsafe fn unbind(m:*DmaMapping) -> int:
+  if m == 0 || m.capacity == 0: ret DMA_INVALID
+  if !cpu_owned(m): ret DMA_BUSY
+  // Preserve the sequence across reuse so old completions stay invalid.
+  *m = DmaMapping{generation:m.generation}
+  ret 0
+
+// Keep the *entire* mapping inaccessible to CPU writers until handback.
+// Round outward, without spilling beyond capacity or overflowing end+line.
+unsafe fn _service(m:*DmaMapping,action:int) -> bool:
+  let op = m.service
+  ret op(m.context,action,m.first,m.length) == 0
+
+// A positive token permits the caller to submit the original span to the
+// device. A failure means no device submission is allowed. On a submission
+// error after prepare, cancel the token before reusing the mapping.
+unsafe fn prepare(m:*DmaMapping,offset:int,length:int,direction:int) -> int:
+  if m == 0 || m.capacity == 0: ret DMA_INVALID
+  if !cpu_owned(m): ret DMA_BUSY
+  if offset < 0 || offset >= m.capacity || length < 1 || length > m.capacity-offset: ret DMA_INVALID
+  if direction < DMA_TO_DEVICE || direction > DMA_BIDIRECTIONAL: ret DMA_INVALID
+  if m.generation == 9223372036854775807: ret DMA_EXHAUSTED
+  m.busy = true
+  defer _unlock(m)
+  m.first = offset-offset%m.line
+  let last = offset+length-1
+  m.length = (last-last%m.line-m.first)+m.line
+  if !m.coherent:
+    let clean = direction == DMA_TO_DEVICE
+    if clean && !_service(m,DMA_CLEAN): ret DMA_PROVIDER
+    if !clean && !_service(m,DMA_CLEAN_INVALIDATE): ret DMA_PROVIDER
+  if !_service(m,DMA_RELEASE): ret DMA_PROVIDER
+  m.generation += 1
+  m.direction = direction
+  m.stopped = false
+  ret m.generation
+
+unsafe fn _unlock(m:*DmaMapping) -> void:
+  m.busy = false
+
+// A failed handback quarantines the bytes. Retry the same token to finish
+// the acquire/invalidate sequence. Cancellation first needs an explicit
+// stop acknowledgement. A timeout by itself is never a stop.
+unsafe fn _finish(m:*DmaMapping,token:int,cancelled:bool) -> int:
+  if m == 0: ret DMA_INVALID
+  if m.busy: ret DMA_BUSY
+  if m.direction == 0 || token != m.generation: ret DMA_STALE
+  m.busy = true
+  defer _unlock(m)
+  if !m.stopped:
+    if cancelled && !_service(m,DMA_QUIESCE): ret DMA_PROVIDER
+    m.stopped = true
+  if !_service(m,DMA_ACQUIRE): ret DMA_PROVIDER
+  if !m.coherent && m.direction != DMA_TO_DEVICE:
+    if !_service(m,DMA_INVALIDATE): ret DMA_PROVIDER
+  m.direction = 0
+  ret 0
+
+// Only call complete after the provider reports device completion.
+unsafe fn complete(m:*DmaMapping,token:int) -> int:
+  ret _finish(m,token,false)
+
+unsafe fn cancel(m:*DmaMapping,token:int) -> int:
+  ret _finish(m,token,true)

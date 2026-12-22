@@ -1,0 +1,86 @@
+import "core.memory"
+
+// Each step either returns early or hands the sole live owner to the next step.
+struct Audit:
+  opened:int
+  closed:int
+  published:int
+  stop:int
+
+struct Entry:
+  handle:NativeHandle
+  values:BoundedVector<int>
+
+struct Batch:
+  entries:[Entry;2]
+
+fn close_entry(context:*char, token:int) -> int:
+  unsafe:
+    let audit = context as *Audit
+    audit.closed = audit.closed * 10 + token
+  ret 0
+
+fn checkpoint(audit:*Audit, step:int) -> Result<int,int>:
+  if audit.stop == step: ret Err<int,int>(step)
+  ret Ok<int,int>(step)
+
+fn acquire(a:*BoundedAllocator, audit:*Audit, id:int) -> Result<Entry,int>:
+  unsafe:
+    let handle = core.memory.adopt_handle(audit as *char, id, close_entry)?
+    audit.opened += 1
+    checkpoint(audit, 3 * id - 2)?
+    let values = core.memory.bounded_vector<int>(a, 1)?
+    checkpoint(audit, 3 * id - 1)?
+    let status = values.push(id * 7)
+    if status != 0: ret Err<Entry,int>(status)
+    checkpoint(audit, 3 * id)?
+    ret Ok<Entry,int>(Entry{handle:move(handle), values:move(values)})
+
+fn publish(audit:*Audit, pair:Batch, tail:Entry, step:int) -> Result<int,int>:
+  let first = pair.entries[0].values.get(0)?
+  let second = pair.entries[1].values.get(0)?
+  let third = tail.values.get(0)?
+  checkpoint(audit, step + 1)?
+  audit.published = first + second + third
+  ret Ok<int,int>(audit.published)
+
+fn transact(a:*BoundedAllocator, audit:*Audit) -> Result<int,int>:
+  let pair = Batch{entries:[acquire(a,audit,1)?,acquire(a,audit,2)?]}
+  send:fn(*Audit,Batch,Entry,int)->Result<int,int> = publish
+  // A failure in either later argument must unwind the moved first argument.
+  ret send(audit, move(pair), acquire(a,audit,3)?, checkpoint(audit,10)?)
+
+fn exercise(fail:int, stop:int) -> Result<int,int>:
+  storage:[char;1024]
+  unsafe:
+    let allocator = core.memory.memory_arena(&storage[0],1024)?
+    allocator.fail_on(fail)
+    let audit = Audit{opened:0, closed:0, published:0, stop:stop}
+    let result = transact(&allocator, &audit)
+    if !allocator.drained(): ret Err<int,int>(12)
+    let stats = allocator.snapshot()
+    if fail != 0:
+      if result_is_ok(result) || result_error(result) != MEM_EXHAUSTED: ret Err<int,int>(13)
+      if stats.attempts != fail || stats.failures != 1 || audit.opened != fail: ret Err<int,int>(14)
+    else if stop != 0:
+      if result_is_ok(result) || result_error(result) != stop: ret Err<int,int>(15)
+      if stop <= 9 && audit.opened != (stop + 2) / 3: ret Err<int,int>(16)
+      if stop > 9 && audit.opened != 3: ret Err<int,int>(17)
+    else:
+      if result_is_err(result) || result_value(result) != 42 || audit.published != 42: ret Err<int,int>(18)
+      if stats.attempts != 3 || stats.failures != 0 || audit.opened != 3: ret Err<int,int>(19)
+    if (fail != 0 || stop != 0) && audit.published != 0: ret Err<int,int>(20)
+    if audit.opened == 1 && audit.closed != 1: ret Err<int,int>(21)
+    if audit.opened == 2 && audit.closed != 21: ret Err<int,int>(22)
+    if audit.opened == 3 && audit.closed != 321: ret Err<int,int>(23)
+    if allocator.rewind() != 0: ret Err<int,int>(24)
+    ret Ok<int,int>(42)
+
+fn main() -> int:
+  for i = 0; i <= 11; i++:
+    let early = exercise(0,i)
+    if result_is_err(early): ret result_error(early)
+  for i = 1; i <= 3; i++:
+    let failed = exercise(i,0)
+    if result_is_err(failed): ret result_error(failed)
+  ret 42

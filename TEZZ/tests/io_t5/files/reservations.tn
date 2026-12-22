@@ -1,0 +1,41 @@
+import "core.files"
+
+static let fs:FileSpace
+
+fn main() -> int:
+  unsafe:
+    let mode = FILE_READ | FILE_CREATE | FILE_DELETE
+    let a = core.files.file_pick(&fs,1,1,"/one",mode)
+    let b = core.files.file_pick(&fs,2,1,"/one",mode)
+    let contender = core.files.file_stage(&fs,1,a)
+    let pending = core.files.file_staged(&fs,1,contender)
+    let created = core.files.file_publish(&fs,2,core.files.file_stage(&fs,2,b))
+    if pending <= 0 || created <= 0 || pending == created: ret 1
+    if core.files.file_publish(&fs,1,contender) != FILE_CONFLICT: ret 2
+    let r = core.files.file_open(&fs,2,b)
+    if core.files.file_remove(&fs,2,r) != 0 || core.files.file_close(&fs,2,r) != 0: ret 3
+    // Name is absent again. Do not allow the stale reservation to publish.
+    if core.files.file_publish(&fs,1,contender) >= 0 || core.files.file_abort(&fs,1,contender) != 0: ret 4
+    if core.files.file_restart(&fs) != 0: ret 5
+    last:int = 0
+    for i = 0; i < 24; i++:
+      let g = core.files.file_pick(&fs,3,1,"/quota",mode)
+      if g <= last: ret 6
+      last = g
+      let stage = core.files.file_stage(&fs,3,g)
+      if i < 16 && stage <= 0: ret 7
+      if i >= 16 && stage != FILE_FULL: ret 8
+    if core.files.file_pick(&fs,3,1,"/quota",mode) != FILE_FULL: ret 9
+    if core.files.file_restart(&fs) != 0: ret 10
+    let grant = core.files.file_pick(&fs,3,1,"/quota",mode)
+    if grant <= last || core.files.file_publish(&fs,3,core.files.file_stage(&fs,3,grant)) != 1: ret 11
+    for i = 0; i < 16; i++:
+      if core.files.file_open(&fs,3,grant) <= 0: ret 12
+    if core.files.file_open(&fs,3,grant) != FILE_FULL: ret 13
+    if core.files.file_revoke(&fs,3,grant) != 0: ret 14
+    let released = core.files.file_pick(&fs,3,1,"/quota",mode)
+    let reader = core.files.file_open(&fs,3,released)
+    if reader <= 0 || core.files.file_remove(&fs,3,reader) != 0: ret 15
+    if core.files.file_revoke(&fs,3,released) != 0: ret 16
+    if core.files.file_retained(&fs,1): ret 17
+    ret 42

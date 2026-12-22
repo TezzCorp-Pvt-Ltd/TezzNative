@@ -1,0 +1,211 @@
+// Paint T7 controls on a cached glass panel. Input and animation are owned
+// by gui.session and gui.glassux. Drawing has no global or clock state.
+import "gui"
+import "gui.viewport"
+import "gui.session"
+import "gui.glassux"
+import "gui.glass"
+import "gui.hd"
+
+struct GuiLiquidTheme:
+  material:GuiGlass
+  font:GuiSurfaceFont
+
+fn theme(ux:*GuiGlassUX,dark:bool,radius:int) -> GuiLiquidTheme:
+  if ux == 0: ret GuiLiquidTheme{}
+  let material = gui.glass.style(radius,dark,ux[0].reduced_transparency,ux[0].high_contrast)
+  ret GuiLiquidTheme{material:material,font:gui.hd.provider()}
+
+fn _intersect(box:GuiPixelBox,clip:GuiPixelBox) -> GuiPixelBox:
+  let left = gui.glass._max(box.x,clip.x)
+  let top = gui.glass._max(box.y,clip.y)
+  let right = gui.glass._min(box.x+box.w,clip.x+clip.w)
+  let bottom = gui.glass._min(box.y+box.h,clip.y+clip.h)
+  if left >= right || top >= bottom: ret GuiPixelBox{}
+  ret GuiPixelBox{x:left,y:top,w:right-left,h:bottom-top}
+
+fn _inset(b:GuiPixelBox,n:int) -> GuiPixelBox:
+  ret GuiPixelBox{x:b.x+n,y:b.y+n,w:b.w-n*2,h:b.h-n*2}
+
+// Reuse a cached layer on pointer-only frames. Restore damage first, then
+// repaint all intersecting nodes in z order. Padding isn't part of the image.
+unsafe fn restore(cache:*GuiSurface,cache_bytes:int,dst:*GuiSurface,bytes:int,clip:GuiPixelBox) -> int:
+  if !gui.glass._valid(cache,cache_bytes) || !gui.glass._valid(dst,bytes): ret GUI_INVALID
+  if cache.width != dst.width || cache.height != dst.height: ret GUI_INVALID
+  if !gui.glass._inside(clip,dst.width,dst.height): ret GUI_INVALID
+  let a = cache.addr as int
+  let b = dst.addr as int
+  if a < b+dst.pitch*dst.height && b < a+cache.pitch*cache.height: ret GUI_INVALID
+  let input = cache.addr as *u32
+  let output = dst.addr as *u32
+  for y = clip.y; y < clip.y+clip.h; y++:
+    let src = y*(cache.pitch/4)
+    let row = y*(dst.pitch/4)
+    for x = clip.x; x < clip.x+clip.w; x++:
+      output[row+x] = input[src+x]
+  ret 0
+
+// Rounded fill with a one-pixel coverage ramp and optional inset stroke.
+// Fixed-point distances keep the same edge for a full or clipped repaint.
+struct GuiLiquidFill:
+  top:int
+  bottom:int
+  alpha:int
+  edge:int
+  stroke:int
+
+unsafe fn _shape(dst:*GuiSurface,box:GuiPixelBox,clip:GuiPixelBox,radius:int,f:GuiLiquidFill) -> void:
+  if f.alpha == 0 && f.stroke == 0: ret
+  let region = _intersect(box,clip)
+  if region.w == 0: ret
+  let r = gui.glass._min(radius*16,gui.glass._min(box.w,box.h)*8)
+  let pixels = dst.addr as *u32
+  for y = region.y; y < region.y+region.h; y++:
+    let row = y*(dst.pitch/4)
+    let dy = gui.glass._min(y-box.y,box.y+box.h-1-y)*16+8
+    let fill = gui.glass._mix(f.top,f.bottom,256*(y-box.y)/box.h)
+    for x = region.x; x < region.x+region.w; x++:
+      let dx = gui.glass._min(x-box.x,box.x+box.w-1-x)*16+8
+      depth:int = gui.glass._min(dx,dy)
+      if dx < r && dy < r: depth = r-gui.glass._distance(r-dx,r-dy)
+      if depth <= -8: continue
+      let base = pixels[row+x] as int
+      color:int = gui.glass._mix(base,fill,f.alpha)
+      if f.stroke > 0 && depth < f.stroke*16+8:
+        color = gui.glass._mix(color,f.edge,gui.glass._min(256,(f.stroke*16+8-depth)*16))
+      if depth < 8: color = gui.glass._mix(base,color,(depth+8)*16)
+      pixels[row+x] = color as u32
+
+fn _solid(ink:int) -> GuiLiquidFill:
+  ret GuiLiquidFill{top:ink,bottom:ink,alpha:256}
+
+fn _action(dark:bool) -> int:
+  if dark: ret 0x91EAFF
+  ret 0x0044B5
+
+unsafe fn _toggle(dst:*GuiSurface,box:GuiPixelBox,clip:GuiPixelBox,g:GuiGlass,s:GuiGlassState) -> void:
+  let ink = gui.glass.ink(g)
+  let paper = 0xFFFFFF-ink
+  track:int = 0x53637A
+  thumb:int = 0xFFFFFF
+  if g.dark:
+    track = 0xA8BAD1
+    thumb = 0x12213C
+  track = gui.glass._mix(track,_action(g.dark),s.position*256/255)
+  if !s.enabled: track = gui.glass._mix(track,paper,128)
+  if g.high_contrast:
+    track = paper
+    thumb = ink
+    if s.checked:
+      track = ink
+      thumb = paper
+  let r = box.h/2
+  let pad = gui.glass._max(2,box.h/9)
+  let diameter = box.h-2*pad
+  let fill = _solid(track)
+  if g.high_contrast:
+    fill.stroke = gui.glass._max(1,pad/2)
+    fill.edge = ink
+  else:
+    fill.top = gui.glass._mix(track,thumb,20+s.hover/8)
+    fill.bottom = gui.glass._mix(track,0,24)
+  _shape(dst,box,clip,r,fill)
+  let stretch = s.press*pad/255
+  let left = box.x+pad+((box.w-box.h-stretch)*s.position+127)/255
+  let knob = GuiPixelBox{x:left,y:box.y+pad,w:diameter+stretch,h:diameter}
+  _shape(dst,knob,clip,r,_solid(thumb))
+
+// A visible control is drawn inside its own hit box. Use a null value for
+// the accessible name. An edit field takes the current display text.
+// Return GUI_FULL before drawing if the line needs a wider layout.
+unsafe fn control(dst:*GuiSurface,bytes:int,clip:GuiPixelBox,ui:*GuiSession,ux:*GuiGlassUX,w:int,id:int,t:*GuiLiquidTheme,style:GuiTypeStyle,primary:bool,value:str) -> int:
+  if !gui.glass._valid(dst,bytes) || !gui.glass._inside(clip,dst.width,dst.height): ret GUI_INVALID
+  if t == 0 || t.font.bounds == 0 || t.font.paint == 0 || ui == 0 || ux == 0: ret GUI_INVALID
+  if style.size < 10 || style.size > 64 || style.weight < 100 || style.weight > 900: ret GUI_INVALID
+  let g = t.material
+  if g.high_contrast != ux.high_contrast || g.reduced_transparency != ux.reduced_transparency: ret GUI_STALE
+  let n = ui.node(w,id)
+  if n.key == 0: ret GUI_STALE
+  let button = n.role == GUI_BUTTON || n.role == GUI_MENU || n.role == GUI_MENU_ITEM
+  if !button && n.role != GUI_LABEL && n.role != GUI_EDIT && n.role != GUI_CHECK: ret GUI_UNHANDLED
+  let box = GuiPixelBox{x:n.x,y:n.y,w:n.width,h:n.height}
+  if !gui.glass._inside(box,dst.width,dst.height): ret GUI_INVALID
+  let region = _intersect(box,clip)
+  if region.w == 0: ret 0
+  let s = gui.glassux.state(ux,ui,w,id)
+  let px = style.size
+  let stroke = gui.glass._max(2,px/7)
+  let ring = stroke*2
+  let gap = px*3/4
+  let low = n.y+(n.height-px)/2
+  text:str = value
+  if text == 0: text = (&n.name[0]) as str
+  let measure = t.font.bounds
+  let advance = measure(text,px,style.weight,"",0 as *int,t.font.context)
+  if advance < 0: ret GUI_INVALID
+  let toggle_h = px*3/2
+  let toggle_w = toggle_h*7/4
+  left:int = box.x
+  room:int = box.w
+  if n.role == GUI_CHECK:
+    if box.h < toggle_h+2*ring: ret GUI_FULL
+    left += gap
+    room -= 3*gap+toggle_w
+  else if button || n.role == GUI_EDIT:
+    if box.h < px+2*ring: ret GUI_FULL
+    room -= gap*2
+    left += gap
+    if button: left = box.x+(box.w-advance)/2
+  if advance > room || box.h < px: ret GUI_FULL
+  ink:int = gui.glass.ink(g)
+  let paper = 0xFFFFFF-ink
+  if !s.enabled && !g.high_contrast: ink = gui.glass._mix(ink,paper,90)
+  let accent = _action(g.dark)
+  if n.role != GUI_LABEL:
+    radius:int = box.h/2
+    if !button: radius = px
+    if s.focus > 0:
+      focus_ink:int = ink
+      if !g.high_contrast: focus_ink = gui.glass._mix(ink,accent,s.focus/2)
+      _shape(dst,box,region,radius,GuiLiquidFill{stroke:stroke,edge:focus_ink})
+    let panel = _inset(box,ring)
+    let fill = GuiLiquidFill{top:0xFFFFFF,bottom:0xFFFFFF,alpha:142,edge:0xFFFFFF,stroke:1}
+    if g.dark:
+      fill.edge = 0x9AAECC
+      fill.top = 0x263957
+      fill.bottom = 0x0C1527
+      fill.alpha = 155
+    if g.reduced_transparency:
+      fill = _solid(0xFFFFFF)
+      if g.dark: fill = _solid(0x283449)
+    if n.role == GUI_CHECK:
+      fill.stroke = 0
+      fill.alpha = 0
+    if !g.high_contrast:
+      if button && primary && s.enabled:
+        fill = _solid(accent)
+        fill.top = gui.glass._mix(accent,0xFFFFFF,28+s.hover/12)
+        fill.bottom = gui.glass._mix(accent,0,12)
+        ink = 0xFFFFFF
+        if g.dark: ink = 0x061426
+      else:
+        fill.alpha = gui.glass._min(256,fill.alpha+s.hover/5)
+      if s.press > 0:
+        fill.top = gui.glass._mix(fill.top,ink,s.press/5)
+        fill.bottom = gui.glass._mix(fill.bottom,ink,s.press/5)
+        fill.alpha = gui.glass._min(256,fill.alpha+s.press/8)
+    else:
+      fill = _solid(paper)
+      if n.role != GUI_CHECK || s.hover > 0:
+        fill.stroke = stroke
+        fill.edge = ink
+      if n.role != GUI_CHECK && ((button && primary && s.enabled) != (s.press > 0)):
+        fill = _solid(ink)
+        ink = paper
+    _shape(dst,panel,region,radius-ring,fill)
+    if n.role == GUI_CHECK:
+      let track = GuiPixelBox{x:box.x+box.w-gap-toggle_w,y:box.y+(box.h-toggle_h)/2,w:toggle_w,h:toggle_h}
+      _toggle(dst,track,region,g,s)
+  let painter = t.font.paint
+  let glyph = GuiSurfaceTextStyle{x:left,y:low,color:ink,pixel_size:px,weight:style.weight,clip_left:region.x,clip_top:region.y,clip_right:region.x+region.w,clip_bottom:region.y+region.h}
+  ret painter(dst,text,"",&glyph,t.font.context)

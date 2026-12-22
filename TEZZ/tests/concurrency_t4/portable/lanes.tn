@@ -1,0 +1,61 @@
+import "core.concurrency"
+
+static let gui_turns:int
+
+fn handler(f:WorkFrame) -> WorkStep:
+  if f.input == LANE_GUI: gui_turns += 1
+  if f.pc == 0: ret WorkStep{op:STEP_LOCK,key:f.input + 1,pc:1}
+  if f.input == LANE_NETWORK && f.pc == 1:
+    ret WorkStep{op:STEP_WAIT,pc:2,key:1,timeout:100}
+  ret WorkStep{op:STEP_RETURN,value:f.id + f.signal}
+
+fn check(snapshot:Result<LaneStats,int>, id:int, turns:int, delay:int, hold:int, peak:int) -> bool:
+  if result_is_err(snapshot): ret false
+  let stats = result_value(snapshot)
+  if stats.last_task != id || stats.turns != turns: ret false
+  if stats.max_delay != delay || stats.max_hold != hold: ret false
+  if stats.queued != 0 || stats.peak_queued != peak: ret false
+  ret stats.live_bytes == peak * sizeof(WorkSlot) && stats.peak_bytes == stats.live_bytes
+
+fn main() -> int:
+  let opened = core.concurrency.open_pool(81,0)
+  if result_is_err(opened): ret 1
+  let pool = result_value(move(opened))
+  if pool.submit(LANE_GUI,0,LANE_GUI,handler) != 1: ret 2
+  for lane = 0; lane < 4; lane++:
+    if pool.submit(lane,1,lane,handler) != 2 + lane: ret 3
+  if pool.submit(LANE_NETWORK,1,9,handler) != 6: ret 4
+  let queued = pool.metrics(LANE_NETWORK)
+  if result_is_err(queued) || result_value(queued).queued != 2: ret 5
+  if !result_is_err(pool.metrics(-1)) || !result_is_err(pool.metrics(5)): ret 6
+  if pool.dispatch_gui(82) != POOL_WRONG_OWNER: ret 7
+  for i = 1; i <= 4; i++:
+    if pool.advance(i * 10) != 0 || pool.run_one() != i + 1: ret 8
+  if pool.run_one() != 6 || gui_turns != 0: ret 9
+  if pool.advance(50) != 0 || pool.dispatch_gui(81) != 1: ret 10
+  for i = 2; i <= 6; i++:
+    if pool.run_one() != i: ret 11
+  if pool.status(3) != WORK_EVENT || pool.group_pending(1) != 1: ret 12
+  if pool.run_one() != 0 || gui_turns != 1: ret 13
+  if pool.advance(55) != 0 || pool.dispatch_gui(81) != 1 || gui_turns != 2: ret 14
+  if pool.dispatch_gui(81) != 0 || pool.run_one() != 0: ret 15
+  if pool.advance(60) != 0 || pool.signal(1,39) != 1: ret 16
+  if pool.advance(70) != 0 || pool.run_one() != 3: ret 17
+  if !check(pool.metrics(LANE_INPUT),2,2,40,40,1): ret 18
+  if !check(pool.metrics(LANE_NETWORK),3,5,40,50,2): ret 19
+  if !check(pool.metrics(LANE_AUDIO),4,2,30,20,1): ret 20
+  if !check(pool.metrics(LANE_BACKGROUND),5,2,40,10,1): ret 21
+  if !check(pool.metrics(LANE_GUI),1,2,50,5,1): ret 22
+  for id = 1; id <= 6; id++:
+    let joined = pool.join(id)
+    if result_is_err(joined): ret 23
+    if id == 3:
+      if result_value(joined) != 42: ret 24
+    else if result_value(joined) != id:
+      ret 25
+  for lane = 0; lane < 5; lane++:
+    let snapshot = pool.metrics(lane)
+    if result_is_err(snapshot): ret 26
+    let stats = result_value(snapshot)
+    if stats.live_bytes != 0 || stats.peak_bytes == 0: ret 27
+  ret 42

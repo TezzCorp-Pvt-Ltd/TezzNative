@@ -1,0 +1,50 @@
+import "core.picked"
+
+static let fs:FileSpace
+static let store:StreamStore
+
+fn main() -> int:
+  unsafe:
+    let grant = core.files.file_pick(&fs,3,1,"/report",FILE_READ|FILE_CREATE|FILE_REPLACE)
+    let wrong = core.picked.open_picked_writer(&fs,&store,4,grant)
+    if !result_is_err(wrong) || result_error(wrong) != FILE_DENIED: ret 1
+    let ready = core.picked.open_picked_writer(&fs,&store,3,grant)
+    if result_is_err(ready): ret 2
+    let out = result_value(move(ready))
+    let data = PickedBuffer{}
+    for i = 0; i < 256; i++: data.bytes[i] = (255-i) as u8
+    if core.streams.stream_limits(&store,0,7,0) != 0: ret 3
+    if out.seek(4294967297,STREAM_BEGIN) != 4294967297 || out.write(&data,256) != 256: ret 4
+    if core.files.file_stat(&fs,3,grant) != FILE_MISSING || out.finish() != 0: ret 5
+    if out.finish() != FILE_STALE: ret 6
+    let denied = core.picked.open_picked_reader(&fs,&store,4,grant)
+    if !result_is_err(denied) || result_error(denied) != FILE_DENIED: ret 7
+    let before = core.picked.open_picked_reader(&fs,&store,3,grant)
+    if result_is_err(before): ret 8
+    let old = result_value(move(before))
+    if old.length() != 4294967553: ret 9
+    let old_id = core.files.file_stat(&fs,3,grant)
+    let job = old.submit(4294967297,256)
+    if job <= 0: ret 10
+    let saving = core.picked.open_picked_writer(&fs,&store,3,grant)
+    if result_is_err(saving): ret 11
+    let newer = result_value(move(saving))
+    data.bytes[0] = 42
+    if newer.write(&data,1) != 1 || newer.finish() != 0: ret 12
+    if !core.files.file_retained(&fs,old_id): ret 13
+    if core.streams.stream_pump(&store) != job || old.poll(job,&data) != 256: ret 14
+    for i = 0; i < 256; i++:
+      if data.bytes[i] != 255-i: ret 15
+    if old.seek(-2,STREAM_END) != 4294967551 || old.read(&data,4) != 2 || data.bytes[0] != 1: ret 16
+    old.close()
+    if old.length() != FILE_STALE || core.files.file_retained(&fs,old_id): ret 17
+    if core.streams.stream_length(&store,old_id) != 0: ret 18
+    if core.transfer.restart_files(&fs,&store) != 0: ret 19
+    let check = core.files.file_pick(&fs,3,1,"/report",FILE_READ)
+    let loaded = core.picked.open_picked_reader(&fs,&store,3,check)
+    if result_is_err(loaded): ret 20
+    let fresh = result_value(move(loaded))
+    if fresh.length() != 1 || fresh.read(&data,256) != 1 || data.bytes[0] != 42: ret 21
+    let readonly = core.picked.open_picked_writer(&fs,&store,3,check)
+    if !result_is_err(readonly) || result_error(readonly) != FILE_DENIED: ret 22
+  ret 42

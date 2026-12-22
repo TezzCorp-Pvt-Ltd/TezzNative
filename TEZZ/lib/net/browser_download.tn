@@ -1,0 +1,50 @@
+// Browser/provider bridge. Stage an entire GET into a T5 file pick.
+// verify sees each chunk and an explicit final (nil, 0) before publication.
+// It may check a trusted digest or compare against an independent source.
+import "net.fetch"
+import "core.picked"
+
+struct BrowserBatch:
+  priv start:int
+  priv size:int
+  priv blocks:[PickedBuffer;16]
+
+fn _stage_batch(ctx:*char,pos:int,src:*u8,n:int) -> int:
+  unsafe:
+    let batch = ctx as *BrowserBatch
+    if pos != batch.start+batch.size || n < 1 || n > 4096-batch.size: ret -1
+    for i = 0; i < n; i++:
+      let at = batch.size+i
+      batch.blocks[at/256].bytes[at%256] = src[i]
+    batch.size += n
+    ret n
+
+// Synchronous convenience for a hosted worker. For concurrent streaming use
+// net.fetch.open_queue() with independent per-ticket sinks on the owner.
+unsafe fn save(p:*NetPolicy,s:*FetchSpec,fs:*FileSpace,store:*StreamStore,pick:int,timeout_ms:int,ctx:*char,verify:fn(*char,int,*u8,int)->bool,stats:*FetchStats) -> int:
+  if stats == 0 || verify == 0: ret NET_INVALID
+  *stats = FetchStats{}
+  let queue = net.fetch.open_queue()
+  let id = queue.enqueue(p,s,true,timeout_ms)
+  if id <= 0: ret id
+  let output = core.picked.open_picked_writer(fs,store,s.owner,pick)
+  if result_is_err(output): ret FETCH_SINK
+  let writer = result_value(move(output))
+  let batch = BrowserBatch{}
+  while true:
+    batch.size = 0
+    let result = queue.step(p,id,(&batch) as *char,_stage_batch)
+    queue.collect(id,stats)
+    if result < 0: ret result
+    for i = 0; i*256 < batch.size; i++:
+      n:int = batch.size-i*256
+      if n > 256: n = 256
+      if !verify(ctx,batch.start+i*256,&batch.blocks[i].bytes[0],n): ret FETCH_VALIDATOR
+      if writer.write(&batch.blocks[i],n) != n: ret FETCH_SINK
+    batch.start += batch.size
+    if result == FETCH_COMPLETE: break
+  if stats.bytes != batch.start || !verify(ctx,batch.start,0 as *u8,0): ret FETCH_VALIDATOR
+  if !p.active(s.owner,s.token,s.protocol): ret NET_STALE
+  if stats.redirects > 0 && !p.active(s.owner,s.redirect_token,s.protocol): ret NET_STALE
+  if writer.finish() != 0: ret FETCH_SINK
+  ret FETCH_COMPLETE

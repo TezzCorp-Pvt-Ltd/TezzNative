@@ -1,0 +1,92 @@
+import "task"
+import "core.atomic"
+import "./support/lib/scoped_owner.tn"
+
+struct Trace:
+  child_ready:int
+  arm:int
+  release:int
+  ledger:int
+  child_closed:int
+  outcome:int
+  resumed:bool
+
+async fn child(t:*Trace) -> bool:
+  unsafe:
+    defer scoped_owner.record(&t.child_closed, 7)
+    core.atomic.store(&t.child_ready, 1)
+    while result_value(core.atomic.load(&t.release)) == 0 && task.cancelled() == 0:
+      task.yield()
+    ret true
+
+async fn parent(t:*Trace, mode:int) -> Result<int,int>:
+  let id = core.atomic.current_id()
+  let worker = core.atomic.worker_id()
+  unsafe:
+    let first = Lease.new(&t.ledger, 1)
+    let leases = [move(first), Lease.new(&t.ledger, 3)]
+    defer scoped_owner.record(&t.ledger, 2)
+    if mode < 2:
+      core.atomic.store(&t.arm, 1)
+      if mode == 0:
+        while task.cancelled() == 0:
+          task.yield()
+      else:
+        t.outcome = sleep_ms(30000)
+    else:
+      let pending = child(t)
+      while result_value(core.atomic.load(&t.child_ready)) == 0:
+        task.yield()
+      if pending.wait_timeout(1) != 0: ret Err<int,int>(31)
+      core.atomic.store(&t.arm, 1)
+      if mode == 2:
+        t.outcome = pending.wait_timeout(30000)
+        if pending.cancel() != 1: ret Err<int,int>(32)
+      let value = await pending
+      if mode == 2:
+        if result_is_ok(value) || result_error(value) != -125: ret Err<int,int>(33)
+      else:
+        if !result_is_ok(value) || !result_value(value): ret Err<int,int>(34)
+        t.outcome = 42
+    t.resumed = id > 0 && worker >= 0 && id == core.atomic.current_id() && worker == core.atomic.worker_id()
+    if mode == 4: ret Err<int,int>(77)
+    ret Ok<int,int>(42)
+
+fn main() -> int:
+  if core.atomic.current_id() != 0 || core.atomic.worker_id() != -1: ret 1
+  let mode = 0
+  while mode < 6:
+    let t = Trace{child_ready:0, arm:0, release:0, ledger:0, child_closed:0, outcome:0, resumed:false}
+    unsafe:
+      let p = parent(&t, mode)
+      while result_value(core.atomic.load(&t.arm)) == 0:
+        if p.wait_timeout(0) != 0: ret 2
+        task.yield()
+      if p.wait_timeout(-1) != -1 || p.wait_timeout(2147483648) != -1: ret 3
+      if p.wait_timeout(5) != 0 || p.status() != 1: ret 4
+      if mode < 4:
+        if p.cancel() != 1: ret 5
+      // Await retains the child's borrowed storage until it finishes.
+      if mode == 3 && p.wait_timeout(5) != 0: ret 6
+      if mode >= 3: core.atomic.store(&t.release, 1)
+      if p.wait_timeout(5000) != 1 || p.cancel() != 0: ret 7
+      let joined = await p
+      if mode < 4:
+        if result_is_ok(joined) || result_error(joined) != -125: ret 8
+      else:
+        if !result_is_ok(joined): ret 9
+        let domain = result_value(joined)
+        if mode == 4:
+          if result_is_ok(domain) || result_error(domain) != 77: ret 10
+        else:
+          if !result_is_ok(domain) || result_value(domain) != 42: ret 11
+      let twice = await p
+      if result_is_ok(twice) || result_error(twice) != -1: ret 12
+      if !t.resumed || t.ledger != 231: ret 13
+      if mode < 2 && t.child_closed != 0: ret 14
+      if mode >= 2 && t.child_closed != 7: ret 15
+      if mode == 1 && t.outcome != -125: ret 16
+      if mode == 2 && t.outcome != -1: ret 17
+      if mode >= 3 && t.outcome != 42: ret 18
+    mode += 1
+  ret task.shutdown()

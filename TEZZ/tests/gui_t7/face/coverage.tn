@@ -1,0 +1,82 @@
+import "gui"
+import "gui.face"
+import "gui.viewport"
+import "gui.typography"
+
+static let pixels:[u32;4480]
+static let partial:[u32;4480]
+
+fn edge_provider(text:str,size:int,weight:int,family:str,offsets:*u16,count:int,out:*i32,context:*char) -> int:
+  ret gui.face.edges(text,size,weight,family,offsets,count,out,context)
+
+// Compare native strike output with the independent coverage sums in
+// oracle.py. The weighted sum also detects misplaced pixels and baselines.
+unsafe fn check_glyph(dst:*GuiSurface,text:str,size:int,weight:int,edges:int,sum:int,position:int) -> bool:
+  for k = 0; k < len(pixels); k++: pixels[k] = 0 as u32
+  let all = GuiPixelBox{x:0,y:0,w:68,h:64}
+  if gui.face.draw(dst,sizeof(pixels),all,0,0,text,0xffffff,size,weight) != 0: ret false
+  anti:int = 0
+  total:int = 0
+  weighted:int = 0
+  for i = 0; i < len(pixels); i++:
+    let value = pixels[i] as int
+    if value == 0: continue
+    let a = value & 255
+    if value != a*0x010101: ret false
+    if a < 255: anti += 1
+    total += a
+    weighted += a*(1+i/70+(i%70)*128)
+  ret anti == edges && total == sum && weighted == position
+
+fn main() -> int:
+  unsafe:
+    let dst = GuiSurface{addr:(&pixels[0]) as *char,width:68,height:64,pitch:280,bpp:32}
+    if !check_glyph(&dst,"A",14,400,41,7470,4153257): ret 1
+    if !check_glyph(&dst,"g",18,700,78,24071,19088074): ret 2
+    if !check_glyph(&dst,"W",32,400,183,65167,128904011): ret 3
+    if !check_glyph(&dst,"W",48,700,242,251481,841584782): ret 4
+    if !check_glyph(&dst,"A",10,400,24,3874,1472788): ret 5
+    if gui.face.width("AV",32,400) >= gui.face.width("A",32,400)+gui.face.width("V",32,400): ret 6
+    let m = gui.face.metrics("AV Tech",18,400)
+    if m.advance != 70 || m.left != 0 || m.top != 2 || m.right != 68 || m.bottom != 16 || m.baseline != 16: ret 7
+    if gui.face.width("AV Tech",18,600) != 78 || gui.face.width("",18,400) != 0: ret 8
+    if gui.face.missing("Été €… ✓") != 0 || gui.face.missing("A🦊") != 1: ret 9
+    if gui.face.width("🦊",12,400) != gui.face.width("�",12,400): ret 10
+    if gui.face.width("A",9,400) >= 0 || gui.face.width("A",65,400) >= 0: ret 11
+    if gui.face.width("A",16,0) >= 0 || gui.face.width("A",16,901) >= 0: ret 12
+    let layout = GuiTextLayout{}
+    if gui.typography.shape(&layout,"AéV",18,400,"",edge_provider,0 as *char) != gui.face.width("AéV",18,400): ret 13
+    if layout.clusters != 3 || layout.offsets[2] != 3: ret 14
+    if gui.typography.span(&layout,2).right != layout.advance: ret 15
+    layout.offsets[2] = 2 as u16
+    if gui.face.edges("AéV",18,400,"",&layout.offsets[0],4,&layout.edges[0],0 as *char) >= 0: ret 16
+    for k = 0; k < len(pixels); k++:
+      pixels[k] = 0x45678a as u32
+      partial[k] = 0x45678a as u32
+    let all = GuiPixelBox{x:0,y:0,w:68,h:64}
+    let clip = GuiPixelBox{x:5,y:7,w:32,h:32}
+    let piece = GuiSurface{addr:(&partial[0]) as *char,width:68,height:64,pitch:280,bpp:32}
+    if gui.face.draw(&piece,sizeof(partial)-1,all,0,0,"W",0,18,400) >= 0: ret 17
+    if gui.face.draw(&piece,sizeof(partial),all,0,0,"W\n",0,18,400) >= 0: ret 18
+    invalid:[char;3]
+    invalid[0] = 65 as char
+    invalid[1] = 195 as char
+    invalid[2] = 0 as char
+    if gui.face.draw(&piece,sizeof(partial),all,0,0,(&invalid[0]) as str,0,18,400) >= 0: ret 19
+    if gui.face.draw(&piece,sizeof(partial),GuiPixelBox{x:67,w:2,h:9},0,0,"W",0,18,400) >= 0: ret 20
+    for n = 0; n < len(partial); n++:
+      if partial[n] != 0x45678a: ret 21
+    if gui.face.draw(&dst,sizeof(pixels),all,-6,-2,"éT%",0xabc123,45,700) != 0: ret 22
+    if gui.face.draw(&piece,sizeof(partial),clip,-6,-2,"éT%",0xabc123,45,700) != 0: ret 23
+    changed:int = 0
+    for i = 0; i < len(pixels); i++:
+      let x = i%70
+      let y = i/70
+      if x >= 68 && pixels[i] != 0x45678a: ret 24
+      if x < 5 || x >= 37 || y < 7 || y >= 39:
+        if partial[i] != 0x45678a: ret 25
+      else:
+        if pixels[i] != partial[i]: ret 26
+        if pixels[i] != 0x45678a: changed += 1
+    if changed < 200: ret 27
+    ret 42

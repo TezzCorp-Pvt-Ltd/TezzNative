@@ -1,0 +1,35 @@
+import "core.download"
+
+static let job:Download
+static let request:[char;1280]
+static let count:int
+
+fn accept(ctx:*char,pos:int,buf:*u8,n:int) -> int:
+  if pos != count: ret -1
+  unsafe:
+    for i = 0; i < n; i++:
+      if buf[i] as int != 97+pos+i: ret -2
+  count += n
+  ret n
+
+unsafe fn fragment(p:*NetPolicy,data:str) -> int:
+  ret core.download.download_feed(&job,p,data as *u8,len(data),0 as *char,accept)
+
+fn main() -> int:
+  unsafe:
+    let p = core.endpoints.open_policy(NET_HOSTED)
+    let token = p.grant(1,NET_HTTPS,"::1",8443,"/a")
+    let spec = FetchSpec{owner:1,token:token,protocol:NET_HTTPS,host:"::1",port:8443,path:"/a",max_bytes:6}
+    if core.download.download_begin(&job,&p,&spec) != FETCH_CONNECT: ret 1
+    if core.download.download_request(&job,&p,&request[0],1280) <= 0: ret 2
+    if fragment(&p,"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 6\r\n\r\nabc") != FETCH_MORE: ret 3
+    if count != 3 || core.download.download_interrupt(&job) != FETCH_CONNECT: ret 4
+    let n = core.download.download_request(&job,&p,&request[0],1280)
+    let wire = "GET /a HTTP/1.1\r\nHost: [::1]:8443\r\nAccept-Encoding: identity\r\nConnection: close\r\nRange: bytes=3-\r\nIf-Range: \"v1\"\r\n\r\n"
+    if n != len(wire): ret 5
+    for i = 0; i < n; i++:
+      if request[i] != wire[i]: ret 6
+    if fragment(&p,"HTTP/1.1 206 Partial\r\nETag: \"v1\"\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\n\r\n") != FETCH_MORE: ret 7
+    if fragment(&p,"def") != FETCH_COMPLETE || job.bytes != 6 || count != 6: ret 8
+    if fragment(&p,"ghi") != FETCH_COMPLETE || count != 6: ret 9
+  ret 42

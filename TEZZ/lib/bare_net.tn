@@ -23,6 +23,7 @@ static let server:int
 static let retry:int
 static let expires:int
 static let next_poll:int
+static let next_active_poll:int
 static let link_due:int
 static let started:bool
 static let available:bool
@@ -882,7 +883,14 @@ fn _advance(s:int,now:int) -> int:
     ret 0
 
 fn poll(now:int) -> int:
-    if !enabled || now < next_poll: ret 0
+    ret poll_interactive(now,false)
+
+// A NIC interceptor can own a connected socket even while every built-in
+// channel is idle. Allow it the same receive cadence, including the first
+// turn after connection. Never bypass link-down or same-tick throttling.
+fn poll_interactive(now:int,interactive:bool) -> int:
+    if !enabled: ret 0
+    if now < next_poll && (!interactive || !online || now < next_active_poll): ret 0
     if !started:
         started = true
         available = tezz_nic_start() != 0
@@ -895,8 +903,9 @@ fn poll(now:int) -> int:
     if !online:
         if metrics[0] != 1: _reset(1)
         ret 0
+    next_active_poll = now+1
     next_poll = now+4
-    if busy() || channel_busy(1) || channel_busy(2) || channel_busy(3): next_poll = now+1
+    if interactive || busy() || channel_busy(1) || channel_busy(2) || channel_busy(3): next_poll = next_active_poll
     if metrics[0] < 2 || (metrics[0] == 3 && now >= expires): _reset(2)
     if now >= retry:
         unsafe: xid = (xid+1+(now << 8)+_long(&mac[2],0))&4294967295

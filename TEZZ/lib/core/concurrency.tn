@@ -1,0 +1,388 @@
+// Cooperative execution on one event-loop owner, including threadless TEZX.
+// No borrowed pointers cross a turn. Time advances only through advance().
+enum WorkLane:
+  LANE_INPUT = 0
+  LANE_NETWORK
+  LANE_AUDIO
+  LANE_BACKGROUND
+  LANE_GUI
+
+enum PoolError:
+  POOL_INVALID = -1
+  POOL_FULL = -2
+  POOL_CLOSED = -3
+  POOL_BUSY = -4
+  POOL_PENDING = -5
+  POOL_WRONG_OWNER = -6
+  POOL_NO_THREADS = -7
+  POOL_WORKER_LOST = -8
+  POOL_TIMEOUT = -110
+  POOL_CANCELLED = -125
+
+enum WorkPhase:
+  WORK_FREE = 0
+  WORK_READY
+  WORK_RUNNING
+  WORK_EVENT
+  WORK_LOCK
+  WORK_FINISHED
+
+enum StepOperation:
+  STEP_RETURN = 1
+  STEP_FAIL
+  STEP_YIELD
+  STEP_WAIT
+  STEP_LOCK
+  STEP_UNLOCK
+
+// The callback receives a snapshot. Only the returned pc and value survive.
+struct WorkFrame:
+  id:int
+  input:int
+  pc:int
+  value:int
+  signal:int
+
+struct WorkStep:
+  op:int
+  pc:int
+  value:int
+  key:int
+  timeout:int
+
+struct LaneStats:
+  queued:int
+  peak_queued:int
+  turns:int
+  last_task:int
+  max_delay:int
+  max_hold:int
+  live_bytes:int
+  peak_bytes:int
+
+struct WorkSlot:
+  priv frame:WorkFrame
+  priv step:fn(WorkFrame)->WorkStep
+  priv cleanup:fn(WorkFrame,int)->void
+  priv lane:int
+  priv group:int
+  priv phase:int
+  priv error:int
+  priv ready_at:int
+  priv key:int
+  priv deadline:int
+  priv held:int
+  priv acquired_at:int
+
+struct PoolState:
+  priv owner:int
+  priv busy:bool
+  priv closed:bool
+  priv now:int
+  priv serial:int
+  priv slots:[WorkSlot;8]
+  priv stats:[LaneStats;5]
+  priv signals:[int;4]
+  priv latched:[bool;4]
+  priv queue:[int;8]
+  priv count:int
+
+// These helpers borrow the private state for a single synchronous call.
+// Every ready or blocked slot occurs exactly once in queue. Leaving a wait
+// moves the slot to the tail so it cannot bypass older runnable work.
+unsafe fn _find(s:*PoolState, id:int) -> int:
+  if id <= 0: ret POOL_INVALID
+  for i = 0; i < len(s.slots); i++:
+    if s.slots[i].frame.id == id: ret i
+  ret POOL_INVALID
+
+unsafe fn _remove(s:*PoolState, index:int) -> void:
+  i:int = 0
+  while i < s.count && s.queue[i] != index: i += 1
+  if i == s.count: ret
+  let slot = &s.slots[index]
+  if slot.phase == WORK_READY: s.stats[slot.lane].queued -= 1
+  s.count -= 1
+  while i < s.count:
+    s.queue[i] = s.queue[i + 1]
+    i += 1
+
+unsafe fn _enqueue(s:*PoolState, index:int, phase:int) -> void:
+  let slot = &s.slots[index]
+  s.queue[s.count] = index
+  s.count += 1
+  slot.phase = phase
+  if phase == WORK_READY:
+    slot.ready_at = s.now
+    let stats = &s.stats[slot.lane]
+    stats.queued += 1
+    if stats.queued > stats.peak_queued: stats.peak_queued = stats.queued
+
+unsafe fn _unlock(s:*PoolState, slot:*WorkSlot) -> void:
+  let key = slot.held
+  slot.held = 0
+  let stats = &s.stats[slot.lane]
+  let elapsed = s.now - slot.acquired_at
+  if elapsed > stats.max_hold: stats.max_hold = elapsed
+  // Transfer ownership before the next dispatch. A newcomer cannot barge
+  // ahead of a waiter. A deadline reached on this tick wins over a grant.
+  if s.closed: ret
+  for i = 0; i < s.count; i++:
+    let index = s.queue[i]
+    let next = &s.slots[index]
+    if next.phase != WORK_LOCK || next.key != key: continue
+    if next.deadline != 0 && next.deadline <= s.now: continue
+    _remove(s,index)
+    next.held = key
+    next.acquired_at = s.now
+    _enqueue(s,index,WORK_READY)
+    ret
+
+// The same path handles normal completion, provider failure, cancellation,
+// timeout and shutdown. Publish the terminal status before calling cleanup.
+unsafe fn _finish(s:*PoolState, index:int, error:int) -> void:
+  let slot = &s.slots[index]
+  if slot.phase != WORK_RUNNING: _remove(s,index)
+  if slot.held != 0: _unlock(s,slot)
+  slot.error = error
+  slot.phase = WORK_FINISHED
+  let cleanup = slot.cleanup
+  s.busy = true
+  cleanup(slot.frame,error)
+  s.busy = false
+
+unsafe fn _wait(s:*PoolState, index:int, action:WorkStep, phase:int) -> void:
+  let slot = &s.slots[index]
+  if action.timeout == 0:
+    _finish(s,index,POOL_TIMEOUT)
+    ret
+  slot.key = action.key
+  slot.deadline = 0
+  if action.timeout > 0: slot.deadline = s.now + action.timeout
+  _enqueue(s,index,phase)
+
+unsafe fn _resume(s:*PoolState, index:int) -> void:
+  let slot = &s.slots[index]
+  _remove(s,index)
+  slot.phase = WORK_RUNNING
+  let stats = &s.stats[slot.lane]
+  let delay = s.now - slot.ready_at
+  if delay > stats.max_delay: stats.max_delay = delay
+  if stats.turns < 9223372036854775807: stats.turns += 1
+  stats.last_task = slot.frame.id
+  let step = slot.step
+  s.busy = true
+  let action = step(slot.frame)
+  s.busy = false
+  slot.frame.pc = action.pc
+  slot.frame.value = action.value
+  slot.frame.signal = 0
+  if action.op == STEP_RETURN:
+    _finish(s,index,0)
+    ret
+  // Positive application errors cannot alias non-consuming join statuses.
+  if action.op == STEP_FAIL && action.value > 0:
+    _finish(s,index,action.value)
+    ret
+  if action.op == STEP_WAIT || action.op == STEP_LOCK:
+    if action.key <= 0 || action.timeout < -1 || action.timeout > 9223372036854775807 - s.now:
+      _finish(s,index,POOL_INVALID)
+      ret
+    if action.op == STEP_WAIT:
+      if action.key > len(s.signals):
+        _finish(s,index,POOL_INVALID)
+        ret
+      if !s.latched[action.key - 1]:
+        _wait(s,index,action,WORK_EVENT)
+        ret
+      slot.frame.signal = s.signals[action.key - 1]
+    else:
+      if slot.held != 0:
+        _finish(s,index,POOL_INVALID)
+        ret
+      for i = 0; i < len(s.slots); i++:
+        if s.slots[i].held == action.key:
+          _wait(s,index,action,WORK_LOCK)
+          ret
+      slot.held = action.key
+      slot.acquired_at = s.now
+  else if action.op == STEP_UNLOCK && action.key > 0 && slot.held == action.key:
+    _unlock(s,slot)
+  else if action.op != STEP_YIELD:
+    _finish(s,index,POOL_INVALID)
+    ret
+  _enqueue(s,index,WORK_READY)
+
+unsafe fn _dispatch(s:*PoolState, gui:bool) -> int:
+  if s.busy: ret POOL_BUSY
+  if s.closed: ret POOL_CLOSED
+  for i = 0; i < s.count; i++:
+    let index = s.queue[i]
+    let slot = &s.slots[index]
+    if slot.phase != WORK_READY || (slot.lane == LANE_GUI) != gui: continue
+    _resume(s,index)
+    ret slot.frame.id
+  ret 0
+
+fn _no_cleanup(frame:WorkFrame, error:int) -> void:
+  ret
+
+@scoped
+class WorkPool:
+  priv state:PoolState
+
+  fn capacity(self:*WorkPool) -> int:
+    ret len(self.state.slots)
+
+  fn metrics(self:*WorkPool, lane:int) -> Result<LaneStats,int>:
+    if lane < 0 || lane >= len(self.state.stats): ret Err<LaneStats,int>(POOL_INVALID)
+    ret Ok<LaneStats,int>(self.state.stats[lane])
+
+  fn submit(self:*WorkPool, lane:int, group:int, input:int, step:fn(WorkFrame)->WorkStep) -> int:
+    ret self.submit_with_cleanup(lane,group,input,step,_no_cleanup)
+
+  fn submit_with_cleanup(self:*WorkPool, lane:int, group:int, input:int, step:fn(WorkFrame)->WorkStep, cleanup:fn(WorkFrame,int)->void) -> int:
+    if self.state.busy: ret POOL_BUSY
+    if self.state.closed: ret POOL_CLOSED
+    if lane < 0 || lane >= len(self.state.stats) || group < 0: ret POOL_INVALID
+    if step == 0 || cleanup == 0: ret POOL_INVALID
+    if self.state.serial == 9223372036854775807: ret POOL_FULL
+    for i = 0; i < self.capacity(); i++:
+      if self.state.slots[i].phase != WORK_FREE: continue
+      self.state.serial += 1
+      let frame = WorkFrame{id:self.state.serial, input:input}
+      self.state.slots[i] = WorkSlot{frame:frame, lane:lane, group:group, step:step, cleanup:cleanup}
+      self.state.stats[lane].live_bytes += sizeof(WorkSlot)
+      let bytes = self.state.stats[lane].live_bytes
+      if bytes > self.state.stats[lane].peak_bytes: self.state.stats[lane].peak_bytes = bytes
+      unsafe:
+        _enqueue(&self.state,i,WORK_READY)
+      ret frame.id
+    ret POOL_FULL
+
+  // Work dispatch excludes GUI slots. The adapter supplies its checked
+  // thread identity when pumping the separate GUI queue.
+  fn run_one(self:*WorkPool) -> int:
+    unsafe:
+      ret _dispatch(&self.state,false)
+
+  fn dispatch_gui(self:*WorkPool, caller:int) -> int:
+    if caller != self.state.owner: ret POOL_WRONG_OWNER
+    unsafe:
+      ret _dispatch(&self.state,true)
+
+  fn status(self:*WorkPool, id:int) -> int:
+    unsafe:
+      let index = _find(&self.state,id)
+      if index < 0: ret POOL_INVALID
+      ret self.state.slots[index].phase
+
+  // A pending join does not consume the future. Completed futures keep
+  // their slots until joined. Reuse never resurrects an earlier id.
+  fn join(self:*WorkPool, id:int) -> Result<int,int>:
+    if self.state.busy: ret Err<int,int>(POOL_BUSY)
+    unsafe:
+      let index = _find(&self.state,id)
+      if index < 0: ret Err<int,int>(POOL_INVALID)
+      if self.state.slots[index].phase != WORK_FINISHED: ret Err<int,int>(POOL_PENDING)
+      let slot = self.state.slots[index]
+      self.state.stats[slot.lane].live_bytes -= sizeof(WorkSlot)
+      self.state.slots[index] = WorkSlot{phase:WORK_FREE}
+      if slot.error != 0: ret Err<int,int>(slot.error)
+      ret Ok<int,int>(slot.frame.value)
+
+  fn cancel(self:*WorkPool, id:int) -> int:
+    ret self.interrupt(id,POOL_CANCELLED)
+
+  // A provider can report a lost worker or an I/O failure while suspended.
+  fn interrupt(self:*WorkPool, id:int, error:int) -> int:
+    if self.state.busy: ret POOL_BUSY
+    if error <= 0 && error != POOL_WORKER_LOST && error != POOL_CANCELLED && error != POOL_TIMEOUT:
+      ret POOL_INVALID
+    unsafe:
+      let index = _find(&self.state,id)
+      if index < 0: ret POOL_INVALID
+      if self.state.slots[index].phase == WORK_FINISHED: ret 0
+      _finish(&self.state,index,error)
+    ret 1
+
+  fn group_pending(self:*WorkPool, group:int) -> int:
+    if group < 0: ret POOL_INVALID
+    total:int = 0
+    for i = 0; i < self.capacity(); i++:
+      if self.state.slots[i].group != group: continue
+      let phase = self.state.slots[i].phase
+      if phase != WORK_FREE && phase != WORK_FINISHED: total += 1
+    ret total
+
+  fn cancel_group(self:*WorkPool, group:int) -> int:
+    if self.state.busy: ret POOL_BUSY
+    if group < 0: ret POOL_INVALID
+    total:int = 0
+    for i = 0; i < self.capacity(); i++:
+      if self.state.slots[i].group != group: continue
+      if self.state.slots[i].phase != WORK_FREE:
+        total += self.cancel(self.state.slots[i].frame.id)
+    ret total
+
+  // Manual-reset events retain a copied value. Each already woken task
+  // keeps its own copy even if the owner resets or signals again.
+  fn signal(self:*WorkPool, key:int, value:int) -> int:
+    if self.state.busy: ret POOL_BUSY
+    if self.state.closed: ret POOL_CLOSED
+    if key < 1 || key > len(self.state.signals): ret POOL_INVALID
+    self.state.latched[key - 1] = true
+    self.state.signals[key - 1] = value
+    woken:int = 0
+    pos:int = 0
+    while pos < self.state.count:
+      let index = self.state.queue[pos]
+      if self.state.slots[index].phase == WORK_EVENT && self.state.slots[index].key == key:
+        self.state.slots[index].frame.signal = value
+        unsafe:
+          _remove(&self.state,index)
+          _enqueue(&self.state,index,WORK_READY)
+        woken += 1
+      else:
+        pos += 1
+    ret woken
+
+  fn reset(self:*WorkPool, key:int) -> int:
+    if self.state.busy: ret POOL_BUSY
+    if self.state.closed: ret POOL_CLOSED
+    if key < 1 || key > len(self.state.signals): ret POOL_INVALID
+    self.state.latched[key - 1] = false
+    ret 0
+
+  fn advance(self:*WorkPool, now:int) -> int:
+    if self.state.busy: ret POOL_BUSY
+    if self.state.closed: ret POOL_CLOSED
+    if now < self.state.now: ret POOL_INVALID
+    self.state.now = now
+    expired:int = 0
+    for i = 0; i < self.capacity(); i++:
+      let phase = self.state.slots[i].phase
+      if phase != WORK_EVENT && phase != WORK_LOCK: continue
+      let deadline = self.state.slots[i].deadline
+      if deadline > 0 && deadline <= now:
+        expired += self.interrupt(self.state.slots[i].frame.id,POOL_TIMEOUT)
+    ret expired
+
+  fn shutdown(self:*WorkPool) -> int:
+    if self.state.busy: ret POOL_BUSY
+    if self.state.closed: ret 0
+    self.state.closed = true
+    let count = self.state.count
+    while self.state.count > 0:
+      let index = self.state.queue[0]
+      unsafe:
+        _finish(&self.state,index,POOL_CANCELLED)
+    ret count
+
+  fn drop(self:*WorkPool) -> void:
+    self.shutdown()
+
+fn open_pool(gui_owner:int, threads:int) -> Result<WorkPool,int>:
+  if gui_owner <= 0 || threads < 0: ret Err<WorkPool,int>(POOL_INVALID)
+  if threads != 0: ret Err<WorkPool,int>(POOL_NO_THREADS)
+  ret Ok<WorkPool,int>(WorkPool{state:PoolState{owner:gui_owner}})

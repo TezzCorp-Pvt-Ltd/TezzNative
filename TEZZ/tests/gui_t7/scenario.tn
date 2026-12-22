@@ -1,0 +1,75 @@
+// Shared by the headless guest driver and the hosted raster driver.
+import "gui.session"
+import "gui.frames"
+import "gui.typography"
+import "gui.viewport"
+
+static let screen:GuiRetainedSurface
+static let editor:GuiTextEditor
+
+unsafe fn add_box(ui:*GuiSession,window:int,id:int,role:int,name:str,b:GuiPixelBox) -> int:
+  ret ui.add(window,id,role,name,b.x,b.y,b.w,b.h)
+
+unsafe fn arrange(ui:*GuiSession,v:*GuiViewport) -> int:
+  let w = ui.open_window(v.width,v.height,"Account")
+  if w <= 0: ret -1
+  width:int = v.logical_width-48
+  if width > 500: width = 500
+  let x = (v.logical_width-width)/2
+  let y = (v.logical_height-252)/2
+  if add_box(ui,w,1,GUI_LABEL,"Your profile",gui.viewport.box(v,x,y,width,36)) != 0: ret -2
+  if add_box(ui,w,2,GUI_LABEL,"Display name",gui.viewport.box(v,x,y+56,width,24)) != 0: ret -3
+  if add_box(ui,w,3,GUI_EDIT,"Name",gui.viewport.box(v,x,y+84,width,44)) != 0: ret -4
+  if add_box(ui,w,4,GUI_CHECK,"Show name on desktop",gui.viewport.box(v,x,y+144,width,32)) != 0: ret -5
+  let actions = gui.viewport.box(v,x,y+208,width,44)
+  let gap = gui.viewport.pixels(12,v.dpi)
+  if add_box(ui,w,5,GUI_BUTTON,"Cancel",gui.viewport.column(actions,0,2,gap,false)) != 0: ret -6
+  if add_box(ui,w,6,GUI_BUTTON,"Save",gui.viewport.column(actions,1,2,gap,false)) != 0: ret -7
+  editor = GuiTextEditor{}
+  ret w
+
+unsafe fn interact(ui:*GuiSession,w:int,step:int) -> int:
+  if step == 0:
+    if ui.focused(w) != 0 || ui.key(w,GUI_TAB) != 3: ret 1
+    if gui.typography.commit(&editor,"Guest") != 1: ret 2
+    ret 0
+  if gui.typography.select(&editor,0,5) != 0: ret 3
+  if gui.typography.preedit(&editor,"कि",1) < 0: ret 4
+  if gui.typography.commit(&editor,"Aकि") != 1 || editor.caret != 2: ret 5
+  if gui.typography.select(&editor,1,2) != 0 || gui.typography.commit(&editor,"sha") != 1: ret 6
+  if gui.typography.undo(&editor) != 1 || strcmp(gui.typography.value(&editor),"Aकि") != 0: ret 7
+  if gui.typography.redo(&editor) != 1 || strcmp(gui.typography.value(&editor),"Asha") != 0: ret 8
+  if ui.key(w,GUI_TAB) != 4 || ui.key(w,GUI_TAB) != 5 || ui.key(w,GUI_BACKTAB) != 4: ret 9
+  let c = ui.node(w,4)
+  if ui.press(w,c.x+3,c.y+3) != 4 || ui.release(w,c.x+3,c.y+3) != 4: ret 10
+  let checked = ui.node(w,4)
+  if !checked.checked || ui.tab(w,false) != 5 || ui.tab(w,false) != 6: ret 11
+  if ui.key(w,GUI_ENTER) != 6 || ui.tab(w,false) != 3 || ui.tab(w,true) != 6: ret 12
+  ret 0
+
+unsafe fn stage(ui:*GuiSession,w:int,dpi:int,serial:int,input_us:int) -> int:
+  let root = ui.root(w)
+  if root.role != GUI_WINDOW || !root.focused || strcmp((&root.name[0]) as str,"Account") != 0: ret 13
+  if gui.frames.begin(&screen,serial,6,input_us) != 0: ret 14
+  for i = 0; i < 6; i++:
+    let n = ui.child(w,0,i)
+    if n.key != i+1 || !n.enabled || n.window != w || n.parent != 0: ret 15
+    if n.focused != (ui.focused(w) == n.key): ret 16
+    let name = (&n.name[0]) as str
+    caption:str = name
+    kind:int = GUI_FRAME_LABEL
+    size:int = 16
+    if n.key == 1: size = 21
+    if n.role == GUI_BUTTON: kind = GUI_FRAME_BUTTON
+    if n.role == GUI_EDIT:
+      kind = GUI_FRAME_FIELD
+      caption = gui.typography.value(&editor)
+    if n.role == GUI_CHECK: kind = GUI_FRAME_CHECK
+    style:int = 0
+    if n.checked: style += 1
+    if n.focused: style += 2
+    if n.key == 6: style += 4
+    if gui.frames.item(&screen,serial,i,n.key,kind,n.x,n.y,n.width,n.height,gui.viewport.pixels(size,dpi),style,caption,name) != 0: ret 17
+  let end = ui.child(w,0,6)
+  if end.key != 0: ret 18
+  ret 0

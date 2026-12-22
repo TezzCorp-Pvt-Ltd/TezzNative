@@ -33,6 +33,40 @@ Get up to speed immediately with our high-productivity autocompletion templates:
 VS Code uses the SDK's compiler-backed language server for diagnostics,
 type and signature hover, Go to Definition, and contextual completion.
 
+#### Target a TEZZOS package
+
+Use a T10 compiler. Run `tezzc lsp --profile-capabilities` to verify
+support. The default target is `native`. To check a TEZX console project,
+set `tezznative.target` to `tezzos-x86_64` in this window. The defaults
+select services 1.1, the threads and async providers, an app role and
+the console right.
+
+For a private windowed application with a clipboard grant, use these
+workspace settings.
+
+```json
+{
+  "tezznative.target": "tezzos-x86_64",
+  "tezznative.serviceVersion": "1.1",
+  "tezznative.providers": ["threads", "async", "package", "window"],
+  "tezznative.rights": ["clipboard"],
+  "tezznative.role": "app"
+}
+```
+
+Changes restart the language server. A window uses one profile. Open
+separate windows to work on projects with distinct service versions
+or rights. Use `[]` for no rights or providers. Switching to services
+1.0 filters out newer bindings. Hover over an existing call to see its
+requirements and input limits. Go to Definition follows the project's
+actual imported SDK file, including when the operation is unavailable.
+
+The compiler checks direct calls from the current module. For example,
+`os.gui.copy` needs the package and window providers and the clipboard
+right. Choose another path if the right is unavailable. Changing editor
+settings grants no access. The signed manifest, current owner policy
+and running kernel still control the operation.
+
 ### 4. TCSS for desktop projects
 
 Open a `.tcss` file for syntax highlighting, an outline of rules, and

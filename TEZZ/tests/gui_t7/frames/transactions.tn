@@ -1,0 +1,100 @@
+import "gui.frames"
+
+static let surface:GuiRetainedSurface
+
+unsafe fn populate(serial:int,count:int) -> int:
+  if gui.frames.begin(&surface,serial,count,0) != 0: ret 1
+  for i = 0; i < count; i++:
+    if gui.frames.item(&surface,serial,i,i+1,2,0,i,32,1,12,0,"Row","Open row") != 0: ret 2
+  if gui.frames.submit(&surface,serial,100) != 0: ret 3
+  ret gui.frames.present(&surface,serial,101)
+
+// A bad second item must poison the transaction, including a corrected
+// retry with the same serial. Only the previous complete frame is visible.
+unsafe fn rejected(serial:int,index:int,id:int,kind:int,w:int,style:int,text:str,label:str,error:int) -> bool:
+  if gui.frames.begin(&surface,serial,2,0) != 0: ret false
+  if gui.frames.item(&surface,serial,0,1,1,0,0,40,24,16,2,"First","Status") != 0: ret false
+  if gui.frames.item(&surface,serial,index,id,kind,1,1,w,24,16,style,text,label) != error: ret false
+  if gui.frames.item(&surface,serial,1,2,2,1,1,10,24,16,0,"OK","OK") != error: ret false
+  if gui.frames.submit(&surface,serial,110) != error: ret false
+  let info = gui.frames.stats(&surface)
+  row:GuiFrameItem
+  if gui.frames.read(&surface,0,&row) != 0 || row.text[0] != 'R': ret false
+  ret info.serial == 1 && info.count == 32 && info.pixels == 1366*768 && info.misses == 32
+
+fn main() -> int:
+  if sizeof(GuiRetainedSurface) > 84*1024: ret 43
+  unsafe:
+    if gui.frames.limit(1) != 32 || gui.frames.limit(2) != 128 || gui.frames.limit(3) != GUI_FRAME_UNSUPPORTED: ret 1
+    if gui.frames.open(&surface,3,1366,768,0) != GUI_FRAME_UNSUPPORTED: ret 2
+    if gui.frames.open(&surface,1,1366,768,0) != 0: ret 3
+    if gui.frames.supports(1,GUI_FRAME_FIELD) || !gui.frames.supports(1,GUI_FRAME_BUTTON): ret 4
+    if gui.frames.begin(&surface,1,0,0) != GUI_FRAME_LIMIT || gui.frames.begin(&surface,1,33,0) != GUI_FRAME_LIMIT: ret 5
+    if populate(1,32) != 0: ret 6
+    if !rejected(2,1,2,3,10,0,"Field","Field",GUI_FRAME_UNSUPPORTED): ret 7
+    if !rejected(3,1,1,1,10,0,"Name","Name",GUI_FRAME_INVALID): ret 8
+    if !rejected(4,1,2,1,10,2,"Two","Two",GUI_FRAME_INVALID): ret 9
+    if !rejected(5,1,2,2,10,64,"Paste","Paste",GUI_FRAME_INVALID): ret 10
+    if !rejected(6,1,2,2,10,64,"Copy","Paste",GUI_FRAME_INVALID): ret 11
+    if !rejected(7,1,2,2,10,0,"OK","",GUI_FRAME_INVALID): ret 12
+    if !rejected(8,1,2,2,10,0,"न","OK",GUI_FRAME_INVALID): ret 13
+    if !rejected(9,1,2,2,10,0,"OK","Line\nBreak",GUI_FRAME_INVALID): ret 14
+    if !rejected(10,1,2,2,9223372036854775807,0,"OK","OK",GUI_FRAME_INVALID): ret 15
+    if !rejected(11,0,2,2,10,0,"OK","OK",GUI_FRAME_INVALID): ret 16
+    if !rejected(12,2,2,2,10,0,"OK","OK",GUI_FRAME_INVALID): ret 17
+    if !rejected(13,1,2,2,10,0,"0123456789012345678901234567890123456789012345678901234567890123","OK",GUI_FRAME_LIMIT): ret 18
+    if gui.frames.close(&surface) != 0 || gui.frames.open(&surface,2,1366,768,0) != 0: ret 19
+    if gui.frames.begin(&surface,1,1,0) != GUI_FRAME_STALE: ret 20
+    if gui.frames.begin(&surface,14,129,0) != GUI_FRAME_LIMIT || populate(14,128) != 0: ret 21
+    row:GuiFrameItem
+    if gui.frames.read(&surface,127,&row) != 0 || row.id != 128 || row.y != 127: ret 22
+    if gui.frames.read(&surface,128,&row) != GUI_FRAME_INVALID: ret 23
+    if gui.frames.begin(&surface,15,2,0) != 0 || gui.frames.submit(&surface,15,120) != GUI_FRAME_INVALID: ret 24
+    if gui.frames.begin(&surface,16,1,0) != 0 || gui.frames.begin(&surface,17,1,0) != GUI_FRAME_AGAIN: ret 25
+    if gui.frames.item(&surface,16,0,1,3,8,9,32,48,20,0,"OK","Field") != 0: ret 26
+    if gui.frames.item(&surface,16,1,2,3,8,9,32,48,20,0,"OK","Field") != GUI_FRAME_INVALID: ret 27
+    if gui.frames.submit(&surface,16,120) != GUI_FRAME_INVALID: ret 28
+    malformed:[char;2]
+    malformed[0] = 225 as char
+    malformed[1] = 0 as char
+    if gui.frames.begin(&surface,17,1,0) != 0: ret 29
+    if gui.frames.item(&surface,17,0,1,3,8,9,32,48,20,0,(&malformed[0]) as str,"Field") != GUI_FRAME_INVALID: ret 30
+    if gui.frames.cancel(&surface,16) != GUI_FRAME_STALE || gui.frames.cancel(&surface,17) != 0: ret 31
+    if gui.frames.begin(&surface,18,2,110) != 0: ret 32
+    if gui.frames.item(&surface,17,0,1,1,0,0,32,48,20,0,"Late","Late") != GUI_FRAME_STALE: ret 33
+    malformed[0] = 'X'
+    if gui.frames.item(&surface,18,0,1,3,0,0,100,48,20,0,"अ",(&malformed[0]) as str) != 0: ret 34
+    malformed[0] = 'Y'
+    if gui.frames.item(&surface,18,1,2,2,100,0,32,48,20,64,"Paste","Paste") != 0: ret 35
+    if gui.frames.read(&surface,127,&row) != 0 || row.id != 128: ret 36
+    if gui.frames.submit(&surface,18,130) != 0 || gui.frames.present(&surface,18,150) != 0: ret 37
+    if gui.frames.read(&surface,0,&row) != 0 || row.kind != 3 || row.label[0] != 'X' || row.label[1] != 0 as char: ret 38
+    run:GuiTextRun
+    if gui.frames.read_run(&surface,0,&run) != 0 || run.count != 1 || run.scalars[0] != 2309: ret 39
+    if gui.frames.read_run(&surface,2,&run) != GUI_FRAME_INVALID: ret 40
+    if gui.frames.begin(&surface,19,1,150) != 0: ret 44
+    if gui.frames.item(&surface,19,0,255,7,1365,767,1,1,32,0,"OK","Next") != GUI_FRAME_UNSUPPORTED: ret 45
+    if gui.frames.submit(&surface,19,151) != GUI_FRAME_UNSUPPORTED: ret 46
+    if gui.frames.begin(&surface,20,1,150) != 0: ret 47
+    let max_text = "012345678901234567890123456789012345678901234567890123456789012"
+    if gui.frames.item(&surface,20,0,255,6,1365,767,1,1,32,0,max_text,max_text) != 0: ret 48
+    if gui.frames.submit(&surface,20,151) != 0 || gui.frames.present(&surface,20,160) != 0: ret 49
+    if gui.frames.read_run(&surface,0,&run) != 0 || run.count != 63 || run.scalars[62] != 50: ret 50
+    // Neither visible nor accessible text can inject an extra line.
+    sep:[char;4]
+    sep[0] = 194 as char
+    sep[1] = 133 as char
+    sep[2] = 0 as char
+    if gui.frames.begin(&surface,21,1,161) != 0: ret 51
+    if gui.frames.item(&surface,21,0,1,1,0,0,100,48,16,0,(&sep[0]) as str,"Name") != GUI_FRAME_INVALID: ret 52
+    if gui.frames.submit(&surface,21,162) != GUI_FRAME_INVALID: ret 53
+    sep[0] = 226 as char
+    sep[1] = 128 as char
+    sep[2] = 168 as char
+    sep[3] = 0 as char
+    if gui.frames.begin(&surface,22,1,163) != 0: ret 54
+    if gui.frames.item(&surface,22,0,1,1,0,0,100,48,16,0,"Name",(&sep[0]) as str) != GUI_FRAME_INVALID: ret 55
+    if gui.frames.submit(&surface,22,164) != GUI_FRAME_INVALID: ret 56
+    if gui.frames.read_run(&surface,0,&run) != 0 || run.count != 63: ret 57
+    if gui.frames.close(&surface) != 0 || gui.frames.read(&surface,0,&row) != GUI_FRAME_INVALID: ret 41
+  ret 42

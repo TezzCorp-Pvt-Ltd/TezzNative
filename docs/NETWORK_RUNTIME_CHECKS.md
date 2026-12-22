@@ -1,5 +1,9 @@
 # Network and async runtime checks
 
+For endpoint grants, concurrent downloads and WebSocket checks, see the
+[T6 fixture guide](../TEZZ/tests/network_t6/README.md) and
+[tested target matrix](TEZX_T6_NETWORKING.md#evidence).
+
 ## Using an OS-assigned port
 
 Pass zero as the port when binding a TCP listener or UDP socket. Query the

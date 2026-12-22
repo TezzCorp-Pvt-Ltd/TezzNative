@@ -1,0 +1,155 @@
+// Allocation-free JSON for byte spans. Preserve raw tokens so numbers do
+// not require a host decimal converter or lose precision during parsing.
+import "json.text"
+import "str.utf8"
+
+struct CoreJsonResult:
+  kind:int
+  nodes:int
+  error:JsonError
+
+struct CoreJsonToken:
+  event:int
+  kind:int
+  offset:int
+  bytes:int
+
+struct CoreJsonVisitor:
+  callback:fn(*char,CoreJsonToken)->int
+  context:*char
+
+fn _string(p:*JsonParser) -> bool:
+  if !json.text.consume(p, 34): ret false
+  while !json.text.consume(p, 34):
+    byte:int = json.text.peek(p)
+    if byte < 32: ret false
+    if json.text.consume(p, 92):
+      if json.text.read_escape(p) < 0: ret false
+    else if byte < 128:
+      p.pos += 1
+    else:
+      unsafe:
+        width:int = str.utf8.width((p.text as *char + p.pos) as str, p.size - p.pos)
+        if width == 0:
+          json.text.fail(p, JSON_ERROR_UTF8)
+          ret false
+        p.pos += width
+  ret true
+
+fn _digits(p:*JsonParser) -> bool:
+  start:int = p.pos
+  while json.text.digit(json.text.peek(p)):
+    p.pos += 1
+  ret start != p.pos
+
+fn _number(p:*JsonParser) -> int:
+  start:int = p.pos
+  kind:int = JSON_INT
+  json.text.consume(p, 45)
+  if !json.text.consume(p, 48) && !_digits(p): ret -1
+  if json.text.consume(p, 46):
+    if !_digits(p): ret -1
+    kind = JSON_FLOAT
+  if json.text.consume(p, 69) || json.text.consume(p, 101):
+    if !json.text.consume(p, 43): json.text.consume(p, 45)
+    if !_digits(p): ret -1
+    kind = JSON_FLOAT
+  if p.pos - start > 1048576:
+    json.text.fail(p, JSON_ERROR_LIMIT)
+    ret -1
+  ret kind
+
+fn _value(p:*JsonParser) -> int:
+  byte:int = json.text.peek(p)
+  if json.text.consume(p, 91): ret JSON_ARRAY
+  if json.text.consume(p, 123): ret JSON_OBJECT
+  if byte == 34 && _string(p): ret JSON_STRING
+  if byte == 116 && json.text.match_literal(p, "true"): ret JSON_BOOL
+  if byte == 102 && json.text.match_literal(p, "false"): ret JSON_BOOL
+  if byte == 110 && json.text.match_literal(p, "null"): ret JSON_NULL
+  if byte == 45 || json.text.digit(byte): ret _number(p)
+  ret -1
+
+fn _emit(p:*JsonParser, visitor:*CoreJsonVisitor, event:int, kind:int, start:int) -> bool:
+  if visitor.callback == 0: ret true
+  token:CoreJsonToken = CoreJsonToken{event:event, kind:kind, offset:start, bytes:p.pos - start}
+  callback:fn(*char,CoreJsonToken)->int = visitor.callback
+  if callback(visitor.context, token) == 0: ret true
+  json.text.fail(p, JSON_ERROR_CANCELLED)
+  ret false
+
+// Keep the parser stack fixed even for adversarial input. Depth zero is
+// the root, matching json.text, so an empty container may open at depth 256.
+fn _walk(p:*JsonParser, visitor:*CoreJsonVisitor) -> int:
+  close:[u8;257]
+  depth:int = 0
+  root:int = -1
+  if json.text.peek_at(p, 0) == 239 && json.text.peek_at(p, 1) == 187 && json.text.peek_at(p, 2) == 191:
+    p.pos = 3
+  while true:
+    json.text.whitespace(p)
+    if depth > JSON_MAX_DEPTH || p.nodes >= JSON_MAX_NODES:
+      json.text.fail(p, JSON_ERROR_LIMIT)
+      ret -1
+    if depth > 0 && close[depth - 1] == 125 as u8:
+      key:int = p.pos
+      if !_string(p) || !_emit(p, visitor, JSON_EVENT_KEY, JSON_STRING, key): ret -1
+      json.text.whitespace(p)
+      if !json.text.consume(p, 58): ret -1
+      json.text.whitespace(p)
+    start:int = p.pos
+    kind:int = _value(p)
+    if kind < 0: ret -1
+    if depth == 0: root = kind
+    p.nodes += 1
+    if kind == JSON_ARRAY || kind == JSON_OBJECT:
+      event:int = JSON_EVENT_ARRAY_BEGIN
+      close[depth] = 93 as u8
+      if kind == JSON_OBJECT:
+        event = JSON_EVENT_OBJECT_BEGIN
+        close[depth] = 125 as u8
+      if !_emit(p, visitor, event, kind, start): ret -1
+      depth += 1
+      json.text.whitespace(p)
+      if json.text.peek(p) != close[depth - 1] as int: continue
+    else if !_emit(p, visitor, JSON_EVENT_VALUE, kind, start):
+      ret -1
+    // Only the immediate opening bracket above allows an empty container.
+    // A comma always leads to a required key or value.
+    while depth > 0:
+      json.text.whitespace(p)
+      if !json.text.consume(p, close[depth - 1] as int):
+        if !json.text.consume(p, 44): ret -1
+        break
+      depth -= 1
+      if close[depth] == 125 as u8:
+        if !_emit(p, visitor, JSON_EVENT_OBJECT_END, JSON_OBJECT, p.pos - 1): ret -1
+      else if !_emit(p, visitor, JSON_EVENT_ARRAY_END, JSON_ARRAY, p.pos - 1):
+        ret -1
+    if depth == 0: break
+  json.text.whitespace(p)
+  if json.text.peek(p) != -1: ret -1
+  ret root
+
+fn _parse(data:str, bytes:int, visitor:CoreJsonVisitor) -> CoreJsonResult:
+  p:JsonParser = JsonParser{text:data, size:bytes}
+  unsafe:
+    if data == 0 || bytes < 0:
+      json.text.fail(&p, JSON_ERROR_SYNTAX)
+    else if bytes > JSON_MAX_BYTES:
+      json.text.fail(&p, JSON_ERROR_LIMIT)
+    else:
+      kind:int = _walk(&p, &visitor)
+      if kind >= 0: ret CoreJsonResult{kind:kind, nodes:p.nodes}
+      json.text.fail(&p, JSON_ERROR_SYNTAX)
+  ret CoreJsonResult{kind:-1, error:p.error}
+
+fn parse(data:str, bytes:int) -> CoreJsonResult:
+  ret _parse(data, bytes, CoreJsonVisitor{})
+
+// No callbacks for invalid documents. Keep the span immutable across
+// both passes. Duplicate members are reported in input order.
+fn visit(data:str, bytes:int, visitor:CoreJsonVisitor) -> CoreJsonResult:
+  result:CoreJsonResult = _parse(data, bytes, CoreJsonVisitor{})
+  if result.error.code != 0 || visitor.callback == 0: ret result
+  ret _parse(data, bytes, visitor)

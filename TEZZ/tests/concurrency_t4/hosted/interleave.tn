@@ -1,0 +1,98 @@
+import "core.atomic"
+import "task"
+import "time"
+
+struct Shared:
+  lock:int
+  protected_sum:int
+  next:int
+  published:int
+  tickets:[int;16]
+  received:[int;16]
+  gap:[int;16]
+  hold:[int;16]
+  identities:[int;16]
+
+async fn visit(s:*Shared, slot:int, salt:int, submitted:int) -> int:
+  let worker = core.atomic.worker_id()
+  let id = core.atomic.current_id()
+  if worker < 0 || id <= 0: ret -1
+  let delay = salt % 8
+  while delay > 0:
+    task.yield()
+    delay -= 1
+  unsafe:
+    s.gap[slot] = time.monotonic_ns() - submitted
+    s.identities[slot] = id
+    let ticket = result_value(core.atomic.fetch_add(&s.next, 1))
+    if ticket < 0 || ticket >= 16: ret -2
+    s.tickets[ticket] = slot
+    if core.atomic.fence() != 0: ret -3
+    core.atomic.fetch_add(&s.published, 1)
+    // Wait for all ticket holders, including on a single coroutine worker.
+    while result_value(core.atomic.load(&s.published)) < 16:
+      task.yield()
+    let peer = s.tickets[(ticket + 1) % 16]
+    s.received[slot] = peer
+    while result_value(core.atomic.compare_exchange(&s.lock, 0, 1)) != 0:
+      task.yield()
+    let acquired = time.monotonic_ns()
+    let previous = s.protected_sum
+    if salt % 3 == 0: task.yield()
+    s.protected_sum = previous + slot + 1
+    s.hold[slot] = time.monotonic_ns() - acquired
+    core.atomic.store(&s.lock, 0)
+  if id != core.atomic.current_id() || worker != core.atomic.worker_id(): ret -4
+  ret slot * 17 + 3
+
+fn main() -> int:
+  if args_count() != 1: ret 1
+  let seed = result_value(parse_int(arg(0)))
+  let jobs:[Task<int>;16]
+  let seen:[int;16]
+  let max_gap = 0
+  let max_hold = 0
+  let count = 0
+  let max_depth = 0
+  let last_id = 0
+  let batch = 0
+  while batch < 16:
+    let s = Shared{lock:0, protected_sum:0, next:0, published:0}
+    unsafe:
+      let i = 0
+      while i < 16:
+        seed = (seed * 48271) % 2147483647
+        seen[i] = 0
+        jobs[i] = visit(&s, i, seed, time.monotonic_ns())
+        let depth = task.pending()
+        if depth > max_depth: max_depth = depth
+        i += 1
+      // Every odd stride visits the 16 slots exactly once.
+      let stride = (seed % 8) * 2 + 1
+      while i > 0:
+        i -= 1
+        let index = (seed + i * stride) % 16
+        let value = await jobs[index]
+        if !result_is_ok(value) || result_value(value) != index * 17 + 3: ret 2
+        count += 1
+      if s.lock != 0 || s.protected_sum != 136 || s.published != 16 || s.next != 16: ret 3
+      while i < 16:
+        let slot = s.tickets[i]
+        if slot < 0 || slot >= 16 || seen[slot] != 0: ret 4
+        seen[slot] = 1
+        if s.received[slot] != s.tickets[(i + 1) % 16]: ret 5
+        if s.identities[i] <= last_id: ret 6
+        last_id = s.identities[i]
+        if s.gap[i] < 0 || s.hold[i] < 0: ret 7
+        if s.gap[i] > max_gap: max_gap = s.gap[i]
+        if s.hold[i] > max_hold: max_hold = s.hold[i]
+        i += 1
+    batch += 1
+  if task.pending() != 0: ret 8
+  say task.workers()
+  say count
+  say last_id
+  say max_depth
+  say max_gap
+  say max_hold
+  ret task.shutdown()

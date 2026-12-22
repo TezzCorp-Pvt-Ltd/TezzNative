@@ -1,0 +1,41 @@
+import "core.picked"
+
+static let fs:FileSpace
+static let store:StreamStore
+
+fn main() -> int:
+  unsafe:
+    let initial = core.files.file_pick(&fs,8,2,"/secret",FILE_CREATE)
+    let seeding = core.picked.open_picked_writer(&fs,&store,8,initial)
+    if result_is_err(seeding): ret 1
+    let seed = result_value(move(seeding))
+    let data = PickedBuffer{}
+    data.bytes[0] = 99
+    if seed.write(&data,1) != 1 || seed.finish() != 0: ret 2
+    let denied = core.picked.open_picked_reader(&fs,&store,8,initial)
+    if !result_is_err(denied) || result_error(denied) != FILE_DENIED: ret 3
+    data.bytes[0] = 27
+    // More than one full turn through the namespace and queue slots.
+    for i = 0; i < 26; i++:
+      let pick = core.files.file_pick(&fs,8,2,"/secret",FILE_READ)
+      let opened = core.picked.open_picked_reader(&fs,&store,8,pick)
+      if result_is_err(opened): ret 4
+      let reader = result_value(move(opened))
+      let request = reader.submit(0,1)
+      if request <= 0 || reader.submit(0,1) != STREAM_BUSY: ret 5
+      if reader.poll(request,&data) != STREAM_PENDING || reader.cancel(request) != 0: ret 6
+      let later = reader.submit(0,1)
+      if later <= request || core.streams.stream_pump(&store) != later: ret 7
+      if reader.poll(request,&data) != STREAM_STALE || reader.cancel(request) != STREAM_STALE: ret 8
+      if core.files.file_revoke(&fs,8,pick) != 0: ret 9
+      if reader.poll(later,&data) != FILE_STALE || reader.read(&data,1) != FILE_STALE: ret 10
+      if data.bytes[0] != 27 || core.streams.stream_ready(&store,later) != STREAM_STALE: ret 11
+    let grant = core.files.file_pick(&fs,8,2,"/secret",FILE_READ)
+    let active = core.picked.open_picked_reader(&fs,&store,8,grant)
+    if result_is_err(active): ret 12
+    let src = result_value(move(active))
+    let ticket = src.submit(0,1)
+    if ticket <= 0 || core.files.file_replace_media(&fs,2) != 0: ret 13
+    if src.seek(0,STREAM_BEGIN) != FILE_STALE || src.poll(ticket,&data) != FILE_STALE: ret 14
+    if data.bytes[0] != 27 || core.streams.stream_pump(&store) != 0: ret 15
+  ret 42

@@ -1,0 +1,136 @@
+// A single render owner polls the provider and drives this queue. The queue
+// owns reservations, never foreign pointers. Positive IDs name whole resources.
+enum MediaPath:
+  MEDIA_SOFTWARE = 0
+  MEDIA_COPY = 1
+  MEDIA_CURSOR = 2
+  MEDIA_3D = 4
+  MEDIA_VIDEO = 8
+
+enum MediaFenceError:
+  FENCE_INVALID = -1
+  FENCE_BUSY = -2
+  FENCE_STALE = -3
+  FENCE_TIMEOUT = -4
+  FENCE_LOST = -5
+  FENCE_LIMIT = -6
+
+struct MediaFence:
+  serial:int
+  resource:int
+  operation:int
+  path:int
+  start_us:int
+  deadline_us:int
+
+struct MediaQueue:
+  priv active:bool
+  priv lost:bool
+  priv clock:int
+  priv issued:int
+  priv mask:int
+  priv slots:[MediaFence;4]
+  priv count:int
+
+fn _valid(path:int) -> bool:
+  ret path == MEDIA_COPY || path == MEDIA_CURSOR || path == MEDIA_3D || path == MEDIA_VIDEO
+
+// A provider may only select paths supported on this device AND verified
+// independently. A zero mask is a normal software-only configuration.
+unsafe fn open(q:*MediaQueue,available:int,verified:int) -> int:
+  if q == 0 || available < 0 || available > 15 || verified < 0 || verified > 15: ret FENCE_INVALID
+  if q.active || q.count != 0: ret FENCE_BUSY
+  q.mask = available & verified
+  q.active = true
+  ret 0
+
+unsafe fn pending(q:*MediaQueue) -> int:
+  if q == 0: ret FENCE_INVALID
+  ret q.count
+
+unsafe fn lookup(q:*MediaQueue,serial:int) -> MediaFence:
+  if q != 0 && serial > 0:
+    for i = 0; i < len(q.slots); i++:
+      if q.slots[i].serial == serial: ret q.slots[i]
+  ret MediaFence{}
+
+// Expiration quarantines ALL pending resources, even those with later
+// deadlines. Only the first poll returning FENCE_TIMEOUT records the cause.
+unsafe fn poll(q:*MediaQueue,now_us:int) -> int:
+  if q == 0 || !q.active || now_us < q.clock: ret FENCE_INVALID
+  if q.lost: ret FENCE_LOST
+  q.clock = now_us
+  for i = 0; i < len(q.slots); i++:
+    if q.slots[i].serial > 0 && now_us >= q.slots[i].deadline_us:
+      q.lost = true
+      ret FENCE_TIMEOUT
+  ret q.count
+
+unsafe fn reserve(q:*MediaQueue,resource:int,op:int,now_us:int,timeout_us:int) -> int:
+  if resource < 1 || !_valid(op) || timeout_us < 1 || timeout_us > 10000000: ret FENCE_INVALID
+  if now_us > 9223372036854775807-timeout_us: ret FENCE_LIMIT
+  let status = poll(q,now_us)
+  if status < 0: ret status
+  if q.issued == 9223372036854775807: ret FENCE_LIMIT
+  free_slot:int = -1
+  for i = 0; i < len(q.slots); i++:
+    if q.slots[i].resource == resource: ret FENCE_BUSY
+    if q.slots[i].serial == 0: free_slot = i
+  if free_slot < 0: ret FENCE_BUSY
+  q.issued += 1
+  q.slots[free_slot] = MediaFence{serial:q.issued,resource:resource,operation:op,path:op & q.mask,start_us:now_us,deadline_us:now_us+timeout_us}
+  q.count += 1
+  ret q.issued
+
+// The provider declined this request BEFORE accepting any work. Keep the
+// lease and deadline. Future submissions for this operation use software.
+unsafe fn declined(q:*MediaQueue,serial:int,now_us:int) -> int:
+  if lookup(q,serial).serial == 0: ret FENCE_STALE
+  let status = poll(q,now_us)
+  if status < 0: ret status
+  for i = 0; i < len(q.slots); i++:
+    if q.slots[i].serial != serial: continue
+    let path = q.slots[i].path
+    if path == MEDIA_SOFTWARE: ret FENCE_INVALID
+    q.mask = q.mask & (15-path)
+    q.slots[i].path = MEDIA_SOFTWARE
+    ret 0
+  ret FENCE_STALE
+
+// Actual completion is distinct from presentation. Return the resource ID
+// to its owner. Completions may arrive out of order but never twice.
+unsafe fn finish(q:*MediaQueue,serial:int,now_us:int) -> int:
+  if lookup(q,serial).serial == 0: ret FENCE_STALE
+  let status = poll(q,now_us)
+  if status < 0: ret status
+  for i = 0; i < len(q.slots); i++:
+    if q.slots[i].serial != serial: continue
+    let resource = q.slots[i].resource
+    q.slots[i] = MediaFence{}
+    q.count -= 1
+    ret resource
+  ret FENCE_STALE
+
+// Freeze submission. The caller must stop the provider and wait for all
+// writes to cease before acknowledging the returned high-water mark.
+unsafe fn lose(q:*MediaQueue) -> int:
+  if q == 0 || !q.active: ret FENCE_INVALID
+  q.lost = true
+  ret q.issued
+
+unsafe fn reset_after_drain(q:*MediaQueue,through:int) -> int:
+  if q == 0 || !q.lost || !q.active: ret FENCE_INVALID
+  if through != q.issued: ret FENCE_STALE
+  let dropped = q.count
+  for i = 0; i < len(q.slots); i++: q.slots[i] = MediaFence{}
+  q.count = 0
+  q.mask = 0
+  q.lost = false
+  ret dropped
+
+unsafe fn close(q:*MediaQueue) -> int:
+  if q == 0 || !q.active: ret FENCE_INVALID
+  if q.lost || q.count > 0: ret FENCE_BUSY
+  q.active = false
+  q.mask = 0
+  ret 0

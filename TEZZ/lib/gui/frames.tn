@@ -1,0 +1,396 @@
+// Portable, single-owner display lists. Use zero-initialized storage per
+// surface, outside the guest stack. The provider supplies monotonic us.
+// These versions describe the list API only. No TEZX service calls.
+import "str.utf8"
+
+enum GuiFrameError:
+  GUI_FRAME_INVALID = -1
+  GUI_FRAME_STALE = -3
+  GUI_FRAME_LIMIT = -5
+  GUI_FRAME_AGAIN = -6
+  GUI_FRAME_UNSUPPORTED = -7
+
+enum GuiFrameKind:
+  GUI_FRAME_LABEL = 1
+  GUI_FRAME_BUTTON = 2
+  GUI_FRAME_FIELD = 3
+  GUI_FRAME_PROGRESS = 4
+  GUI_FRAME_CHECK = 5
+  GUI_FRAME_LIST = 6
+
+struct GuiFrameItem:
+  id:int
+  kind:int
+  x:int
+  y:int
+  w:int
+  h:int
+  font:int
+  style:int
+  text:[char;64]
+  label:[char;64]
+
+// Cache decoded text for a renderer. Shaping and font fallback are separate.
+struct GuiTextRun:
+  count:int
+  scalars:[u32;63]
+
+struct GuiDamage:
+  x:int
+  y:int
+  w:int
+  h:int
+
+struct GuiFrameStats:
+  serial:int
+  count:int
+  regions:int
+  pixels:int
+  hits:int
+  misses:int
+  input_to_submit_us:int
+  submit_to_present_us:int
+
+struct GuiTween:
+  priv id:int
+  priv first:int
+  priv last:int
+  priv start:int
+  priv duration:int
+
+struct GuiAnimationBatch:
+  ids:[int;8]
+  values:[int;8]
+
+struct GuiRetainedSurface:
+  priv version:int
+  priv width:int
+  priv height:int
+  priv interval:int
+  priv started:int
+  priv expected:int
+  priv used:int
+  priv error:int
+  priv input:int
+  priv submitted:int
+  priv feedback:int
+  priv pending:bool
+  priv repaint:bool
+  priv info:GuiFrameStats
+  priv stage:[GuiFrameItem;128]
+  priv live:[GuiFrameItem;128]
+  priv cache:[GuiTextRun;128]
+  priv damage:[GuiDamage;8]
+  priv reduced:bool
+  priv clock:int
+  priv active:int
+  priv tweens:[GuiTween;8]
+
+fn limit(version:int) -> int:
+  if version == 1: ret 32
+  if version == 2: ret 128
+  ret GUI_FRAME_UNSUPPORTED
+
+fn supports(version:int,kind:int) -> bool:
+  if version == 1: ret kind == GUI_FRAME_LABEL || kind == GUI_FRAME_BUTTON
+  ret version == 2 && kind >= GUI_FRAME_LABEL && kind <= GUI_FRAME_LIST
+
+// Resize also invalidates text and paint on a DPI or theme change.
+unsafe fn resize(s:*GuiRetainedSurface,width:int,height:int) -> int:
+  if s == 0 || s.version == 0: ret GUI_FRAME_STALE
+  if s.expected != 0 || s.pending: ret GUI_FRAME_AGAIN
+  if width < 1 || width > 8192 || height < 1 || height > 8192: ret GUI_FRAME_INVALID
+  s.width = width
+  s.height = height
+  s.active = 0
+  s.repaint = true
+  s.info = GuiFrameStats{submit_to_present_us:-1}
+  ret 0
+
+unsafe fn open(s:*GuiRetainedSurface,version:int,width:int,height:int,interval_us:int) -> int:
+  if s == 0 || interval_us < 0: ret GUI_FRAME_INVALID
+  if s.version != 0: ret GUI_FRAME_AGAIN
+  if limit(version) < 0: ret GUI_FRAME_UNSUPPORTED
+  s.version = version
+  let result = resize(s,width,height)
+  if result < 0:
+    s.version = 0
+    ret result
+  s.interval = interval_us
+  s.submitted = -1
+  s.feedback = 0
+  s.clock = 0
+  s.reduced = false
+  ret 0
+
+// Keep the serial high-water mark across reuse. Late callbacks stay stale.
+unsafe fn close(s:*GuiRetainedSurface) -> int:
+  if s == 0 || s.version == 0: ret GUI_FRAME_STALE
+  s.version = 0
+  s.expected = 0
+  s.pending = false
+  s.active = 0
+  s.info = GuiFrameStats{submit_to_present_us:-1}
+  ret 0
+
+unsafe fn stats(s:*GuiRetainedSurface) -> GuiFrameStats:
+  if s == 0 || s.version == 0: ret GuiFrameStats{submit_to_present_us:-1}
+  ret s.info
+
+unsafe fn matches(s:*GuiRetainedSurface,width:int,height:int) -> bool:
+  ret s != 0 && s.version != 0 && s.info.serial > 0 && !s.repaint && s.width == width && s.height == height
+
+unsafe fn dirty(s:*GuiRetainedSurface,index:int) -> GuiDamage:
+  if s == 0 || index < 0 || index >= s.info.regions: ret GuiDamage{}
+  ret s.damage[index]
+
+unsafe fn read(s:*GuiRetainedSurface,index:int,out:*GuiFrameItem) -> int:
+  if s == 0 || out == 0 || index < 0 || index >= s.info.count: ret GUI_FRAME_INVALID
+  *out = s.live[index]
+  ret 0
+
+unsafe fn read_run(s:*GuiRetainedSurface,index:int,out:*GuiTextRun) -> int:
+  if s == 0 || out == 0 || index < 0 || index >= s.info.count: ret GUI_FRAME_INVALID
+  *out = s.cache[index]
+  ret 0
+
+unsafe fn begin(s:*GuiRetainedSurface,serial:int,count:int,input_us:int) -> int:
+  if s == 0 || s.version == 0 || serial <= s.started: ret GUI_FRAME_STALE
+  if s.expected != 0 || s.pending: ret GUI_FRAME_AGAIN
+  if count < 1 || count > limit(s.version): ret GUI_FRAME_LIMIT
+  if input_us < 0: ret GUI_FRAME_INVALID
+  s.started = serial
+  s.expected = count
+  s.input = input_us
+  s.used = 0
+  s.error = 0
+  ret 0
+
+unsafe fn cancel(s:*GuiRetainedSurface,serial:int) -> int:
+  if s == 0 || s.expected == 0 || serial != s.started: ret GUI_FRAME_STALE
+  s.expected = 0
+  ret 0
+
+// V2 rows are single-line, just like the editor. Byte-level filtering
+// alone misses UTF-8 encoded C1 controls and Unicode line separators.
+unsafe fn _line(text:*char,size:int) -> bool:
+  offset:int = 0
+  while offset < size:
+    let scalar = str.utf8.decode((text+offset) as str,size-offset)
+    let code = scalar.value
+    if scalar.size == 0 || code < 32 || (code >= 127 && code <= 159) || code == 8232 || code == 8233: ret false
+    offset += scalar.size
+  ret true
+
+// Copy the complete string now, including a terminator. No caller pointer
+// survives this call. Version 1 follows Build 100's printable ASCII rule.
+unsafe fn _copy_text(version:int,out:*char,value:str,required:bool) -> int:
+  if value == 0: ret GUI_FRAME_INVALID
+  for i = 0; i < 64; i++:
+    let b = value[i] as u8 as int
+    out[i] = value[i]
+    if b == 0:
+      if required && i == 0: ret GUI_FRAME_INVALID
+      if version == 2 && !_line(out,i): ret GUI_FRAME_INVALID
+      ret 0
+    if version == 1 && (b < 32 || b > 126): ret GUI_FRAME_INVALID
+  ret GUI_FRAME_LIMIT
+
+unsafe fn _same(a:*char,b:*char) -> bool:
+  for i = 0; i < 64; i++:
+    if a[i] != b[i]: ret false
+    if a[i] == 0 as char: ret true
+  ret false
+
+unsafe fn _validate(s:*GuiRetainedSurface,p:*GuiFrameItem,text:str,label:str) -> int:
+  if !supports(s.version,p.kind): ret GUI_FRAME_UNSUPPORTED
+  if p.id < 1 || p.id > 255 || p.font < 12 || p.font > 32 || p.style < 0 || p.style > 255: ret GUI_FRAME_INVALID
+  if p.x < 0 || p.y < 0 || p.x >= s.width || p.y >= s.height: ret GUI_FRAME_INVALID
+  if p.w < 1 || p.h < 1 || p.w > s.width-p.x || p.h > s.height-p.y: ret GUI_FRAME_INVALID
+  let caption = _copy_text(s.version,&p.text[0],text,false)
+  if caption < 0: ret caption
+  let name = _copy_text(s.version,&p.label[0],label,true)
+  if name < 0: ret name
+  if (p.style & 64) != 0:
+    if p.kind != GUI_FRAME_BUTTON || !_same(&p.text[0],"Paste" as *char): ret GUI_FRAME_INVALID
+  for i = 0; i < s.used; i++:
+    let q = &s.stage[i]
+    if q.id == p.id || (q.style & p.style & 2) != 0: ret GUI_FRAME_INVALID
+    if ((q.style | p.style) & 64) != 0 && q.x < p.x+p.w && p.x < q.x+q.w && q.y < p.y+p.h && p.y < q.y+q.h: ret GUI_FRAME_INVALID
+  ret 0
+
+// The first malformed item poisons this transaction. Traffic for a stale
+// serial has no effect on the current transaction, even if indices match.
+unsafe fn item(s:*GuiRetainedSurface,serial:int,index:int,id:int,kind:int,x:int,y:int,w:int,h:int,font:int,style:int,text:str,label:str) -> int:
+  if s == 0 || s.expected == 0 || serial != s.started: ret GUI_FRAME_STALE
+  if s.error < 0: ret s.error
+  s.error = GUI_FRAME_INVALID
+  if index != s.used || index >= s.expected: ret s.error
+  let p = GuiFrameItem{id:id,kind:kind,x:x,y:y,w:w,h:h,font:font,style:style}
+  s.error = _validate(s,&p,text,label)
+  if s.error < 0: ret s.error
+  s.stage[index] = p
+  s.used += 1
+  ret 0
+
+// Keep disjoint half-open clips. Merging intersecting bounds may introduce
+// another intersection, so restart after each merge. A ninth clip falls
+// back to full repaint, never a dropped invalidation.
+unsafe fn _mark(s:*GuiRetainedSurface,p:*GuiFrameItem) -> void:
+  if s.repaint: ret
+  x:int = p.x
+  y:int = p.y
+  right:int = x+p.w
+  bottom:int = y+p.h
+  i:int = 0
+  while i < s.info.regions:
+    let r = s.damage[i]
+    if r.x >= right || r.y >= bottom || x >= r.x+r.w || y >= r.y+r.h:
+      i += 1
+      continue
+    if r.x < x: x = r.x
+    if r.y < y: y = r.y
+    if r.x+r.w > right: right = r.x+r.w
+    if r.y+r.h > bottom: bottom = r.y+r.h
+    s.info.regions -= 1
+    s.damage[i] = s.damage[s.info.regions]
+    i = 0
+  if i == len(s.damage):
+    s.repaint = true
+    ret
+  s.damage[i] = GuiDamage{x:x,y:y,w:right-x,h:bottom-y}
+  s.info.regions += 1
+
+unsafe fn _decode(run:*GuiTextRun,text:*char) -> void:
+  *run = GuiTextRun{}
+  pos:int = 0
+  while pos < 63 && text[pos] != 0 as char:
+    let scalar = str.utf8.decode((text+pos) as str,63-pos)
+    run.scalars[run.count] = scalar.value as u32
+    run.count += 1
+    pos += scalar.size
+
+// Comparing paint slots also invalidates restacking. Changes confined to an
+// accessible name update the live row without damaging any pixels.
+unsafe fn _commit(s:*GuiRetainedSurface) -> void:
+  let count = s.info.count
+  s.info.regions = 0
+  s.info.pixels = 0
+  s.info.hits = 0
+  s.info.misses = 0
+  for i = 0; i < s.used; i++:
+    let p = &s.stage[i]
+    let q = &s.live[i]
+    let hit = i < count && p.font == q.font && _same(&p.text[0],&q.text[0])
+    if hit:
+      s.info.hits += 1
+    else:
+      _decode(&s.cache[i],&p.text[0])
+      s.info.misses += 1
+    if !hit || p.id != q.id || p.kind != q.kind || p.style != q.style || p.x != q.x || p.y != q.y || p.w != q.w || p.h != q.h:
+      if i < count: _mark(s,q)
+      _mark(s,p)
+    *q = *p
+  for j = s.used; j < count; j++:
+    _mark(s,&s.live[j])
+  if s.repaint:
+    s.info.regions = 1
+    s.damage[0] = GuiDamage{w:s.width,h:s.height}
+    s.repaint = false
+  for k = 0; k < s.info.regions; k++:
+    s.info.pixels += s.damage[k].w*s.damage[k].h
+  s.info.count = s.used
+
+unsafe fn _visible(s:*GuiRetainedSurface,id:int) -> bool:
+  for i = 0; i < s.info.count; i++:
+    if s.live[i].id == id: ret true
+  ret false
+
+// A pacing retry keeps the complete staged list for the same serial.
+// Validation failure discards it. Only a successful submit changes live data.
+unsafe fn submit(s:*GuiRetainedSurface,serial:int,now_us:int) -> int:
+  if s == 0 || s.expected == 0 || serial != s.started: ret GUI_FRAME_STALE
+  if s.error < 0 || s.used != s.expected || now_us < s.input || now_us < s.feedback:
+    s.expected = 0
+    if s.error < 0: ret s.error
+    ret GUI_FRAME_INVALID
+  if s.submitted >= 0 && now_us-s.submitted < s.interval: ret GUI_FRAME_AGAIN
+  _commit(s)
+  s.expected = 0
+  s.pending = true
+  s.submitted = now_us
+  s.info.serial = serial
+  s.info.input_to_submit_us = now_us-s.input
+  s.info.submit_to_present_us = -1
+  kept:int = 0
+  for i = 0; i < s.active; i++:
+    if _visible(s,s.tweens[i].id):
+      s.tweens[kept] = s.tweens[i]
+      kept += 1
+  s.active = kept
+  ret 0
+
+unsafe fn _feedback(s:*GuiRetainedSurface,serial:int,now_us:int,shown:bool) -> int:
+  if s == 0 || !s.pending || serial != s.info.serial: ret GUI_FRAME_STALE
+  if now_us < s.submitted: ret GUI_FRAME_INVALID
+  s.pending = false
+  s.feedback = now_us
+  if shown:
+    s.info.submit_to_present_us = now_us-s.submitted
+  else:
+    s.repaint = true
+  ret 0
+
+unsafe fn present(s:*GuiRetainedSurface,serial:int,now_us:int) -> int:
+  ret _feedback(s,serial,now_us,true)
+
+// On loss, keep the display list for recovery and leave latency unknown.
+unsafe fn discard(s:*GuiRetainedSurface,serial:int,now_us:int) -> int:
+  ret _feedback(s,serial,now_us,false)
+
+// A scalar transition per visible ID. Replacing one never consumes a new
+// slot. Inputs keep the interpolation product within signed 64-bit range.
+unsafe fn animate(s:*GuiRetainedSurface,id:int,first:int,last:int,now_us:int,duration_us:int) -> int:
+  if s == 0 || s.version == 0 || !_visible(s,id): ret GUI_FRAME_STALE
+  if now_us < s.clock || duration_us < 0 || duration_us > 60000000: ret GUI_FRAME_INVALID
+  if first < -2147483648 || first > 2147483647 || last < -2147483648 || last > 2147483647: ret GUI_FRAME_INVALID
+  i:int = 0
+  while i < s.active && s.tweens[i].id != id: i += 1
+  if i == len(s.tweens): ret GUI_FRAME_LIMIT
+  if i == s.active: s.active += 1
+  s.clock = now_us
+  s.tweens[i] = GuiTween{id:id,first:first,last:last,start:now_us,duration:duration_us}
+  if s.reduced: s.tweens[i].duration = 0
+  ret 0
+
+unsafe fn reduced_motion(s:*GuiRetainedSurface,enabled:bool) -> int:
+  if s == 0 || s.version == 0: ret GUI_FRAME_STALE
+  s.reduced = enabled
+  if enabled:
+    for i = 0; i < s.active; i++:
+      s.tweens[i].duration = 0
+  ret 0
+
+unsafe fn animations(s:*GuiRetainedSurface) -> int:
+  if s == 0 || s.version == 0: ret GUI_FRAME_STALE
+  ret s.active
+
+// Emit final values once, including transitions shortened for reduced motion.
+// No timer is needed when animations() returns zero.
+unsafe fn tick(s:*GuiRetainedSurface,now_us:int,out:*GuiAnimationBatch) -> int:
+  if s == 0 || s.version == 0: ret GUI_FRAME_STALE
+  if out == 0 || now_us < s.clock: ret GUI_FRAME_INVALID
+  s.clock = now_us
+  let count = s.active
+  kept:int = 0
+  for i = 0; i < count; i++:
+    let t = s.tweens[i]
+    let elapsed = now_us-t.start
+    out.ids[i] = t.id
+    out.values[i] = t.last
+    if elapsed < t.duration:
+      out.values[i] = t.first+(t.last-t.first)*elapsed/t.duration
+      s.tweens[kept] = t
+      kept += 1
+  s.active = kept
+  ret count

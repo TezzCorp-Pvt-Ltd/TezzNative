@@ -1,0 +1,61 @@
+import "hardware"
+import "core.dma"
+
+extern fn t8_verify_layout(address:int,bytes:int) -> int
+extern fn t8_ticks() -> int
+extern fn t8_gpio() -> int
+extern fn t8_vector(address:int,count:int,enable:int) -> int
+extern fn t8_barrier(action:int) -> int
+
+fn provider(context:*char,op:int,first:int,count:int) -> int:
+  if first != 1 || count != 53: ret -1
+  ret t8_barrier(op)
+
+struct T8Descriptor:
+  flags:u8
+  lane:u8
+  reserved:u16
+  length:u32
+  timestamp:u64
+  payload:[u32;4]
+
+fn main() -> int:
+  unsafe:
+    let row = T8Descriptor{flags:5 as u8,lane:6 as u8,reserved:0 as u16,length:0x04030201 as u32,timestamp:0x2423222120191817 as u64}
+    row.payload[3] = 0xABCD1234 as u32
+    if t8_verify_layout((&row) as int,sizeof(T8Descriptor)) != 1: ret 1
+    if row.payload[1] != 42: ret 2
+    // Non-vector multiples, high values, and a deliberately unaligned base.
+    data:[u8;55]
+    let m = DmaMapping{}
+    if core.dma.bind(&m,55,1,true,0 as *char,provider) != 0: ret 17
+    for i = 0; i < 55; i++: data[i] = ((i*91+33)%256) as u8
+    for enabled = 0; enabled <= 1; enabled++:
+      let token = core.dma.prepare(&m,1,53,DMA_BIDIRECTIONAL)
+      if token <= 0 || core.dma.cpu_owned(&m): ret 18
+      if t8_vector((&data[1]) as int,53,enabled) != enabled: ret 3
+      if core.dma.complete(&m,token) != 0 || !core.dma.cpu_owned(&m): ret 19
+      for j = 0; j < 55; j++:
+        wanted:int = (j*91+33)%256
+        if j != 0 && j != 54:
+          wanted += 17
+          if wanted > 255: wanted = 255
+        if data[j] != wanted: ret 4
+        data[j] = ((j*91+33)%256) as u8
+    if core.dma.unbind(&m) != 0: ret 20
+  if hardware.write("T8_LAYOUT_SIMD_OK\n") != 18: ret 5
+  if hardware.target_id() == 3:
+    if hardware.irq_disable() != 1 || hardware.irq_state() != 0: ret 6
+    let before = t8_ticks()
+    if hardware.delay_us(1) != -1 || t8_ticks() != before: ret 7
+    if hardware.irq_enable() != 0 || hardware.irq_state() != 1: ret 8
+    if hardware.delay_us(12000) != 0 || t8_ticks()-before < 8: ret 9
+    if hardware.write("T8_PIT_DELIVERED\n") != 17: ret 10
+  else if hardware.target_id() == 2:
+    if hardware.irq_state() != 0 || hardware.irq_enable() != 0: ret 11
+    if hardware.irq_state() != 1 || hardware.irq_disable() != 1: ret 12
+    if hardware.irq_state() != 0 || t8_ticks() != -1: ret 13
+    if t8_gpio() != 1 || hardware.write("T8_MMIO_OK\n") != 11: ret 16
+    if hardware.write("T8_IRQ_MASK_ONLY\n") != 17: ret 14
+  else: ret 15
+  ret 0

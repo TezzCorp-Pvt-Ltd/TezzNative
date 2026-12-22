@@ -1,0 +1,78 @@
+import "net.granted_ws"
+
+static let packet:WsPacket
+
+fn main() -> int:
+  if args_count() != 3: ret 1
+  let port = result_value(parse_int(arg(0)))
+  let protocol = result_value(parse_int(arg(1)))
+  let mode = result_value(parse_int(arg(2)))
+  host:str = "127.0.0.1"
+  if protocol == NET_WSS: host = "localhost"
+  let path = "/stream?item=1"
+  let policy = core.endpoints.open_policy(NET_HOSTED)
+  let preview = core.endpoints.open_policy(NET_PREVIEW)
+  let grant = policy.grant(7,protocol,host,port,path)
+  if grant <= 0: ret 2
+  unsafe:
+    let forbidden = net.granted_ws.open_client(&preview,7,grant,protocol,host,port,path,500,32)
+    if !result_is_err(forbidden) || result_error(forbidden) != NET_UNAVAILABLE: ret 3
+    let denied = net.granted_ws.open_client(&policy,7,grant,protocol,host,port,"/stream?item=2",500,32)
+    if !result_is_err(denied) || result_error(denied) != NET_DENIED: ret 4
+    let stranger = net.granted_ws.open_client(&policy,9,grant,protocol,host,port,path,500,32)
+    if !result_is_err(stranger) || result_error(stranger) != NET_DENIED: ret 5
+    other:int = NET_WSS
+    if protocol == NET_WSS: other = NET_WS
+    let changed = net.granted_ws.open_client(&policy,7,grant,other,host,port,path,500,32)
+    if !result_is_err(changed) || result_error(changed) != NET_DENIED: ret 23
+    timeout:int = 3000
+    if mode == 8: timeout = 500
+    let opening = net.granted_ws.open_client(&policy,7,grant,protocol,host,port,path,timeout,32)
+    if mode == 1:
+      if !result_is_err(opening) || result_error(opening) != NET_FAILED: ret 6
+      ret 42
+    if result_is_err(opening): ret 7
+    let client = result_value(move(opening))
+    if client.send(&policy,9,&packet) != NET_DENIED || client.receive(&preview,7,&packet) != NET_DENIED: ret 22
+    let alternate = core.endpoints.open_policy(NET_HOSTED)
+    if alternate.grant(7,protocol,host,port,path) != grant || net.connector.policy_identity(&alternate) <= 0: ret 24
+    if client.receive(&alternate,7,&packet) != NET_DENIED: ret 25
+    packet.opcode = WS_BINARY
+    packet.length = 33
+    if client.send(&policy,7,&packet) != WS_LIMIT: ret 8
+    packet.length = 3
+    packet.bytes[0] = 255
+    packet.bytes[1] = 0
+    packet.bytes[2] = 65
+    if mode == 2:
+      if policy.revoke(7,grant) != 0 || client.send(&policy,7,&packet) != NET_STALE: ret 9
+      if client.receive(&policy,7,&packet) != WS_CLOSED: ret 10
+      ret 42
+    if mode == 3:
+      if client.cancel() != WS_CANCELLED || client.receive(&policy,7,&packet) != WS_CLOSED: ret 11
+      ret 42
+    if mode == 9:
+      packet.opcode = WS_CLOSE
+      packet.length = 0
+      if client.send(&policy,7,&packet) != 0 || client.send(&policy,7,&packet) != WS_CLOSED: ret 26
+      if client.receive(&policy,7,&packet) != WS_CLOSE || packet.length != 0: ret 27
+      ret 42
+    if client.send(&policy,7,&packet) != 0: ret 12
+    let op = client.receive(&policy,7,&packet)
+    if mode >= 4:
+      expected:int = NET_FAILED
+      if mode == 4: expected = WS_PROTOCOL
+      if mode == 5: expected = WS_LIMIT
+      if mode == 6: expected = WS_UTF8
+      if mode == 8: expected = WS_TIMEOUT
+      if op != expected: ret 13
+      if packet.opcode != WS_BINARY || packet.length != 3 || packet.bytes[0] != 255: ret 14
+      if client.receive(&policy,7,&packet) != WS_CLOSED: ret 15
+      ret 42
+    if op != WS_TEXT || packet.opcode != WS_TEXT || packet.length != 4: ret 16
+    if packet.bytes[0] != 0 || packet.bytes[1] != 226 || packet.bytes[2] != 130 || packet.bytes[3] != 172: ret 17
+    if client.send(&policy,7,&packet) != 0: ret 18
+    if client.receive(&policy,7,&packet) != WS_CLOSE || packet.length != 4: ret 19
+    if packet.bytes[0] != 3 || packet.bytes[1] != 232 || packet.bytes[2] != 111 || packet.bytes[3] != 107: ret 20
+    if client.send(&policy,7,&packet) != WS_CLOSED: ret 21
+  ret 42

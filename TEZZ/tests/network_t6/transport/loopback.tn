@@ -1,0 +1,68 @@
+import "net.connector"
+import "net"
+
+static let data:[char;65536]
+
+fn round_trip(host:str,protocol:int) -> int:
+  let p = core.endpoints.open_policy(NET_HOSTED)
+  server:int = -1
+  if protocol == NET_TCP: server = net.tcp_listen(host,0,1)
+  else: server = net.udp_bind(host,0)
+  if server < 0: ret 1
+  defer net.close(server)
+  let port = net.local_port(server)
+  if port <= 0: ret 2
+  let token = p.grant(1,protocol,host,port,"")
+  if token <= 0: ret 3
+  unsafe:
+    let bad = net.connector.open_peer(&p,2,token,protocol,host,port,2000)
+    if !result_is_err(bad) || result_error(bad) != NET_DENIED: ret 4
+    let opened = net.connector.open_peer(&p,1,token,protocol,host,port,2000)
+    if result_is_err(opened): ret 5
+    let peer = result_value(move(opened))
+    let other = core.endpoints.open_policy(NET_HOSTED)
+    if other.grant(1,protocol,host,port,"") != token: ret 91
+    if net.connector.policy_identity(&other) <= 0: ret 92
+    if net.connector.peer_send(&peer,&other,1,"a" as *char,1,2000) != NET_DENIED: ret 93
+    if net.connector.peer_send(&peer,&p,2,"a" as *char,1,2000) != NET_DENIED: ret 6
+    if net.connector.peer_send(&peer,&p,1,"a" as *char,1,2000) != 1: ret 7
+    if protocol == NET_TCP:
+      let remote = net.accept_timeout(server,2000)
+      if remote < 0: ret 8
+      defer net.close(remote)
+      if net.poll(remote,net.poll_readable(),2000) <= 0: ret 9
+      if net.recv(remote,&data[0],1) != 1 || data[0] != 'a': ret 10
+      if net.send(remote,"b" as *char,1) != 1: ret 11
+      if net.connector.peer_receive(&peer,&p,1,&data[0],1,2000) != 1 || data[0] != 'b': ret 12
+      if net.connector.peer_receive(&peer,&p,1,&data[0],1,10) != NET_TIMED_OUT: ret 13
+      peer.cancel()
+      if net.connector.peer_receive(&peer,&p,1,&data[0],1,2000) != NET_CANCELLED: ret 14
+    else:
+      if net.poll(server,net.poll_readable(),2000) <= 0: ret 15
+      source:[char;46]
+      origin:int = 0
+      if net.recv_from(server,&data[0],1,&source[0],46,&origin) != 1 || data[0] != 'a': ret 16
+      if net.send_to(server,(&source[0]) as str,origin,"b" as *char,1) != 1: ret 17
+      if net.connector.peer_receive(&peer,&p,1,&data[0],1,2000) != NET_INVALID: ret 18
+      if net.connector.peer_receive(&peer,&p,1,&data[0],65536,2000) != 1 || data[0] != 'b': ret 19
+      data[0] = 0 as char
+      data[1] = 255 as char
+      if net.connector.peer_send(&peer,&p,1,&data[0],2,2000) != 2: ret 94
+      if net.poll(server,net.poll_readable(),2000) <= 0: ret 95
+      data[0] = 65 as char
+      data[1] = 66 as char
+      if net.recv(server,&data[0],2) != 2 || data[0] != 0 as char || data[1] as u8 as int != 255: ret 96
+      if p.revoke(1,token) != 0 || net.connector.peer_send(&peer,&p,1,"a" as *char,1,2000) != NET_STALE: ret 20
+    peer.close()
+  ret 0
+
+fn main() -> int:
+  let a = round_trip("127.0.0.1",NET_TCP)
+  if a != 0: ret a
+  let b = round_trip("::1",NET_TCP)
+  if b != 0: ret 20+b
+  let c = round_trip("127.0.0.1",NET_UDP)
+  if c != 0: ret 50+c
+  let d = round_trip("::1",NET_UDP)
+  if d != 0: ret 70+d
+  ret 42

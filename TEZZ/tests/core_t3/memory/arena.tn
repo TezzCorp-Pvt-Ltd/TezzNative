@@ -1,0 +1,105 @@
+import "core.memory"
+
+struct Sample:
+  value:int
+  flags:[char;2]
+
+fn lengths() -> Result<int,int>:
+  let max = 9223372036854775807
+  if sizeof(int) != 8: ret Err<int,int>(1)
+  if core.memory.checked_add(max - 1, 1)? != max: ret Err<int,int>(2)
+  if !result_is_err(core.memory.checked_add(max, 1)): ret Err<int,int>(3)
+  if !result_is_err(core.memory.checked_add(-1, 0)): ret Err<int,int>(4)
+  if core.memory.checked_size(1073741824, 8)? != 8589934592: ret Err<int,int>(5)
+  if core.memory.checked_size(max / 8, 8)? != max - 7: ret Err<int,int>(6)
+  if !result_is_err(core.memory.checked_size(max / 8 + 1, 8)): ret Err<int,int>(7)
+  if !result_is_err(core.memory.checked_size(-1, 1)): ret Err<int,int>(8)
+  if !result_is_err(core.memory.checked_size(1, 0)): ret Err<int,int>(9)
+  if !core.memory.contains_range(max, max, 0): ret Err<int,int>(10)
+  if core.memory.contains_range(max, max, 1): ret Err<int,int>(11)
+  if core.memory.contains_range(max, -1, 1): ret Err<int,int>(12)
+  if core.memory.contains_range(max, 0, -1): ret Err<int,int>(13)
+  ret Ok<int,int>(0)
+
+// A nine-element vector grows at 1, 2, 3, 5 and 9. At every failure verify
+// length, capacity and the original data before returning through cleanup.
+fn fill(a:*BoundedAllocator, fail:int) -> Result<int,int>:
+  unsafe:
+    let v = core.memory.bounded_vector<int>(a, 9)?
+    if v.reserve(-1) != MEM_RANGE || v.reserve(10) != MEM_LIMIT: ret Err<int,int>(14)
+    if !result_is_err(v.pop()) || !result_is_err(v.get(-1)): ret Err<int,int>(15)
+    if v.set(0, 1) != MEM_RANGE: ret Err<int,int>(16)
+    i:int = 0
+    while i < 9:
+      let previous = v.capacity()
+      let status = v.push(i + 21)
+      let stats = a.snapshot()
+      if status != 0:
+        if status != MEM_EXHAUSTED || stats.attempts != fail: ret Err<int,int>(17)
+        if v.length() != i || v.capacity() != previous: ret Err<int,int>(18)
+        if stats.live_bytes != previous * 8: ret Err<int,int>(19)
+        j:int = 0
+        while j < i:
+          if v.get(j)? != j + 21: ret Err<int,int>(20)
+          j += 1
+        ret Err<int,int>(status)
+      if stats.live_blocks != 1 || stats.live_bytes != v.capacity() * 8: ret Err<int,int>(21)
+      if a.drained() || a.rewind() != MEM_BUSY: ret Err<int,int>(22)
+      i += 1
+    if v.capacity() != 9 || v.push(0) != MEM_LIMIT: ret Err<int,int>(23)
+    if v.set(8, 42) != 0 || v.pop()? != 42: ret Err<int,int>(24)
+    if v.length() != 8 || !result_is_err(v.get(8)): ret Err<int,int>(25)
+    ret Ok<int,int>(42)
+
+fn exercise() -> Result<int,int>:
+  lengths()?
+  backing:[char;512]
+  unsafe:
+    // Unaligned input exercises actual-address alignment and padding.
+    let a = core.memory.memory_arena(&backing[1], sizeof(AllocationState) + 207)?
+    let short = core.memory.memory_arena(&backing[384], 1)
+    if !result_is_err(short) || result_error(short) != MEM_EXHAUSTED: ret Err<int,int>(43)
+    if a.fail_on(-1) != MEM_RANGE: ret Err<int,int>(26)
+    if !result_is_err(core.memory.memory_arena(&backing[0], -1)): ret Err<int,int>(27)
+    let invalid = core.memory.bounded_vector<int>(&a, 1152921504606846976)
+    if !result_is_err(invalid): ret Err<int,int>(28)
+    let empty = core.memory.bounded_vector<char>(&a, 0)?
+    if empty.push(1 as char) != MEM_LIMIT || empty.length() != 0: ret Err<int,int>(29)
+    i:int = 1
+    while i <= 5:
+      let before = a.snapshot()
+      a.fail_on(i)
+      let result = fill(&a, before.attempts + i)
+      if !result_is_err(result) || result_error(result) != MEM_EXHAUSTED: ret Err<int,int>(30)
+      if !a.drained() || a.rewind() != 0: ret Err<int,int>(31)
+      let after = a.snapshot()
+      if after.failures != i || after.attempts != before.attempts + i: ret Err<int,int>(32)
+      i += 1
+    let value = fill(&a, 0)?
+    if !a.drained(): ret Err<int,int>(33)
+    let final = a.snapshot()
+    if final.attempts != 20 || final.peak_bytes != 136: ret Err<int,int>(34)
+    // Dropping owners releases logical bytes but does not rewind the arena.
+    {
+      let another = core.memory.bounded_vector<int>(&a, 4)?
+      if another.reserve(4) != MEM_EXHAUSTED: ret Err<int,int>(35)
+      if a.rewind() != 0 || another.reserve(4) != 0: ret Err<int,int>(36)
+    }
+    if !a.drained(): ret Err<int,int>(37)
+    {
+      let samples = core.memory.bounded_vector<Sample>(&a, 2)?
+      let original = Sample{value:1, flags:[1 as char, 2 as char]}
+      if samples.push(original) != 0: ret Err<int,int>(38)
+      original.value = 2
+      if samples.push(original) != 0: ret Err<int,int>(39)
+      let first = samples.get(0)?
+      let last = samples.pop()?
+      if first.value != 1 || first.flags[1] != 2 || last.value != 2: ret Err<int,int>(40)
+    }
+    if !a.drained(): ret Err<int,int>(41)
+    ret Ok<int,int>(value)
+
+fn main() -> int:
+  let result = exercise()
+  if result_is_err(result): ret result_error(result)
+  ret result_value(result)

@@ -1,0 +1,220 @@
+// GET transactions for a single trusted provider. A response body is
+// provisional until FETCH_COMPLETE. Abort the sink on any negative result.
+// Only status, range and framing are handled here. The caller owns time,
+// the transport, and checks the live policy before each I/O operation.
+import "core.endpoints"
+import "core.response"
+
+enum FetchEvent:
+  FETCH_MORE = 1
+  FETCH_CONNECT
+  FETCH_COMPLETE
+
+enum FetchError:
+  FETCH_STATUS = -20
+  FETCH_PROTOCOL = -21
+  FETCH_LIMIT = -22
+  FETCH_INTERRUPTED = -23
+  FETCH_VALIDATOR = -24
+  FETCH_REDIRECT = -25
+  FETCH_SINK = -26
+  FETCH_TLS = -27
+
+struct FetchSpec:
+  owner:int
+  token:int
+  protocol:int
+  host:str
+  port:int
+  path:str
+  // An explicit second grant for a redirect on the same origin.
+  redirect_token:int
+  max_bytes:int
+
+struct Download:
+  owner:int
+  token:int
+  protocol:int
+  host:[char;254]
+  port:int
+  path:[char;512]
+  redirects:int
+  retries:int
+  bytes:int
+  total:int
+  event:int
+  reply:HttpReply
+  priv alternate:int
+  priv max_bytes:int
+  priv validator:[char;129]
+  priv request:[char;1280]
+  priv used:int
+
+unsafe fn download_check(d:*Download,p:*NetPolicy) -> int:
+  if d == 0 || p == 0: ret NET_INVALID
+  // Both grants in a redirect chain remain necessary until publication.
+  if d.redirects > 0 && !p.active(d.owner,d.alternate,d.protocol): ret NET_STALE
+  ret p.check(d.owner,d.token,d.protocol,(&d.host[0]) as str,d.port,(&d.path[0]) as str,d.redirects != 0)
+
+// Bind a copy of every caller-supplied string before yielding.
+unsafe fn download_begin(d:*Download,p:*NetPolicy,s:*FetchSpec) -> int:
+  if d == 0 || p == 0 || s == 0: ret NET_INVALID
+  *d = Download{}
+  d.event = NET_INVALID
+  if s.max_bytes < 1 || (s.protocol != NET_HTTP && s.protocol != NET_HTTPS): ret NET_INVALID
+  let check = p.check(s.owner,s.token,s.protocol,s.host,s.port,s.path,false)
+  if check != 0: ret check
+  // The fixed preview resource is read through the guest SDK exclusively.
+  if !p.hosted(): ret NET_UNAVAILABLE
+  d.owner = s.owner
+  d.token = s.token
+  d.alternate = s.redirect_token
+  d.protocol = s.protocol
+  d.port = s.port
+  d.max_bytes = s.max_bytes
+  d.total = -1
+  for i = 0; i < len(d.host); i++:
+    d.host[i] = s.host[i]
+    if s.host[i] == 0 as char: break
+  for i = 0; i < len(d.path); i++:
+    d.path[i] = s.path[i]
+    if s.path[i] == 0 as char: break
+  d.event = FETCH_CONNECT
+  ret FETCH_CONNECT
+
+unsafe fn _append(d:*Download,s:str) -> void:
+  for i = 0; s[i] != 0 as char && d.used < len(d.request); i++:
+    d.request[d.used] = s[i]
+    d.used += 1
+
+unsafe fn _decimal(d:*Download,n:int) -> void:
+  digits:[char;21]
+  i:int = 19
+  digits[20] = 0 as char
+  while n > 0:
+    digits[i] = (48 + (n % 10)) as char
+    i -= 1
+    n = n / 10
+  _append(d,(&digits[i+1]) as str)
+
+unsafe fn _authority(d:*Download) -> void:
+  let name = (&d.host[0]) as str
+  let v6 = core.endpoints.host_family(name) == NET_IPV6
+  if v6: _append(d,"[")
+  _append(d,name)
+  if v6: _append(d,"]")
+  if (d.protocol == NET_HTTPS && d.port == 443) || (d.protocol == NET_HTTP && d.port == 80): ret
+  _append(d,":")
+  _decimal(d,d.port)
+
+// A new connection always gets a fresh decoder. No cookies, credentials,
+// compression, or validator forwarding across redirects.
+unsafe fn download_request(d:*Download,p:*NetPolicy,out:*char,cap:int) -> int:
+  if d == 0 || d.event != FETCH_CONNECT || out == 0: ret NET_INVALID
+  let check = download_check(d,p)
+  if check != 0: ret check
+  d.used = 0
+  _append(d,"GET ")
+  _append(d,(&d.path[0]) as str)
+  _append(d," HTTP/1.1\r\nHost: ")
+  _authority(d)
+  _append(d,"\r\nAccept-Encoding: identity\r\nConnection: close\r\n")
+  if d.bytes > 0:
+    _append(d,"Range: bytes=")
+    _decimal(d,d.bytes)
+    _append(d,"-\r\nIf-Range: ")
+    _append(d,(&d.validator[0]) as str)
+    _append(d,"\r\n")
+  _append(d,"\r\n")
+  if d.used >= len(d.request) || d.used > cap: ret FETCH_LIMIT
+  for i = 0; i < d.used; i++: out[i] = d.request[i]
+  d.reply = HttpReply{}
+  d.event = FETCH_MORE
+  ret d.used
+
+unsafe fn _redirect(d:*Download,p:*NetPolicy) -> int:
+  if d.redirects >= 3 || d.bytes > 0 || d.alternate <= 0: ret FETCH_REDIRECT
+  let loc = (&d.reply.location[0]) as str
+  start:int = 0
+  if loc[0] != 47 as char:
+    d.used = 0
+    if d.protocol == NET_HTTPS: _append(d,"https://")
+    else: _append(d,"http://")
+    _authority(d)
+    while start < d.used:
+      if loc[start] != d.request[start]: ret FETCH_REDIRECT
+      start += 1
+  let path = (&d.reply.location[start]) as str
+  if path[0] != 47 as char || path[1] == 47 as char: ret FETCH_REDIRECT
+  if p.check(d.owner,d.alternate,d.protocol,(&d.host[0]) as str,d.port,path,true) != 0: ret FETCH_REDIRECT
+  for i = 0; i < len(d.path); i++:
+    d.path[i] = path[i]
+    if path[i] == 0 as char: break
+  let old = d.token
+  d.token = d.alternate
+  d.alternate = old
+  d.redirects += 1
+  ret FETCH_CONNECT
+
+unsafe fn _accept(d:*Download,p:*NetPolicy) -> int:
+  let r = &d.reply
+  let status = r.status
+  if status == 301 || status == 302 || status == 303 || status == 307 || status == 308:
+    ret _redirect(d,p)
+  // A closed connection alone cannot prove a complete file.
+  if r.length < 0 && !r.chunked: ret FETCH_PROTOCOL
+  if d.bytes > 0:
+    if !core.response.response_resume(r,d.bytes,d.total,(&d.validator[0]) as str): ret FETCH_VALIDATOR
+  else:
+    if status != 200 || r.range_start >= 0: ret FETCH_STATUS
+    if r.length > d.max_bytes: ret FETCH_LIMIT
+    d.total = r.length
+    if core.response.response_strong((&r.etag[0]) as str):
+      for i = 0; i < len(d.validator); i++: d.validator[i] = r.etag[i]
+  ret FETCH_MORE
+
+// One automatic continuation per transaction. Never append a full 200
+// response to an earlier prefix. Never retry a protocol or policy error.
+unsafe fn download_interrupt(d:*Download) -> int:
+  if d == 0: ret NET_INVALID
+  if d.event != FETCH_MORE: ret d.event
+  if d.retries == 0 && d.bytes > 0 && d.bytes < d.total && d.validator[0] != 0 as char:
+    d.retries += 1
+    d.event = FETCH_CONNECT
+  else: d.event = FETCH_INTERRUPTED
+  ret d.event
+
+unsafe fn _consume(d:*Download,p:*NetPolicy,src:*u8,n:int,ctx:*char,write:fn(*char,int,*u8,int)->int) -> int:
+  if src == 0 || n < 1 || n > 4096 || write == 0: ret NET_INVALID
+  let check = download_check(d,p)
+  if check != 0: ret check
+  pos:int = 0
+  buf:[u8;256]
+  while pos <= n:
+    let r = &d.reply
+    let e = core.response.response_feed(r,src+pos,n-pos,&buf[0],256)
+    if e < 0: ret FETCH_PROTOCOL
+    pos += r.consumed
+    if e == HTTP_HEADERS:
+      let next = _accept(d,p)
+      if next != FETCH_MORE: ret next
+      continue
+    if r.produced > 0:
+      if r.produced > d.max_bytes-d.bytes: ret FETCH_LIMIT
+      if write(ctx,d.bytes,&buf[0],r.produced) != r.produced: ret FETCH_SINK
+      d.bytes += r.produced
+      if download_check(d,p) != 0: ret NET_STALE
+    if e == HTTP_DONE:
+      if pos != n || (d.total >= 0 && d.bytes != d.total): ret FETCH_PROTOCOL
+      ret FETCH_COMPLETE
+    if e == HTTP_MORE: ret FETCH_MORE
+    if e != HTTP_OUTPUT || r.produced == 0: ret FETCH_PROTOCOL
+  ret FETCH_PROTOCOL
+
+// write must synchronously stage the entire slice or fail. It may neither
+// retain the pointer nor re-enter the provider. Terminal results are sticky.
+unsafe fn download_feed(d:*Download,p:*NetPolicy,src:*u8,n:int,ctx:*char,write:fn(*char,int,*u8,int)->int) -> int:
+  if d == 0 || p == 0: ret NET_INVALID
+  if d.event != FETCH_MORE: ret d.event
+  d.event = _consume(d,p,src,n,ctx,write)
+  ret d.event

@@ -1,0 +1,44 @@
+import "./os/process"
+import "./os/security"
+import "./os/thread"
+import "./os/async"
+import "./os/fs"
+import "./os/memory"
+
+fn worker(id:int) -> int:
+  if os.async.wait(id,1000) != 1: ret 1
+  if os.async.poll(id) != OS_HANDLE: ret 2
+  ret 42
+
+fn app_main(launch:*u8) -> int:
+  if os.process.services() != OS_SERVICE_1_1: ret 101
+  token:int = os.security.stdout(launch)
+  buf:[u8;4096]
+  if os.memory.fill(buf,4096,4096,65 as u8) != 4096: ret 102
+  if os.fs.read(token,buf,1) != OS_UNSUPPORTED || buf[0] != 65: ret 103
+  if os.async.write(0,buf,1) != OS_DENIED: ret 104
+  if os.async.write(token,buf,4097) != OS_LIMIT: ret 105
+  first:int = os.async.write(token,buf,1)
+  buf[0] = 66 as u8
+  second:int = os.async.write(token,buf,1)
+  buf[0] = 67 as u8
+  if first <= 0 || second <= first: ret 106
+  if os.async.write(token,buf,1) != OS_AGAIN: ret 107
+  // The second completion can be collected by a sibling before the first.
+  child:int = os.thread.create(second)
+  if child <= 0 || os.thread.join(child,1000) != 42: ret 108
+  if os.async.wait(second,0) != OS_HANDLE: ret 109
+  if os.async.wait(first,1001) != OS_INVALID: ret 110
+  if os.async.wait(first,1000) != 1 || os.async.cancel(first) != OS_HANDLE: ret 111
+  dropped:int = os.async.write(token,buf,0)
+  if dropped <= second || os.async.cancel(dropped) != 0: ret 112
+  if os.async.wait(dropped,0) != OS_HANDLE || os.async.cancel(dropped) != OS_HANDLE: ret 113
+
+  // The guest has exactly 4 KiB of console output. A full page produces
+  // backpressure in the completion, after submission has returned a valid ID.
+  tail:int = os.async.write(token,buf,4096)
+  if tail <= dropped || os.async.wait(tail,1000) != 4094: ret 114
+  blocked:int = os.async.write(token,buf,1)
+  if blocked <= tail || os.async.wait(blocked,1000) != OS_AGAIN: ret 115
+  if os.async.poll(blocked) != OS_HANDLE: ret 116
+  ret 42

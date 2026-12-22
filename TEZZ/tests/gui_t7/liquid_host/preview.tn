@@ -1,0 +1,62 @@
+import "gui"
+import "event"
+import "gui.session"
+import "tzgui.testing"
+import "time"
+import "str"
+import "./lib/liquid/appearance"
+
+unsafe fn click(a:*Appearance,ui:*GuiSession,id:int,now:int) -> int:
+  let n = ui.node(a.window,id)
+  let event = GuiEvent{kind:TZ_EVENT_BUTTON,x:n.x+n.width/2,y:n.y+n.height/2,buttons:1}
+  if liquid.appearance.dispatch(a,ui,event,now) != 0: ret -1
+  event.buttons = 0
+  ret liquid.appearance.dispatch(a,ui,event,now+10000)
+
+unsafe fn view(width:int,height:int,dpi:int,mode:int,path:str) -> int:
+  let ui = gui.session.create()
+  let a = Appearance{}
+  defer liquid.appearance.close(&a,&ui)
+  if liquid.appearance.layout(&a,&ui,width,height,dpi) != 0: ret 2
+  let p = malloc(width*height*4)
+  if p == 0: ret 3
+  defer free(p)
+  let dst = GuiSurface{width:width,height:height,pitch:width*4,bpp:32,addr:p}
+  if mode == 1 || mode == 3:
+    if click(&a,&ui,3,2000) != 0 || !ui.node(a.window,3).checked: ret 4
+  if mode == 2:
+    if click(&a,&ui,4,15000) != 0 || !a.ux.reduced_transparency: ret 5
+    if click(&a,&ui,5,27000) != 0 || !a.ux.reduced_motion: ret 6
+  if mode == 3:
+    if click(&a,&ui,6,40000) != 0 || !a.ux.high_contrast: ret 7
+    if liquid.appearance.dispatch(&a,&ui,GuiEvent{kind:TZ_EVENT_KEY,key:9},51000) != 0: ret 8
+    if ui.focused(a.window) != 7: ret 9
+  let before = time.monotonic_ns()
+  let status = liquid.appearance.draw(&a,&ui,&dst,210000)
+  if status != 0:
+    say "render error ",status
+    ret 10
+  let middle = time.monotonic_ns()
+  if tzgui.testing.screenshot_write(&dst,path) != 0: ret 11
+  let warm = time.monotonic_ns()
+  if liquid.appearance.draw(&a,&ui,&dst,211000) != 0: ret 12
+  let end = time.monotonic_ns()
+  let warm_path = str.str_cat3(path,".cached","")
+  if warm_path == 0: ret 13
+  defer free(warm_path)
+  if tzgui.testing.screenshot_write(&dst,warm_path) != 0: ret 13
+  say width," ",height," ",dpi," ",mode," ",middle-before," ",end-warm
+  if click(&a,&ui,7,500000) != 0: ret 14
+  if a.ux.high_contrast || a.ux.reduced_motion || a.ux.reduced_transparency || ui.node(a.window,3).checked: ret 15
+  if click(&a,&ui,8,600000) != 1: ret 16
+  ret 0
+
+fn main() -> int:
+  unsafe:
+    let light = view(900,600,120,0,"light.ppm")
+    if light != 0: ret light
+    let dark = view(1366,768,144,1,"dark.ppm")
+    if dark != 0: ret dark
+    let compact = view(360,360,96,2,"compact.ppm")
+    if compact != 0: ret compact
+    ret view(1040,900,192,3,"contrast.ppm")

@@ -1,0 +1,73 @@
+import "net.connector"
+import "net"
+
+// Bind only the last usable localhost address. A dual-stack resolver must
+// therefore get past the earlier refused address to reach this listener.
+unsafe fn fallback(p:*NetPolicy,answers:*NetAnswers) -> int:
+  if answers.count < 1 || answers.count > 8: ret 15
+  for i = 0; i < answers.count; i++:
+    let item = &answers.items[i]
+    if item.port != 443: ret 16
+    if item.family == NET_IPV4:
+      if item.address[0] as int != 127: ret 17
+    else if item.family == NET_IPV6:
+      for k = 0; k < 15; k++:
+        if item.address[k] as int != 0: ret 18
+      if item.address[15] as int != 1: ret 19
+    else: ret 20
+    for j = 0; j < i; j++:
+      if item.family != answers.items[j].family: continue
+      duplicate:bool = true
+      for k = 0; k < 16; k++:
+        if item.address[k] != answers.items[j].address[k]: duplicate = false
+      if duplicate: ret 21
+  let host = (&answers.items[answers.count-1].text[0]) as str
+  let server = net.tcp_listen(host,0,1)
+  if server < 0: ret 22
+  defer net.close(server)
+  let port = net.local_port(server)
+  if port <= 0: ret 23
+  let key = p.grant(10,NET_TCP,"localhost",port,"")
+  if key <= 0: ret 24
+  let connected = net.connector.open_peer(p,10,key,NET_TCP,"localhost",port,5000)
+  if result_is_err(connected): ret 25
+  let peer = result_value(move(connected))
+  let socket = net.accept_timeout(server,2000)
+  if socket < 0: ret 26
+  net.close(socket)
+  peer.close()
+  ret 0
+
+fn main() -> int:
+  let a = core.endpoints.open_policy(NET_HOSTED)
+  let b = core.endpoints.open_policy(NET_HOSTED)
+  let preview = core.endpoints.open_policy(NET_PREVIEW)
+  let key = a.grant(10,NET_HTTPS,"localhost",443,"/a")
+  let fixed = preview.grant(10,NET_HTTPS,"example.org",443,"/health")
+  if key <= 0 || fixed <= 0: ret 1
+  unsafe:
+    let endpoint = NetEndpoint{port:8080}
+    if net.connector.resolve_endpoint(&preview,10,fixed,NET_HTTPS,"example.org",443,"/health",false,&endpoint) != NET_UNAVAILABLE: ret 2
+    if net.connector.resolve_endpoint(&a,10,key,NET_HTTPS,"localhost",443,"/b",true,&endpoint) != NET_DENIED: ret 3
+    if net.connector.resolve_endpoint(&a,10,key,NET_HTTPS,"127.0.0.1",443,"/a",false,&endpoint) != NET_DENIED: ret 4
+    if endpoint.port != 8080: ret 5
+    if net.connector.resolve_endpoint(&a,10,key,NET_HTTPS,"localhost",443,"/a",false,&endpoint) != 0: ret 6
+    if endpoint.port != 443 || (endpoint.family != NET_IPV4 && endpoint.family != NET_IPV6): ret 7
+    if core.endpoints.host_family((&endpoint.text[0]) as str) != endpoint.family: ret 8
+    let raw = net.connector.open_peer(&a,10,key,NET_HTTPS,"localhost",443,100)
+    if !result_is_err(raw) || result_error(raw) != NET_DENIED: ret 9
+    let id = net.connector.policy_identity(&a)
+    if id <= 0 || id != net.connector.policy_identity(&a): ret 10
+    if net.connector.policy_identity(&b) <= 0 || a.identity() == b.identity(): ret 11
+    if net.connector.policy_identity(&preview) != NET_UNAVAILABLE: ret 12
+    let answers = NetAnswers{count:7}
+    if net.connector.resolve_all(&a,11,key,NET_HTTPS,"localhost",443,"/a",false,&answers) != NET_DENIED || answers.count != 7: ret 27
+    if net.connector.resolve_all(&a,10,key,NET_HTTPS,"localhost",443,"/a",false,&answers) != 0: ret 28
+    let test = fallback(&a,&answers)
+    if test != 0: ret test
+    let literal = b.grant(10,NET_TCP,"::1",80,"")
+    if net.connector.resolve_all(&b,10,literal,NET_TCP,"::1",80,"",false,&answers) != 0: ret 29
+    if answers.count != 1 || answers.items[0].family != NET_IPV6 || answers.items[0].port != 80: ret 30
+    if a.revoke(10,key) != 0: ret 13
+    if net.connector.resolve_endpoint(&a,10,key,NET_HTTPS,"localhost",443,"/a",false,&endpoint) != NET_STALE: ret 14
+  ret 42

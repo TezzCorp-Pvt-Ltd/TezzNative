@@ -1,0 +1,62 @@
+import "task"
+import "core.atomic"
+import "tzgui.app"
+import "tzgui.work"
+
+struct Probe:
+  delivered:int
+  released:int
+  started:int
+  stopped:int
+
+fn calculate(data:*char) -> int:
+  if core.atomic.current_id() <= 0 || core.atomic.worker_id() < 0: ret -1
+  task.yield()
+  ret 42
+
+fn parked(data:*char) -> int:
+  unsafe:
+    let p = data as *Probe
+    core.atomic.store(&p.started, 1)
+    if sleep_ms(30000) == -125 && task.cancelled() != 0:
+      p.stopped = 1
+  ret 17
+
+fn complete(window:*TzAppWindow, result:int, data:*char) -> int:
+  if result != 42 || core.atomic.current_id() != 0 || core.atomic.worker_id() != -1: ret -1
+  unsafe:
+    let p = data as *Probe
+    p.delivered += 1
+  ret 0
+
+fn release(data:*char) -> int:
+  if core.atomic.current_id() != 0 || core.atomic.worker_id() != -1: ret -1
+  unsafe:
+    let p = data as *Probe
+    p.released += 1
+  ret 0
+
+fn main() -> int:
+  let app = TzApp{}
+  let window = TzAppWindow{}
+  let done = Probe{}
+  let cancelled = Probe{}
+  unsafe:
+    if tzgui.app.app_set_clock(&app, 0) != 0: ret 1
+    if tzgui.app.app_open_memory(&app, &window, 48, 32) != 0: ret 2
+    let ticket = tzgui.work.app_work(&window, 0, parked, complete, (&cancelled) as *char, release)
+    if ticket <= 0: ret 3
+    if tzgui.work.app_work(&window, 0, calculate, complete, (&done) as *char, release) <= 0: ret 4
+    while result_value(core.atomic.load(&cancelled.started)) == 0:
+      task.yield()
+    if tzgui.app.app_cancel_timer(&app, ticket) != 0: ret 5
+    let tick = 0
+    while done.released + cancelled.released < 2:
+      tick += 16000
+      if tzgui.app.app_set_clock(&app, tick) != 0: ret 6
+      if tzgui.app.app_step(&app) != 1: ret 7
+      task.yield()
+    if tzgui.app.app_deinit(&app) != 0: ret 8
+    if done.delivered != 1 || done.released != 1: ret 9
+    if cancelled.delivered != 0 || cancelled.released != 1 || cancelled.stopped != 1: ret 10
+  ret task.shutdown()

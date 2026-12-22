@@ -1,4 +1,16 @@
+// package-file gui/controls.tn 6D495F51
+// package-file gui/face.tn 573706A6
+// package-file gui/facedata.tn 703BD5DA
+// package-file gui/frames.tn 7AA7A764
+// package-file gui/glass.tn 71695117
+// package-file gui/glassux.tn 01B4FD5B
+// package-file gui/hd.tn 29F0BDBA
 // package-file gui/line.tn 26FA1692
+// package-file gui/liquid.tn 784974D0
+// package-file gui/offscreen.tn 0D34B2EB
+// package-file gui/session.tn 1B5E739E
+// package-file gui/typography.tn 6300AF7B
+// package-file gui/viewport.tn 25F14332
 // Immediate-mode drawing and input for hosted and freestanding framebuffers.
 
 import "gui.line"
@@ -64,6 +76,7 @@ static let g_clip_w:int = 0
 static let g_clip_h:int = 0
 static let g_memory_font:bool = false
 static let g_surface_font:*GuiSurfaceFont
+static let g_default_surface_font:GuiSurfaceFont
 static let g_surface_font_revision:int
 
 struct GuiDrawBackend:
@@ -138,11 +151,24 @@ fn _use_memory_font(enabled:bool) -> bool:
 fn _use_surface_font(font:*GuiSurfaceFont) -> *GuiSurfaceFont:
   old:*GuiSurfaceFont = g_surface_font
   g_surface_font = font
+  if font == 0 && g_default_surface_font.paint != 0:
+    unsafe: g_surface_font = &g_default_surface_font
   ret old
 
 fn _surface_font_changed() -> int:
   g_surface_font_revision += 1
   ret g_surface_font_revision
+
+// Install once before opening windows, outside render/input callbacks. The
+// function table is copied. Its optional context must outlive registration.
+// Window overrides take priority. Pass null to restore the bitmap provider.
+fn gui_set_default_surface_font(font:*GuiSurfaceFont) -> int:
+  if font != 0 && (font[0].paint == 0 || font[0].bounds == 0): ret -1
+  g_default_surface_font = GuiSurfaceFont{}
+  if font != 0: g_default_surface_font = font[0]
+  _use_surface_font(0 as *GuiSurfaceFont)
+  _surface_font_changed()
+  ret 0
 
 fn _text_edge_source() -> int:
   if __tezz_freestanding_c() || g_memory_font:
@@ -184,6 +210,25 @@ fn gui_surface(out:*GuiSurface) -> int:
 
 // Temporarily clip framebuffer primitives to one screen-space rectangle.
 // This state is intended for single-threaded render passes and must be reset.
+// A nested offscreen pass must return the previous target's clip intact.
+// Drawing and clip changes still belong to a single render owner.
+struct GuiClipState:
+  priv enabled:int
+  priv x:int
+  priv y:int
+  priv w:int
+  priv h:int
+
+fn gui_clip_save() -> GuiClipState:
+  ret GuiClipState{enabled:g_clip_enabled,x:g_clip_x,y:g_clip_y,w:g_clip_w,h:g_clip_h}
+
+fn gui_clip_restore(state:GuiClipState) -> void:
+  g_clip_enabled = state.enabled
+  g_clip_x = state.x
+  g_clip_y = state.y
+  g_clip_w = state.w
+  g_clip_h = state.h
+
 fn gui_clip_set(s:*GuiSurface, x:int, y:int, w:int, h:int) -> int:
   if s == 0:
     ret 0 - 1
@@ -386,9 +431,45 @@ fn _gui_min(a:int, b:int) -> int:
     ret a
   ret b
 
-// Clipped integer line primitive for icons, rules, and charts. The endpoints
-// are clipped before rasterization, so even offscreen coordinates have a
-// bounded cost. Width is clamped to a small square brush.
+// Clip the major axis without moving either endpoint. Dirty rectangles then
+// sample the same fractional stroke as a full repaint. 8.8 fixed point keeps
+// the two fringe pixels smooth and the center on the solid span path.
+fn _stroke(s:*GuiSurface, a:int, b:int, c:int, d:int, low:int, high:int, width:int, color:int, vertical:bool) -> int:
+  if a > c: ret _stroke(s, c, d, a, b, low, high, width, color, vertical)
+  run:int = c - a
+  rise:int = d - b
+  length:int = run * run + rise * rise
+  scale:int = 256
+  upper:int = 363
+  while scale < upper:
+    mid:int = (scale + upper + 1) / 2
+    if mid * mid * run * run <= length * 65536: scale = mid
+    else: upper = mid - 1
+  half:int = (width * scale + 1) / 2
+  offset:int = (width % 2) * 128
+  p:int = a - width / 2
+  if p < low: p = low
+  last:int = _gui_min(high, c + (width - 1) / 2)
+  while p <= last:
+    pos:int = _gui_min(p, c) - a
+    if pos < 0: pos = 0
+    center:int = b * 256 + pos * rise * 256 / run + offset
+    start:int = (center - half) >> 8
+    finish:int = (center + half) >> 8
+    head:int = 256 - ((center - half) & 255)
+    tail:int = (center + half) & 255
+    if vertical:
+      _coverage_pixel(s, start, p, color, head)
+      if finish > start + 1: gui_rect(s, start+1, p, finish-start-1, 1, color)
+      _coverage_pixel(s, finish, p, color, tail)
+    else:
+      _coverage_pixel(s, p, start, color, head)
+      if finish > start + 1: gui_rect(s, p, start+1, 1, finish-start-1, color)
+      _coverage_pixel(s, p, finish, color, tail)
+    p += 1
+  ret 0
+
+// Clipped integer line primitive for icons, rules, and charts.
 fn gui_line(s:*GuiSurface, x0_in:int, y0_in:int, x1_in:int, y1_in:int, color:int, width:int) -> int:
   if s == 0 || s[0].addr == 0:
     ret 0 - 1
@@ -407,6 +488,13 @@ fn gui_line(s:*GuiSurface, x0_in:int, y0_in:int, x1_in:int, y1_in:int, color:int
     bottom = g_clip_y + g_clip_h - 1
   if right < left || bottom < top:
     ret 0
+  if x0_in != x1_in && y0_in != y1_in && (__tezz_freestanding_c() || g_memory_font):
+    if x0_in >= -65536 && y0_in >= -65536 && x1_in >= -65536 && y1_in >= -65536 && x0_in <= 65536 && y0_in <= 65536 && x1_in <= 65536 && y1_in <= 65536:
+      dx:int = x1_in - x0_in
+      dy:int = y1_in - y0_in
+      if dx * dx >= dy * dy:
+        ret _stroke(s, x0_in, y0_in, x1_in, y1_in, left, right, width, color, false)
+      ret _stroke(s, y0_in, x0_in, y1_in, x1_in, top, bottom, width, color, true)
   radius:int = width / 2
   left = left - radius
   top = top - radius
@@ -474,35 +562,98 @@ fn gui_round_rect(s:*GuiSurface, x:int, y:int, w:int, h:int, color:int, radius:i
       bounds[3] = g_clip_y + g_clip_h
     unsafe:
       ret os.fb_fill_rounded_clip(x, y, w, h, color, radius, &bounds[0])
-  max_radius:int = _gui_min(w / 2, h / 2)
-  if radius > max_radius:
-    radius = max_radius
-  yy:int = 0
-  yy_end:int = h
-  if y < 0:
-    yy = 0 - y
-  if y + yy_end > s[0].height:
-    yy_end = s[0].height - y
+  ret _round_fill(s, x, y, w, h, color, color, radius, false)
+
+// Coverage blending is confined to the fringe. Solid rows and the center
+// stay on the fast XRGB fill path. A zero radius keeps square edges exact.
+fn _coverage_pixel(s:*GuiSurface, px:int, py:int, color:int, opacity:int) -> int:
+  if opacity <= 0: ret 0
+  if g_clip_enabled != 0 && (px < g_clip_x || py < g_clip_y || px >= g_clip_x + g_clip_w || py >= g_clip_y + g_clip_h):
+    ret 0
+  if opacity < 255:
+    color = gui_blend_pixel((color & 0xffffff) | (opacity << 24), _gui_getpixel(s, px, py))
+  ret gui_putpixel(s, px, py, color)
+
+// Number of covered quarter-pixel samples along one sub-row. Positions are
+// odd eighths of a pixel so the arc is centered symmetrically at all radii.
+fn _arc_samples(radius:int, distance:int) -> int:
+  area:int = radius * radius * 64 - distance * distance
+  lo:int = 0
+  hi:int = radius * 4
+  while lo < hi:
+    mid:int = (lo + hi + 1) / 2
+    dx:int = mid * 2 - 1
+    if dx * dx <= area: lo = mid
+    else: hi = mid - 1
+  ret lo
+
+fn _arc_part(extent:int, start:int) -> int:
+  if extent <= start: ret 0
+  ret _gui_min(4, extent - start)
+
+fn _round_span(s:*GuiSurface, x:int, y:int, length:int, color:int, radius:int, distance:int, vertical:bool) -> int:
+  inset:int = 0
+  if distance > 0:
+    a:int = _arc_samples(radius, distance * 8 - 1)
+    b:int = _arc_samples(radius, distance * 8 - 3)
+    c:int = _arc_samples(radius, distance * 8 - 5)
+    d:int = _arc_samples(radius, distance * 8 - 7)
+    inset = radius - a / 4
+    start:int = (a / 4) * 4
+    while start < d:
+      hits:int = _arc_part(a,start) + _arc_part(b,start) + _arc_part(c,start) + _arc_part(d,start)
+      alpha:int = (hits * 255 + 8) / 16
+      gap:int = radius - 1 - start / 4
+      if vertical:
+        _coverage_pixel(s, x, y + gap, color, alpha)
+        _coverage_pixel(s, x, y + length - 1 - gap, color, alpha)
+      else:
+        _coverage_pixel(s, x + gap, y, color, alpha)
+        _coverage_pixel(s, x + length - 1 - gap, y, color, alpha)
+      start += 4
+  if vertical: ret gui_rect(s, x, y + inset, 1, length - inset * 2, color)
+  ret gui_rect(s, x + inset, y, length - inset * 2, 1, color)
+
+// Transpose spans for horizontal gradients, keeping clip and corner geometry
+// identical for buttons, filled icons, backgrounds and their borders.
+fn _round_fill(s:*GuiSurface, x:int, y:int, w:int, h:int, first:int, last:int, radius:int, horizontal:bool) -> int:
+  if s[0].addr == 0 || s[0].bpp < 24 || s[0].pitch <= 0: ret 0
+  if x >= s[0].width || y >= s[0].height || x <= -w || y <= -h: ret 0
+  radius = _gui_min(radius, _gui_min(_gui_min(w / 2, h / 2), 8192))
+  axis:int = y
+  total:int = h
+  low:int = 0
+  high:int = s[0].height
+  if horizontal:
+    axis = x
+    total = w
+    high = s[0].width
   if g_clip_enabled != 0:
-    if y + yy_end > g_clip_y + g_clip_h:
-      yy_end = g_clip_y + g_clip_h - y
-    if y + yy < g_clip_y:
-      yy = g_clip_y - y
-  while yy < yy_end:
-    inset:int = 0
-    dy:int = 0
-    if yy < radius:
-      dy = radius - yy
+    if horizontal:
+      low = g_clip_x
+      high = _gui_min(high, low + g_clip_w)
     else:
-      if yy >= h - radius:
-        dy = yy - (h - radius) + 1
-    if dy > 0:
-      dx:int = 0
-      while dx < radius && (dx * dx + dy * dy) <= (radius * radius):
-        dx = dx + 1
-      inset = radius - dx
-    gui_rect(s, x + inset, y + yy, w - 2 * inset, 1, color)
-    yy = yy + 1
+      low = g_clip_y
+      high = _gui_min(high, low + g_clip_h)
+  if axis >= high || axis <= low - total: ret 0
+  row:int = 0
+  if axis < low: row = low - axis
+  end:int = total
+  if axis > high - total: end = high - axis
+  while row < end:
+    distance:int = radius - _gui_min(row, total - row - 1)
+    if first == last && distance <= 0:
+      after:int = _gui_min(end, total - radius)
+      if horizontal: gui_rect(s, x + row, y, after - row, h, first)
+      else: gui_rect(s, x, y + row, w, after - row, first)
+      row = after
+    else:
+      color:int = first
+      if first != last && total > 1:
+        color = _gui_lerp_color(first, last, row * 1000 / (total - 1))
+      if horizontal: _round_span(s, x + row, y, h, color, radius, distance, true)
+      else: _round_span(s, x, y + row, w, color, radius, distance, false)
+      row += 1
   ret 0
 
 fn gui_outline(s:*GuiSurface, x:int, y:int, w:int, h:int, color:int, thickness:int) -> int:
@@ -584,37 +735,7 @@ fn gui_round_gradient_v(s:*GuiSurface, x:int, y:int, w:int, h:int, top:int, bott
   if radius < 0:
     radius = 0
   if _draw_shape(s, x, y, w, h, top | 0xff000000, bottom | 0xff000000, radius, 1, true): ret 0
-  max_radius:int = _gui_min(w / 2, h / 2)
-  if radius > max_radius:
-    radius = max_radius
-  row:int = 0
-  row_end:int = h
-  if y < 0:
-    row = 0 - y
-  if y + row_end > s[0].height:
-    row_end = s[0].height - y
-  if g_clip_enabled != 0:
-    if y + row_end > g_clip_y + g_clip_h:
-      row_end = g_clip_y + g_clip_h - y
-    if y + row < g_clip_y:
-      row = g_clip_y - y
-  while row < row_end:
-    inset:int = 0
-    dy:int = 0
-    if row < radius:
-      dy = radius - row
-    else:
-      if row >= h - radius:
-        dy = row - (h - radius) + 1
-    if dy > 0:
-      dx:int = 0
-      while dx < radius && (dx * dx + dy * dy) <= (radius * radius):
-        dx = dx + 1
-      inset = radius - dx
-    color:int = _gui_lerp_color(top, bottom, row * 1000 / h)
-    gui_rect(s, x + inset, y + row, w - 2 * inset, 1, color)
-    row = row + 1
-  ret 0
+  ret _round_fill(s, x, y, w, h, top, bottom, radius, false)
 
 fn gui_round_gradient_h(s:*GuiSurface, x:int, y:int, w:int, h:int, left:int, right:int, radius:int) -> int:
   if s == 0 || w <= 0 || h <= 0:
@@ -622,37 +743,7 @@ fn gui_round_gradient_h(s:*GuiSurface, x:int, y:int, w:int, h:int, left:int, rig
   if radius < 0:
     radius = 0
   if _draw_shape(s, x, y, w, h, left | 0xff000000, right | 0xff000000, radius, 0, true): ret 0
-  max_radius:int = _gui_min(w / 2, h / 2)
-  if radius > max_radius:
-    radius = max_radius
-  col:int = 0
-  col_end:int = w
-  if x < 0:
-    col = 0 - x
-  if x + col_end > s[0].width:
-    col_end = s[0].width - x
-  if g_clip_enabled != 0:
-    if x + col_end > g_clip_x + g_clip_w:
-      col_end = g_clip_x + g_clip_w - x
-    if x + col < g_clip_x:
-      col = g_clip_x - x
-  while col < col_end:
-    inset:int = 0
-    dx:int = 0
-    if col < radius:
-      dx = radius - col
-    else:
-      if col >= w - radius:
-        dx = col - (w - radius) + 1
-    if dx > 0:
-      dy:int = 0
-      while dy < radius && (dx * dx + dy * dy) <= (radius * radius):
-        dy = dy + 1
-      inset = radius - dy
-    color:int = _gui_lerp_color(left, right, col * 1000 / w)
-    gui_rect(s, x + col, y + inset, 1, h - 2 * inset, color)
-    col = col + 1
-  ret 0
+  ret _round_fill(s, x, y, w, h, left, right, radius, true)
 
 fn gui_text(s:*GuiSurface, x:int, y:int, text:str, color:int) -> int:
   if text == 0:

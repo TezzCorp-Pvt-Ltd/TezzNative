@@ -1,0 +1,415 @@
+// Single-owner, disposable sparse block store for portable stream contracts.
+// File IDs are provider-private. The namespace must authorize access first.
+// Give each store a stable address and zero-initialized storage.
+enum StreamError:
+  STREAM_INVALID = -22
+  STREAM_DENIED = -13
+  STREAM_FULL = -28
+  STREAM_OVERFLOW = -75
+  STREAM_STALE = -116
+  STREAM_BUSY = -16
+  STREAM_PENDING = -11
+  STREAM_CANCELLED = -125
+  STREAM_UNSUPPORTED = -95
+
+enum StreamAccess:
+  STREAM_READER = 1
+  STREAM_WRITER = 2
+  STREAM_DUPLEX = 3
+
+enum StreamAction:
+  STREAM_READ_AT = 1
+  STREAM_WRITE_AT = 2
+  STREAM_SYNC = 3
+
+struct StreamPage:
+  priv file:int
+  priv base:int
+  priv data:[u8;128]
+
+struct StreamImage:
+  priv sizes:[int;17]
+  priv pages:[StreamPage;128]
+
+struct StreamRequest:
+  priv ticket:int
+  priv file:int
+  priv generation:int
+  priv op:int
+  priv pos:int
+  priv count:int
+  priv done:bool
+  priv outcome:int
+  priv payload:[u8;256]
+
+struct StreamStore:
+  priv live:StreamImage
+  priv stable:StreamImage
+  priv generations:[int;17]
+  priv revisions:[int;17]
+  priv read_max:int
+  priv write_max:int
+  priv page_limit:int
+  priv serial:int
+  priv requests:[StreamRequest;8]
+
+unsafe fn _file_ok(s:*StreamStore,id:int) -> bool:
+  ret s != 0 && id >= 1 && id <= 16
+
+fn _span(pos:int,n:int) -> int:
+  if pos < 0 || n < 0: ret STREAM_INVALID
+  if pos > 9223372036854775807 - n: ret STREAM_OVERFLOW
+  ret 0
+
+// Zero removes an artificial limit. Existing pages survive a budget change.
+unsafe fn stream_limits(s:*StreamStore,read_max:int,write_max:int,pages:int) -> int:
+  if s == 0 || read_max < 0 || write_max < 0 || pages < 0 || pages > 128: ret STREAM_INVALID
+  s.read_max = read_max
+  s.write_max = write_max
+  s.page_limit = pages
+  ret 0
+
+unsafe fn stream_length(s:*StreamStore,id:int) -> int:
+  if !_file_ok(s,id): ret STREAM_INVALID
+  ret s.live.sizes[id]
+
+// Compare both counters to detect changed data and recycled file IDs.
+unsafe fn stream_generation(s:*StreamStore,id:int) -> int:
+  if !_file_ok(s,id): ret STREAM_INVALID
+  ret s.generations[id]
+
+unsafe fn stream_revision(s:*StreamStore,id:int) -> int:
+  if !_file_ok(s,id): ret STREAM_INVALID
+  ret s.revisions[id]
+
+unsafe fn stream_allocated(s:*StreamStore,id:int) -> int:
+  if !_file_ok(s,id): ret STREAM_INVALID
+  total:int = 0
+  for i = 0; i < len(s.live.pages); i++:
+    if s.live.pages[i].file == id: total += 128
+  ret total
+
+unsafe fn _page_index(s:*StreamStore,id:int,base:int,create:bool) -> int:
+  available:int = -1
+  used:int = 0
+  for i = 0; i < len(s.live.pages); i++:
+    let page = &s.live.pages[i]
+    if page.file == id && page.base == base: ret i
+    if page.file != 0:
+      used += 1
+    else:
+      if available < 0: available = i
+  if !create || available < 0: ret -1
+  if s.page_limit > 0 && used >= s.page_limit: ret -1
+  let fresh = &s.live.pages[available]
+  fresh.file = id
+  fresh.base = base
+  for j = 0; j < len(fresh.data); j++: fresh.data[j] = 0
+  ret available
+
+// Return the next allocated byte at or after pos, or EOF. A page can
+// contain zero bytes that are still part of the data extent.
+unsafe fn stream_next(s:*StreamStore,id:int,pos:int) -> int:
+  if !_file_ok(s,id) || pos < 0: ret STREAM_INVALID
+  next_pos:int = s.live.sizes[id]
+  if pos >= next_pos: ret next_pos
+  for i = 0; i < len(s.live.pages); i++:
+    let page = &s.live.pages[i]
+    if page.file != id: continue
+    if page.base <= pos:
+      if pos - page.base < 128: ret pos
+    else:
+      if page.base < next_pos: next_pos = page.base
+  ret next_pos
+
+// No pointers are retained. The buffer must cover n bytes and cannot alias
+// the provider. A positive short count always describes the committed prefix
+// in live memory. Only a successful flush promises restart persistence.
+unsafe fn stream_read(s:*StreamStore,id:int,pos:int,dst:*u8,n:int) -> int:
+  if !_file_ok(s,id) || (n > 0 && dst == 0): ret STREAM_INVALID
+  let checked = _span(pos,n)
+  if checked != 0: ret checked
+  let size = s.live.sizes[id]
+  if pos >= size || n == 0: ret 0
+  remaining:int = n
+  if size - pos < remaining: remaining = size - pos
+  if s.read_max > 0 && remaining > s.read_max: remaining = s.read_max
+  done:int = 0
+  while remaining > 0:
+    let at = pos + done
+    let within = at % 128
+    let idx = _page_index(s,id,at-within,false)
+    take:int = 128 - within
+    if remaining < take: take = remaining
+    if idx < 0:
+      for i = 0; i < take; i++: dst[done+i] = 0
+    else:
+      let page = &s.live.pages[idx]
+      for i = 0; i < take; i++: dst[done+i] = page.data[within+i]
+    done += take
+    remaining -= take
+  ret done
+
+unsafe fn stream_write(s:*StreamStore,id:int,pos:int,src:*u8,n:int) -> int:
+  if !_file_ok(s,id) || (n > 0 && src == 0): ret STREAM_INVALID
+  let checked = _span(pos,n)
+  if checked != 0: ret checked
+  if n == 0: ret 0
+  if s.revisions[id] == 9223372036854775807: ret STREAM_OVERFLOW
+  remaining:int = n
+  if s.write_max > 0 && remaining > s.write_max: remaining = s.write_max
+  done:int = 0
+  while remaining > 0:
+    let at = pos + done
+    let within = at % 128
+    let idx = _page_index(s,id,at-within,true)
+    if idx < 0: break
+    take:int = 128 - within
+    if remaining < take: take = remaining
+    let page = &s.live.pages[idx]
+    for i = 0; i < take; i++: page.data[within+i] = src[done+i]
+    done += take
+    remaining -= take
+  if done == 0: ret STREAM_FULL
+  if pos + done > s.live.sizes[id]: s.live.sizes[id] = pos + done
+  s.revisions[id] += 1
+  ret done
+
+unsafe fn _truncate(image:*StreamImage,id:int,size:int) -> void:
+  if image.sizes[id] > size:
+    for i = 0; i < len(image.pages); i++:
+      let page = &image.pages[i]
+      if page.file != id: continue
+      if page.base >= size:
+        page.file = 0
+      else:
+        // Clear even the hidden tail so regrowing a file cannot leak it.
+        let keep = size - page.base
+        if keep < 128:
+          for j = keep; j < 128; j++: page.data[j] = 0
+  image.sizes[id] = size
+
+unsafe fn stream_resize(s:*StreamStore,id:int,length:int) -> int:
+  if !_file_ok(s,id) || length < 0: ret STREAM_INVALID
+  if s.revisions[id] == 9223372036854775807: ret STREAM_OVERFLOW
+  _truncate(&s.live,id,length)
+  s.revisions[id] += 1
+  ret 0
+
+// Commit only this file. An unflushed truncation of another file may leave
+// its old checkpoint pages pinned. Reject before changing any durable byte.
+unsafe fn stream_flush(s:*StreamStore,id:int) -> int:
+  if !_file_ok(s,id): ret STREAM_INVALID
+  needed:int = 0
+  for i = 0; i < len(s.live.pages); i++:
+    if s.live.pages[i].file == id: needed += 1
+    let other = s.stable.pages[i].file
+    if other != 0 && other != id: needed += 1
+  if needed > len(s.stable.pages): ret STREAM_FULL
+  _truncate(&s.stable,id,0)
+  slot:int = 0
+  for i = 0; i < len(s.live.pages); i++:
+    if s.live.pages[i].file == id:
+      while s.stable.pages[slot].file != 0: slot += 1
+      s.stable.pages[slot] = s.live.pages[i]
+      slot += 1
+  s.stable.sizes[id] = s.live.sizes[id]
+  ret 0
+
+// Only recycle a file ID after the namespace releases its last open reader.
+unsafe fn stream_discard(s:*StreamStore,id:int) -> int:
+  if !_file_ok(s,id): ret STREAM_INVALID
+  if s.generations[id] == 9223372036854775807: ret STREAM_OVERFLOW
+  _truncate(&s.live,id,0)
+  _truncate(&s.stable,id,0)
+  s.generations[id] += 1
+  s.revisions[id] = 0
+  ret 0
+
+unsafe fn stream_restart(s:*StreamStore) -> int:
+  if s == 0: ret STREAM_INVALID
+  for id = 1; id <= 16; id++:
+    if s.generations[id] == 9223372036854775807: ret STREAM_OVERFLOW
+  for id = 1; id <= 16; id++:
+    s.generations[id] += 1
+    s.revisions[id] = 0
+    s.live.sizes[id] = s.stable.sizes[id]
+  for i = 0; i < len(s.live.pages); i++: s.live.pages[i] = s.stable.pages[i]
+  for i = 0; i < len(s.requests); i++: s.requests[i].ticket = 0
+  ret 0
+
+enum StreamOrigin:
+  STREAM_BEGIN = 0
+  STREAM_POSITION = 1
+  STREAM_END = 2
+
+// Copying a cursor duplicates the seek position, never the data. Check the
+// store on every call instead of dereferencing a pointer retained by a cursor.
+struct DataStream:
+  priv provider:int
+  priv file:int
+  priv generation:int
+  priv mode:int
+  priv offset:int
+
+unsafe fn stream_open(s:*StreamStore,id:int,mode:int) -> Result<DataStream,int>:
+  if !_file_ok(s,id) || mode < STREAM_READER || mode > STREAM_DUPLEX:
+    ret Err<DataStream,int>(STREAM_INVALID)
+  ret Ok<DataStream,int>(DataStream{provider:s as int,file:id,generation:s.generations[id],mode:mode,offset:0})
+
+unsafe fn _access(s:*StreamStore,h:*DataStream,need:int) -> int:
+  if h == 0 || !_file_ok(s,h.file): ret STREAM_STALE
+  if h.provider != (s as int) || s.generations[h.file] != h.generation: ret STREAM_STALE
+  if (h.mode & need) != need: ret STREAM_DENIED
+  ret 0
+
+unsafe fn stream_close(h:*DataStream) -> int:
+  if h == 0 || h.file == 0: ret STREAM_STALE
+  h.file = 0
+  ret 0
+
+unsafe fn stream_seek(s:*StreamStore,h:*DataStream,delta:int,origin:int) -> int:
+  let error = _access(s,h,0)
+  if error != 0: ret error
+  if origin < STREAM_BEGIN || origin > STREAM_END: ret STREAM_INVALID
+  base:int = 0
+  if origin == STREAM_POSITION: base = h.offset
+  if origin == STREAM_END: base = s.live.sizes[h.file]
+  if delta < -base: ret STREAM_INVALID
+  if delta > 9223372036854775807 - base: ret STREAM_OVERFLOW
+  h.offset = base + delta
+  ret h.offset
+
+unsafe fn stream_receive(s:*StreamStore,h:*DataStream,dst:*u8,n:int) -> int:
+  let error = _access(s,h,STREAM_READER)
+  if error != 0: ret error
+  let count = stream_read(s,h.file,h.offset,dst,n)
+  if count > 0: h.offset += count
+  ret count
+
+unsafe fn stream_send(s:*StreamStore,h:*DataStream,src:*u8,n:int) -> int:
+  let error = _access(s,h,STREAM_WRITER)
+  if error != 0: ret error
+  let count = stream_write(s,h.file,h.offset,src,n)
+  if count > 0: h.offset += count
+  ret count
+
+unsafe fn stream_sync(s:*StreamStore,h:*DataStream) -> int:
+  let error = _access(s,h,STREAM_WRITER)
+  if error != 0: ret error
+  ret stream_flush(s,h.file)
+
+// Read-only logical page view. No device address or writable alias escapes.
+// Any file mutation invalidates the view, even in a different page.
+struct StreamWindow:
+  priv provider:int
+  priv file:int
+  priv generation:int
+  priv revision:int
+  priv page:int
+  priv start:int
+  priv size:int
+
+unsafe fn stream_map(s:*StreamStore,h:*DataStream,pos:int,n:int,writable:bool) -> Result<StreamWindow,int>:
+  let error = _access(s,h,STREAM_READER)
+  if error != 0: ret Err<StreamWindow,int>(error)
+  if writable: ret Err<StreamWindow,int>(STREAM_UNSUPPORTED)
+  if pos < 0 || n <= 0 || n > s.live.sizes[h.file] - pos: ret Err<StreamWindow,int>(STREAM_INVALID)
+  let start = pos % 128
+  if n > 128 - start: ret Err<StreamWindow,int>(STREAM_UNSUPPORTED)
+  let slot = _page_index(s,h.file,pos-start,false)
+  ret Ok<StreamWindow,int>(StreamWindow{provider:s as int,file:h.file,generation:h.generation,revision:s.revisions[h.file],page:slot,start:start,size:n})
+
+unsafe fn stream_byte(s:*StreamStore,window:StreamWindow,index:int) -> int:
+  if !_file_ok(s,window.file) || window.provider != (s as int): ret STREAM_STALE
+  if window.generation != s.generations[window.file] || window.revision != s.revisions[window.file]: ret STREAM_STALE
+  if index < 0 || index >= window.size: ret STREAM_INVALID
+  if window.page < 0: ret 0
+  ret s.live.pages[window.page].data[window.start+index] as int
+
+// Explicit owner pump for asynchronous positional requests. Submit copies
+// write payloads immediately. Read buffers remain owned by the queue until
+// collection. Closing a cursor leaves submitted operations in flight.
+unsafe fn stream_submit(s:*StreamStore,h:*DataStream,op:int,pos:int,src:*u8,n:int) -> int:
+  if op < STREAM_READ_AT || op > STREAM_SYNC || n > 256: ret STREAM_INVALID
+  if op == STREAM_SYNC && (n != 0 || pos != 0): ret STREAM_INVALID
+  if op == STREAM_WRITE_AT && n > 0 && src == 0: ret STREAM_INVALID
+  let checked = _span(pos,n)
+  if checked != 0: ret checked
+  need:int = STREAM_WRITER
+  if op == STREAM_READ_AT: need = STREAM_READER
+  let error = _access(s,h,need)
+  if error != 0: ret error
+  if s.serial == 9223372036854775807: ret STREAM_OVERFLOW
+  for i = 0; i < len(s.requests); i++:
+    let r = &s.requests[i]
+    if r.ticket != 0: continue
+    s.serial += 1
+    r.ticket = s.serial
+    r.file = h.file
+    r.generation = h.generation
+    r.op = op
+    r.pos = pos
+    r.count = n
+    r.done = false
+    r.outcome = 0
+    if op == STREAM_WRITE_AT:
+      for j = 0; j < n; j++: r.payload[j] = src[j]
+    ret r.ticket
+  ret STREAM_BUSY
+
+unsafe fn _ticket_slot(s:*StreamStore,ticket:int) -> int:
+  if s != 0 && ticket > 0:
+    for i = 0; i < len(s.requests); i++:
+      if s.requests[i].ticket == ticket: ret i
+  ret STREAM_STALE
+
+unsafe fn stream_ready(s:*StreamStore,ticket:int) -> int:
+  let idx = _ticket_slot(s,ticket)
+  if idx < 0: ret idx
+  if s.requests[idx].done: ret 1
+  ret 0
+
+unsafe fn stream_cancel(s:*StreamStore,ticket:int) -> int:
+  let idx = _ticket_slot(s,ticket)
+  if idx < 0: ret idx
+  let r = &s.requests[idx]
+  if r.done: ret 0
+  r.done = true
+  r.outcome = STREAM_CANCELLED
+  ret 1
+
+unsafe fn stream_pump(s:*StreamStore) -> int:
+  if s == 0: ret STREAM_INVALID
+  oldest:int = 0
+  idx:int = -1
+  for i = 0; i < len(s.requests); i++:
+    let queued = &s.requests[i]
+    if queued.ticket == 0 || queued.done: continue
+    if oldest == 0 || queued.ticket < oldest:
+      oldest = queued.ticket
+      idx = i
+  if idx < 0: ret 0
+  let r = &s.requests[idx]
+  if r.generation != s.generations[r.file]:
+    r.outcome = STREAM_STALE
+  else:
+    if r.op == STREAM_READ_AT: r.outcome = stream_read(s,r.file,r.pos,&r.payload[0],r.count)
+    if r.op == STREAM_WRITE_AT: r.outcome = stream_write(s,r.file,r.pos,&r.payload[0],r.count)
+    if r.op == STREAM_SYNC: r.outcome = stream_flush(s,r.file)
+  r.done = true
+  ret r.ticket
+
+unsafe fn stream_collect(s:*StreamStore,ticket:int,dst:*u8,capacity:int) -> int:
+  let idx = _ticket_slot(s,ticket)
+  if idx < 0: ret idx
+  let r = &s.requests[idx]
+  if !r.done: ret STREAM_PENDING
+  if r.generation != s.generations[r.file]:
+    r.ticket = 0
+    ret STREAM_STALE
+  if r.op == STREAM_READ_AT && r.outcome > 0:
+    if dst == 0 || capacity < r.outcome: ret STREAM_INVALID
+    for i = 0; i < r.outcome; i++: dst[i] = r.payload[i]
+  r.ticket = 0
+  ret r.outcome

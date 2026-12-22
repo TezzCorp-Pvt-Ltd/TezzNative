@@ -1,0 +1,39 @@
+import "core.processes"
+
+fn main() -> int:
+  let host = core.processes.open_host()
+  let spec = ProcessSpec{image:core.processes.packet("local.test",10),role:PROC_APP}
+  let first = host.launch(PROC_HOST,spec)
+  let last = first.pid
+  let link = host.pipe(PROC_HOST,first.pid,PROC_HOST)
+  // Saturate all pipes while child slots remain available.
+  links:[int;12]
+  for i = 0; i < len(links); i++:
+    links[i] = host.pipe(PROC_HOST,first.pid,PROC_HOST)
+    if links[i] <= link: ret 1
+  if host.pipe(PROC_HOST,first.pid,PROC_HOST) != PROC_LIMIT: ret 2
+  if host.launch(PROC_HOST,spec).pid != PROC_LIMIT: ret 3
+  if host.close_pipe(first.pid,link) != 0 || host.close_pipe(PROC_HOST,link) != 0: ret 4
+  if host.launch(PROC_HOST,spec).pid != PROC_LIMIT: ret 5
+  if host.finish(first.pid,first.pid,PROC_EXITED,0) != 0: ret 6
+  if host.reap(PROC_HOST,first.pid).code != 0: ret 7
+  // Non-stdio pipes remain owned by their other endpoint until closed.
+  for i = 0; i < len(links); i++:
+    let id = links[i]
+    if host.read(PROC_HOST,id,1).count != 0 || host.close_pipe(PROC_HOST,id) != 0: ret 8
+  for round = 0; round < 32; round++:
+    ids:[int;4]
+    for i = 0; i < len(ids); i++:
+      let child = host.launch(PROC_HOST,spec)
+      if child.pid <= last: ret 9
+      ids[i] = child.pid
+      last = child.pid
+    if host.launch(PROC_HOST,spec).pid != PROC_LIMIT: ret 10
+    for i = 0; i < len(ids); i++:
+      if host.finish(PROC_HOST,ids[i],PROC_CANCELLED,i) != 0: ret 11
+    if host.launch(PROC_HOST,spec).pid != PROC_LIMIT: ret 12
+    for i = 0; i < len(ids); i++:
+      let result = host.reap(PROC_HOST,ids[i])
+      if result.state != PROC_CANCELLED || result.code != i: ret 13
+  if host.status(PROC_HOST,first.pid).state != PROC_STALE: ret 14
+  ret 42

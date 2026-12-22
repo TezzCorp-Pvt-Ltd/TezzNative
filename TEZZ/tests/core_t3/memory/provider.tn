@@ -1,0 +1,118 @@
+import "core.memory"
+
+struct Slab:
+  control:AllocationState
+  slots:[int;4]
+  initialized:int
+  finalized:int
+  calls:int
+  released:int
+  invalid:int
+  mode:int
+
+fn obtain(ctx:*char, bytes:int) -> *char:
+  unsafe:
+    let slab = ctx as *Slab
+    if bytes == sizeof(AllocationState):
+      slab.initialized += 1
+      if slab.mode == 1: ret 0 as *char
+      if slab.mode == 2: ret ctx + 1
+      ret (&slab.control) as *char
+    slab.calls += 1
+    if slab.mode == 3: ret ((&slab.slots[0]) as *char) + 1
+    if bytes > 16 || slab.calls > 2: ret 0 as *char
+    ret (&slab.slots[(slab.calls - 1) * 2]) as *char
+
+fn release(ctx:*char, data:*char, bytes:int) -> void:
+  unsafe:
+    let slab = ctx as *Slab
+    if bytes == sizeof(AllocationState):
+      let expected = (&slab.control) as *char
+      if slab.mode == 2: expected = ctx + 1
+      if data != expected: slab.invalid = 1
+      slab.finalized += 1
+      ret
+    if slab.released > 1 || slab.finalized != 0:
+      slab.invalid = 1
+      ret
+    let expected = (&slab.slots[slab.released * 2]) as *char
+    if slab.mode == 3: expected = expected + 1
+    if data != expected || bytes != (slab.released + 1) * 8:
+      slab.invalid = 1
+    slab.released += 1
+
+fn move_allocator(ctx:*char) -> Result<BoundedVector<int>,int>:
+  unsafe:
+    let original = core.memory.memory_provider(ctx, obtain, release, 48)?
+    let v = core.memory.bounded_vector<int>(&original, 2)?
+    let owner = move(original)
+    if v.push(41) != 0 || owner.drained(): ret Err<BoundedVector<int>,int>(21)
+    ret Ok<BoundedVector<int>,int>(move(v))
+
+fn exercise(slab:*Slab) -> Result<int,int>:
+  unsafe:
+    let ctx = slab as *char
+    let invalid = core.memory.memory_provider(ctx, obtain, release, 0)
+    if !result_is_err(invalid): ret Err<int,int>(1)
+    let a = core.memory.memory_provider(ctx, obtain, release, 48)?
+    if a.rewind() != MEM_PROVIDER: ret Err<int,int>(2)
+    {
+      let v = core.memory.bounded_vector<int>(&a, 8)?
+      if v.push(41) != 0 || v.push(42) != 0: ret Err<int,int>(3)
+      if slab.calls != 2 || slab.released != 1: ret Err<int,int>(4)
+      // The budget blocks oversized growth before entering the callback.
+      if v.reserve(8) != MEM_LIMIT || slab.calls != 2: ret Err<int,int>(5)
+      // A provider can independently run out of memory within the budget.
+      if v.push(43) != MEM_EXHAUSTED || slab.calls != 3: ret Err<int,int>(6)
+      if v.length() != 2 || v.get(0)? != 41 || v.get(1)? != 42: ret Err<int,int>(7)
+      let moved = move(v)
+      if moved.capacity() != 2 || a.drained(): ret Err<int,int>(8)
+      let stats = a.snapshot()
+      if stats.peak_bytes != 24 || stats.live_bytes != 16 || stats.failures != 2: ret Err<int,int>(9)
+    }
+    if slab.invalid != 0 || slab.released != 2 || !a.drained(): ret Err<int,int>(10)
+    let absent = 0 as fn(*char,int)->*char
+    let missing = core.memory.memory_provider(ctx, absent, release, 16)
+    if !result_is_err(missing): ret Err<int,int>(13)
+    ret Ok<int,int>(42)
+
+fn invalid_provider() -> Result<int,int>:
+  unsafe:
+    let slab = Slab{mode:1}
+    let ctx = (&slab) as *char
+    let failed = core.memory.memory_provider(ctx, obtain, release, 16)
+    if !result_is_err(failed) || result_error(failed) != MEM_EXHAUSTED: ret Err<int,int>(14)
+    if slab.finalized != 0: ret Err<int,int>(15)
+    slab.mode = 2
+    let bad = core.memory.memory_provider(ctx, obtain, release, 16)
+    if !result_is_err(bad) || result_error(bad) != MEM_PROVIDER: ret Err<int,int>(16)
+    if slab.finalized != 1 || slab.invalid != 0: ret Err<int,int>(17)
+    slab.mode = 3
+    slab.finalized = 0
+    {
+      let faulty = core.memory.memory_provider(ctx, obtain, release, 16)?
+      let v2 = core.memory.bounded_vector<int>(&faulty, 2)?
+      if v2.push(1) != MEM_PROVIDER || v2.capacity() != 0: ret Err<int,int>(11)
+      if slab.released != 1 || !faulty.drained(): ret Err<int,int>(12)
+    }
+    if slab.finalized != 1 || slab.invalid != 0: ret Err<int,int>(18)
+    ret Ok<int,int>(42)
+
+fn run() -> Result<int,int>:
+  unsafe:
+    let slab = Slab{}
+    let result = exercise(&slab)?
+    if slab.initialized != 1 || slab.finalized != 1 || result != 42: ret Err<int,int>(19)
+    invalid_provider()?
+    let next = Slab{}
+    {
+      let v = move_allocator((&next) as *char)?
+      if next.finalized != 0 || v.push(42) != 0 || v.get(1)? != 42: ret Err<int,int>(22)
+    }
+    if next.finalized != 1 || next.invalid != 0 || next.released != 2: ret Err<int,int>(23)
+    ret Ok<int,int>(42)
+
+fn main() -> int:
+  let result = run()
+  if result_is_err(result): ret result_error(result)
+  ret result_value(result)

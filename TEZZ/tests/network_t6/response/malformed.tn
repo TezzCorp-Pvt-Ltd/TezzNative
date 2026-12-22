@@ -1,0 +1,67 @@
+import "core.response"
+
+// Errors must stick even if the next fragment would have completed a message.
+unsafe fn failed(wire:str,code:int) -> bool:
+  let state = HttpReply{}
+  let r = &state
+  buf:[u8;16]
+  event:int = HTTP_MORE
+  pos:int = 0
+  while event > 0 && event != HTTP_DONE && pos < len(wire):
+    event = core.response.response_feed(r,wire as *u8 + pos,len(wire)-pos,&buf[0],len(buf))
+    if event > 0 && r.consumed == 0: ret false
+    pos += r.consumed
+  if event > 0: event = core.response.response_eof(r)
+  if event != code: ret false
+  if core.response.response_feed(r,wire as *u8,len(wire),&buf[0],len(buf)) != code: ret false
+  ret r.consumed == 0 && r.produced == 0 && core.response.response_eof(r) == code
+
+unsafe fn oversized(width:int) -> bool:
+  let state = HttpReply{}
+  let r = &state
+  let status = "HTTP/1.1 200 OK\r\n"
+  if core.response.response_feed(r,status as *u8,len(status),0 as *u8,0) != HTTP_MORE: ret false
+  line:[u8;2051]
+  line[0] = 88 as u8
+  line[1] = 58 as u8
+  for i = 2; i < width; i++: line[i] = 97 as u8
+  line[width] = 13 as u8
+  line[width+1] = 10 as u8
+  for i = 0; i < 8; i++:
+    let event = core.response.response_feed(r,&line[0],width+2,0 as *u8,0)
+    if width == 2049 || i == 7: ret event == HTTP_LIMIT
+    if event != HTTP_MORE: ret false
+  ret false
+
+fn main() -> int:
+  unsafe:
+    if !failed("HTTP/1.1 200 OK\n\n",HTTP_FRAMING): ret 1
+    if !failed("HTTP/1.1 200 OK\r\n X: a\r\n",HTTP_FRAMING): ret 2
+    if !failed("HTTP/1.1 200 OK\r\nFoo : 2\r\n",HTTP_FRAMING): ret 3
+    if !failed("HTTP/1.1 200 OK\r\nContent-Length: 0\r\ncontent-length: 0\r\n",HTTP_FRAMING): ret 4
+    if !failed("HTTP/1.1 200 OK\r\nContent-Length: 2, 2\r\n",HTTP_FRAMING): ret 5
+    if !failed("HTTP/1.1 200 OK\r\nContent-Length: 9223372036854775808\r\n",HTTP_LIMIT): ret 6
+    if !failed("HTTP/1.1 200 OK\r\nContent-Length: -1\r\n",HTTP_FRAMING): ret 7
+    if !failed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n",HTTP_FRAMING): ret 8
+    if !failed("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n",HTTP_FRAMING): ret 9
+    if !failed("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n",HTTP_UNSUPPORTED): ret 10
+    if !failed("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n",HTTP_UNSUPPORTED): ret 11
+    if !failed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8000000000000000\r\n",HTTP_LIMIT): ret 12
+    if !failed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\n",HTTP_FRAMING): ret 13
+    if !failed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 1\r\n",HTTP_FRAMING): ret 14
+    if !failed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;x=\"\r\n",HTTP_FRAMING): ret 15
+    if !failed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n",HTTP_TRUNCATED): ret 16
+    if !failed("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc",HTTP_TRUNCATED): ret 17
+    if !failed("HTTP/1.1 200 OK\r\nETag: unquoted\r\n",HTTP_FRAMING): ret 18
+    if !failed("HTTP/1.1 302 Found\r\nLocation: /a\r\nLocation: /b\r\n",HTTP_FRAMING): ret 19
+    if !failed("HTTP/1.1 206 Partial Content\r\n\r\n",HTTP_RANGE_ERROR): ret 20
+    if !failed("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-4/4\r\n",HTTP_RANGE_ERROR): ret 21
+    if !failed("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-3/4\r\nContent-Length: 3\r\n\r\n",HTTP_RANGE_ERROR): ret 22
+    if !failed("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-3/4\r\n\r\na",HTTP_TRUNCATED): ret 23
+    if !failed("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-3/4\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n",HTTP_RANGE_ERROR): ret 24
+    if !failed("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-3/4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",HTTP_TRUNCATED): ret 25
+    if !failed("HTTP/1.1 204 No Content\r\nContent-Length: 2\r\n\r\n",HTTP_FRAMING): ret 26
+    if !failed("HTTP/1.1 101 Switching Protocols\r\n",HTTP_UNSUPPORTED): ret 27
+    if !oversized(2048) || !oversized(2049): ret 28
+    if !failed("HTTP/1.1 206 Partial Content\r\nContent-Type: multipart/byteranges; boundary=t\r\n",HTTP_UNSUPPORTED): ret 29
+  ret 42

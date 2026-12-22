@@ -1,0 +1,136 @@
+import "net.browser_download"
+
+static let fs:FileSpace
+static let store:StreamStore
+static let expected:int
+static let reject_final:int
+
+fn verify(ctx:*char,offset:int,bytes:*u8,n:int) -> bool:
+  if n == 0: ret offset == expected && reject_final == 0
+  if n < 0 || n > 256 || offset > expected-n: ret false
+  unsafe:
+    for i = 0; i < n; i++:
+      if bytes[i] as int != (offset+i)%251: ret false
+  ret true
+
+fn stage(ctx:*char,offset:int,bytes:*u8,n:int) -> int:
+  if !verify(ctx,offset,bytes,n): ret -1
+  ret n
+
+unsafe fn report(s:*FetchStats) -> void:
+  say s.result
+  say s.status
+  say s.bytes
+  say s.attempts
+  say s.redirects
+  say s.retries
+  say s.queue_ns
+  say s.resolve_ns
+  say s.connect_ns
+  say s.handshake_ns
+  say s.first_byte_ns
+  say s.complete_ns
+  say s.tls_error
+  say s.dials
+
+unsafe fn check_file(length:int) -> int:
+  if core.transfer.restart_files(&fs,&store) != 0: ret 31
+  let pick = core.files.file_pick(&fs,11,1,"/Downloads/save.bin",FILE_READ)
+  let opened = core.picked.open_picked_reader(&fs,&store,11,pick)
+  if result_is_err(opened): ret 32
+  let reader = result_value(move(opened))
+  if reader.length() != length: ret 33
+  let batch = PickedBuffer{}
+  pos:int = 0
+  while pos < length:
+    let n = reader.read(&batch,256)
+    if n < 1 || !verify(0 as *char,pos,&batch.bytes[0],n): ret 34
+    pos += n
+  ret 0
+
+unsafe fn browser(p:*NetPolicy,s:*FetchSpec,mode:int) -> int:
+  expected = 8192
+  let folder = core.files.file_pick(&fs,11,1,"/Downloads",FILE_CREATE)
+  if folder <= 0 || core.files.file_mkdir(&fs,11,folder) < 0: ret 10
+  let grant = core.files.file_pick(&fs,11,1,"/Downloads/save.bin",FILE_READ|FILE_CREATE|FILE_REPLACE)
+  if grant <= 0 || core.streams.stream_limits(&store,83,37,0) != 0: ret 11
+  let stats = FetchStats{}
+  timeout:int = 5000
+  if mode == 5 || mode == 12: timeout = 350
+  if mode == 6: reject_final = 1
+  let result = net.browser_download.save(p,s,&fs,&store,grant,timeout,0 as *char,verify,&stats)
+  say result
+  report(&stats)
+  if result != FETCH_COMPLETE:
+    if core.files.file_stat(&fs,11,grant) != FILE_MISSING: ret 12
+    if mode == 2 && result == FETCH_REDIRECT: ret 42
+    if mode == 3 && result == FETCH_VALIDATOR: ret 42
+    if mode == 4 && result == FETCH_INTERRUPTED: ret 42
+    if (mode == 5 || mode == 12) && result == NET_TIMED_OUT: ret 42
+    if mode == 6 && result == FETCH_VALIDATOR: ret 42
+    if mode == 7 && result == FETCH_TLS: ret 42
+    if mode == 11 && result == FETCH_PROTOCOL: ret 42
+    ret 13
+  if mode != 0 && mode != 1: ret 14
+  if mode == 1 && (stats.redirects != 1 || stats.retries != 1 || stats.status != 206): ret 15
+  if stats.complete_ns < stats.first_byte_ns || stats.first_byte_ns < 0: ret 16
+  if stats.bytes != expected || (s.protocol == NET_HTTPS && stats.handshake_ns <= 0): ret 17
+  let rc = check_file(expected)
+  if rc != 0: ret rc
+  ret 42
+
+unsafe fn multiplex(p:*NetPolicy,s:*FetchSpec,mode:int) -> int:
+  let queue = net.fetch.open_queue()
+  expected = 4194304
+  s.max_bytes = expected
+  let id = queue.enqueue(p,s,true,15000)
+  if id <= 0 || queue.enqueue(p,s,true,100) != NET_FULL: ret 51
+  let bulk = FetchStats{}
+  let short = FetchStats{}
+  quick:int = 0
+  while queue.ready() > 0:
+    let current = queue.ready()
+    let result = queue.step(p,current,0 as *char,stage)
+    if current == id:
+      if queue.collect(id,&bulk) != result: ret 52
+      if result != FETCH_MORE: break
+      if bulk.bytes > 0 && quick == 0:
+        if mode == 9:
+          if queue.cancel(id) != NET_CANCELLED || queue.collect(id,&bulk) != NET_CANCELLED: ret 53
+          if queue.cancel(id) != NET_STALE || queue.ready() != 0: ret 54
+          break
+        if mode == 10:
+          if p.revoke(11,s.token) != 0: ret 55
+          continue
+        let key = p.grant(11,s.protocol,s.host,s.port,"/quick")
+        let fast = FetchSpec{owner:11,protocol:s.protocol,host:s.host,port:s.port,path:"/quick",token:key,max_bytes:16}
+        quick = queue.enqueue(p,&fast,false,2000)
+        if quick <= 0 || queue.ready() != quick: ret 56
+        if queue.step(p,id,0 as *char,stage) != NET_FULL: ret 57
+    else:
+      if result < 0 || queue.collect(quick,&short) != result: ret 58
+      if result == FETCH_COMPLETE && (bulk.bytes == 0 || bulk.bytes == expected): ret 59
+  say bulk.result
+  report(&bulk)
+  if mode == 9 && bulk.result == NET_CANCELLED: ret 42
+  if mode == 10 && bulk.result == NET_STALE: ret 42
+  if mode != 8 || bulk.result != FETCH_COMPLETE || bulk.bytes != expected: ret 60
+  report(&short)
+  say sizeof(FetchQueue)
+  if short.result != FETCH_COMPLETE || short.bytes != 16 || short.complete_ns > 1000000000: ret 61
+  if queue.ready() != 0 || queue.collect(quick,&short) != NET_STALE: ret 62
+  ret 42
+
+fn main() -> int:
+  if args_count() != 3: ret 1
+  let port = result_value(parse_int(arg(0)))
+  let protocol = result_value(parse_int(arg(1)))
+  let mode = result_value(parse_int(arg(2)))
+  let policy = core.endpoints.open_policy(NET_HOSTED)
+  let key = policy.grant(11,protocol,"localhost",port,"/file")
+  let other = policy.grant(11,protocol,"localhost",port,"/next")
+  if key <= 0 || other <= 0: ret 2
+  let spec = FetchSpec{owner:11,token:key,protocol:protocol,host:"localhost",port:port,path:"/file",redirect_token:other,max_bytes:8192}
+  unsafe:
+    if mode >= 8 && mode <= 10: ret multiplex(&policy,&spec,mode)
+    ret browser(&policy,&spec,mode)

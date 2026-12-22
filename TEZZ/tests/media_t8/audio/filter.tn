@@ -1,0 +1,67 @@
+import "media.audio"
+
+fn main() -> int:
+  pcm:[i16;256]
+  raw:[i16;256]
+  out:[i16;256]
+  peaks:[AudioPeak;2]
+  unsafe:
+    for i = 0; i < 128; i++:
+      pcm[i*2] = 20000 as i16
+      pcm[i*2+1] = (0-20000) as i16
+    let s = AudioStream{}
+    let id = media.audio.open(&s,8000,2,AUDIO_SPEAKER,8000,2,128)
+    if id <= 0 || media.audio.equalize(&s,id,0,0,0) != 0: ret 1
+    let sink = media.audio.status(&s).sink
+    if media.audio.preset(&s,id,9) != AUDIO_UNSUPPORTED: ret 2
+    if media.audio.equalize(&s,id,1,2,2049) != AUDIO_INVALID: ret 3
+    if media.audio.push(&s,id,&pcm[0],256,128,false) != 128: ret 4
+    if media.audio.push(&s,id,&pcm[0],2,1,false) != AUDIO_SHORT: ret 5
+    if media.audio.refill(&s,sink,&out[0],80,40) != 40: ret 6
+    if out[0] < 19400 || out[0] >= 20000 || out[78] != 0 || out[79] != 0: ret 7
+    if media.audio.status(&s).smooth_frames != 0: ret 8
+    for j = 1; j < 40; j++:
+      if out[2*j] >= out[2*j-2] || out[2*j] != 0-out[2*j+1]: ret 9
+    if media.audio.equalize(&s,id,2048,2048,2048) != 0: ret 10
+    if media.audio.refill(&s,sink,&out[0],80,40) != 40: ret 11
+    if out[78] != 32767 || out[79] != -32768: ret 12
+    if media.audio.waveform(&out[0],80,2,&peaks[0],2) != 2: ret 13
+    if peaks[0].minimum <= -22000 || peaks[1].minimum != -32768 || peaks[1].maximum != 32767: ret 14
+    if media.audio.preset(&s,id,AUDIO_SPEECH) != 0 || media.audio.status(&s).smooth_frames != 40: ret 15
+    if media.audio.refill(&s,sink,&out[0],80,40) != 40 || out[78] >= 17000 || out[78] <= 12000: ret 16
+    if media.audio.dry(&pcm[0],256,&raw[0],255) != AUDIO_SHORT: ret 17
+    if media.audio.dry(&pcm[0],256,&raw[0],256) != 256: ret 18
+    for k = 0; k < 256; k++:
+      if raw[k] != pcm[k]: ret 19
+    if media.audio.status(&s).queued != 8: ret 20
+    // Short, non-integral input blocks force wrap-around and interpolation
+    // across block boundaries. A linear ramp has a closed-form reference.
+    let b = media.audio.open(&s,44100,1,AUDIO_HEADPHONES,48000,1,17)
+    let dst = media.audio.status(&s).sink
+    total:int = 0
+    for block = 0; block < 21; block++:
+      for m = 0; m < 7; m++: pcm[m] = ((block*7+m)*160) as i16
+      if media.audio.push(&s,b,&pcm[0],7,7,block == 20) != 7: ret 21
+      let n = media.audio.refill(&s,dst,&out[0],16,16)
+      if n <= 0 || n > 10: ret 22
+      for p = 0; p < n; p++:
+        expected:int = (total+p)*147
+        if expected > 146*160: expected = 146*160
+        if out[p] != expected: ret 23
+      total += n
+    if total != 160 || !media.audio.status(&s).finished: ret 24
+    // The bass preset changes its middle band by only 64 Q10 units.
+    // Apply that change to all bands to make the midpoint independent of
+    // filter history. A whole-step ramp stalls until the last 64 frames.
+    let ramp = media.audio.open(&s,96000,1,AUDIO_SPEAKER,96000,1,240)
+    if ramp <= 0 || media.audio.equalize(&s,ramp,960,960,960) != 0: ret 25
+    let route = media.audio.status(&s).sink
+    for r = 0; r < 240; r++: pcm[r] = 16384 as i16
+    for part = 0; part < 2; part++:
+      if media.audio.push(&s,ramp,&pcm[0],240,240,part == 1) != 240: ret 26
+      if media.audio.refill(&s,route,&out[0],240,240) != 240: ret 27
+      for step = 0; step < 240; step++:
+        let target = 16384-1024*(part*240+step+1)/480
+        if out[step] < target-1 || out[step] > target+1: ret 28
+    if out[239] != 15360 || media.audio.status(&s).smooth_frames != 0: ret 29
+    ret 42

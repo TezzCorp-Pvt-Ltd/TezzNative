@@ -20,9 +20,36 @@ fn main() -> int:
   ret 0
 ```
 
-All 244 hosted library sources pass isolated import checks on Windows ARM64
-and Linux ARM64. This checks module resolution and type checking. Runtime
-support for individual APIs depends on the backend and target.
+An earlier hosted audit checked 244 sources on Windows ARM64 and Linux ARM64.
+The [T3 inventory](../TEZZ/tests/core_t3/inventory.py) checks the current SDK
+separately. Of 360 sources, 354 build as isolated imports for TEZX. The compiler
+rejects the freestanding modules `hardware`, `arduino.uno` and `raspi.pi3` and
+the retired entry points `kernel`, `arduino` and `raspi`. Unused functions can
+be omitted. Use the following table to select executable APIs.
+
+## TEZX x64 and portable core
+
+These private SDK modules are experimental. Import only the component you need.
+The [T3 report](TEZX_T3_MEMORY.md) separates execution, successful compilation
+and expected diagnostics. Hosted maturity labels below still apply to hosted APIs.
+
+| Area | Executed portable subset | Provider or follow-up |
+| --- | --- | --- |
+| Strings and Unicode | `len`, `strcmp`, `str.str_eq`, `str.str_cmp`, [core.text](../TEZZ/lib/core/text.tn) over `str.utf8` and `str.grapheme` | `str.str_dup` needs a hosted allocator. Keep text storage alive for borrowed views. |
+| Collections and memory | [core.memory](../TEZZ/lib/core/memory.tn) with checked sizes, a bounded vector, arena or injected allocator, handles and maps | Hosted `vec.vec_new` and `arena.arena_new` use malloc. OS handle adapters follow in T5. |
+| Math and localization | `math.gcd`, `math.clamp`, [core.numbers](../TEZZ/lib/core/numbers.tn) for integer parsing, formatting, digit grouping and integer square root | `math.atan2` has a compile probe. Full locale data and collation belong to a later SDK extension. |
+| Time | [core.calendar](../TEZZ/lib/core/calendar.tn) converts POSIX seconds with an explicit offset | `time.now` needs a clock provider. T4 owns monotonic time and waits. Time zone rules need a later data provider. |
+| JSON | [core.json](../TEZZ/lib/core/json.tn) validates spans and emits token events | Hosted DOM parsing reaches `tn_decimal_f64`. Decimal conversion and mutable documents need a target adapter. |
+| Regex | Hosted `regex` only | Compilation needs malloc. Revisit with a bounded allocator and match limits after T4. |
+| XML and compression | No general portable API qualified | Later extensions need parser limits and bounded streaming codecs. T6 accepts uncompressed WebSocket frames and identity HTTP content coding. |
+| Database | Hosted `tezzdb` only | `db_open` reaches `free`. Require T5 file, locking and durability adapters before database qualification. |
+| Networking and streaming | [T6](TEZX_T6_NETWORKING.md) portable endpoint policy, HTTP/1.1 framing, resumable downloads and WebSocket frames | Hosted providers implement DNS, TCP, UDP, HTTP(S) and WS(S). The TEZZOS preview retains its fixed HTTPS grant. |
+| GUI | [T7](TEZX_T7_GUI.md) sessions, collections, editing, scaling, versioned frames, [glass and HD fonts](TEZX_T7_GLASS.md) | Portable software composition, hosted rendering and Windows fallback tests. TEZZOS still uses its V1 provider. |
+| Media and graphics | [T8](TEZX_T8_MEDIA.md) PCM streams, RIFF PCM16, progressive Y4M, audio clock, cues, XRGB32 operations and fences | Portable software. Hosted C providers cover FLAC and MP3. Hardware readback is a separate Windows fixture. |
+| DMA ownership | [T8 systems](../TEZZ/tests/media_t8/system/README.md) mapping generations, maintenance spans, ordering and quiescence | Single owner. Device access and cache maintenance require a provider. |
+| Private SDK services | [core.providers](../TEZZ/lib/core/providers.tn) checks negotiated versions, operation arguments, permissions and optional providers | [T9 catalog](../TEZZ/tests/packages_t9/providers/README.md) covers 74 bindings. Only the host enforces grants and validates live handles and memory. |
+| Media providers | [media.delivery](../TEZZ/lib/media/delivery.tn) negotiates media, surface completion and DMA handback independently | The host supplies verified and available operations. Missing support preserves the software or disconnected path. |
+| Cryptographic services | Hosted TLS and OTP only | T6 exercised Schannel and OpenSSL. `tls.last_error` and `otp.random_u32` remain explicit TEZX provider rejections. |
 
 ## Labels
 

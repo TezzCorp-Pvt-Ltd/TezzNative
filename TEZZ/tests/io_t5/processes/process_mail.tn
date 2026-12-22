@@ -1,0 +1,51 @@
+import "core.processes"
+
+fn main() -> int:
+  let host = core.processes.open_host()
+  let spec = ProcessSpec{image:core.processes.packet("local.clock",11),role:PROC_SERVICE}
+  let clock = host.launch(PROC_HOST,spec).pid
+  spec.role = PROC_APP
+  let app = host.launch(PROC_HOST,spec).pid
+  if host.advance(app,10) != PROC_DENIED || host.advance(PROC_HOST,10) != 0: ret 1
+  if host.advance(PROC_HOST,9) != PROC_INVALID: ret 2
+  if host.arm(clock,9223372036854775807) != PROC_INVALID: ret 3
+  let alarm = host.arm(clock,8)
+  if alarm <= 0 || host.arm(clock,0) != PROC_BUSY: ret 4
+  if host.poll_timer(app,alarm,true) != PROC_STALE: ret 5
+  if host.advance(PROC_HOST,17) != 0 || host.poll_timer(clock,alarm,false) != PROC_AGAIN: ret 6
+  if host.advance(PROC_HOST,18) != 0 || host.poll_timer(clock,alarm,false) != 0: ret 7
+  if host.poll_timer(clock,alarm,false) != PROC_STALE: ret 8
+  let later = host.arm(clock,100)
+  if later <= alarm || host.poll_timer(clock,later,true) != 0: ret 9
+  if host.poll_timer(clock,later,false) != PROC_STALE: ret 10
+
+  let ping = core.processes.packet("time",4)
+  if host.send(clock,app,7,ping) != PROC_DENIED: ret 11
+  if host.route(clock,app,clock) != PROC_DENIED: ret 12
+  if host.route(PROC_HOST,app,clock) != 0: ret 13
+  if host.send(clock,app,7,ProcessBytes{count:33}) != PROC_INVALID: ret 14
+  ping.data[1] = 0 as u8
+  ping.data[7] = 91 as u8
+  if host.send(clock,app,7,ping) != 0: ret 15
+  ping.data[0] = 0 as u8
+  if host.send(PROC_HOST,app,8,ping) != 0 || host.send(clock,app,9,ping) != PROC_AGAIN: ret 16
+  let note = host.receive(app)
+  if note.sender != clock || note.tag != 7 || note.payload.count != 4: ret 17
+  if note.payload.data[0] != 116 as u8 || note.payload.data[1] != 0 as u8 || note.payload.data[7] != 0 as u8: ret 18
+  if host.send(clock,app,9,ping) != 0: ret 19
+  if host.route(PROC_HOST,app,0) != 0 || host.send(clock,app,10,ping) != PROC_DENIED: ret 20
+  if host.receive(app).tag != 8 || host.receive(app).tag != 9: ret 21
+  if host.receive(app).sender != PROC_AGAIN: ret 22
+  if host.send(app,PROC_HOST,11,ping) != 0 || host.receive(PROC_HOST).sender != app: ret 23
+  // A service dies while waiting on a timer with an outstanding request.
+  if host.route(PROC_HOST,app,clock) != 0 || host.send(PROC_HOST,clock,12,ping) != 0: ret 24
+  let pending = host.arm(clock,0)
+  if host.finish(PROC_HOST,clock,PROC_FAILED,13) != 0: ret 25
+  if host.poll_timer(clock,pending,false) != PROC_STALE || host.receive(clock).sender != PROC_STALE: ret 26
+  if host.reap(PROC_HOST,clock).code != 13: ret 27
+  spec.role = PROC_SERVICE
+  let retry = host.launch(PROC_HOST,spec).pid
+  if retry <= clock || host.send(retry,app,13,ping) != PROC_DENIED: ret 28
+  if host.send(clock,app,13,ping) != PROC_STALE || host.receive(retry).sender != PROC_AGAIN: ret 29
+  if host.poll_timer(retry,pending,true) != PROC_STALE: ret 30
+  ret 42

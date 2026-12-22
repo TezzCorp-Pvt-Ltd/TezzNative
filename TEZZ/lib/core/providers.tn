@@ -1,0 +1,219 @@
+// Portable preflight for private TEZX services. This module never executes a
+// trap. Only the host can attest a session, grant rights or validate mappings.
+enum ProviderOperation:
+  PROVIDER_WRITE = 1
+  PROVIDER_EXIT = 2
+  PROVIDER_TIME = 3
+  PROVIDER_YIELD = 4
+  PROVIDER_TID = 5
+  PROVIDER_CREATE = 6
+  PROVIDER_JOIN = 7
+  PROVIDER_FINISH = 8
+  PROVIDER_SLEEP = 9
+  PROVIDER_WAKE = 10
+  PROVIDER_CANCEL = 11
+  PROVIDER_TLS_GET = 12
+  PROVIDER_TLS_SET = 13
+  PROVIDER_VERSION = 15
+  PROVIDER_SUBMIT = 16
+  PROVIDER_POLL = 17
+  PROVIDER_DROP = 18
+  PROVIDER_WAIT = 19
+  PROVIDER_ROLE = 20
+  PROVIDER_RIGHTS = 21
+  PROVIDER_COMPONENT = 22
+  PROVIDER_PID = 23
+  PROVIDER_READY = 24
+  PROVIDER_CONNECTED = 25
+  PROVIDER_FETCH = 26
+  PROVIDER_READ = 27
+  PROVIDER_ABORT = 28
+  PROVIDER_OPEN = 30
+  PROVIDER_WIDTH = 31
+  PROVIDER_HEIGHT = 32
+  PROVIDER_EVENT = 33
+  PROVIDER_PRESENT = 34
+  PROVIDER_COPY = 35
+  PROVIDER_PASTE = 36
+  PROVIDER_PICK = 37
+  PROVIDER_SELECTION = 38
+  PROVIDER_NOTIFY = 39
+  PROVIDER_PROBE = 40
+  PROVIDER_FOCUSED = 41
+
+enum ProviderExtension:
+  PROVIDER_THREADS = 1
+  PROVIDER_ASYNC = 2
+  PROVIDER_PACKAGE = 4
+  PROVIDER_NETWORK = 8
+  PROVIDER_WINDOW = 16
+  PROVIDER_NOTIFICATIONS = 32
+  PROVIDER_CAPABILITIES = 64
+
+enum ProviderStatus:
+  PROVIDER_INVALID = -1
+  PROVIDER_FAULT = -2
+  PROVIDER_HANDLE = -3
+  PROVIDER_DENIED = -4
+  PROVIDER_LIMIT = -5
+  PROVIDER_AGAIN = -6
+  PROVIDER_UNSUPPORTED = -7
+  PROVIDER_PENDING = -8
+  PROVIDER_TIMEOUT = -9
+  PROVIDER_CANCELLED = -10
+
+// Supply the negotiated version (major << 16 | minor) and independent
+// extension bits. A zero-initialized descriptor has no available services.
+// The token is opaque and independent from the signed package rights.
+struct ProviderSession:
+  services:int
+  extensions:int
+  role:int
+  grants:int
+  stdout_token:int
+  fixed_url:bool
+  child:bool
+  window_grant:bool
+  opened:bool
+  focused:bool
+  unlocked:bool
+  ready:bool
+
+// A missing version probe implies the 1.0 baseline only on a known TEZX
+// launch. Never infer desktop extensions from a successful 1.1 probe.
+fn negotiate(probe:int) -> int:
+  if probe == PROVIDER_UNSUPPORTED: ret 65536
+  if probe >= 65536 && probe <= 131071: ret probe
+  if probe < 0: ret probe
+  ret PROVIDER_UNSUPPORTED
+
+fn minimum(op:int) -> int:
+  if op < 1 || op > 41 || op == 14 || op == 29: ret PROVIDER_UNSUPPORTED
+  if op <= 4: ret 65536
+  ret 65537
+
+fn extension(op:int) -> int:
+  if minimum(op) < 0: ret PROVIDER_UNSUPPORTED
+  if op <= 4 || op == PROVIDER_VERSION: ret 0
+  if op <= 13: ret PROVIDER_THREADS
+  if op <= 19: ret PROVIDER_ASYNC
+  if op <= 24: ret PROVIDER_PACKAGE
+  if op <= 28: ret PROVIDER_PACKAGE | PROVIDER_NETWORK
+  if op == PROVIDER_NOTIFY: ret PROVIDER_PACKAGE | PROVIDER_NOTIFICATIONS
+  if op == PROVIDER_PROBE: ret PROVIDER_PACKAGE | PROVIDER_CAPABILITIES
+  ret PROVIDER_PACKAGE | PROVIDER_WINDOW
+
+fn rights(op:int) -> int:
+  if minimum(op) < 0: ret PROVIDER_UNSUPPORTED
+  if op == PROVIDER_WRITE || op == PROVIDER_SUBMIT: ret 1
+  if op >= 25 && op <= 28: ret 4
+  if op == PROVIDER_COPY || op == PROVIDER_PASTE: ret 32
+  if op == PROVIDER_PICK || op == PROVIDER_SELECTION: ret 2
+  ret 0
+
+// Session values describe the host at dispatch time. A successful check
+// cannot promise that a provider will accept an operation or retain access.
+fn preflight(s:ProviderSession,op:int) -> int:
+  let version = minimum(op)
+  if version < 0 || s.services < version || s.services > 131071: ret PROVIDER_UNSUPPORTED
+  let need = extension(op)
+  if s.extensions < 0 || (s.extensions & need) != need: ret PROVIDER_UNSUPPORTED
+  let grant = rights(op)
+  if s.grants < 0 || s.grants > 127 || (s.grants & grant) != grant: ret PROVIDER_DENIED
+  if grant == 1 && s.stdout_token == 0: ret PROVIDER_DENIED
+  if op == PROVIDER_FINISH && !s.child: ret PROVIDER_DENIED
+  if s.child && (op == PROVIDER_CREATE || op == PROVIDER_JOIN || op == PROVIDER_CANCEL || op >= 30): ret PROVIDER_DENIED
+  if op < 20: ret 0
+  if s.role != 1 && s.role != 2: ret PROVIDER_DENIED
+  if op == PROVIDER_READY && s.role != 2: ret PROVIDER_DENIED
+  if grant == 4 && !s.fixed_url: ret PROVIDER_DENIED
+  if op == PROVIDER_NOTIFY:
+    if s.role != 2 || !s.ready: ret PROVIDER_DENIED
+    if !s.unlocked: ret PROVIDER_AGAIN
+  if (need & PROVIDER_WINDOW) != 0:
+    if s.role != 1 || !s.window_grant: ret PROVIDER_DENIED
+    if op == PROVIDER_OPEN:
+      if s.opened: ret PROVIDER_INVALID
+    else if !s.opened: ret PROVIDER_HANDLE
+    if op >= PROVIDER_COPY && op <= PROVIDER_SELECTION:
+      if !s.unlocked || (!s.focused && op != PROVIDER_SELECTION): ret PROVIDER_DENIED
+  ret 0
+
+// Only the address envelope is checked. Providers must still check every
+// page, access mode, descriptor, object ID, content and scheduler quota.
+fn _span(address:int,size:int) -> int:
+  if size == 0: ret 0
+  if address <= 0 || address >= 140737488355328 || size > 140737488355328-address: ret PROVIDER_FAULT
+  ret 0
+
+fn _ms(value:int) -> int:
+  if value < 0 || value > 1000: ret PROVIDER_INVALID
+  ret 0
+
+// a,b,c are the raw 64-bit trap arguments. Unused fields must be zero.
+// For capabilities the selector is validated here, availability is returned
+// separately by the host. A software result of zero is a valid response.
+fn validate(s:ProviderSession,op:int,a:int,b:int,c:int) -> int:
+  let allowed = preflight(s,op)
+  if allowed != 0: ret allowed
+  if op == PROVIDER_WRITE || op == PROVIDER_SUBMIT:
+    if a == 0: ret PROVIDER_DENIED
+    if a != s.stdout_token: ret PROVIDER_HANDLE
+    if c < 0: ret PROVIDER_INVALID
+    if c > 4096: ret PROVIDER_LIMIT
+    ret _span(b,c)
+  if op == PROVIDER_OPEN:
+    if b < 300 || b > 8192 || c < 360 || c > 8192: ret PROVIDER_INVALID
+    ret _span(a,64)
+  if c != 0: ret PROVIDER_INVALID
+  if op == PROVIDER_CREATE:
+    if a == 0: ret PROVIDER_UNSUPPORTED
+    ret _span(a,1)
+  if op == PROVIDER_JOIN || op == PROVIDER_WAIT:
+    if a < 1: ret PROVIDER_HANDLE
+    ret _ms(b)
+  if op == PROVIDER_TLS_SET || op == PROVIDER_TLS_GET:
+    if a < 0 || a > 7 || (op == PROVIDER_TLS_GET && b != 0): ret PROVIDER_INVALID
+    ret 0
+  if op == PROVIDER_PRESENT:
+    if b < 1 || b > 32: ret PROVIDER_LIMIT
+    ret _span(a,b*160)
+  if op == PROVIDER_READ || op == PROVIDER_COPY || op == PROVIDER_NOTIFY:
+    if b < 1 || b > 4096: ret PROVIDER_LIMIT
+    if op == PROVIDER_COPY && b > 255: ret PROVIDER_LIMIT
+    if op == PROVIDER_NOTIFY && b > 63: ret PROVIDER_LIMIT
+    ret _span(a,b)
+  if op == PROVIDER_PASTE || op == PROVIDER_SELECTION:
+    if b < 2: ret PROVIDER_LIMIT
+    ret _span(a,b)
+  if b != 0: ret PROVIDER_INVALID
+  if op == PROVIDER_SLEEP: ret _ms(a)
+  if op == PROVIDER_WAKE || op == PROVIDER_CANCEL || op == PROVIDER_POLL || op == PROVIDER_DROP:
+    if a < 1: ret PROVIDER_HANDLE
+    ret 0
+  if op == PROVIDER_EXIT: ret 0
+  if op == PROVIDER_FINISH:
+    if a < 0 || a > 255: ret PROVIDER_INVALID
+  else if op == PROVIDER_COMPONENT:
+    if a < 0 || a > 2: ret PROVIDER_INVALID
+  else if op == PROVIDER_PROBE:
+    if a < 0 || a > 8: ret PROVIDER_INVALID
+  else if a != 0: ret PROVIDER_INVALID
+  ret 0
+
+// Classify a reply only after successful validation. A valid TLS get has
+// no in-band error encoding. All 64 bits are payload, including -1..-10.
+fn status(op:int,reply:int) -> int:
+  if minimum(op) < 0: ret PROVIDER_UNSUPPORTED
+  if op == PROVIDER_TLS_GET || reply >= 0: ret 0
+  if reply < PROVIDER_CANCELLED: ret PROVIDER_INVALID
+  ret reply
+
+// Live operation after a nonterminal result. Other failures require the
+// owner to follow the operation's documented cleanup path.
+fn pending(op:int,reply:int) -> bool:
+  if op == PROVIDER_JOIN || op == PROVIDER_WAIT: ret reply == PROVIDER_TIMEOUT
+  if op == PROVIDER_POLL: ret reply == PROVIDER_PENDING
+  if op == PROVIDER_READ || op == PROVIDER_SELECTION || op == PROVIDER_PASTE:
+    ret reply == PROVIDER_PENDING || reply == PROVIDER_LIMIT || reply == PROVIDER_FAULT
+  ret false

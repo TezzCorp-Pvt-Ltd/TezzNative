@@ -1,0 +1,40 @@
+// Single-owner, positioned I/O. The adapter must finish synchronously,
+// must not keep either slice, and must accept a retry at any byte offset.
+enum ChunkOperation:
+  CHUNK_SOURCE = 1
+  CHUNK_WRITE
+  CHUNK_VERIFY
+
+enum ChunkError:
+  CHUNK_INVALID = -22
+  CHUNK_STALLED = -5
+  CHUNK_CORRUPT = -74
+
+// One source request plus at most one destination request per turn.
+// Return the next absolute offset. A short transfer commits only the
+// common prefix. Reread the suffix from the immutable source on retry.
+// Supply two distinct, nonoverlapping buffers of capacity bytes.
+unsafe fn transfer_chunk(context:*char, request:fn(*char,int,int,*u8,int)->int, pos:int, length:int, data:*u8, check:*u8, capacity:int, verify:bool) -> int:
+  if pos < 0 || length < pos || capacity < 1 || capacity > 65536: ret CHUNK_INVALID
+  if request == 0 || data == 0 || check == 0: ret CHUNK_INVALID
+  a:int = data as int
+  b:int = check as int
+  if a <= 0 || b <= 0 || a > 9223372036854775807 - capacity || b > 9223372036854775807 - capacity: ret CHUNK_INVALID
+  if a < b + capacity && b < a + capacity: ret CHUNK_INVALID
+  if pos == length: ret pos
+  count:int = length - pos
+  if count > capacity: count = capacity
+  let got = request(context,CHUNK_SOURCE,pos,data,count)
+  if got < 0: ret got
+  if got == 0 || got > count: ret CHUNK_STALLED
+  done:int = 0
+  if verify:
+    done = request(context,CHUNK_VERIFY,pos,check,got)
+  else:
+    done = request(context,CHUNK_WRITE,pos,data,got)
+  if done < 0: ret done
+  if done == 0 || done > got: ret CHUNK_STALLED
+  if verify:
+    for i = 0; i < done; i++:
+      if data[i] != check[i]: ret CHUNK_CORRUPT
+  ret pos + done

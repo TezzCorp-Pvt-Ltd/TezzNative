@@ -16,7 +16,9 @@ PROFILES = {
     "raspi3b": {
         "id": 2, "cc": "aarch64-linux-gnu-gcc", "objcopy": "aarch64-linux-gnu-objcopy",
         "size": "aarch64-linux-gnu-size",
-        "flags": ["-mcpu=cortex-a53", "-mno-outline-atomics"],
+        # The MMU stays off. Compiler-generated wide copies must respect
+        # the proven alignment of the source and destination descriptors.
+        "flags": ["-mcpu=cortex-a53", "-mno-outline-atomics", "-mstrict-align"],
         "sources": [RUNTIME / "raspi3b/entry.S", RUNTIME / "raspi3b/runtime.c", RUNTIME / "common/minic.c"],
         "linker": RUNTIME / "raspi3b/boot.ld", "link": [],
         "format": "binary", "image": "kernel8.img",

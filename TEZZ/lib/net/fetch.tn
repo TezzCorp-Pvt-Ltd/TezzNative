@@ -1,0 +1,247 @@
+// Hosted HTTP/1.1 provider. Single owner, one interactive and one bulk
+// request. A turn dials one endpoint or consumes at most one 4 KiB read.
+import "core.download"
+import "net.connector"
+import "net.transport"
+import "time"
+
+extern fn tn_tls_connect_peer(host:str,peer:str,port:int,timeout_ms:int,dial_ms:int,connect_ns:*int) -> int
+extern fn tn_tls_io_timeout(handle:int,buf:*char,length:int,sending:int,timeout_ms:int) -> int
+extern fn tn_net_send_ready(sock:int,buffer:*char,length:int,timeout_ms:int) -> int
+extern fn tn_net_recv_ready(sock:int,buffer:*char,length:int,timeout_ms:int) -> int
+
+struct FetchStats:
+  queue_ns:int
+  resolve_ns:int
+  connect_ns:int
+  handshake_ns:int
+  first_byte_ns:int
+  complete_ns:int
+  bytes:int
+  status:int
+  attempts:int
+  dials:int
+  redirects:int
+  retries:int
+  tls_error:int
+  result:int
+
+struct FetchLane:
+  priv download:Download
+  priv stats:FetchStats
+  priv policy:int
+  priv ticket:int
+  priv start:int
+  priv deadline:int
+  priv live:bool
+  priv socket:int
+  priv buffer:[u8;4096]
+
+unsafe fn _close(l:*FetchLane) -> void:
+  if !l.live: ret
+  if l.download.protocol == NET_HTTPS: tls_close(l.socket)
+  else: net.transport.close(l.socket)
+  l.live = false
+
+unsafe fn _remaining(l:*FetchLane) -> int:
+  let now = time.monotonic_ns()
+  if now < l.start || now >= l.deadline: ret 0
+  ret (l.deadline-now+999999)/1000000
+
+unsafe fn _tls_failure(l:*FetchLane) -> int:
+  let err = tls_last_error()
+  if err == -125: ret NET_CANCELLED
+  if err == -2: ret NET_TIMED_OUT
+  l.stats.tls_error = err
+  ret FETCH_TLS
+
+unsafe fn _open(l:*FetchLane,p:*NetPolicy) -> int:
+  let d = &l.download
+  let name = (&d.host[0]) as str
+  let path = (&d.path[0]) as str
+  let addresses = NetAnswers{}
+  let before = time.monotonic_ns()
+  if l.stats.attempts == 0: l.stats.queue_ns = before-l.start
+  l.stats.attempts += 1
+  let found = net.connector.resolve_all(p,d.owner,d.token,d.protocol,name,d.port,path,d.redirects > 0,&addresses)
+  let start = time.monotonic_ns()
+  l.stats.resolve_ns += start-before
+  if found < 0: ret found
+  failed:int = NET_FAILED
+  for i = 0; i < addresses.count; i++:
+    let wait = _remaining(l)
+    if wait == 0: ret NET_TIMED_OUT
+    if core.download.download_check(d,p) != 0: ret NET_STALE
+    let peer = (&addresses.items[i].text[0]) as str
+    let remaining = addresses.count-i
+    let dial = (wait+remaining-1)/remaining
+    let opened = time.monotonic_ns()
+    l.stats.dials += 1
+    if d.protocol == NET_HTTPS:
+      tcp:int = 0
+      l.socket = tn_tls_connect_peer(name,peer,d.port,wait,dial,&tcp)
+      let elapsed = time.monotonic_ns()-opened
+      if tcp >= 0 && tcp <= elapsed:
+        l.stats.connect_ns += tcp
+        l.stats.handshake_ns += elapsed-tcp
+      // Only a failed TCP dial can advance to the next address.
+      if l.socket == -3:
+        if tls_last_error() == -2: failed = NET_TIMED_OUT
+        continue
+      if l.socket == -2: ret NET_UNAVAILABLE
+      if l.socket <= 0: ret _tls_failure(l)
+    else:
+      l.socket = net.transport.tcp_connect_timeout(peer,d.port,dial)
+      l.stats.connect_ns += time.monotonic_ns()-opened
+      if l.socket == -125: ret NET_CANCELLED
+      if l.socket == -2: failed = NET_TIMED_OUT
+      if l.socket < 0: continue
+    l.live = true
+    if d.protocol == NET_HTTP && net.transport.set_blocking(l.socket,0) != 0: ret NET_FAILED
+    break
+  if !l.live: ret failed
+  // Authenticate the original authority even when dialing a numeric peer.
+  let request = (&l.buffer[0]) as *char
+  let size = core.download.download_request(d,p,request,len(l.buffer))
+  if size < 0: ret size
+  sent:int = 0
+  while sent < size:
+    let ms = _remaining(l)
+    if ms == 0: ret NET_TIMED_OUT
+    if core.download.download_check(d,p) != 0: ret NET_STALE
+    n:int = 0
+    if d.protocol == NET_HTTPS:
+      n = tn_tls_io_timeout(l.socket,request+sent,size-sent,1,ms)
+      if n <= 0: ret _tls_failure(l)
+    else:
+      n = tn_net_send_ready(l.socket,request+sent,size-sent,ms)
+      if n == -125: ret NET_CANCELLED
+      if n == -2: ret NET_TIMED_OUT
+      if n <= 0: ret NET_FAILED
+    sent += n
+  ret FETCH_MORE
+
+unsafe fn _turn(l:*FetchLane,p:*NetPolicy,ctx:*char,write:fn(*char,int,*u8,int)->int) -> int:
+  if p == 0 || write == 0: ret NET_INVALID
+  if l.policy != p.identity(): ret NET_STALE
+  let d = &l.download
+  if core.download.download_check(d,p) != 0: ret NET_STALE
+  ms:int = _remaining(l)
+  if ms == 0: ret NET_TIMED_OUT
+  if !l.live: ret _open(l,p)
+  // A short receive quantum allows a second request to run even while a
+  // TLS record is incomplete. A receive timeout never becomes a clean EOF.
+  if ms > 4: ms = 4
+  n:int = 0
+  let buf = (&l.buffer[0]) as *char
+  if d.protocol == NET_HTTPS:
+    n = tn_tls_io_timeout(l.socket,buf,len(l.buffer),0,ms)
+    if n < 0:
+      let error = _tls_failure(l)
+      if error == NET_TIMED_OUT: ret FETCH_MORE
+      if error == NET_CANCELLED: ret error
+      if core.download.download_interrupt(d) == FETCH_CONNECT: ret FETCH_CONNECT
+      ret error
+  else:
+    n = tn_net_recv_ready(l.socket,buf,len(l.buffer),ms)
+    if n == -125: ret NET_CANCELLED
+    if n == -2: ret FETCH_MORE
+  if n <= 0: ret core.download.download_interrupt(d)
+  if _remaining(l) == 0: ret NET_TIMED_OUT
+  if l.stats.first_byte_ns < 0: l.stats.first_byte_ns = time.monotonic_ns()-l.start
+  ret core.download.download_feed(d,p,&l.buffer[0],n,ctx,write)
+
+unsafe fn _record(l:*FetchLane,result:int) -> int:
+  if result != FETCH_MORE: _close(l)
+  let d = &l.download
+  l.stats.bytes = d.bytes
+  l.stats.status = d.reply.status
+  l.stats.redirects = d.redirects
+  l.stats.retries = d.retries
+  if result == FETCH_CONNECT: ret FETCH_MORE
+  if result != FETCH_MORE:
+    l.stats.complete_ns = time.monotonic_ns()-l.start
+    l.stats.result = result
+  ret result
+
+unsafe fn _enqueue(l:*FetchLane,ticket:int,p:*NetPolicy,s:*FetchSpec,timeout_ms:int) -> int:
+  if l.ticket != 0: ret NET_FULL
+  let identity = net.connector.policy_identity(p)
+  if identity <= 0: ret identity
+  let started = time.monotonic_ns()
+  if started < 0 || started > 9223372036854775807-timeout_ms*1000000: ret NET_FAILED
+  let begin = core.download.download_begin(&l.download,p,s)
+  if begin < 0: ret begin
+  l.ticket = ticket
+  l.start = started
+  l.deadline = started+timeout_ms*1000000
+  l.policy = identity
+  l.stats = FetchStats{result:FETCH_MORE,first_byte_ns:-1}
+  ret l.ticket
+
+struct FetchSlots:
+  priv lanes:[FetchLane;2]
+  priv serial:int
+  priv next:int
+
+@scoped
+class FetchQueue:
+  priv slots:FetchSlots
+
+  // Completed requests occupy their lane until collected.
+  fn enqueue(self:*FetchQueue,p:*NetPolicy,s:*FetchSpec,bulk:bool,timeout_ms:int) -> int:
+    if timeout_ms <= 0 || timeout_ms > 2147483647: ret NET_INVALID
+    if self.slots.serial == 9223372036854775807: ret NET_FULL
+    index:int = 0
+    if bulk: index = 1
+    unsafe:
+      let result = _enqueue(&self.slots.lanes[index],self.slots.serial+1,p,s,timeout_ms)
+      if result > 0: self.slots.serial = result
+      ret result
+
+  // Give the next eligible request one slice, alternating when both run.
+  fn ready(self:*FetchQueue) -> int:
+    for i = 0; i < 2; i++:
+      let pos = (self.slots.next+i)%2
+      if self.slots.lanes[pos].ticket > 0 && self.slots.lanes[pos].stats.result == FETCH_MORE:
+        ret self.slots.lanes[pos].ticket
+    ret 0
+
+  fn _find(self:*FetchQueue,ticket:int) -> int:
+    if ticket <= 0: ret NET_STALE
+    for i = 0; i < 2; i++:
+      if self.slots.lanes[i].ticket == ticket: ret i
+    ret NET_STALE
+
+  // Supply the same staging sink for this ticket on each call. The queue
+  // never holds a caller pointer between turns. Do not re-enter from write.
+  fn step(self:*FetchQueue,p:*NetPolicy,ticket:int,ctx:*char,write:fn(*char,int,*u8,int)->int) -> int:
+    let i = self._find(ticket)
+    if i < 0: ret i
+    if self.slots.lanes[i].stats.result != FETCH_MORE: ret self.slots.lanes[i].stats.result
+    if ticket != self.ready(): ret NET_FULL
+    self.slots.next = 1-i
+    unsafe:
+      let result = _turn(&self.slots.lanes[i],p,ctx,write)
+      ret _record(&self.slots.lanes[i],result)
+
+  fn cancel(self:*FetchQueue,ticket:int) -> int:
+    let i = self._find(ticket)
+    if i < 0: ret i
+    if self.slots.lanes[i].stats.result != FETCH_MORE: ret self.slots.lanes[i].stats.result
+    unsafe: ret _record(&self.slots.lanes[i],NET_CANCELLED)
+
+  fn collect(self:*FetchQueue,ticket:int,stats:*FetchStats) -> int:
+    let i = self._find(ticket)
+    if i < 0: ret i
+    if stats == 0: ret NET_INVALID
+    unsafe: *stats = self.slots.lanes[i].stats
+    if self.slots.lanes[i].stats.result != FETCH_MORE: self.slots.lanes[i].ticket = 0
+    ret self.slots.lanes[i].stats.result
+
+  fn drop(self:*FetchQueue) -> void:
+    unsafe:
+      for i = 0; i < 2; i++: _close(&self.slots.lanes[i])
+
+fn open_queue() -> FetchQueue:
+  ret FetchQueue{slots:FetchSlots{}}

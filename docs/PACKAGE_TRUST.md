@@ -19,9 +19,13 @@ The gate covers:
 - source-template component checksums and local component installation.
 - generated package inventory documentation.
 
-The current project lock and registry cover all 69 dependencies in `tezz.mod`.
+The current project lock and registry cover all 74 dependencies in `tezz.mod`.
 The generator currently accepts up to 128 dependency entries per project; the
 release gate checks entries beyond the previous 16-entry registry limit.
+
+The [private TEZX profile](TEZX_T9_PACKAGES.md) adds separate checks for
+static library digests, exported types and signed TEZ2 packages. A package
+pin in the project lock grants no permission to install or run an app.
 
 ## Commands
 

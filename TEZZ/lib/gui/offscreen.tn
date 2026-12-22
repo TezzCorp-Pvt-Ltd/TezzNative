@@ -1,0 +1,105 @@
+// Hosted reference provider for gui.frames. The bitmap font is deterministic.
+// The caller owns an XRGB target and exclusive access to the drawing context.
+import "gui"
+import "gui.frames"
+
+fn _min(a:int,b:int) -> int:
+  if a < b: ret a
+  ret b
+
+fn _max(a:int,b:int) -> int:
+  if a > b: ret a
+  ret b
+
+// Provider styles: bit 0 checked, bit 1 focused, bit 2 accent button.
+// A progress item uses an integer percent in its caption.
+unsafe fn _draw(dst:*GuiSurface,p:*GuiFrameItem) -> int:
+  let text = (&p.text[0]) as str
+  let pad = p.font*3/4
+  let radius = p.font/2
+  inset:int = 1
+  border:int = 0x64788D
+  ink:int = 0x162F49
+  weight:int = 400
+  left:int = p.x
+  if (p.style & 2) != 0:
+    inset = _max(2,p.font/7)
+    border = 0x0052AE
+  if p.kind == GUI_FRAME_BUTTON || p.kind == GUI_FRAME_FIELD || p.kind == GUI_FRAME_LIST:
+    fill:int = 0xFFFFFF
+    left += pad
+    if p.kind == GUI_FRAME_BUTTON:
+      weight = 700
+      let width = gui.gui_surface_text_bounds(text,p.font,weight,0 as *int)
+      if width < 0: ret -1
+      left = p.x+_max(0,(p.w-width)/2)
+      if (p.style & 4) != 0:
+        fill = 0x006354
+        ink = 0xFFFFFF
+        if inset == 1: border = fill
+    gui.gui_round_rect(dst,p.x,p.y,p.w,p.h,border,radius)
+    if fill != 0xFFFFFF && inset > 1 && p.w > 2*inset && p.h > 2*inset:
+      gui.gui_round_rect(dst,p.x+inset,p.y+inset,p.w-2*inset,p.h-2*inset,0xFFFFFF,radius-inset)
+      inset += _max(1,p.font/12)
+    if p.w > 2*inset && p.h > 2*inset:
+      gui.gui_round_rect(dst,p.x+inset,p.y+inset,p.w-2*inset,p.h-2*inset,fill,radius-inset)
+  else if p.kind == GUI_FRAME_CHECK:
+    let side = p.font+4
+    let y = p.y+(p.h-side)/2
+    let x = p.x
+    left += side+pad
+    gui.gui_round_rect(dst,x,y,side,side,border,side/4)
+    gui.gui_round_rect(dst,x+inset,y+inset,side-2*inset,side-2*inset,0xFFFFFF,side/5)
+    if (p.style & 1) != 0:
+      gui.gui_round_rect(dst,x+inset+1,y+inset+1,side-2*inset-2,side-2*inset-2,0x006354,side/6)
+      let joint = x+side*9/20
+      let base = y+side*13/20
+      let pen = _max(2,p.font/7)
+      gui.gui_line(dst,x+side/4,y+side/2,joint,base,0xFFFFFF,pen)
+      gui.gui_line(dst,joint,base,x+side*7/10,y+side*7/20,0xFFFFFF,pen)
+  else if p.kind == GUI_FRAME_PROGRESS:
+    value:int = 0
+    for k = 0; k < 3; k++:
+      let digit = p.text[k] as int
+      if digit < 48 || digit > 57: break
+      value = value*10+digit-48
+    gui.gui_surface_fill(dst,p.x,p.y,p.w,p.h,0xDBE5ED)
+    gui.gui_surface_fill(dst,p.x,p.y,p.w*_min(value,100)/100,p.h,0x006354)
+    ret 0
+  else if p.kind == GUI_FRAME_LABEL && p.font >= 20:
+    weight = 700
+  if gui.gui_surface_text(dst,left,p.y+(p.h-p.font)/2,text,ink,p.font,weight) < 0: ret -1
+  ret 0
+
+// A region may expose content behind a removed or moved control. Replay
+// every intersecting item in paint order, clipping to BOTH rectangles.
+unsafe fn _region(s:*GuiRetainedSurface,dst:*GuiSurface,count:int,d:GuiDamage) -> int:
+  gui.gui_clip_set(dst,d.x,d.y,d.w,d.h)
+  if gui.gui_surface_fill(dst,d.x,d.y,d.w,d.h,0xF0F6FA) < 0: ret -1
+  let p = GuiFrameItem{}
+  for i = 0; i < count; i++:
+    if gui.frames.read(s,i,&p) != 0: ret -1
+    let x = _max(d.x,p.x)
+    let y = _max(d.y,p.y)
+    let w = _min(d.x+d.w,p.x+p.w)-x
+    let h = _min(d.y+d.h,p.y+p.h)-y
+    if w <= 0 || h <= 0: continue
+    gui.gui_clip_set(dst,x,y,w,h)
+    if _draw(dst,&p) < 0: ret -1
+  ret 0
+
+// Use full=true for a new, replaced or lost backing buffer. Partial mode
+// assumes it contains the last presented image from this surface.
+unsafe fn paint(s:*GuiRetainedSurface,dst:*GuiSurface,capacity:int,full:bool) -> int:
+  if dst == 0 || dst.addr == 0 || dst.bpp != 32 || (dst.addr as int)%4 != 0: ret GUI_FRAME_INVALID
+  if !gui.frames.matches(s,dst.width,dst.height): ret GUI_FRAME_STALE
+  if dst.pitch < dst.width*4 || dst.pitch%4 != 0 || dst.pitch > 2147483647: ret GUI_FRAME_INVALID
+  if capacity < dst.pitch*dst.height: ret GUI_FRAME_LIMIT
+  let saved = gui.gui_clip_save()
+  defer gui.gui_clip_restore(saved)
+  let info = gui.frames.stats(s)
+  if full:
+    ret _region(s,dst,info.count,GuiDamage{w:dst.width,h:dst.height})
+  for i = 0; i < info.regions; i++:
+    if _region(s,dst,info.count,gui.frames.dirty(s,i)) != 0: ret GUI_FRAME_INVALID
+  ret 0

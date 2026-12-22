@@ -1,0 +1,56 @@
+import "core.processes"
+
+// A disposable child consumes stdin, emits separate stdout and stderr,
+// and returns only after the input stream reaches EOF.
+fn echo(host:*ProcessHost, child:ProcessLaunch) -> int:
+  let input = host.read(child.pid,child.stdin,32)
+  if input.count < 0: ret input.count
+  if input.count > 0: ret host.write(child.pid,child.stdout,input)
+  if host.write(child.pid,child.stderr,core.processes.packet("done",4)) != 4: ret -99
+  ret host.finish(child.pid,child.pid,PROC_EXITED,42)
+
+fn main() -> int:
+  let host = core.processes.open_host()
+  let spec = ProcessSpec{image:core.processes.packet("local.echo",10),role:PROC_APP}
+  let app = host.launch(PROC_HOST,spec)
+  unsafe:
+    if echo(&host,app) != PROC_AGAIN: ret 1
+  let value = core.processes.packet("abcdefghijklmnopqrstuvwx",24)
+  if host.write(PROC_HOST,app.stdin,value) != 24: ret 2
+  if host.write(PROC_HOST,app.stdin,value) != 8: ret 3
+  if host.write(PROC_HOST,app.stdin,value) != PROC_AGAIN: ret 4
+  if host.read(PROC_HOST,app.stdin,1).count != PROC_DENIED: ret 5
+  if host.write(app.pid,app.stdin,value) != PROC_DENIED: ret 6
+  if host.read(app.pid,app.stdin,-1).count != PROC_INVALID: ret 7
+  let short = host.read(app.pid,app.stdin,4)
+  if short.count != 4 || short.data[3] != 100 as u8: ret 8
+  // Wrap the ring and close the writer with bytes still pending.
+  if host.write(PROC_HOST,app.stdin,value) != 4: ret 9
+  if host.close_pipe(PROC_HOST,app.stdin) != 0: ret 10
+  if host.write(0,app.stdin,value) != PROC_DENIED: ret 11
+  unsafe:
+    if echo(&host,app) != 32 || echo(&host,app) != 0: ret 12
+  let out = host.read(PROC_HOST,app.stdout,4096)
+  if out.count != 32 || out.data[0] != 101 as u8 || out.data[31] != 100 as u8: ret 13
+  if host.read(PROC_HOST,app.stdout,1).count != 0: ret 14
+  let diagnostic = host.read(PROC_HOST,app.stderr,4)
+  if diagnostic.count != 4 || diagnostic.data[3] != 101 as u8: ret 15
+  if host.reap(PROC_HOST,app.pid).code != 42: ret 16
+  if host.read(PROC_HOST,app.stdout,1).count != PROC_STALE: ret 17
+
+  let producer = host.launch(PROC_HOST,spec).pid
+  let consumer = host.launch(PROC_HOST,spec).pid
+  if host.pipe(PROC_HOST,app.pid,consumer) != PROC_STALE: ret 18
+  let link = host.pipe(PROC_HOST,producer,consumer)
+  if link <= 0 || host.close_pipe(PROC_HOST,link) != PROC_DENIED: ret 19
+  if host.write(producer,link,value) != 24: ret 20
+  if host.finish(PROC_HOST,producer,PROC_FAILED,12) != 0: ret 21
+  if host.reap(PROC_HOST,producer).state != PROC_FAILED: ret 22
+  if host.read(consumer,link,32).count != 24 || host.read(consumer,link,32).count != 0: ret 23
+  if host.close_pipe(consumer,link) != 0: ret 24
+  if host.write(producer,link,value) != PROC_STALE: ret 25
+  let reverse = host.pipe(PROC_HOST,PROC_HOST,consumer)
+  if host.finish(PROC_HOST,consumer,PROC_CANCELLED,0) != 0: ret 26
+  if host.write(PROC_HOST,reverse,value) != PROC_BROKEN_PIPE: ret 27
+  if host.close_pipe(PROC_HOST,reverse) != 0: ret 28
+  ret 42

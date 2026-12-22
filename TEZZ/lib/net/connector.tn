@@ -1,0 +1,207 @@
+// Hosted provider. No imports from this file belong in a TEZX program.
+import "core.endpoints"
+import "core.atomic"
+import "net.transport"
+import "time"
+
+extern fn tn_net_recv_ready(sock:int,buffer:*char,length:int,timeout_ms:int) -> int
+extern fn tn_net_send_ready(sock:int,buffer:*char,length:int,timeout_ms:int) -> int
+
+static let _serial:int
+
+fn _issue() -> int:
+  unsafe:
+    while true:
+      let current = core.atomic.load(&_serial)
+      if result_is_err(current): ret NET_FAILED
+      let old = result_value(current)
+      if old == 9223372036854775807: ret NET_FULL
+      let result = core.atomic.compare_exchange(&_serial,old,old+1)
+      if result_is_err(result): ret NET_FAILED
+      if result_value(result) == old: ret old+1
+  ret NET_FAILED
+
+unsafe fn policy_identity(p:*NetPolicy) -> int:
+  if p == 0: ret NET_INVALID
+  ret p.identify(_issue)
+
+struct NetAnswers:
+  count:int
+  items:[NetEndpoint;8]
+
+// getaddrinfo may enumerate each IP more than once for different socket
+// types. Compare the binary addresses so spelling cannot consume slots.
+unsafe fn _remember(dst:*NetAnswers,endpoint:*NetEndpoint) -> void:
+  if dst.count >= len(dst.items): ret
+  for i = 0; i < dst.count; i++:
+    if dst.items[i].family != endpoint.family: continue
+    same:bool = true
+    for j = 0; j < len(endpoint.address); j++:
+      if dst.items[i].address[j] != endpoint.address[j]:
+        same = false
+        break
+    if same: ret
+  dst.items[dst.count] = *endpoint
+  dst.count += 1
+
+// Accept only numeric results in resolver order, never another hostname.
+unsafe fn _resolve_host(family:int,host:str,port:int,dst:*NetAnswers) -> int:
+  if family != NET_DNS:
+    let result = core.endpoints.numeric_endpoint(host,port,&dst.items[0])
+    if result == 0: dst.count = 1
+    ret result
+  let answers = net.transport.resolve(host,port)
+  if answers == 0: ret NET_LOOKUP
+  defer free(answers)
+  candidate:[char;46]
+  size:int = 0
+  for i = 0; i < 4096; i++:
+    let b = answers[i]
+    if b == 10 as char || b == 0 as char:
+      if size > 0 && size < len(candidate):
+        candidate[size] = 0 as char
+        let endpoint = NetEndpoint{}
+        if core.endpoints.numeric_endpoint((&candidate[0]) as str,port,&endpoint) == 0:
+          _remember(dst,&endpoint)
+          if dst.count == len(dst.items): break
+      if b == 0 as char: break
+      size = 0
+    else if size < len(candidate):
+      candidate[size] = b
+      size += 1
+  if dst.count == 0: ret NET_LOOKUP
+  ret 0
+
+// Caller keeps policy, host and path live and stable for the operation.
+// Bind one answer set per lookup. Recheck the original hostname grant
+// before each dial, preserving that hostname for TLS and HTTP.
+unsafe fn resolve_all(p:*NetPolicy,who:int,token:int,protocol:int,host:str,port:int,path:str,redirect:bool,dst:*NetAnswers) -> int:
+  if dst == 0 || p == 0: ret NET_INVALID
+  let family = p.resolution(who,token,protocol,host,port,path,redirect)
+  if family < 0: ret family
+  let answers = NetAnswers{}
+  let found = _resolve_host(family,host,port,&answers)
+  if found < 0: ret found
+  let current = p.check(who,token,protocol,host,port,path,redirect)
+  if current < 0: ret current
+  *dst = answers
+  ret 0
+
+unsafe fn resolve_endpoint(p:*NetPolicy,who:int,token:int,protocol:int,host:str,port:int,path:str,redirect:bool,dst:*NetEndpoint) -> int:
+  if dst == 0: ret NET_INVALID
+  let answers = NetAnswers{}
+  let found = resolve_all(p,who,token,protocol,host,port,path,redirect,&answers)
+  if found < 0: ret found
+  *dst = answers.items[0]
+  ret 0
+
+fn _transfer_status(n:int) -> int:
+  if n == -125: ret NET_CANCELLED
+  if n == -2: ret NET_TIMED_OUT
+  if n < 0: ret NET_FAILED
+  ret n
+
+// Connected, single-owner sockets. Supply the same policy that opened the
+// peer on each operation. Handles never escape and cleanup is idempotent.
+@scoped
+class NetPeer:
+  priv socket:int
+  priv policy_id:int
+  priv owner:int
+  priv token:int
+  priv protocol:int
+  priv cancelled:bool
+
+  fn close(self:*NetPeer) -> void:
+    if self.socket >= 0:
+      net.transport.close(self.socket)
+      self.socket = -1
+
+  fn drop(self:*NetPeer) -> void:
+    self.close()
+
+  fn cancel(self:*NetPeer) -> void:
+    self.cancelled = true
+    self.close()
+
+  fn _authorize(self:*NetPeer,p:*NetPolicy,who:int,n:int,timeout_ms:int) -> int:
+    if self.cancelled: ret NET_CANCELLED
+    if self.socket < 0: ret NET_STALE
+    if p == 0 || n <= 0 || n > 65536 || timeout_ms <= 0 || timeout_ms > 2147483647: ret NET_INVALID
+    if self.owner != who || self.policy_id != p.identity(): ret NET_DENIED
+    if !p.hosted() || !p.active(who,self.token,self.protocol):
+      self.close()
+      ret NET_STALE
+    ret 0
+
+// Caller supplies n readable bytes. TCP may send a prefix. UDP is one
+// whole datagram per call. No internal queue or unbounded retry loop.
+unsafe fn peer_send(peer:*NetPeer,p:*NetPolicy,who:int,buf:*char,n:int,timeout_ms:int) -> int:
+  if peer == 0 || buf == 0: ret NET_INVALID
+  let allowed = peer._authorize(p,who,n,timeout_ms)
+  if allowed < 0: ret allowed
+  if peer.protocol == NET_UDP && n > 65507: ret NET_INVALID
+  let sent = _transfer_status(tn_net_send_ready(peer.socket,buf,n,timeout_ms))
+  if sent == NET_CANCELLED: peer.cancel()
+  if sent >= 0 && peer.protocol == NET_UDP && sent != n: ret NET_FAILED
+  ret sent
+
+// Caller supplies capacity writable bytes. A full-size UDP buffer avoids
+// platform-dependent truncation. Zero on TCP means end of stream.
+unsafe fn peer_receive(peer:*NetPeer,p:*NetPolicy,who:int,buf:*char,capacity:int,timeout_ms:int) -> int:
+  if peer == 0 || buf == 0: ret NET_INVALID
+  let allowed = peer._authorize(p,who,capacity,timeout_ms)
+  if allowed < 0: ret allowed
+  if peer.protocol == NET_UDP && capacity < 65535: ret NET_INVALID
+  let count = _transfer_status(tn_net_recv_ready(peer.socket,buf,capacity,timeout_ms))
+  if count == NET_CANCELLED: peer.cancel()
+  ret count
+
+// The resolver has the platform's own deadline. Charge its elapsed time
+// against the dial budget and never dial a late result.
+unsafe fn open_peer(p:*NetPolicy,who:int,token:int,protocol:int,host:str,port:int,timeout_ms:int) -> Result<NetPeer,int>:
+  if protocol != NET_TCP && protocol != NET_UDP: ret Err<NetPeer,int>(NET_DENIED)
+  if timeout_ms <= 0 || timeout_ms > 2147483647: ret Err<NetPeer,int>(NET_INVALID)
+  let id = policy_identity(p)
+  if id <= 0: ret Err<NetPeer,int>(id)
+  let start = time.monotonic_ns()
+  if start < 0: ret Err<NetPeer,int>(NET_FAILED)
+  let answers = NetAnswers{}
+  let found = resolve_all(p,who,token,protocol,host,port,"",false,&answers)
+  if found < 0: ret Err<NetPeer,int>(found)
+  sock:int = -1
+  failure:int = NET_FAILED
+  for i = 0; i < answers.count; i++:
+    let check = p.check(who,token,protocol,host,port,"",false)
+    if check < 0: ret Err<NetPeer,int>(check)
+    let now = time.monotonic_ns()
+    if now < start: ret Err<NetPeer,int>(NET_FAILED)
+    let left = timeout_ms-(now-start)/1000000
+    if left <= 0: ret Err<NetPeer,int>(NET_TIMED_OUT)
+    let address = (&answers.items[i].text[0]) as str
+    if protocol == NET_TCP:
+      // Reserve part of the remaining budget for each fallback address.
+      budget:int = left/(answers.count-i)
+      if budget < 1: budget = 1
+      sock = net.transport.tcp_connect_timeout(address,port,budget)
+    else if answers.items[i].family == NET_IPV6:
+      sock = net.transport.udp_connect6(address,port)
+    else:
+      sock = net.transport.udp_connect(address,port)
+    if sock == -125: ret Err<NetPeer,int>(NET_CANCELLED)
+    if sock == -2: failure = NET_TIMED_OUT
+    let end = time.monotonic_ns()
+    if end < now || (end-start)/1000000 >= timeout_ms:
+      if sock >= 0: net.transport.close(sock)
+      if end < now: ret Err<NetPeer,int>(NET_FAILED)
+      ret Err<NetPeer,int>(NET_TIMED_OUT)
+    if sock >= 0 || protocol == NET_UDP: break
+  if sock < 0: ret Err<NetPeer,int>(failure)
+  let current = p.check(who,token,protocol,host,port,"",false)
+  if current < 0:
+    net.transport.close(sock)
+    ret Err<NetPeer,int>(current)
+  if net.transport.set_blocking(sock,0) != 0:
+    net.transport.close(sock)
+    ret Err<NetPeer,int>(NET_FAILED)
+  ret Ok<NetPeer,int>(NetPeer{socket:sock,policy_id:id,owner:who,token:token,protocol:protocol,cancelled:false})

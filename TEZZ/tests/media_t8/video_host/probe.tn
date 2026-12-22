@@ -1,0 +1,73 @@
+// Host fixture. The two portable modules own no file handles or heap data.
+import "media.video"
+import "media.videotime"
+import "time"
+
+unsafe fn convert(input:*char,bytes:int,rgba:*char,y4m:*char,pcm:*char,selected:*char) -> int:
+  header:[u8;256]
+  let copied = fread((&header[0]) as *char,1,256,input)
+  let stream = VideoStream{}
+  if media.video.demux(&stream,&header[0],copied,bytes) != 0: ret 3
+  let format = media.video.format(stream)
+  let frames = media.video.frames(stream)
+  let packet_bytes = media.video.packet_size(stream)
+  let rgb_bytes = format.width*format.height*4
+  let packet = malloc(packet_bytes)
+  if packet == 0: ret 4
+  defer free(packet)
+  let rgb = malloc(rgb_bytes)
+  if rgb == 0: ret 5
+  defer free(rgb)
+  let header_size = media.video.export_header(format,&header[0],256)
+  if header_size <= 0 || fwrite((&header[0]) as *char,1,header_size,y4m) != header_size: ret 6
+  decode_ns:int = 0
+  encode_ns:int = 0
+  for i = 0; i < frames; i++:
+    if fseek(input,media.video.offset(stream,i),0) != 0: ret 7
+    if fread(packet,1,packet_bytes,input) != packet_bytes: ret 8
+    let start = time.monotonic_ns()
+    if media.video.decode_frame(stream,packet as *u8,packet_bytes,rgb as *u32,rgb_bytes,format.width*4) != 0: ret 9
+    let mid = time.monotonic_ns()
+    if media.video.export_frame(format,rgb as *u32,rgb_bytes,format.width*4,packet as *u8,packet_bytes) != packet_bytes: ret 10
+    decode_ns += mid-start
+    encode_ns += time.monotonic_ns()-mid
+    if fwrite(rgb,1,rgb_bytes,rgba) != rgb_bytes: ret 11
+    if fwrite(packet,1,packet_bytes,y4m) != packet_bytes: ret 12
+
+  // Reverse the PCM slices by frame time so a missing or incorrect
+  // boundary changes the exported order. The synthetic input is 48 kHz.
+  for j = frames; j > 0; j--:
+    let target = media.video.time_us(stream,j)-1
+    let i = media.video.seek(stream,target)
+    if i != j-1: ret 13
+    let first = media.videotime.audio_index(media.video.time_us(stream,i),48000)
+    let last = media.videotime.audio_index(media.video.time_us(stream,i+1),48000)
+    let n = 4*(last-first)
+    audio:[u8;8192]
+    if n < 1 || n > len(audio) || fseek(pcm,first*4,0) != 0: ret 14
+    if fread((&audio[0]) as *char,1,n,pcm) != n || fwrite((&audio[0]) as *char,1,n,selected) != n: ret 15
+  say decode_ns
+  say encode_ns
+  ret 0
+
+fn main() -> int:
+  unsafe:
+    let input = fopen("input.y4m","rb")
+    if input == 0: ret 1
+    defer fclose(input)
+    let pcm = fopen("stereo.pcm","rb")
+    if pcm == 0: ret 1
+    defer fclose(pcm)
+    let selected = fopen("ordered.pcm","wb")
+    if selected == 0: ret 1
+    defer fclose(selected)
+    let rgba = fopen("decoded.xrgb","wb")
+    if rgba == 0: ret 1
+    defer fclose(rgba)
+    let y4m = fopen("exported.y4m","wb")
+    if y4m == 0: ret 1
+    defer fclose(y4m)
+    if fseek(input,0,2) != 0: ret 2
+    let bytes = ftell(input)
+    if fseek(input,0,0) != 0: ret 2
+    ret convert(input,bytes,rgba,y4m,pcm,selected)

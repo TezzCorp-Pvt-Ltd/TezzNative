@@ -1,0 +1,65 @@
+import "core.download"
+
+static let reply:Download
+static let req:[char;1280]
+static let calls:int
+
+fn sink(ctx:*char,pos:int,buf:*u8,n:int) -> int:
+  calls += 1
+  ret n
+
+unsafe fn read_reply(p:*NetPolicy,wire:str) -> int:
+  ret core.download.download_feed(&reply,p,wire as *u8,len(wire),0 as *char,sink)
+
+unsafe fn start(p:*NetPolicy,s:*FetchSpec) -> bool:
+  if core.download.download_begin(&reply,p,s) != FETCH_CONNECT: ret false
+  if core.download.download_request(&reply,p,&req[0],1) != FETCH_LIMIT: ret false
+  ret core.download.download_request(&reply,p,&req[0],len(req)) > 0
+
+unsafe fn blocked(p:*NetPolicy,s:*FetchSpec,wire:str) -> bool:
+  if !start(p,s) || read_reply(p,wire) != FETCH_REDIRECT: ret false
+  if reply.bytes != 0 || reply.redirects != 0 || calls != 0: ret false
+  ret read_reply(p,"anything") == FETCH_REDIRECT && core.download.download_interrupt(&reply) == FETCH_REDIRECT
+
+fn main() -> int:
+  unsafe:
+    let p = core.endpoints.open_policy(NET_HOSTED)
+    let first = p.grant(7,NET_HTTPS,"site.test",443,"/a")
+    let second = p.grant(7,NET_HTTPS,"site.test",443,"/b")
+    let other = p.grant(8,NET_HTTPS,"site.test",443,"/b")
+    let spec = FetchSpec{owner:7,token:first,protocol:NET_HTTPS,host:"site.test",port:443,path:"/a",max_bytes:2}
+    let b = "HTTP/1.1 302 Found\r\nLocation: /b\r\nContent-Length: 4\r\n\r\nskip"
+    if !blocked(&p,&spec,b): ret 1
+    spec.redirect_token = other
+    if !blocked(&p,&spec,b): ret 2
+    spec.redirect_token = second
+    if !blocked(&p,&spec,"HTTP/1.1 301 Moved\r\nLocation: /c\r\n\r\n"): ret 3
+    if !blocked(&p,&spec,"HTTP/1.1 303 See Other\r\nLocation: //site.test/b\r\n\r\n"): ret 4
+    if !blocked(&p,&spec,"HTTP/1.1 307 Redirect\r\nLocation: http://site.test/b\r\n\r\n"): ret 5
+    if !blocked(&p,&spec,"HTTP/1.1 308 Redirect\r\nLocation: https://other.test/b\r\n\r\n"): ret 6
+    if !blocked(&p,&spec,"HTTP/1.1 302 Found\r\n\r\n"): ret 7
+    if !start(&p,&spec): ret 8
+    if read_reply(&p,"HTTP/1.1 308 Permanent Redirect\r\nLocation: https://site.test/b\r\n\r\n") != FETCH_CONNECT: ret 9
+    if reply.redirects != 1 || reply.token != second: ret 10
+    let target = "GET /b HTTP/1.1\r\nHost: site.test\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+    if core.download.download_request(&reply,&p,&req[0],len(req)) != len(target): ret 11
+    for i = 0; i < len(target); i++:
+      if req[i] != target[i]: ret 12
+    let a = "HTTP/1.1 307 Redirect\r\nLocation: /a\r\n\r\n"
+    if read_reply(&p,a) != FETCH_CONNECT || reply.token != first: ret 13
+    if core.download.download_request(&reply,&p,&req[0],len(req)) <= 0: ret 14
+    if read_reply(&p,b) != FETCH_CONNECT || reply.token != second: ret 15
+    if core.download.download_request(&reply,&p,&req[0],len(req)) <= 0: ret 16
+    if read_reply(&p,a) != FETCH_REDIRECT || reply.redirects != 3 || calls != 0: ret 17
+    if !start(&p,&spec) || read_reply(&p,b) != FETCH_CONNECT: ret 18
+    if p.revoke(7,second) != 0: ret 19
+    if core.download.download_request(&reply,&p,&req[0],len(req)) != NET_STALE: ret 20
+    if !blocked(&p,&spec,b): ret 21
+    if !start(&p,&spec) || p.revoke(7,first) != 0: ret 22
+    if read_reply(&p,"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx") != NET_STALE || calls != 0: ret 23
+    spec.token = p.grant(7,NET_HTTPS,"site.test",443,"/a")
+    spec.redirect_token = p.grant(7,NET_HTTPS,"site.test",443,"/b")
+    if !start(&p,&spec) || read_reply(&p,b) != FETCH_CONNECT: ret 24
+    if p.revoke(7,spec.token) != 0: ret 25
+    if core.download.download_request(&reply,&p,&req[0],len(req)) != NET_STALE: ret 26
+  ret 42

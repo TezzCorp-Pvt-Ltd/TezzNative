@@ -1,0 +1,280 @@
+// Single-owner, single-line editor for a GUI provider without heap imports.
+// Start with GuiTextEditor{}. Public selection coordinates are logical
+// extended grapheme indices. Use select to change them.
+import "core.text"
+import "str.grapheme"
+import "str.utf8"
+
+enum GuiTextError:
+  GUI_TEXT_INVALID = -1
+  GUI_TEXT_LIMIT = -2
+  GUI_TEXT_CLIPBOARD = -3
+  GUI_TEXT_LAYOUT = -4
+
+struct GuiTextLine:
+  priv data:[char;513]
+  priv bytes:int
+  priv clusters:int
+  priv anchor:int
+  priv caret:int
+
+struct GuiTextEditor:
+  anchor:int
+  caret:int
+  priv slot:int
+  priv past:int
+  priv future:int
+  priv lines:[GuiTextLine;5]
+  priv composing:bool
+  priv preview:GuiTextLine
+
+// Both strings are borrowed until the next mutation. Only display includes
+// pending IME input. Keep the committed value for submission and clipboard.
+unsafe fn value(e:*GuiTextEditor) -> str:
+  if e == 0: ret 0 as str
+  ret (&e.lines[e.slot].data[0]) as str
+
+unsafe fn display(e:*GuiTextEditor) -> str:
+  if e != 0 && e.composing: ret (&e.preview.data[0]) as str
+  ret value(e)
+
+unsafe fn display_caret(e:*GuiTextEditor) -> int:
+  if e == 0: ret GUI_TEXT_INVALID
+  if e.composing: ret e.preview.caret
+  ret e.caret
+
+unsafe fn cancel(e:*GuiTextEditor) -> int:
+  if e == 0: ret GUI_TEXT_INVALID
+  if !e.composing: ret 0
+  e.composing = false
+  ret 1
+
+unsafe fn select(e:*GuiTextEditor, anchor:int, caret:int) -> int:
+  if e == 0 || anchor < 0 || caret < 0: ret GUI_TEXT_INVALID
+  let count = e.lines[e.slot].clusters
+  if anchor > count || caret > count: ret GUI_TEXT_INVALID
+  cancel(e)
+  e.anchor = anchor
+  e.caret = caret
+  ret 0
+
+// Match the retained field's single-line policy, including C1 controls.
+unsafe fn _single_line(input:CoreText) -> bool:
+  if input.data == 0: ret false
+  pos:int = 0
+  while pos < input.bytes:
+    let scalar = str.utf8.decode((input.data as *char + pos) as str, input.bytes - pos)
+    let code = scalar.value
+    if code < 32 || (code >= 127 && code <= 159) || code == 8232 || code == 8233: ret false
+    pos += scalar.size
+  ret true
+
+unsafe fn _save(e:*GuiTextEditor) -> int:
+  e.lines[e.slot].anchor = e.anchor
+  e.lines[e.slot].caret = e.caret
+  ret 0
+
+unsafe fn _restore(e:*GuiTextEditor, slot:int) -> int:
+  e.slot = slot
+  e.anchor = e.lines[slot].anchor
+  e.caret = e.lines[slot].caret
+  e.composing = false
+  ret 1
+
+unsafe fn undo(e:*GuiTextEditor) -> int:
+  if e == 0: ret GUI_TEXT_INVALID
+  if e.past == 0: ret cancel(e)
+  _save(e)
+  e.past -= 1
+  e.future += 1
+  ret _restore(e, (e.slot + len(e.lines) - 1) % len(e.lines))
+
+unsafe fn redo(e:*GuiTextEditor) -> int:
+  if e == 0: ret GUI_TEXT_INVALID
+  if e.future == 0: ret cancel(e)
+  _save(e)
+  e.future -= 1
+  e.past += 1
+  ret _restore(e, (e.slot + 1) % len(e.lines))
+
+// Resolve both ends before writing, then build a complete line in scratch
+// storage. The insertion may alias the current line or composition.
+unsafe fn _replace(e:*GuiTextEditor, a:int, b:int, insert:CoreText, preview:bool, cursor:int) -> int:
+  if !_single_line(insert): ret GUI_TEXT_INVALID
+  let current = &e.lines[e.slot]
+  if a < 0 || b < 0 || a > current.clusters || b > current.clusters: ret GUI_TEXT_INVALID
+  let old = core.text.view(value(e), current.bytes)
+  left:int = core.text.slice(old, 0, a).bytes
+  right:int = core.text.slice(old, 0, b).bytes
+  if left > right:
+    let end = left
+    left = right
+    right = end
+  let size = left + insert.bytes + current.bytes - right
+  if size >= len(current.data): ret GUI_TEXT_LIMIT
+  target:int = left + insert.bytes
+  if preview:
+    let prefix = core.text.slice(insert, 0, cursor)
+    if prefix.data == 0: ret GUI_TEXT_INVALID
+    // A provider ends composition with an empty preedit. Preserve any
+    // original selection until a committed edit explicitly replaces it.
+    if insert.bytes == 0: ret cancel(e)
+    target = left + prefix.bytes
+  let line = GuiTextLine{}
+  line.bytes = size
+  for i = 0; i < left; i++:
+    line.data[i] = current.data[i]
+  for j = 0; j < insert.bytes; j++:
+    line.data[left+j] = insert.data[j]
+  for k = right; k < current.bytes; k++:
+    line.data[left+insert.bytes+k-right] = current.data[k]
+  line.data[size] = 0 as char
+  // Splicing can merge clusters on either side. Move to the first real
+  // boundary at or beyond the insertion point, even for an IME preview.
+  let result = (&line.data[0]) as str
+  offset:int = 0
+  while offset < size:
+    if offset < target: line.caret += 1
+    offset = str.grapheme.next(result, size, offset)
+    if offset < 0: ret GUI_TEXT_INVALID
+    line.clusters += 1
+  line.anchor = line.caret
+  if preview:
+    e.preview = line
+    e.composing = true
+    ret 1
+  if core.text.equal(old, core.text.view(result, size)):
+    select(e, line.caret, line.caret)
+    ret 0
+  _save(e)
+  let next = (e.slot + 1) % len(e.lines)
+  e.lines[next] = line
+  if e.past < len(e.lines) - 1: e.past += 1
+  e.future = 0
+  ret _restore(e, next)
+
+// Preedit and commit replace the original selection. Any rejected edit
+// preserves the previous preview, selection, text and history.
+unsafe fn preedit(e:*GuiTextEditor, text:str, cursor:int) -> int:
+  if e == 0: ret GUI_TEXT_INVALID
+  ret _replace(e, e.anchor, e.caret, core.text.terminated(text, 513), true, cursor)
+
+unsafe fn commit(e:*GuiTextEditor, text:str) -> int:
+  if e == 0: ret GUI_TEXT_INVALID
+  ret _replace(e, e.anchor, e.caret, core.text.terminated(text, 513), false, 0)
+
+unsafe fn erase(e:*GuiTextEditor, backward:bool) -> int:
+  if e == 0: ret GUI_TEXT_INVALID
+  if e.composing: ret cancel(e)
+  other:int = e.anchor
+  if e.anchor == e.caret:
+    if backward:
+      if other == 0: ret 0
+      other -= 1
+    else:
+      if other == e.lines[e.slot].clusters: ret 0
+      other += 1
+  ret _replace(e, other, e.caret, core.text.view("", 0), false, 0)
+
+// The synchronous provider copies the borrowed span before returning zero.
+// The span may have text after it. The provider must not reenter the editor.
+unsafe fn copy(e:*GuiTextEditor, cut:bool, write:fn(str,int,*char)->int, context:*char) -> int:
+  if e == 0 || write == 0 || e.composing: ret GUI_TEXT_INVALID
+  if e.anchor == e.caret: ret 0
+  let current = core.text.view(value(e), e.lines[e.slot].bytes)
+  selected:CoreText = core.text.slice(current, e.anchor, e.caret)
+  if e.anchor > e.caret: selected = core.text.slice(current, e.caret, e.anchor)
+  if selected.data == 0: ret GUI_TEXT_INVALID
+  if write(selected.data, selected.bytes, context) != 0: ret GUI_TEXT_CLIPBOARD
+  if cut: ret erase(e, false)
+  ret 1
+
+// An external clipboard supplies an explicit readable span, without a NUL.
+unsafe fn paste(e:*GuiTextEditor, text:str, bytes:int) -> int:
+  if e == 0 || text == 0 || bytes < 0 || e.composing: ret GUI_TEXT_INVALID
+  if bytes > 512: ret GUI_TEXT_LIMIT
+  if bytes == 0: ret 0
+  ret _replace(e, e.anchor, e.caret, core.text.view(text, bytes), false, 0)
+
+// Preserve both affinities at direction changes. The following cluster's
+// leading edge and the preceding cluster's trailing edge can be far apart.
+struct GuiTextLayout:
+  offsets:[u16;513]
+  edges:[i32;1026]
+  clusters:int
+  advance:int
+
+struct GuiTextSpan:
+  left:int
+  right:int
+  rtl:bool
+
+// The hook matches GuiSurfaceFont.edges. It shapes the complete UTF-8 run,
+// handling font fallback, ligatures and bidi together. It reads the offsets
+// and writes two pixel positions per offset, returning the line advance.
+// A negative cluster count marks a failed layout. Never reuse stale geometry.
+unsafe fn shape(layout:*GuiTextLayout, text:str, size:int, weight:int, family:str, edges:fn(str,int,int,str,*u16,int,*i32,*char)->int, context:*char) -> int:
+  if layout == 0: ret GUI_TEXT_INVALID
+  layout.clusters = -1
+  layout.advance = 0
+  if size < 1 || size > 512 || weight < 100 || weight > 900: ret GUI_TEXT_INVALID
+  let line = core.text.terminated(text, 513)
+  if !_single_line(line): ret GUI_TEXT_INVALID
+  layout.offsets[0] = 0
+  offset:int = 0
+  count:int = 1
+  while offset < line.bytes:
+    offset = str.grapheme.next(text, line.bytes, offset)
+    if offset < 0: ret GUI_TEXT_INVALID
+    layout.offsets[count] = offset as u16
+    count += 1
+  width:int = 0
+  if count > 1:
+    if edges == 0: ret GUI_TEXT_LAYOUT
+    for i = 0; i < count*2; i++:
+      layout.edges[i] = -1 as i32
+    width = edges(text, size, weight, family, &layout.offsets[0], count, &layout.edges[0], context)
+    if width < 0 || width > 2147483647: ret GUI_TEXT_LAYOUT
+    for j = 0; j < count*2; j++:
+      if layout.edges[j] < 0 || layout.edges[j] > width: ret GUI_TEXT_LAYOUT
+  else:
+    layout.edges[0] = 0
+    layout.edges[1] = 0
+  layout.clusters = count - 1
+  layout.advance = width
+  ret width
+
+// Highlight each selected logical cluster separately. The resulting
+// rectangles need not be adjacent in visual order.
+unsafe fn span(layout:*GuiTextLayout, cluster:int) -> GuiTextSpan:
+  if layout == 0 || cluster < 0 || cluster >= layout.clusters || cluster >= 512:
+    ret GuiTextSpan{left:-1,right:-1}
+  let lead = layout.edges[cluster*2] as int
+  let trail = layout.edges[cluster*2+3] as int
+  if lead > trail: ret GuiTextSpan{left:trail,right:lead,rtl:true}
+  ret GuiTextSpan{left:lead,right:trail}
+
+// Return a logical caret index. Resolve ties at direction changes using
+// the cluster under the pointer, then the closest edge in a gap.
+unsafe fn hit(layout:*GuiTextLayout, x:int) -> int:
+  if layout == 0 || layout.clusters < 0 || layout.clusters > 512: ret GUI_TEXT_INVALID
+  pos:int = x
+  if pos < 0: pos = 0
+  if pos > layout.advance: pos = layout.advance
+  best:int = 0
+  distance:int = 2147483648
+  for i = 0; i < layout.clusters; i++:
+    let box = span(layout, i)
+    left:int = pos - box.left
+    right:int = box.right - pos
+    inside:bool = left >= 0 && right > 0
+    if left < 0: left = 0 - left
+    if right < 0: right = 0 - right
+    index:int = i
+    if (left > right) != box.rtl: index += 1
+    if inside: ret index
+    if right < left: left = right
+    if left < distance:
+      distance = left
+      best = index
+  ret best

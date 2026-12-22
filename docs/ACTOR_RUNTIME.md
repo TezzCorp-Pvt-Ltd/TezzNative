@@ -172,3 +172,19 @@ TEZZC/tezzc.exe run --native TEZZ/tests/regression/async/actor_handler.tn
 TEZZC/tezzc.exe run --native TEZZ/tests/regression/async/actor_peer.tn
 python benchmarks/references/check_actor_peers.py --compiler TEZZC/tezzc.exe --sdk-root TEZZ
 ```
+
+## TEZX supervision
+
+For a bounded owner-driven event loop, [core.supervisor](../TEZZ/lib/core/supervisor.tn)
+uses the actor restart policy numbers. A failed attempt releases its resources
+before a replacement is admitted. The logical worker ID stays stable while the
+future ticket changes. Success and explicit cancellation are terminal. A
+permanent or transient worker can retry a failure up to its limit. Temporary
+and never-restart workers stop on failure. Exhaustion or readmission failure
+returns the original error and drains managed siblings in the same group.
+
+Use [the portable example](../TEZZ/tests/concurrency_t4/portable/supervision.tn)
+for the distinction between logical IDs and tickets. The owner reports
+provider loss explicitly. The adapter provides local supervision only.
+Mailbox transport, remote actors and a faulted OS process require separate
+providers.

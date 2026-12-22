@@ -1,0 +1,72 @@
+// File-backed test driver only. I/O, decode and export stay outside refill.
+import "io"
+import "time"
+import "media.audio"
+import "media.audio_wave"
+
+static let source:[u8;2097152]
+static let decoded:[i16;514]
+static let output:[i16;1244]
+static let dry:[i16;514]
+static let block:[u8;2488]
+
+unsafe fn render(info:AudioWave,size:int,rate:int,path:str,copy:bool) -> int:
+  let s = AudioStream{}
+  let id = media.audio.open(&s,info.rate,info.channels,AUDIO_SPEAKER,rate,info.channels,512)
+  if id <= 0: ret 2
+  let sink = media.audio.status(&s).sink
+  let dst = io.file_open(path,"wb")
+  if dst == 0: ret 3
+  defer io.file_close(dst)
+  let expected = (info.frames*rate+info.rate-1)/info.rate
+  if media.audio_wave.header(&block[0],len(block),rate,info.channels,expected) != 44: ret 4
+  if io.file_write(dst,(&block[0]) as *char,44) != 44: ret 5
+  let inc = io.file_open("dry.wav","wb")
+  if inc == 0: ret 6
+  defer io.file_close(inc)
+  if media.audio_wave.header(&block[0],len(block),info.rate,info.channels,info.frames) != 44: ret 7
+  if io.file_write(inc,(&block[0]) as *char,44) != 44: ret 8
+  if copy && media.audio.preset(&s,id,AUDIO_BASS) != 0: ret 9
+  pos:int = 0
+  count:int = 0
+  elapsed:int = 0
+  peak:int = 0
+  turns:int = 0
+  while pos < info.frames:
+    let read = media.audio_wave.read(info,&source[0],size,pos,&decoded[0],len(decoded),257)
+    if read <= 0: ret 10
+    let samples = info.channels*read
+    if media.audio.dry(&decoded[0],samples,&dry[0],len(dry)) != samples: ret 11
+    let n = media.audio_wave.write(&block[0],len(block),&dry[0],samples)
+    if n != 2*samples || io.file_write(inc,(&block[0]) as *char,n) != n: ret 12
+    pos += read
+    if media.audio.push(&s,id,&decoded[0],len(decoded),read,pos == info.frames) != read: ret 13
+    let before = time.monotonic_ns()
+    let played = media.audio.refill(&s,sink,&output[0],len(output),622)
+    let took = time.monotonic_ns()-before
+    if played <= 0 || took < 0: ret 14
+    elapsed += took
+    if took > peak: peak = took
+    turns += 1
+    count += played
+    let written = media.audio_wave.write(&block[0],len(block),&output[0],played*info.channels)
+    if written != played*info.channels*2 || io.file_write(dst,(&block[0]) as *char,written) != written: ret 15
+  if !media.audio.status(&s).finished || count != expected: ret 16
+  if io.file_flush(inc) != 0 || io.file_flush(dst) != 0: ret 17
+  say count," ",turns," ",elapsed," ",peak," ",sizeof(s)
+  ret 0
+
+fn main() -> int:
+  unsafe:
+    let file = io.file_open("decoded.wav","rb")
+    if file == 0: ret 1
+    defer io.file_close(file)
+    let size = io.file_read(file,(&source[0]) as *char,len(source))
+    if size <= 0 || size >= len(source): ret 18
+    let info = media.audio_wave.parse(&source[0],size)
+    if info.status != 0: ret 19
+    let flat = render(info,size,info.rate,"flat.wav",false)
+    if flat != 0: ret flat
+    let remap = render(info,size,48000,"remap.wav",false)
+    if remap != 0: ret remap
+    ret render(info,size,info.rate,"bass.wav",true)

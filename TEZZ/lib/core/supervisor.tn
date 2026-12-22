@@ -1,0 +1,133 @@
+// One event-loop owner. Policy values match actor.mark_failed without
+// importing the actor system's allocator or retaining any borrowed state.
+import "core.concurrency"
+
+enum RestartPolicy:
+  RESTART_NEVER = 0
+  RESTART_PERMANENT
+  RESTART_TRANSIENT
+  RESTART_TEMPORARY
+
+enum SupervisionAction:
+  SUPERVISOR_STOPPED = 0
+  SUPERVISOR_RESTARTED
+  SUPERVISOR_PENDING
+  SUPERVISOR_SUCCEEDED
+  SUPERVISOR_ESCALATED
+
+struct WorkerSpec:
+  lane:int
+  group:int
+  input:int
+  policy:int
+  max_restarts:int
+  step:fn(WorkFrame)->WorkStep
+  cleanup:fn(WorkFrame,int)->void
+
+struct WorkerNotice:
+  action:int
+  id:int
+  ticket:int
+  restarts:int
+  value:int
+  error:int
+
+struct SupervisedWorker:
+  priv spec:WorkerSpec
+  priv id:int
+  priv ticket:int
+  priv restarts:int
+
+struct WorkerTable:
+  priv children:[SupervisedWorker;8]
+
+fn _launch(pool:*WorkPool, spec:WorkerSpec) -> int:
+  ret pool.submit_with_cleanup(spec.lane,spec.group,spec.input,spec.step,spec.cleanup)
+
+@scoped
+class WorkSupervisor:
+  // Pump the pool and signal providers through this field. Leave joining
+  // managed futures to poll, stop and stop_group.
+  pub pool:WorkPool
+  priv table:WorkerTable
+
+  fn start(self:*WorkSupervisor, spec:WorkerSpec) -> int:
+    if spec.policy < RESTART_NEVER || spec.policy > RESTART_TEMPORARY: ret POOL_INVALID
+    if spec.max_restarts < 0: spec.max_restarts = 0
+    for i = 0; i < len(self.table.children); i++:
+      if self.table.children[i].id != 0: continue
+      unsafe:
+        let ticket = _launch(&self.pool,spec)
+        if ticket < 0: ret ticket
+        self.table.children[i] = SupervisedWorker{spec:spec,id:ticket,ticket:ticket}
+        ret ticket
+    ret POOL_FULL
+
+  fn _index(self:*WorkSupervisor, id:int) -> int:
+    if id > 0:
+      for i = 0; i < len(self.table.children); i++:
+        if self.table.children[i].id == id: ret i
+    ret POOL_INVALID
+
+  fn stop(self:*WorkSupervisor, id:int) -> int:
+    let i = self._index(id)
+    if i < 0: ret POOL_INVALID
+    let ticket = self.table.children[i].ticket
+    let status = self.pool.cancel(ticket)
+    if status < 0: ret status
+    self.pool.join(ticket)
+    self.table.children[i] = SupervisedWorker{id:0}
+    ret 1
+
+  fn stop_group(self:*WorkSupervisor, group:int) -> int:
+    if group < 0: ret POOL_INVALID
+    count:int = 0
+    for i = 0; i < len(self.table.children); i++:
+      let child = self.table.children[i]
+      if child.id == 0 || child.spec.group != group: continue
+      let status = self.stop(child.id)
+      if status < 0: ret status
+      count += 1
+    ret count
+
+  fn poll(self:*WorkSupervisor, id:int) -> WorkerNotice:
+    let i = self._index(id)
+    if i < 0: ret WorkerNotice{action:SUPERVISOR_STOPPED,id:id,error:POOL_INVALID}
+    let child = self.table.children[i]
+    let note = WorkerNotice{action:SUPERVISOR_PENDING,id:id,ticket:child.ticket,restarts:child.restarts}
+    let result = self.pool.join(child.ticket)
+    if result_is_err(result):
+      note.error = result_error(result)
+      if note.error == POOL_PENDING || note.error == POOL_BUSY: ret note
+    // Joining first releases the old slot, even in a completely full pool.
+    self.table.children[i] = SupervisedWorker{id:0}
+    if result_is_ok(result):
+      note.action = SUPERVISOR_SUCCEEDED
+      note.value = result_value(result)
+      ret note
+    let spec = child.spec
+    if note.error == POOL_CANCELLED || spec.policy == RESTART_NEVER || spec.policy == RESTART_TEMPORARY:
+      note.action = SUPERVISOR_STOPPED
+      ret note
+    if child.restarts < spec.max_restarts:
+      unsafe:
+        let ticket = _launch(&self.pool,spec)
+        if ticket > 0:
+          child.ticket = ticket
+          child.restarts += 1
+          self.table.children[i] = child
+          note.ticket = ticket
+          note.restarts = child.restarts
+          note.action = SUPERVISOR_RESTARTED
+          ret note
+    // Preserve the original failure when retries run out or admission closes.
+    note.action = SUPERVISOR_ESCALATED
+    self.stop_group(spec.group)
+    ret note
+
+  fn drop(self:*WorkSupervisor) -> void:
+    self.pool.shutdown()
+
+fn open_supervisor(gui_owner:int) -> Result<WorkSupervisor,int>:
+  let pool = core.concurrency.open_pool(gui_owner,0)?
+  ret Ok<WorkSupervisor,int>(WorkSupervisor{pool:move(pool),table:WorkerTable{}})

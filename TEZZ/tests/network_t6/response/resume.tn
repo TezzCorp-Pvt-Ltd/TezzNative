@@ -1,0 +1,38 @@
+import "core.response"
+
+unsafe fn matching() -> int:
+  let state = HttpReply{}
+  let r = &state
+  let wire = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4294967296-4294967299/4294967300\r\nETag: \"aV\"\r\nContent-Length: 4\r\n\r\npart"
+  buf:[u8;4]
+  if core.response.response_resume(r,4294967296,4294967300,"\"aV\""): ret 1
+  if core.response.response_feed(r,wire as *u8,len(wire),&buf[0],4) != HTTP_HEADERS: ret 2
+  if r.consumed != len(wire)-4 || r.received != 0: ret 3
+  if !core.response.response_resume(r,4294967296,4294967300,"\"aV\""): ret 4
+  if core.response.response_resume(r,4294967297,4294967300,"\"aV\""): ret 5
+  if core.response.response_resume(r,4294967296,4294967301,"\"aV\""): ret 6
+  if core.response.response_resume(r,4294967296,4294967300,"\"av\""): ret 7
+  if core.response.response_resume(r,4294967296,4294967300,"W/\"aV\""): ret 8
+  if core.response.response_feed(r,wire as *u8 + r.consumed,4,&buf[0],4) != HTTP_DONE: ret 9
+  if r.received != 4 || r.produced != 4 || buf[0] != 112 || buf[3] != 116: ret 10
+  ret 0
+
+unsafe fn denied(wire:str,total:int) -> bool:
+  let state = HttpReply{}
+  let r = &state
+  if core.response.response_feed(r,wire as *u8,len(wire),0 as *u8,0) != HTTP_HEADERS: ret false
+  if r.range_total != total: ret false
+  ret !core.response.response_resume(r,2,8,"\"etag\"")
+
+fn main() -> int:
+  unsafe:
+    let code = matching()
+    if code != 0: ret code
+    if !denied("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-7/8\r\nETag: W/\"etag\"\r\n\r\n",8): ret 11
+    if !denied("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-6/8\r\nETag: \"etag\"\r\n\r\n",8): ret 12
+    if !denied("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-7/8\r\n\r\n",8): ret 13
+    if !denied("HTTP/1.1 200 OK\r\nETag: \"etag\"\r\n\r\n",-1): ret 14
+    if !denied("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */8\r\n\r\n",8): ret 15
+    if !core.response.response_strong("\"\"") || core.response.response_strong("W/\"\""): ret 16
+    if core.response.response_strong("\"a b\"") || core.response.response_strong("\"etag\"X"): ret 17
+  ret 42

@@ -1,0 +1,103 @@
+// RIFF PCM16. Parse a complete borrowed byte span once, then decode frame
+// windows. No typed reads from possibly unaligned chunk payloads.
+import "media.audio"
+
+struct AudioWave:
+  status:int
+  offset:int
+  frames:int
+  channels:int
+  rate:int
+
+unsafe fn _u16(p:*u8) -> int:
+  ret (p[0] as int)+256*(p[1] as int)
+
+unsafe fn _u32(p:*u8) -> int:
+  ret _u16(p)+65536*_u16(p+2)
+
+unsafe fn _put(p:*u8,x:int) -> void:
+  p[0] = (x & 255) as u8
+  p[1] = ((x >> 8) & 255) as u8
+
+unsafe fn _put32(p:*u8,x:int) -> void:
+  _put(p,x)
+  _put(p+2,x >> 16)
+
+unsafe fn parse(data:*u8,bytes:int) -> AudioWave:
+  let invalid = AudioWave{status:AUDIO_INVALID}
+  if data == 0 || bytes < 44 || bytes > 4294967303: ret invalid
+  if _u32(data) != 0x46464952 || _u32(data+8) != 0x45564157: ret invalid
+  if _u32(data+4) != bytes-8: ret invalid
+  let info = AudioWave{}
+  size:int = 0
+  at:int = 12
+  chunks:int = 0
+  while at < bytes:
+    if bytes-at < 8: ret invalid
+    chunks += 1
+    if chunks > 256: ret AudioWave{status:AUDIO_UNSUPPORTED}
+    let tag = _u32(data+at)
+    let length = _u32(data+at+4)
+    at += 8
+    if length+length%2 > bytes-at: ret invalid
+    if tag == 0x20746D66:
+      if length < 16 || info.rate != 0: ret invalid
+      let fmt = data+at
+      info.channels = _u16(fmt+2)
+      info.rate = _u32(fmt+4)
+      if _u16(fmt) != 1 || _u16(fmt+14) != 16 || !media.audio._valid(info.rate,info.channels):
+        ret AudioWave{status:AUDIO_UNSUPPORTED}
+      if _u16(fmt+12) != 2*info.channels || _u32(fmt+8) != info.rate*info.channels*2: ret invalid
+    else if tag == 0x61746164:
+      // Require a preceding PCM format chunk before exposing this span.
+      if info.rate == 0 || info.offset != 0: ret invalid
+      info.offset = at
+      size = length
+    at += length+length%2
+  if info.rate == 0 || info.offset == 0 || size%(2*info.channels) != 0: ret invalid
+  info.frames = size/(2*info.channels)
+  ret info
+
+unsafe fn read(info:AudioWave,data:*u8,bytes:int,first:int,dst:*i16,samples:int,frames:int) -> int:
+  if info.status != 0 || data == 0 || dst == 0 || (dst as int)%2 != 0: ret AUDIO_INVALID
+  if !media.audio._valid(info.rate,info.channels) || info.offset < 44 || bytes < info.offset: ret AUDIO_INVALID
+  if info.frames < 0 || info.frames > (bytes-info.offset)/(info.channels*2): ret AUDIO_INVALID
+  if first < 0 || first > info.frames || frames < 0 || frames > 2048: ret AUDIO_INVALID
+  let count = _min(info.frames-first,frames)
+  if samples < count*info.channels: ret AUDIO_SHORT
+  let src = data+info.offset+first*info.channels*2
+  for i = 0; i < count*info.channels; i++:
+    dst[i] = _u16(src+2*i) as i16
+  ret count
+
+fn _min(a:int,b:int) -> int:
+  if a <= b: ret a
+  ret b
+
+// Emit the canonical header once. Stream exactly 'frames' interleaved PCM
+// frames after the header before the parent writer publishes the file.
+unsafe fn header(dst:*u8,bytes:int,rate:int,channels:int,frames:int) -> int:
+  if dst == 0 || frames < 0: ret AUDIO_INVALID
+  if !media.audio._valid(rate,channels): ret AUDIO_UNSUPPORTED
+  if bytes < 44 || frames > (4294967295-36)/(channels*2): ret AUDIO_SHORT
+  let size = frames*channels*2
+  _put32(dst,0x46464952)
+  _put32(dst+4,size+36)
+  _put32(dst+8,0x45564157)
+  _put32(dst+12,0x20746D66)
+  _put32(dst+16,16)
+  _put(dst+20,1)
+  _put(dst+22,channels)
+  _put32(dst+24,rate)
+  _put32(dst+28,rate*2*channels)
+  _put(dst+32,2*channels)
+  _put(dst+34,16)
+  _put32(dst+36,0x61746164)
+  _put32(dst+40,size)
+  ret 44
+
+unsafe fn write(dst:*u8,bytes:int,input:*i16,samples:int) -> int:
+  if input == 0 || (input as int)%2 != 0 || dst == 0 || samples < 0 || samples > 4096: ret AUDIO_INVALID
+  if bytes < 2*samples: ret AUDIO_SHORT
+  for i = 0; i < samples; i++: _put(dst+2*i,input[i] as int)
+  ret 2*samples

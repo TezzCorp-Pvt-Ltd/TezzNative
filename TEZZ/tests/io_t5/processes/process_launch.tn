@@ -1,0 +1,61 @@
+import "core.processes"
+
+fn main() -> int:
+  let host = core.processes.open_host()
+  let spec = ProcessSpec{image:core.processes.packet("local.find",10),role:PROC_APP,argc:2,envc:1}
+  spec.args[0] = core.processes.packet("two words",9)
+  spec.args[1] = core.processes.packet("",0)
+  spec.env[0] = ProcessVariable{key:core.processes.packet("LANG",4),value:core.processes.packet("en",2)}
+  spec.env[1] = spec.env[0]
+  spec.args[0].data[10] = 42 as u8
+  let app = host.launch(PROC_HOST,spec)
+  if app.pid <= PROC_HOST || app.stdin <= 0 || app.stdout <= 0 || app.stderr <= 0: ret 1
+  spec.args[0].data[0] = 0 as u8
+  spec.env[0].value.count = 0
+  let opened = host.describe(app.pid,app.pid)
+  if result_is_err(opened): ret 2
+  let snapshot = result_value(opened)
+  if snapshot.argc != 2 || snapshot.args[1].count != 0 || snapshot.args[0].count != 9: ret 3
+  if snapshot.args[0].data[0] != 116 as u8 || snapshot.args[0].data[10] != 0 as u8: ret 4
+  if snapshot.envc != 1 || snapshot.env[0].value.count != 2 || snapshot.env[1].key.count != 0: ret 5
+  if host.launch(app.pid,snapshot).pid != PROC_DENIED: ret 6
+  if host.status(PROC_HOST,app.pid).state != PROC_RUNNING: ret 7
+  if host.reap(PROC_HOST,app.pid).state != PROC_AGAIN: ret 8
+  // Invalid records and duplicate environment keys never consume a slot.
+  if host.launch(PROC_HOST,spec).pid != PROC_INVALID: ret 9
+  spec.args[0] = core.processes.packet("ok",2)
+  spec.envc = 2
+  if host.launch(PROC_HOST,spec).pid != PROC_INVALID: ret 10
+  spec.envc = 1
+  spec.env[0].key = core.processes.packet("A=B",3)
+  if host.launch(PROC_HOST,spec).pid != PROC_INVALID: ret 11
+  spec.envc = 0
+  spec.argc = 5
+  if host.launch(PROC_HOST,spec).pid != PROC_INVALID: ret 12
+  spec.argc = 1
+  spec.args[0].data[1] = 255 as u8
+  if host.launch(PROC_HOST,spec).pid != PROC_INVALID: ret 13
+  spec.argc = 0
+  spec.role = PROC_SERVICE
+  let service = host.launch(PROC_HOST,spec)
+  if service.pid <= app.pid: ret 14
+  if result_error(host.describe(app.pid,service.pid)) != PROC_DENIED: ret 15
+  if host.finish(service.pid,app.pid,PROC_EXITED,99) != PROC_DENIED: ret 16
+  if host.finish(app.pid,app.pid,PROC_FAILED,0) != PROC_DENIED: ret 17
+  if host.finish(app.pid,app.pid,PROC_EXITED,-12) != 0: ret 18
+  if host.finish(PROC_HOST,app.pid,PROC_FAILED,0) != PROC_STALE: ret 19
+  if host.reap(service.pid,app.pid).state != PROC_DENIED: ret 20
+  let done = host.reap(PROC_HOST,app.pid)
+  if done.state != PROC_EXITED || done.code != -12: ret 21
+  if host.reap(PROC_HOST,app.pid).state != PROC_STALE: ret 22
+  if host.finish(PROC_HOST,service.pid,PROC_FAILED,101) != 0: ret 23
+  let failed = host.reap(PROC_HOST,service.pid)
+  if failed.state != PROC_FAILED || failed.code != 101: ret 24
+  // Service restart is an explicit launch with a fresh identity.
+  let retry = host.launch(PROC_HOST,spec)
+  if retry.pid <= service.pid || host.status(PROC_HOST,service.pid).state != PROC_STALE: ret 25
+  if host.finish(PROC_HOST,retry.pid,PROC_CANCELLED,5) != 0: ret 26
+  if host.reap(PROC_HOST,retry.pid).state != PROC_CANCELLED: ret 27
+  host.shutdown()
+  if host.launch(PROC_HOST,spec).pid != PROC_CLOSED: ret 28
+  ret 42

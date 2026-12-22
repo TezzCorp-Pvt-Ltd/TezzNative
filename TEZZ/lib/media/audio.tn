@@ -1,0 +1,258 @@
+// A single owner serializes transport events, decoded blocks and sink refills.
+// Input and output capacities count interleaved signed 16-bit samples.
+// Positions and return values count frames. No device, file or heap calls.
+enum AudioError:
+  AUDIO_INVALID = -22
+  AUDIO_SHORT = -28
+  AUDIO_UNSUPPORTED = -95
+  AUDIO_STALE = -116
+  AUDIO_OFFLINE = -19
+  AUDIO_ENDED = -61
+
+enum AudioRoute:
+  AUDIO_DISCONNECTED = 0
+  AUDIO_SPEAKER
+  AUDIO_HEADPHONES
+
+enum AudioPreset:
+  AUDIO_FLAT = 0
+  AUDIO_BASS
+  AUDIO_SPEECH
+  AUDIO_BRIGHT
+
+struct AudioChannel:
+  priv low:int
+  priv wide:int
+
+struct AudioStream:
+  priv data:[i16;4096]
+  priv size:int
+  priv head:int
+  priv length:int
+  priv position:int
+  priv fraction:int
+  priv input_rate:int
+  priv input_channels:int
+  priv rate:int
+  priv channels:int
+  priv device:int
+  priv source:int
+  priv sink:int
+  priv active:bool
+  priv final:bool
+  // Q26 internally so even one Q10 step can ramp across 480 frames.
+  priv gain:[int;3]
+  priv target:[int;3]
+  priv remaining:int
+  priv state:[AudioChannel;2]
+
+struct AudioStatus:
+  source:int
+  sink:int
+  position:int
+  queued:int
+  room:int
+  device:int
+  finished:bool
+  smooth_frames:int
+
+struct AudioPeak:
+  minimum:int
+  maximum:int
+
+fn _valid(rate:int,channels:int) -> bool:
+  ret rate >= 8000 && rate <= 96000 && (channels == 1 || channels == 2)
+
+fn _route(device:int) -> bool:
+  ret device >= AUDIO_DISCONNECTED && device <= AUDIO_HEADPHONES
+
+unsafe fn status(s:*AudioStream) -> AudioStatus:
+  if s == 0 || !s.active: ret AudioStatus{}
+  room:int = s.size-s.length
+  if s.final: room = 0
+  ret AudioStatus{source:s.source,sink:s.sink,position:s.position,queued:s.length,room:room,device:s.device,finished:s.final && s.length == 0,smooth_frames:s.remaining}
+
+unsafe fn _reset(s:*AudioStream,frame:int) -> int:
+  s.source += 1
+  s.sink += 1
+  s.head = 0
+  s.length = 0
+  s.position = frame
+  s.fraction = 0
+  s.final = false
+  s.state[0] = AudioChannel{}
+  s.state[1] = AudioChannel{}
+  ret s.source
+
+// Zero initialize before the first open. Keep the same object across reuse.
+unsafe fn open(s:*AudioStream,rate:int,channels:int,device:int,out_rate:int,out_channels:int,capacity:int) -> int:
+  if s == 0 || !_route(device): ret AUDIO_INVALID
+  if !_valid(rate,channels) || !_valid(out_rate,out_channels): ret AUDIO_UNSUPPORTED
+  // Worst-case lookahead for 96000 -> 8000 with a fractional phase.
+  if capacity < 13 || capacity > 2048: ret AUDIO_SHORT
+  if s.source == 9223372036854775807 || s.sink == 9223372036854775807: ret AUDIO_STALE
+  s.input_rate = rate
+  s.input_channels = channels
+  s.device = device
+  s.rate = out_rate
+  s.channels = out_channels
+  s.size = capacity
+  s.active = true
+  s.remaining = 0
+  for i = 0; i < 3; i++:
+    s.gain[i] = 1024*65536
+    s.target[i] = 1024*65536
+  ret _reset(s,0)
+
+unsafe fn seek(s:*AudioStream,source:int,frame:int) -> int:
+  if s == 0 || !s.active || s.source != source: ret AUDIO_STALE
+  if frame < 0: ret AUDIO_INVALID
+  if s.source == 9223372036854775807 || s.sink == 9223372036854775807: ret AUDIO_STALE
+  ret _reset(s,frame)
+
+unsafe fn cancel(s:*AudioStream,source:int) -> int:
+  if s == 0 || !s.active || s.source != source: ret AUDIO_STALE
+  s.length = 0
+  s.active = false
+  ret 0
+
+// Replacing a device preserves the source ticket, unread PCM and playhead.
+// The sink ticket alone changes. Offline refills consume no input.
+unsafe fn route(s:*AudioStream,sink:int,device:int,rate:int,channels:int) -> int:
+  if s == 0 || !s.active || s.sink != sink || sink == 9223372036854775807: ret AUDIO_STALE
+  if !_route(device): ret AUDIO_INVALID
+  if !_valid(rate,channels): ret AUDIO_UNSUPPORTED
+  s.fraction = s.fraction*rate/s.rate
+  s.remaining = (s.remaining*rate+s.rate-1)/s.rate
+  s.rate = rate
+  s.channels = channels
+  s.device = device
+  s.sink += 1
+  ret s.sink
+
+// Gains are linear Q10 values. Every change starts from the audible gains
+// and ramps over five milliseconds of rendered audio.
+unsafe fn equalize(s:*AudioStream,source:int,low:int,mid:int,high:int) -> int:
+  if s == 0 || !s.active || source != s.source: ret AUDIO_STALE
+  if low < 0 || low > 2048 || mid < 0 || mid > 2048 || high < 0 || high > 2048: ret AUDIO_INVALID
+  s.target[0] = low*65536
+  s.target[1] = mid*65536
+  s.target[2] = high*65536
+  s.remaining = (s.rate+199)/200
+  ret 0
+
+unsafe fn preset(s:*AudioStream,source:int,kind:int) -> int:
+  if kind == AUDIO_FLAT: ret equalize(s,source,1024,1024,1024)
+  if kind == AUDIO_BASS: ret equalize(s,source,1450,960,900)
+  if kind == AUDIO_SPEECH: ret equalize(s,source,700,1350,880)
+  if kind == AUDIO_BRIGHT: ret equalize(s,source,940,1024,1300)
+  ret AUDIO_UNSUPPORTED
+
+unsafe fn push(s:*AudioStream,source:int,input:*i16,samples:int,frames:int,final:bool) -> int:
+  if s == 0 || !s.active || s.source != source: ret AUDIO_STALE
+  if s.final: ret AUDIO_ENDED
+  if frames < 0 || (frames > 0 && (input == 0 || (input as int)%2 != 0)): ret AUDIO_INVALID
+  if frames > s.size-s.length || samples < frames*s.input_channels: ret AUDIO_SHORT
+  if s.position > 9223372036854775807-s.length-frames: ret AUDIO_INVALID
+  for i = 0; i < frames; i++:
+    let k = (s.head+s.length+i)%s.size*2
+    s.data[k] = input[i*s.input_channels]
+    s.data[k+1] = input[i*s.input_channels+s.input_channels-1]
+  s.length += frames
+  s.final = final
+  ret frames
+
+unsafe fn _sample(s:*AudioStream,index:int,c:int) -> int:
+  ret s.data[((s.head+index)%s.size)*2+c] as int
+
+// Rational phase avoids accumulating rounding error on long streams.
+// Interpolate on expansion, average the covered input interval on reduction.
+unsafe fn _resample(s:*AudioStream,c:int) -> int:
+  if s.input_rate <= s.rate:
+    let first = _sample(s,0,c)
+    if s.fraction == 0 || s.length == 1: ret first
+    ret (first*(s.rate-s.fraction)+_sample(s,1,c)*s.fraction)/s.rate
+  weight:int = s.rate-s.fraction
+  total:int = 0
+  sum:int = 0
+  for i = 0; i < s.length && total < s.input_rate; i++:
+    if weight > s.input_rate-total: weight = s.input_rate-total
+    sum += _sample(s,i,c)*weight
+    total += weight
+    weight = s.rate
+  ret sum/total
+
+// Two one-pole filters split a low, middle and high band per channel.
+// Use Q16 filter state so flat playback always recombines exactly.
+unsafe fn _filter(s:*AudioStream,c:int,sample:int) -> int:
+  let y = sample*65536
+  let f = &s.state[c]
+  f.low += (y-f.low)*1571/(s.rate+1571)
+  f.wide += (y-f.wide)*18850/(s.rate+18850)
+  let out = f.low*s.gain[0]+(f.wide-f.low)*s.gain[1]+(y-f.wide)*s.gain[2]
+  // Q16 samples times Q26 gains. All three products together fit i64.
+  ret out/4398046511104
+
+fn _pcm(value:int) -> i16:
+  if value < -32768: ret (0-32768) as i16
+  if value > 32767: ret 32767 as i16
+  ret value as i16
+
+// On a short input, zero-fill the tail and return the count actually played.
+// A stale sink or insufficient capacity leaves the destination untouched.
+unsafe fn refill(s:*AudioStream,sink:int,dst:*i16,samples:int,frames:int) -> int:
+  if s == 0 || !s.active || s.sink != sink: ret AUDIO_STALE
+  if dst == 0 || (dst as int)%2 != 0 || frames < 1 || frames > 2048: ret AUDIO_INVALID
+  if samples < frames*s.channels: ret AUDIO_SHORT
+  written:int = 0
+  while s.device != AUDIO_DISCONNECTED && written < frames && s.length > 0:
+    let next = s.fraction+s.input_rate
+    required:int = (next+s.rate-1)/s.rate
+    if s.input_rate <= s.rate && s.fraction > 0: required = 2
+    if !s.final && required > s.length: break
+    if s.remaining > 0:
+      for b = 0; b < 3; b++:
+        s.gain[b] += (s.target[b]-s.gain[b])/s.remaining
+      s.remaining -= 1
+    let left = _filter(s,0,_resample(s,0))
+    let right = _filter(s,1,_resample(s,1))
+    if s.channels == 1:
+      dst[written] = _pcm((left+right)/2)
+    else:
+      dst[2*written] = _pcm(left)
+      dst[2*written+1] = _pcm(right)
+    written += 1
+    used:int = next/s.rate
+    if used > s.length: used = s.length
+    s.position += used
+    s.head = (s.head+used)%s.size
+    s.length -= used
+    s.fraction = next%s.rate
+  for j = written*s.channels; j < frames*s.channels; j++:
+    dst[j] = 0 as i16
+  if s.device == AUDIO_DISCONNECTED: ret AUDIO_OFFLINE
+  ret written
+
+// Separate pre-mix path. It never touches transport or equalizer state.
+unsafe fn dry(input:*i16,samples:int,dst:*i16,capacity:int) -> int:
+  if input == 0 || dst == 0 || samples < 0 || samples > 4096: ret AUDIO_INVALID
+  if (input as int)%2 != 0 || (dst as int)%2 != 0: ret AUDIO_INVALID
+  if samples > capacity: ret AUDIO_SHORT
+  for i = 0; i < samples; i++: dst[i] = input[i]
+  ret samples
+
+unsafe fn waveform(input:*i16,samples:int,channels:int,dst:*AudioPeak,bins:int) -> int:
+  if input == 0 || (input as int)%2 != 0 || dst == 0 || (dst as int)%8 != 0: ret AUDIO_INVALID
+  if samples < 1 || samples > 4096 || (channels != 1 && channels != 2) || samples%channels != 0: ret AUDIO_INVALID
+  let frames = samples/channels
+  if bins < 1 || bins > frames: ret AUDIO_INVALID
+  for i = 0; i < bins; i++:
+    low:int = 32767
+    high:int = -32768
+    let end = ((i+1)*frames/bins)*channels
+    for j = (i*frames/bins)*channels; j < end; j++:
+      let x = input[j] as int
+      if x < low: low = x
+      if x > high: high = x
+    dst[i] = AudioPeak{minimum:low,maximum:high}
+  ret bins
