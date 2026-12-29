@@ -52,7 +52,9 @@ struct BareChannel:
     initial:int
     ack:int
     seq:int
-    request:[u8;1024]
+    request:[u8;4096]
+    request_off:int
+    pending_bytes:int
     request_len:int
     used:int
     finished:bool
@@ -63,13 +65,47 @@ struct BareChannel:
     remote6:[u8;16]
 
 static let streams:[BareChannel;4]
-static let responses:[u8;1245188]
+static let responses:[u8;196611]
 
-// Browser channel has 1 MiB. Each other channel keeps 64 KiB.
-// Reserve a trailing NUL in every independent slice.
-fn _base_offset(s:int) -> int:
-    if s == 0: ret 0
-    ret 1048577+(s-1)*65537
+// Channel zero defaults to 1 MiB. The desktop can lend a session-lifetime
+// buffer before starting a request. Other channels retain their fixed slices.
+static let web_buffer:*u8
+// Only the fallback belongs to the network stack. Allocate it before opening
+// a stream so packet processing never needs to allocate a receive buffer.
+static let fallback_web:*u8
+static let bound_web_capacity:int
+fn web_capacity() -> int:
+    if web_buffer != 0: ret bound_web_capacity
+    ret 1048576
+
+fn bind_web_buffer(p:*u8,bytes:int) -> void:
+    if p == 0 || bytes < 4194305 || busy() || ready(): ret
+    if fallback_web != 0:
+        if p == fallback_web: ret
+        unsafe:
+            free(fallback_web as *char)
+            fallback_web = 0 as *u8
+    bound_web_capacity = 4194304
+    if bytes >= 8388609: bound_web_capacity = 8388608
+    if bytes >= 16777217: bound_web_capacity = 16777216
+    // The browser can reserve an additional 8 KiB for HTTP header bytes.
+    if bytes >= 16785409: bound_web_capacity = 16785408
+    if bytes >= 67117057: bound_web_capacity = 67117056
+    web_buffer = p
+
+fn unbind_web_buffer(p:*u8) -> bool:
+    if p == 0 || web_buffer != p || busy() || ready(): ret false
+    unsafe: web_buffer = 0 as *u8
+    streams[0].used = 0
+    bound_web_capacity = 0
+    ret true
+
+fn _limit_message() -> str:
+    if web_capacity() == 67117056: ret "Page exceeds the 64 MiB limit"
+    if web_capacity() >= 16777216: ret "Page exceeds the 16 MiB limit"
+    if web_capacity() == 8388608: ret "Page exceeds the 8 MiB limit"
+    if web_buffer != 0: ret "Page exceeds the 4 MiB limit"
+    ret "Page exceeds the 1 MiB limit"
 
 fn _valid(s:int) -> bool: ret s >= 0 && s < 4
 fn channel_busy(s:int) -> bool: ret _valid(s) && streams[s].phase != 0
@@ -84,7 +120,10 @@ fn channel_status(s:int) -> str:
 fn channel_data(s:int) -> *u8:
     unsafe:
         if !_valid(s): ret 0 as *u8
-        ret &responses[_base_offset(s)]
+        if s != 0: ret &responses[(s-1)*65537]
+        if web_buffer != 0: ret web_buffer
+        if fallback_web == 0: fallback_web = malloc(1048577) as *u8
+        ret fallback_web
 
 fn revision() -> int: ret streams[0].stamp
 fn status() -> str: ret channel_status(0)
@@ -96,6 +135,18 @@ fn data() -> *u8: ret channel_data(0)
 fn cancel() -> int: ret channel_cancel(0)
 fn consume() -> int: ret channel_consume(0)
 fn complete() -> int: ret channel_complete(0)
+// Release only consumed application bytes. TCP sequence and TLS state stay intact.
+fn discard_body(offset:int,count:int) -> int:
+    unsafe:
+        used:int = streams[0].used
+        if offset < 0 || offset > used || count <= 0 || count > used-offset: ret -1
+        dst:*u8 = data()
+        if dst == 0: ret -1
+        streams[0].used = used-count
+        if offset+count < used: _copy(dst+offset,dst+offset+count,used-offset-count)
+        dst[used-count] = 0 as u8
+        ret 0
+
 fn clean_eof() -> bool: ret !streams[0].secure || streams[0].clean_eof
 fn start(host:*u8,n:int,ip:int,remote_port:int,bytes:*u8,count:int,now:int) -> int:
     ret channel_start(0,host,n,ip,remote_port,bytes,count,now)
@@ -548,7 +599,7 @@ fn _tcp(s:int,flags:int,payload:int) -> int:
         if (flags & 16) != 0: _put32(offset+8,streams[s].ack)
         _put(offset+12,0x5000 | flags)
         _put(offset+14,16384)
-        if payload > 0: _copy(&tx[offset+20],&streams[s].request[0],payload)
+        if payload > 0: _copy(&tx[offset+20],&streams[s].request[streams[s].request_off],payload)
         _put(offset+16,_sum(&tx[offset],20+payload,_tcp_seed(s,20+payload)))
         ret _send(offset+20+payload)
 
@@ -623,10 +674,13 @@ fn _open_channel(s:int,host:*u8,n:int,ip:int,remote_port:int,bytes:*u8,count:int
         streams[s].clean_eof = false
         streams[s].used = 0
         if !six && metrics[0] != 3: ret _fail(s,"Offline - open Network to connect")
-        if host == 0 || n < 1 || n > 253 || bytes == 0 || count < 1 || count > 1024 || remote_port < 1 || remote_port > 65535: ret _fail(s,"Invalid request")
+        if host == 0 || n < 1 || n > 253 || bytes == 0 || count < 1 || count > 4096 || (datagram && count > 1024) || remote_port < 1 || remote_port > 65535: ret _fail(s,"Invalid request")
+        if channel_data(s) == 0: ret _fail(s,"No memory for network response")
         _copy(&streams[s].hostname[0],host,n)
         streams[s].host_len = n
         _copy(&streams[s].request[0],bytes,count)
+        streams[s].request_off = 0
+        streams[s].pending_bytes = 0
         streams[s].request_len = count
         streams[s].port = remote_port
         serial_no += 1
@@ -710,29 +764,32 @@ fn _dns(s:int,p:*u8,n:int,now:int) -> int:
 
 fn channel_complete(s:int) -> int:
     if !_valid(s): ret -1
+    final_buf:*u8 = channel_data(s)
+    if final_buf == 0: ret _fail(s,"No memory for network response")
     if streams[s].secure: tezz_tls_end()
     if !streams[s].datagram && streams[s].phase >= 3:
         _tcp(s,17,0)
         streams[s].seq = (streams[s].seq+1)&4294967295
     streams[s].phase = 0
     streams[s].finished = true
-    responses[_base_offset(s)+streams[s].used] = 0 as u8
+    final_buf[streams[s].used] = 0 as u8
     ret _say(s,"Received")
 
 fn _tls_segment(p:*u8,n:int,fin:int,now:int) -> int:
     unsafe:
         used:int = streams[0].used
-        count:int = tezz_tls_feed(p,n as u32,&responses[used],(1048576-used) as u32) as int
+        dst:*u8 = data()
+        count:int = tezz_tls_feed(p,n as u32,dst+used,(web_capacity()-used) as u32) as int
         if count < 0:
             _tcp(0,20,0)
-            if count == -100: ret _fail(0,"Page exceeds the 1 MiB limit")
+            if count == -100: ret _fail(0,_limit_message())
             if count == -54: ret _fail(0,"Certificate date invalid - check UTC clock")
             if count == -56: ret _fail(0,"Certificate hostname mismatch")
             if count == -62: ret _fail(0,"Untrusted certificate")
             if count <= -32 && count >= -63: ret _fail(0,"Certificate validation failed")
             ret _fail(0,"TLS handshake or record failed")
         streams[0].used += count
-        responses[used+count] = 0 as u8
+        dst[used+count] = 0 as u8
         streams[0].ack = (streams[0].ack+n+fin)&4294967295
         streams[0].phase = 4
         streams[0].deadline = now+15000
@@ -749,6 +806,19 @@ fn _tls_segment(p:*u8,n:int,fin:int,now:int) -> int:
             ret channel_complete(0)
         if amount == 0 && n > 0: ret _tcp(0,16,0)
         ret 0
+
+// Retain exactly the outstanding segment until its ACK. TLS already
+// supplies individual ciphertext segments and UDP stays datagram sized.
+fn _request_part(s:int,now:int) -> int:
+    amount:int = streams[s].request_len-streams[s].request_off
+    if amount > 536: amount = 536
+    streams[s].pending_bytes = amount
+    _tcp(s,24,amount)
+    streams[s].seq = (streams[s].seq+amount)&4294967295
+    streams[s].phase = 3
+    streams[s].deadline = now+10000
+    streams[s].retry_at = now+800
+    ret 0
 
 fn _segment(s:int,p:*u8,n:int,now:int) -> int:
     unsafe:
@@ -771,29 +841,29 @@ fn _segment(s:int,p:*u8,n:int,now:int) -> int:
             if streams[s].secure:
                 _say(s,"Verifying HTTPS connection...")
                 ret _tls_segment(p,0,0,now)
-            _tcp(s,24,streams[s].request_len)
-            streams[s].seq = (streams[s].seq+streams[s].request_len)&4294967295
-            streams[s].phase = 3
-            streams[s].deadline = now+10000
-            streams[s].retry_at = now+800
+            _request_part(s,now)
             ret _say(s,"Waiting for response...")
         if remote != streams[s].ack || (flags&2) != 0: ret _tcp(s,16,0)
         if confirms != streams[s].seq: ret 0
         if streams[s].secure:
             if streams[s].phase == 4 && n == h && (flags&1) == 0: ret 0
             ret _tls_segment(p+h,n-h,flags&1,now)
+        if streams[s].phase == 3 && streams[s].request_off+streams[s].pending_bytes < streams[s].request_len && n == h && (flags&1) == 0:
+            streams[s].request_off += streams[s].pending_bytes
+            ret _request_part(s,now)
         streams[s].phase = 4
         if n == h && (flags&1) == 0: ret 0
         capacity:int = 65536
-        if s == 0: capacity = 1048576
+        if s == 0: capacity = web_capacity()
         if n-h > capacity-streams[s].used:
             _tcp(s,20,0)
-            if s == 0: ret _fail(s,"Page exceeds the 1 MiB limit")
+            if s == 0: ret _fail(s,_limit_message())
             ret _fail(s,"Response exceeds the 64 KiB limit")
         if n > h:
-            _copy(&responses[_base_offset(s)+streams[s].used],p+h,n-h)
+            payload_dst:*u8 = channel_data(s)
+            _copy(payload_dst+streams[s].used,p+h,n-h)
             streams[s].used += n-h
-            responses[_base_offset(s)+streams[s].used] = 0 as u8
+            payload_dst[streams[s].used] = 0 as u8
             streams[s].deadline = now+10000
         streams[s].ack = (streams[s].ack+n-h+(flags&1))&4294967295
         if (flags&1) != 0: ret channel_complete(s)
@@ -877,9 +947,11 @@ fn _advance(s:int,now:int) -> int:
         streams[s].seq = streams[s].initial
         ret _tcp(s,2,0)
     if streams[s].phase == 3:
-        streams[s].seq = (streams[s].seq-streams[s].request_len)&4294967295
-        _tcp(s,24,streams[s].request_len)
-        streams[s].seq = (streams[s].seq+streams[s].request_len)&4294967295
+        amount:int = streams[s].pending_bytes
+        if streams[s].secure: amount = streams[s].request_len
+        streams[s].seq = (streams[s].seq-amount)&4294967295
+        _tcp(s,24,amount)
+        streams[s].seq = (streams[s].seq+amount)&4294967295
     ret 0
 
 fn poll(now:int) -> int:

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 from random import Random
+from statistics import median
 import re
 import struct
 import sys
@@ -37,6 +38,15 @@ def experiments():
     for mode in ("scalar", "registers", "schedule", "layout", "unroll2"):
         backend = "reg" if mode == "registers" else "none"
         yield mode, loop(mode), ["--tezx-opt=" + backend], a + b
+    # Span both signs. The sum of truncated quotients and remainders cancels.
+    source = b"""fn main() -> int:
+  a:int = 42
+  for x = -200000; x <= 200000; x++:
+    a += x/256 + x%256
+  ret a
+"""
+    for name, flags in (("divide", "none"), ("pow2", "imm")):
+        yield name, source, ["--tezx-opt=" + flags], 42
     source = (n3.HERE / "copy.tn").read_bytes()
     expected = dict(n3.workloads())["copy"]
     for mode, flags in (("copy", ["--tezx-opt=none"]),
@@ -58,13 +68,42 @@ def count(work, image):
                 stores=sum("[rbp-" in dst for dst, src in moves),
                 reloads=sum("[rbp-" in src for dst, src in moves),
                 branches=sum(op.startswith("j") for op, _ in instructions),
+                divisions=sum(op in ("idiv", "div") for op, _ in instructions),
                 xmm=sum("xmm" in args for _, args in instructions))
+
+
+def compare_division(work, reference, compiler, trials):
+    """Use identical flags and alternate launch order to isolate codegen changes."""
+    flags = ["--ir-opt=none", "--tezx-opt=reg,imm,copy"]
+    source = next(source for name, source, _, _ in experiments() if name == "pow2")
+    (work / "input.tn").write_bytes(source)
+    images, rows = {}, {}
+    for name, cc in (("reference", reference), ("candidate", compiler)):
+        (work / "result.tezx").unlink(missing_ok=True)
+        image, _ = n3.build(work, cc, flags)
+        images[name] = image
+        rows[name] = dict(**count(work, image), compiler=sha256(cc.read_bytes()).hexdigest(),
+                          flags=flags, run_ns=[])
+    assert rows["candidate"]["divisions"] == 0
+    for pair in range(trials + 1):
+        order = reversed(images) if pair % 2 else images
+        for name in order:
+            n2.link_fixture(work, images[name], n2.BASES[0], ["timer.o"], {})
+            elapsed, result = struct.unpack("<qq", n2.run([*n2.runner(), "./probe"], work))
+            assert elapsed > 0 and result == 42, (name, pair, result)
+            if pair:
+                rows[name]["run_ns"].append(elapsed)
+    for name, row in rows.items():
+        row["median_ns"] = median(row["run_ns"])
+        print(name, row["median_ns"], "ns", flush=True)
+    (work / "division.json").write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--tezzc", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--compare-division", type=Path, metavar="REFERENCE_COMPILER")
     parser.add_argument("--trials", type=int, default=5)
     args = parser.parse_args()
     if not __debug__ or args.trials < 3:
@@ -75,6 +114,9 @@ def main():
                       TEZZ_PACKAGE_CACHE=str(work / "cache"))
     (work / "launch.bin").write_bytes(n2.launch_record())
     n2.assemble(work, n3.HERE / "time.S", "timer")
+    if args.compare_division:
+        compare_division(work, args.compare_division.resolve(strict=True), compiler, args.trials)
+        return
     rng = Random(SEED)
     cases = list(experiments())
     data = {}
@@ -99,6 +141,7 @@ def main():
         print("PASS backend trial", trial, flush=True)
     for key in ("stores", "reloads"):
         assert data["registers"][key] < data["scalar"][key], data
+    assert data["pow2"]["divisions"] + 2 == data["divide"]["divisions"]
     assert not data["copy"]["xmm"] and data["guarded"]["xmm"]
     assert len({v["sha256"] for v in data.values()}) == len(data)
     assert digest == sha256(compiler.read_bytes()).hexdigest()

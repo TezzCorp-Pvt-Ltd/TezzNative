@@ -178,6 +178,18 @@ fn app_open_surface(app:*TzApp, window:*TzAppWindow, surface:*GuiSurface, capaci
     native:TzWindow = TzWindow{width:surface[0].width,height:surface[0].height,ready:1,surf:surface[0]}
     ret _app_link_window(app, window, native, dpi)
 
+// Detach borrowed pixels while retaining the model, focus and timers.
+// After success the caller can free its storage. app_update_surface
+// rebinds a valid buffer and requests a full repaint, even at the old size.
+fn app_suspend_surface(window:*TzAppWindow) -> int:
+    if _window_closing(window) || !window[0].borrowed_surface || window[0].app[0].stepping != 0: ret -1
+    if window[0].native.surf.addr == 0: ret -1
+    window[0].native.surf = GuiSurface{}
+    window[0].native.ready = 0
+    window[0].last_dirty_regions = 0
+    window[0].surface_full_frame = false
+    ret 0
+
 fn app_update_surface(window:*TzAppWindow, surface:*GuiSurface, capacity:int, dpi:int) -> int:
     if _window_closing(window) || !window[0].borrowed_surface || window[0].app[0].stepping != 0: ret -1
     if !_valid_surface(surface, capacity, dpi): ret -1
@@ -395,7 +407,11 @@ fn _wait_ms(app:*TzApp) -> int:
         timer = timer[0].next
     window:*TzAppWindow = app[0].windows
     while window != 0:
-        if _window_closing(window) || window[0].layout_dirty != 0 || window[0].canvas_dirty != 0 || window[0].tree.measure_pending: ret 0
+        if _window_closing(window): ret 0
+        if window[0].borrowed_surface && window[0].native.surf.addr == 0:
+            window = window[0].next
+            continue
+        if window[0].layout_dirty != 0 || window[0].canvas_dirty != 0 || window[0].tree.measure_pending: ret 0
         if window[0].handlers.paint == 0 && frame.tz_damage_count(window[0].tree.damage) > 0: ret 0
         if (window[0].tree.animation_count > 0 || window[0].scene.active > 0) && window[0].animation_due_us >= 0:
             due:int = window[0].animation_due_us
@@ -937,7 +953,7 @@ fn _step(app:*TzApp) -> int:
     if now < 0 || _run_timers(app, now) < 0: ret -1
     window:*TzAppWindow = app[0].windows
     while window != 0:
-        if !_window_closing(window):
+        if !_window_closing(window) && (!window[0].borrowed_surface || window[0].native.surf.addr != 0):
             if _advance_animations(window, now) < 0: ret -1
             if _render(window) < 0: ret -1
             if _sync_native_ime(window) < 0: ret -1

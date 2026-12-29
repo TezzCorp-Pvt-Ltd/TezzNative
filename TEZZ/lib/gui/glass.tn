@@ -37,12 +37,19 @@ fn halo(g:GuiGlass) -> int:
   ret _max(g.blur,g.bend)
 
 unsafe fn _valid(s:*GuiSurface,capacity:int) -> bool:
+  ret _surface_range(s,capacity,false)
+
+// A freestanding compositor can own upper-half direct mappings. Ordinary
+// applications retain the positive-address restriction, including restore.
+unsafe fn _surface_range(s:*GuiSurface,capacity:int,mapped:bool) -> bool:
   if s == 0 || s.bpp != 32 || sizeof(int) != 8: ret false
   if s.width < 1 || s.width > 8192 || s.height < 1 || s.height > 8192: ret false
   if s.pitch < 4*s.width || s.pitch > 2147483647 || s.pitch%4 != 0: ret false
   let base = s.addr as int
   let span = s.pitch*s.height
-  ret base > 0 && base%4 == 0 && capacity >= span && base <= 9223372036854775807-span
+  if base%4 != 0 || capacity < span: ret false
+  if mapped && base < 0: ret base >= -140737488355328 && base < 0-span
+  ret base > 0 && base <= 9223372036854775807-span
 
 fn _inside(box:GuiPixelBox,w:int,h:int) -> bool:
   ret box.x >= 0 && box.x <= w && box.y >= 0 && box.y <= h && box.w >= 0 && box.w <= w-box.x && box.h >= 0 && box.h <= h-box.y
@@ -57,11 +64,13 @@ fn _mix(a:int,b:int,weight:int) -> int:
 fn _expand(c:int) -> int:
   ret (c & 255) | ((c & 0xFF00) << 8) | ((c & 0xFF0000) << 16)
 
-fn _average(sum:int,samples:int) -> int:
-  let half = samples/2
-  let red = ((sum >> 32)+half)/samples
-  let green = (((sum >> 16) & 65535)+half)/samples
-  let blue = ((sum & 65535)+half)/samples
+// samples <= 225 and 255*samples + floor(samples/2) <= 57487.
+// Rounding up the reciprocal adds less than 57487/2^24 < 1/225,
+// too little to cross even the nearest non-integral quotient.
+fn _average(sum:int,half:int,scale:int) -> int:
+  let red = (((sum >> 32)+half)*scale) >> 24
+  let green = ((((sum >> 16) & 65535)+half)*scale) >> 24
+  let blue = (((sum & 65535)+half)*scale) >> 24
   ret (red << 16) | (green << 8) | blue
 
 // Fixed-point distance at a corner. Start above the root and decrease
@@ -125,7 +134,12 @@ unsafe fn _edge(src:*GuiSurface,x:int,y:int,box:GuiPixelBox,r:int,g:GuiGlass,fil
 // For each step down, subtract one old row and add one new row. For each
 // step across, subtract one old column and add one new column.
 unsafe fn paint(src:*GuiSurface,src_bytes:int,dst:*GuiSurface,dst_bytes:int,box:GuiPixelBox,clip:GuiPixelBox,g:GuiGlass) -> int:
-  if !_valid(src,src_bytes) || !_valid(dst,dst_bytes): ret -1
+  ret paint_mapped(src,src_bytes,dst,dst_bytes,box,clip,g,false)
+
+// Both buffers must already belong to the caller. Never accept surface
+// pointers from another process. This function maps no pages.
+unsafe fn paint_mapped(src:*GuiSurface,src_bytes:int,dst:*GuiSurface,dst_bytes:int,box:GuiPixelBox,clip:GuiPixelBox,g:GuiGlass,mapped:bool) -> int:
+  if !_surface_range(src,src_bytes,mapped) || !_surface_range(dst,dst_bytes,mapped): ret -1
   if src.width != dst.width || src.height != dst.height: ret -1
   let a = src.addr as int
   let b = dst.addr as int
@@ -150,6 +164,9 @@ unsafe fn paint(src:*GuiSurface,src_bytes:int,dst:*GuiSurface,dst_bytes:int,box:
   if g.dark: tint = 0x081425
   if g.high_contrast: tint = 0xFFFFFF-ink(g)
   let d = g.blur*2+1
+  let samples = d*d
+  let scale = (16777215/samples)+1
+  let half = samples/2
   columns:[int;110]
   indices:[int;110]
   for start = left; start < right; start += 96:
@@ -182,7 +199,7 @@ unsafe fn paint(src:*GuiSurface,src_bytes:int,dst:*GuiSurface,dst_bytes:int,box:
         color:int = tint
         if !solid:
           if x > start: sum += columns[x-start-1+d]-columns[x-start-1]
-          color = _mix(_average(sum,d*d),tint,opacity)
+          color = _mix(_average(sum,half,scale),tint,opacity)
         let dx = _min(x-box.x,box.x+box.w-1-x)
         if dx < strip || dy < strip || (dx < corner && dy < corner):
           color = _edge(src,x,y,box,radius,g,color)

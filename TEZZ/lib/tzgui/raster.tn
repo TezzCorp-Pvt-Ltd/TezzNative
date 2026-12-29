@@ -1,0 +1,55 @@
+// Portable opaque XRGB8888 software plot. The caller owns both spans.
+// A value outside [0,100] leaves a gap rather than reporting zero usage.
+fn percent_plot(dst:*u32,capacity:int,w:int,h:int,values:*int,n:int,base:int,grid:int,fill:int,stroke:int) -> int:
+  if dst == 0 || values == 0 || w < 2 || h < 6 || w > 8192 || h > 8192: ret -1
+  if capacity < w*h || n < 2 || n > 8192: ret -1
+  unsafe:
+    for y = 0; y < h; y += 1:
+      shade:u32 = base as u32
+      if y == h-1 || y%(h/4) == 0: shade = grid as u32
+      for x = 0; x < w; x += 1:
+        dst[y*w+x] = shade
+    prev:int = -1
+    for col = 0; col < w; col += 1:
+      t:int = col*(n-1)
+      left:int = t/(w-1)
+      frac:int = t%(w-1)
+      a:int = values[left]
+      b:int = a
+      if frac > 0: b = values[left+1]
+      if a < 0 || a > 100 || b < 0 || b > 100:
+        prev = -1
+        continue
+      scale:int = 100*(w-1)
+      level:int = h-2-((a*(w-1-frac)+b*frac)*(h-4)+scale/2)/scale
+      start:int = level-1
+      end:int = level
+      if prev >= 0 && prev < start: start = prev
+      if prev > end: end = prev
+      for j = start; j <= end; j += 1: dst[j*w+col] = stroke as u32
+      for k = end+1; k < h-1; k += 1: dst[k*w+col] = fill as u32
+      prev = level
+  ret w*h
+
+// Eight sampled columns packed from top left to bottom right. A zero
+// sample leaves the background intact. Rounded caps stay in the sample.
+fn envelope(dst:*u32,capacity:int,w:int,h:int,bits:int,base:int,accent:int) -> int:
+  if dst == 0 || w < 32 || h < 16 || w > 8192 || h > 8192: ret -1
+  if capacity < w*h: ret -1
+  unsafe:
+    for i = 0; i < w*h; i += 1: dst[i] = base as u32
+    for col = 0; col < 8; col += 1:
+      left:int = col*w/8+1
+      right:int = (col+1)*w/8-1
+      for row = 0; row < 8; row += 1:
+        mask:int = 1<<(63-row*8-col)
+        if (bits&mask) == 0: continue
+        top:int = row*h/8
+        bottom:int = (row+1)*h/8
+        for y = top; y < bottom; y += 1:
+          inset:int = 0
+          if right-left >= 4:
+            if y == top && (row == 0 || (bits&(mask<<8)) == 0): inset = 1
+            if y == bottom-1 && (row == 7 || (bits&(1<<(55-row*8-col))) == 0): inset = 1
+          for x = left+inset; x < right-inset; x += 1: dst[y*w+x] = accent as u32
+  ret w*h

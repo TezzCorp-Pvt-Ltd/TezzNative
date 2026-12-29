@@ -46,3 +46,16 @@ controlled source variants. They measure sensitivity to those choices
 without enabling a general machine scheduler or automatic unrolling.
 Only compare times within an experiment. The guarded byte-copy test uses
 the N3 SSE2 opt-in and the same independent checksum as the scalar control.
+
+The division loop visits -200000 through 200000 with a constant divisor
+of 256. The default suite compares no backend passes with immediate
+folding. For a compiler comparison, supply an older executable. This mode
+only runs the division case. It uses identical reg, imm and copy flags,
+alternates launch order, discards the first pair and saves the individual
+samples and disassembly counts in `division.json`. Run the `pow2_div` ABI
+case as well to check individual signed and unsigned results.
+
+```powershell
+python -B TEZZ/tests/optimizer_t1/backend.py --tezzc $env:TEZZC --compare-division $env:TEZZC_REFERENCE --trials 9 --out build/division-compare
+python -B TEZZ/tests/abi_t2/run.py --tezzc $env:TEZZC --case pow2_div --out build/division-abi
+```

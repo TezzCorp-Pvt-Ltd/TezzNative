@@ -57,7 +57,7 @@ def programs():
     packet = (ABI / "by_value.tn").read_text() + "\n" + (HERE / "packet_main.tn").read_text()
     yield "packet", packet, 42, b""
     for case in ("array_result", "mixed_call", "aggregate_snapshot", "overlap",
-                 "fp_edges", "fp_globals", "reduced_float"):
+                 "fp_edges", "fp_globals", "reduced_float", "pow2_div"):
         yield case, (HERE / (case + ".tn")).read_text(), 42, b""
     for count in (7, 32):
         yield f"args{count}", arity(count), 42, b""

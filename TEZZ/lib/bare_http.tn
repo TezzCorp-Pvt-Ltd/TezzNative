@@ -1,13 +1,169 @@
 // Bounded HTTP/1 client over bare_net. Every parser receives an explicit end.
 import "bare_net"
 
-static let url:[u8;256]
-static let wire:[u8;1024]
+static let url:[u8;3072]
+static let wire:[u8;4096]
 static let cursor:int
 static let authority:int
 static let secure:bool
-static let next_url:[u8;256]
+static let next_url:[u8;3072]
 static let redirects:int
+static let chain:[u8;27648]
+static let chain_method:[int;9]
+// Browser-only state. Plain get, head, post and range keep their original
+// redirect policy and never inherit browser credentials or form data.
+static let browsing:bool
+static let destination:[u8;3072]
+static let retained_form:[u8;1024]
+static let form_size:int
+
+fn _end_form() -> void:
+    for i = 0; i <= form_size; i += 1: retained_form[i] = 0 as u8
+    form_size = 0
+
+fn _plain() -> void:
+    browsing = false
+    if form_size != 0: _end_form()
+
+fn browser_address() -> str:
+    if !browsing: ret address()
+    unsafe: ret (&destination[0]) as str
+
+// Copy the final response header block before any linked request starts.
+// Exclude informational responses and the body, including chunk metadata.
+fn copy_headers(dst:*u8,cap:int) -> int:
+    if !browsing || !valid || body <= header_start || dst == 0: ret 0
+    n:int = body-header_start
+    if n > cap || n > 8196: ret -1
+    unsafe:
+        memcpy(dst as *char,(bare_net.data()+header_start) as *char,n)
+    ret n
+
+fn _same_origin(target:*u8) -> bool:
+    unsafe:
+        for i = 0; i < authority; i += 1:
+            if target[i] == 0 || _lower(target[i] as int) != _lower(url[i] as int): ret false
+        ret target[authority] == 0 || target[authority] == 47 || target[authority] == 63 || target[authority] == 35
+
+fn _destination(input:*u8,n:int) -> bool:
+    unsafe:
+        // Retain fragments for history while keeping them off the wire.
+        extra:*u8 = input+n
+        if redirects > 0 && extra[0] == 0:
+            extra = &destination[0]
+            while extra[0] != 0 && extra[0] != 35: extra = extra+1
+        k:int = 0
+        while extra[k] != 0:
+            if n+k >= 3071 || extra[k] < 33 || extra[k] > 126 || extra[k] == 92: ret false
+            k += 1
+        // The previous fragment may alias the output on redirects.
+        if k > 0:
+            if (&destination[n]) as int > extra as int:
+                for i = k-1; i >= 0; i -= 1: destination[n+i] = extra[i]
+            else:
+                for i = 0; i < k; i += 1: destination[n+i] = extra[i]
+        for i = 0; i < n; i += 1: destination[i] = url[i]
+        destination[n+k] = 0 as u8
+        ret true
+static let range_on:bool
+static let range_first:int
+static let range_last:int
+static let range_limit:int
+static let range_end:int
+static let range_seen:bool
+
+fn range_total() -> int:
+    if !valid || !range_on: ret -1
+    ret range_limit
+
+fn _decimal(value:int) -> void:
+    place:int = 1
+    while place <= value/10: place *= 10
+    while place > 0:
+        wire[cursor] = (48+(value/place)%10) as u8
+        cursor += 1
+        place = place/10
+
+// One bounded inclusive range. Refuse duplicated fields and inconsistent
+// lengths before any data can reach a decoder.
+fn _content_range(p:*u8,n:int) -> bool:
+    unsafe:
+        if range_seen || !range_on || (code != 206 && code != 416) || !prefix(p,n,"bytes "): ret false
+        range_seen = true
+        i:int = 6
+        part:int = 0
+        if code == 416:
+            if n < 9 || p[i] != 42 || p[i+1] != 47: ret false
+            i += 2
+            part = 2
+        while part < 3:
+            first:int = i
+            num:int = 0
+            while i < n && p[i] >= 48 && p[i] <= 57:
+                num = num*10+(p[i] as int)-48
+                if num > 9007199254740991: ret false
+                i += 1
+            if i == first: ret false
+            if part == 0:
+                if num != range_first || i >= n || p[i] != 45: ret false
+            else if part == 1:
+                if num < range_first || num > range_last || i >= n || p[i] != 47: ret false
+                range_end = num
+            else:
+                if i != n: ret false
+                range_limit = num
+                if code == 416: ret range_first >= num
+                ret range_end < num && (range_end == range_last || range_end+1 == num)
+            i += 1
+            part += 1
+    ret false
+
+static let file_mode:bool
+static let file_written:int
+static let file_part:int
+static let file_done:bool
+static let buffered_file:bool
+
+fn bind_web_buffer(p:*u8,bytes:int) -> void:
+    if active || p == 0: ret
+    if valid && p == bare_net.data(): ret
+    bare_net.bind_web_buffer(p,bytes)
+    // A successful swap releases the old response, including its headers.
+    // A rejected loan leaves the existing completion and epoch untouched.
+    if valid && p == bare_net.data():
+        valid = false
+        body = 0
+        length = 0
+        file_part = 0
+
+fn unbind_web_buffer(p:*u8) -> bool:
+    if active || !bare_net.unbind_web_buffer(p): ret false
+    valid = false
+    body = 0
+    length = 0
+    file_part = 0
+    ret true
+
+fn file_complete() -> bool: ret file_done
+fn file_count() -> int: ret file_part
+fn file_consume() -> int:
+    if !file_mode || file_part <= 0 || bare_net.discard_body(body,file_part) < 0: ret _error("Download buffer error")
+    file_written += file_part
+    file_part = 0
+    if file_written == length:
+        if bare_net.busy(): bare_net.complete()
+        bare_net.consume()
+        active = false
+        file_mode = false
+        file_done = true
+        length = 0
+        _report("Saving download")
+    ret 0
+
+fn get_file(s:str,now:int) -> int:
+    rc:int = get(s,now)
+    file_mode = rc >= 0
+    ret rc
 static let body:int
 static let length:int
 static let chunks:bool
@@ -28,6 +184,34 @@ static let valid:bool
 static let method:int
 static let interim:int
 static let header_start:int
+
+// The desktop owns one channel-zero exchange. Publish only scalar snapshots
+// from poll(), never the live receive buffer. Keep a logical request's epoch
+// through redirects but suppress all intermediate headers and bodies.
+static let exchange:int
+static let received:int
+static let declared:int
+
+fn _redirect() -> bool:
+    ret code == 301 || code == 302 || code == 303 || code == 307 || code == 308
+
+fn progress_epoch() -> int:
+    if !valid && (!active || (!bare_net.busy() && !bare_net.ready())): ret 0
+    ret exchange
+
+// 0 received entity bytes, 1 expected bytes (-1 when unknown), 2 final
+// HTTP code (0 before final headers), 3 complete. Stop, failure, buffer
+// release and replacement invalidate every field. File sinks use file_done
+// for handoff after the caller has consumed the final part.
+fn progress(epoch:int,field:int) -> int:
+    if epoch <= 0 || epoch != progress_epoch() || field < 0 || field > 3: ret -1
+    if body == 0 || _redirect():
+        if field == 1: ret -1
+        ret 0
+    if field == 0: ret received
+    if field == 1: ret declared
+    if field == 2: ret code
+    ret valid as int
 
 fn status_code() -> int:
     if !valid: ret 0
@@ -80,6 +264,7 @@ fn _report(s:str) -> int:
     ret 0
 
 fn _error(s:str) -> int:
+    if form_size != 0: _end_form()
     if bare_net.busy(): bare_net.cancel()
     bare_net.consume()
     active = false
@@ -108,13 +293,23 @@ fn _append(s:str) -> int:
         q:*u8 = s as *u8
         i:int = 0
         while q[i] != 0:
-            if cursor >= 1024: ret -1
+            if cursor >= 4096: ret -1
             wire[cursor] = q[i]
             cursor += 1
             i += 1
     ret 0
 
-fn _open(s:str,now:int,payload:str) -> int:
+fn _open(s:str,now:int,payload:str,cookie:str) -> int:
+    if redirects == 0:
+        if exchange >= 9223372036854775807: ret _error("HTTP request counter exhausted")
+        exchange += 1
+    received = 0
+    declared = -1
+    file_mode = false
+    file_written = 0
+    file_part = 0
+    file_done = false
+    buffered_file = false
     asset_request = false
     asset_type = 0
     unsafe:
@@ -128,13 +323,21 @@ fn _open(s:str,now:int,payload:str) -> int:
         q:*u8 = s as *u8
         n:int = 0
         if q == 0: ret _error("Enter a URL")
-        while n < 256 && q[n] != 0 && q[n] != 35:
+        while n < 3072 && q[n] != 0 && q[n] != 35:
             if q[n] < 33 || q[n] > 126 || q[n] == 92: ret _error("Invalid URL character")
             url[n] = q[n]
             n += 1
-        if n == 256: ret _error("URL too long")
+        if n == 3072: ret _error("URL too long")
         url[n] = 0 as u8
+        if browsing && !_destination(q,n): ret _error("Invalid address or fragment")
         next_url[0] = 0 as u8
+        for hop = 0; hop < redirects; hop += 1:
+            if method != chain_method[hop]: continue
+            same:int = 0
+            while same <= n && chain[hop*3072+same] == url[same]: same += 1
+            if same > n: ret _error("Redirect loop")
+        chain_method[redirects] = method
+        memcpy((&chain[redirects*3072]) as *char,(&url[0]) as *char,n+1)
         p:*u8 = &url[0]
         secure = prefix(p,n,"https://")
         if !secure && !prefix(p,n,"http://"): ret _error("Enter an http:// or https:// URL")
@@ -157,6 +360,7 @@ fn _open(s:str,now:int,payload:str) -> int:
                 numeric = false
             i += 1
         host:int = i-start
+        if host > 253: ret _error("Host too long")
         if host == 0: ret _error("Missing host")
         if secure && (six || numeric): ret _error("HTTPS requires a DNS hostname")
         ip:int = 0
@@ -200,16 +404,37 @@ fn _open(s:str,now:int,payload:str) -> int:
             cursor += 1
             i += 1
         _append("\r\nUser-Agent: TezzNative/1\r\nAccept: text/html, text/plain, application/json, */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n")
+        if range_on:
+            _append("Range: bytes=")
+            _decimal(range_first)
+            _append("-")
+            _decimal(range_last)
+            _append("\r\n")
+        if browsing && cookie != 0 && len(cookie) > 0:
+            if len(cookie) > 1023 || cursor+len(cookie)+12 > 4096: ret _error("Cookie header too large")
+            for k = 0; k < len(cookie); k += 1:
+                v:int = (cookie as *u8)[k] as int
+                if v < 32 || v >= 127: ret _error("Invalid cookie header")
+            _append("Cookie: ")
+            _append(cookie)
+            _append("\r\n")
         if method >= 2:
             if payload == 0: ret _error("Missing POST body")
             b:*u8 = payload as *u8
             bytes:int = 0
-            while bytes <= 512 && b[bytes] != 0: bytes += 1
-            if bytes > 512: ret _error("POST body exceeds 512 bytes")
+            ceiling:int = 512
+            if browsing: ceiling = 1023
+            while bytes <= ceiling && b[bytes] != 0: bytes += 1
+            if bytes > ceiling && !browsing: ret _error("POST body exceeds 512 bytes")
+            if bytes > ceiling || cursor+bytes+80 > 4096: ret _error("Request too large")
+            if browsing && redirects == 0:
+                form_size = bytes
+                for k = 0; k <= bytes; k += 1: retained_form[k] = b[k]
             if method == 2: _append("Content-Type: application/x-www-form-urlencoded\r\n")
             else: _append("Content-Type: application/json\r\n")
             _append("Content-Length: ")
             place:int = 100
+            if bytes >= 1000: place = 1000
             while place > 1 && place > bytes: place = place/10
             while place > 0:
                 wire[cursor] = (48+(bytes/place)%10) as u8
@@ -227,10 +452,40 @@ fn _open(s:str,now:int,payload:str) -> int:
         seen = bare_net.revision()
         ret _report(bare_net.status())
 
+// 0 document GET, 1 same-origin resource, 2 form POST, 3 download.
+// Only the initial URL receives the caller's already scoped cookies.
+fn browser_request(s:str,now:int,mode:int,fields:str,cookie:str) -> int:
+    _plain()
+    if mode < 0 || mode > 3: ret _error("Invalid browser operation")
+    redirects = 0
+    range_on = false
+    browsing = true
+    method = 0
+    if mode == 2: method = 2
+    rc:int = _open(s,now,fields,cookie)
+    asset_request = mode == 1 && rc >= 0
+    file_mode = mode == 3 && rc >= 0
+    ret rc
+
 fn get(s:str,now:int) -> int:
+    _plain()
+    redirects = 0
+    range_on = false
+    method = 0
+    ret _open(s,now,"","")
+
+fn get_range(s:str,first:int,last:int,now:int) -> int:
+    if first < 0 || last < first || last > 9007199254740991 || last-first >= 1048576: ret _error("Invalid byte range")
+    _plain()
     redirects = 0
     method = 0
-    ret _open(s,now,"")
+    range_on = true
+    range_first = first
+    range_last = last
+    range_limit = -1
+    rc:int = _open(s,now,"","")
+    asset_request = rc >= 0
+    ret rc
 
 // The caller checks the document origin. Never follow an asset redirect.
 fn get_asset(s:str,now:int) -> int:
@@ -239,25 +494,34 @@ fn get_asset(s:str,now:int) -> int:
     ret rc
 
 fn head(s:str,now:int) -> int:
+    _plain()
     redirects = 0
+    range_on = false
     method = 1
-    ret _open(s,now,"")
+    ret _open(s,now,"","")
 
 fn post_form(s:str,fields:str,now:int) -> int:
+    _plain()
     redirects = 0
+    range_on = false
     method = 2
-    ret _open(s,now,fields)
+    ret _open(s,now,fields,"")
 
 fn post_json(s:str,json:str,now:int) -> int:
+    _plain()
     redirects = 0
+    range_on = false
     method = 3
-    ret _open(s,now,json)
+    ret _open(s,now,json,"")
 
 // Resolve supported absolute, network-path, root and directory relative links.
 // The caller provides a 256-byte destination. Reject unsupported schemes.
 fn resolve(ref:*u8,n:int,dst:*u8) -> int:
+    ret resolve_cap(ref,n,dst,256)
+
+fn resolve_cap(ref:*u8,n:int,dst:*u8,cap:int) -> int:
     unsafe:
-        if ref == 0 || dst == 0 || n < 1 || n > 255 || ref[0] == 35: ret -1
+        if ref == 0 || dst == 0 || n < 1 || n >= cap || ref[0] == 35: ret -1
         k:int = 0
         if prefix(ref,n,"http://") || prefix(ref,n,"https://"): k = 0
         else if ref[0] == 47:
@@ -276,13 +540,13 @@ fn resolve(ref:*u8,n:int,dst:*u8) -> int:
                 if url[i] == 47: k = i+1
                 i += 1
             if ref[0] == 63: k = i
-        if k+n > 255: ret -1
+        if k+n >= cap: ret -1
         i:int = 0
         while i < k:
             dst[i] = url[i]
             i += 1
         if k > 0 && k == authority && ref[0] != 47 && ref[0] != 63:
-            if k+n >= 255: ret -1
+            if k+n+1 >= cap: ret -1
             dst[k] = 47 as u8
             k += 1
         i = 0
@@ -293,12 +557,46 @@ fn resolve(ref:*u8,n:int,dst:*u8) -> int:
         dst[k+n] = 0 as u8
         ret k+n
 
+// Normalize literal path segments in a browser Location, in place.
+// Preserve repeated slashes, authorities and all query/fragment bytes.
+fn _normalize_location() -> void:
+    unsafe:
+        p:*u8 = &next_url[0]
+        root:int = 7
+        if prefix(p,3072,"https://"): root = 8
+        while p[root] != 0 && p[root] != 47 && p[root] != 63 && p[root] != 35: root += 1
+        if p[root] != 47: ret
+        out:int = root
+        i:int = root
+        while p[i] == 47:
+            first:int = i+1
+            i = first
+            while p[i] != 0 && p[i] != 47 && p[i] != 63 && p[i] != 35: i += 1
+            dots:bool = i-first == 2 && p[first] == 46 && p[first+1] == 46
+            if dots || (i-first == 1 && p[first] == 46):
+                if dots && out > root:
+                    out -= 1
+                    while out > root && p[out] != 47: out -= 1
+                if p[i] == 47: continue
+                p[out] = 47 as u8
+                out += 1
+            else:
+                for j = first-1; j < i; j += 1:
+                    p[out] = p[j]
+                    out += 1
+        while p[i] != 0:
+            p[out] = p[i]
+            i += 1
+            out += 1
+        p[out] = 0 as u8
+
 fn _headers(p:*u8,n:int) -> int:
     if p == 0 || n < 16 || n > 8196: ret -1
     length = -1
     chunks = false
     html = true
     asset_type = 0
+    range_seen = false
     typed:bool = false
     unsafe:
         if (!prefix(p,n,"http/1.1 ") && !prefix(p,n,"http/1.0 ")): ret -1
@@ -333,7 +631,8 @@ fn _headers(p:*u8,n:int) -> int:
                     if p[v] < 48 || p[v] > 57: ret -1
                     if length > 922337203685477580 || (length == 922337203685477580 && p[v] > 55): ret -1
                     length = length*10+(p[v] as int)-48
-                    if method != 1 && code != 304 && length > 1048576-n: ret -1
+                    if method != 1 && code != 304 && length > bare_net.web_capacity()-n:
+                        if !file_mode || code != 200 || length > 268435456: ret -1
                     v += 1
             else if prefix(p+first,i-first,"transfer-encoding:"):
                 if chunks || end-v != 7 || !prefix(p+v,end-v,"chunked"): ret -1
@@ -348,12 +647,18 @@ fn _headers(p:*u8,n:int) -> int:
                 count:int = mime_end-v
                 if count == 8 && prefix(p+v,count,"text/css"): asset_type = 1
                 else if (count == 15 && prefix(p+v,count,"text/javascript")) || (count == 22 && prefix(p+v,count,"application/javascript")): asset_type = 2
+                else if (count == 9 && (prefix(p+v,count,"image/png") || prefix(p+v,count,"image/bmp") || prefix(p+v,count,"image/gif"))) || (count == 10 && prefix(p+v,count,"image/jpeg")) || (count == 12 && prefix(p+v,count,"image/x-icon")) || (count == 24 && prefix(p+v,count,"image/vnd.microsoft.icon")): asset_type = 3
             else if prefix(p+first,i-first,"content-encoding:"):
-                if !prefix(p+v,end-v,"identity"): ret -1
-            else if prefix(p+first,i-first,"location:"):
-                if resolve(p+v,end-v,&next_url[0]) < 0: ret -1
+                if end-v != 8 || !prefix(p+v,end-v,"identity"): ret -1
+            else if prefix(p+first,i-first,"content-range:"):
+                if !_content_range(p+v,end-v): ret -1
+            else if prefix(p+first,i-first,"location:") && code >= 300 && code < 400:
+                if next_url[0] != 0 || resolve_cap(p+v,end-v,&next_url[0],3072) < 0: ret -1
+                if browsing: _normalize_location()
             i += 2
         if chunks && length >= 0: ret -1
+        if code == 206 && (!range_seen || (length >= 0 && length != range_end-range_first+1)): ret -1
+        if range_on && code == 416 && !range_seen: ret -1
         body = n
         chunk_pos = n
         chunk_end = n
@@ -372,13 +677,20 @@ fn _chunked(p:*u8,n:int) -> int:
                 if digit >= 49 && digit <= 54: digit -= 39
                 else if digit < 0 || digit > 9: ret -1
                 count = count*16+digit
-                if count > 1048576: ret -1
+                if count > bare_net.web_capacity(): ret -1
                 i += 1
             if i == chunk_pos: ret -1
             while i < n && p[i] != 13: i += 1
-            if i+4+count > n: ret 0
+            if i+2 > n: ret 0
             if p[i+1] != 10: ret -1
             i += 2
+            // The size line is complete. Count available entity bytes even
+            // within a large chunk, excluding delimiters, extensions and
+            // trailers. The decoder still waits for CRLF before copying.
+            part:int = n-i
+            if part > count: part = count
+            received = chunk_end-body+part
+            if i+2+count > n: ret 0
             if count == 0:
                 while i+1 < n:
                     if p[i] == 13 && p[i+1] == 10:
@@ -411,7 +723,10 @@ fn poll(now:int) -> int:
                 header_scan += 1
                 if k > 8192: ret _error("Header too large")
                 if p[k] == 13 && p[k+1] == 10 && p[k+2] == 13 && p[k+3] == 10:
-                    if _headers(p+header_start,k+4-header_start) < 0: ret _error("Invalid or unsupported HTTP headers")
+                    if _headers(p+header_start,k+4-header_start) < 0:
+                        if length > 268435456 && file_mode: ret _error("Download exceeds 256 MiB")
+                        if !file_mode && length > bare_net.web_capacity()-(k+4-header_start): ret _error("Large file. Use Ctrl+Shift+S to download")
+                        ret _error("Invalid or unsupported HTTP headers")
                     if code < 200:
                         interim += 1
                         if code == 101 || interim > 4: ret _error("Unsupported HTTP upgrade or interim response")
@@ -423,32 +738,71 @@ fn poll(now:int) -> int:
                     body += header_start
                     chunk_pos = body
                     chunk_end = body
+                    declared = length
                     break
         if body == 0:
             if bare_net.ready(): ret _error("Incomplete headers")
             ret 0
+        if !chunks:
+            received = file_written+n-body
+            if declared >= 0 && received > declared: received = declared
+            if buffered_file: received = length
         if chunks:
             part:int = _chunked(p,n)
             if part < 0: ret _error("Invalid HTTP chunk")
+            if part == 1 && file_mode && code == 200:
+                buffered_file = true
+                chunks = false
         else if length < 0 && bare_net.ready():
             if !bare_net.clean_eof(): ret _error("Incomplete HTTPS response")
             length = n-body
+        // Fixed lengths can stream. Chunked and close-delimited bodies must
+        // finish inside the network buffer before reserving an exact VFS size.
+        if file_mode && code == 200 && length >= 0:
+            if length <= 0: ret _error("Download is empty")
+            pending:int = n-body
+            left:int = length-file_written
+            if buffered_file: pending = left
+            if pending > left: ret _error("Invalid download size")
+            if pending >= 65536 || pending == left:
+                file_part = pending
+                if file_part > 65536: file_part = 65536
+            else if bare_net.ready(): ret _error("Incomplete download")
+            ret 0
         if length < 0 || n-body < length:
             if bare_net.ready(): ret _error("Incomplete response")
             ret 0
         if bare_net.busy(): bare_net.complete()
         bare_net.consume()
         active = false
-        if code == 301 || code == 302 || code == 303 || code == 307 || code == 308:
-            if asset_request: ret _error("Asset redirect blocked")
+        if _redirect():
+            if asset_request && !browsing: ret _error("Asset redirect blocked")
             if next_url[0] == 0: ret _error("Redirect has no destination")
-            if secure && !prefix(&next_url[0],256,"https://"): ret _error("Blocked HTTPS downgrade")
-            if redirects >= 4: ret _error("Too many redirects")
+            if secure && !prefix(&next_url[0],3072,"https://"): ret _error("Blocked HTTPS downgrade")
+            if redirects >= 8: ret _error("Too many redirects")
             redirects += 1
-            // Never replay a POST body at a redirect target.
+            same_origin:bool = _same_origin(&next_url[0])
+            if browsing && !same_origin && (asset_request || file_mode): ret _error("Cross-origin resource redirect blocked")
+            post:str = ""
             if method >= 2:
-                if code == 307 || code == 308: ret _error("POST redirect requires a new request")
-                method = 0
-            ret _open((&next_url[0]) as str,now,"")
+                if code == 307 || code == 308:
+                    if !browsing || !same_origin: ret _error("POST redirect requires a new request")
+                    post = (&retained_form[0]) as str
+                else:
+                    method = 0
+                    _end_form()
+            saving:bool = file_mode
+            fetching:bool = asset_request
+            rc:int = _open((&next_url[0]) as str,now,post,"")
+            file_mode = saving && rc >= 0
+            asset_request = fetching && rc >= 0
+            ret rc
+        if range_on:
+            if code == 206:
+                if length != range_end-range_first+1 || (!chunks && n-body != length): ret _error("Invalid partial length")
+            else if code == 200 && range_first == 0: range_limit = length
+            else if code != 416: ret _error("Range request rejected")
+        if file_mode: ret _error("Download requires HTTP 200")
+        if form_size > 0: _end_form()
         valid = true
         ret _report((&status_text[0]) as str)
