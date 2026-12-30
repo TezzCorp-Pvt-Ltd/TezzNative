@@ -1,0 +1,122 @@
+import "gui.frames"
+import "gui.typography"
+import "gui.kit"
+import "gui.exchange"
+
+static let view:GuiKit
+static let left:GuiTextEditor
+static let right:GuiTextEditor
+static let send:GuiExchange
+static let receive:GuiExchange
+
+struct ClipboardFixture:
+  data:[char;63]
+  size:int
+  calls:int
+  mode:int
+
+fn write(value:str,size:int,context:*char) -> int:
+  unsafe:
+    let clip = context as *ClipboardFixture
+    clip.calls += 1
+    if clip.mode == 1 || size > len(clip.data): ret -1
+    for i = 0; i < size; i++: clip.data[i] = value[i]
+    clip.size = size
+  ret 0
+
+fn read(data:*char,capacity:int,context:*char) -> int:
+  unsafe:
+    let clip = context as *ClipboardFixture
+    clip.calls += 1
+    if clip.mode == 1: ret -1
+    if clip.mode == 2: ret capacity+1
+    if clip.mode == 3: gui.kit.blur(&view)
+    if clip.mode == 4:
+      data[0] = 0xc2 as char
+      ret 1
+    if clip.size > capacity: ret -1
+    for i = 0; i < clip.size; i++: data[i] = clip.data[i]
+    ret clip.size
+
+unsafe fn frame(n:int,focus:int) -> int:
+  if gui.kit.begin(&view,n,2,n) != 0: ret 1
+  if gui.kit.request_focus(&view,n,focus) != 0: ret 2
+  if gui.kit.field(&view,n,1,GuiDamage{x:4,y:4,w:188,h:32},&left,"From",true) != 0: ret 3
+  if gui.kit.field(&view,n,2,GuiDamage{x:4,y:44,w:188,h:32},&right,"To",true) != 0: ret 4
+  if gui.kit.submit(&view,n,n) != 0: ret 5
+  ret gui.kit.presented(&view,n,n,true)
+
+unsafe fn clipboard() -> int:
+  let clip = ClipboardFixture{}
+  let p = (&clip) as *char
+  if gui.exchange.grant(&send,&view,1,1,&left,EXCHANGE_COPY,false) != EXCHANGE_DENIED: ret 11
+  if gui.exchange.grant(&send,&view,1,2,&right,EXCHANGE_PASTE,true) != GUI_FRAME_STALE: ret 12
+  let first = gui.exchange.grant(&send,&view,1,1,&left,EXCHANGE_COPY,true)
+  if first < 1 || gui.exchange.paste(&send,first,read,p) != EXCHANGE_DENIED || clip.calls != 0: ret 13
+  if gui.exchange.publish(&send,first,write,p) != 1 || clip.calls != 1 || clip.size != 7: ret 14
+  if gui.exchange.publish(&send,first,write,p) != GUI_FRAME_STALE || clip.calls != 1: ret 15
+  let second = gui.exchange.grant(&send,&view,1,1,&left,EXCHANGE_CUT,true)
+  clip.mode = 1
+  if second <= first || gui.exchange.publish(&send,second,write,p) != EXCHANGE_PROVIDER: ret 16
+  if strcmp(gui.typography.value(&left),"Aé😄Z") != 0: ret 17
+  clip.mode = 0
+  let cut = gui.exchange.grant(&send,&view,1,1,&left,EXCHANGE_CUT,true)
+  if gui.exchange.publish(&send,cut,write,p) != 1 || strcmp(gui.typography.value(&left),"AZ") != 0: ret 18
+  if gui.exchange.grant(&send,&view,1,1,&left,EXCHANGE_PASTE,true) != GUI_FRAME_STALE: ret 19
+  if gui.typography.undo(&left) != 1 || left.anchor != 3 || left.caret != 1: ret 20
+  if gui.kit.tab(&view,1,false) != 2: ret 21
+  let cancelled = gui.exchange.grant(&receive,&view,1,2,&right,EXCHANGE_PASTE,true)
+  if cancelled < 1 || gui.exchange.cancel(&receive,cancelled) != 0: ret 22
+  if gui.exchange.paste(&receive,cancelled,read,p) != GUI_FRAME_STALE || clip.calls != 3: ret 23
+  for i = 1; i <= 4; i++:
+    let token = gui.exchange.grant(&receive,&view,1,2,&right,EXCHANGE_PASTE,true)
+    if token <= cancelled: ret 24
+    clip.mode = i
+    let result = gui.exchange.paste(&receive,token,read,p)
+    if i == 1 && result != EXCHANGE_PROVIDER: ret 25
+    if i == 2 && result != GUI_FRAME_LIMIT: ret 26
+    if i == 3:
+      if result != GUI_FRAME_STALE || gui.kit.press(&view,1,20,54) != 2: ret 27
+    if i == 4 && result != GUI_FRAME_INVALID: ret 28
+    if strcmp(gui.typography.value(&right),"XY") != 0: ret 29
+  clip.mode = 0
+  let paste = gui.exchange.grant(&receive,&view,1,2,&right,EXCHANGE_PASTE,true)
+  if gui.exchange.paste(&receive,paste,read,p) != 1 || strcmp(gui.typography.value(&right),"XYé😄") != 0: ret 30
+  if gui.typography.undo(&right) != 1: ret 31
+  ret 0
+
+unsafe fn drag() -> int:
+  for i = 2; i <= 5; i++:
+    if frame(i,1) != 0: ret 41
+    let from = gui.exchange.grant(&send,&view,i,1,&left,EXCHANGE_DRAG,true)
+    if from < 1 || gui.kit.tab(&view,i,false) != 2: ret 42
+    let to = gui.exchange.grant(&receive,&view,i,2,&right,EXCHANGE_DROP,true)
+    if to < 1: ret 43
+    if i == 2:
+      if gui.typography.select(&right,1,1) != 0: ret 44
+      if gui.exchange.drop(&send,from,&receive,to,1) != GUI_FRAME_STALE: ret 45
+    if i == 3:
+      if gui.exchange.drop(&send,from,&receive,to,3) != GUI_FRAME_INVALID: ret 46
+    if i == 4:
+      if gui.exchange.drop(&send,from,&receive,to,1) != 1: ret 47
+      if gui.exchange.drop(&send,from,&receive,to,1) != GUI_FRAME_STALE: ret 48
+      if strcmp(gui.typography.value(&right),"Xé😄Y") != 0 || strcmp(gui.typography.value(&left),"Aé😄Z") != 0: ret 49
+      if gui.typography.undo(&right) != 1 || strcmp(gui.typography.value(&right),"XY") != 0: ret 50
+    if i == 5:
+      if frame(6,2) != 0 || gui.exchange.drop(&send,from,&receive,to,1) != GUI_FRAME_STALE: ret 51
+  ret 0
+
+@ui
+fn main() -> int:
+  unsafe:
+    if gui.kit.open(&view,200,128,14) != 0: ret 1
+    if gui.typography.commit(&left,"Aé😄Z") != 1 || gui.typography.select(&left,3,1) != 0: ret 2
+    if gui.typography.commit(&right,"XY") != 1 || frame(1,1) != 0: ret 3
+    let first = clipboard()
+    if first != 0: ret first
+    let second = drag()
+    if second != 0: ret second
+    if gui.typography.preedit(&right,"中",1) != 1: ret 4
+    if gui.exchange.grant(&receive,&view,6,2,&right,EXCHANGE_PASTE,true) != GUI_FRAME_STALE: ret 5
+    if gui.kit.close(&view) != 0: ret 6
+  ret 0

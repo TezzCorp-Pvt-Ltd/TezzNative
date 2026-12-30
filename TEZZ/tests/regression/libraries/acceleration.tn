@@ -1,0 +1,56 @@
+import "gui.acceleration"
+import "gui.frames"
+import "gui.kit"
+
+static let p:GuiPresenter
+static let kit:GuiKit
+static let calls:int
+static let mode:int
+
+fn send(hw:bool,width:int,height:int,sample:*GuiPresentSample,ctx:*char) -> int:
+  unsafe:
+    if width != 80 || height != 32 || ctx == 0: ret -90
+    calls += 1
+    if calls == 1 && gui.acceleration.close(&p,1) != GUI_FRAME_AGAIN: ret -91
+    if hw:
+      if mode == 1: ret -42
+      if mode == 2: ret 0
+      sample.upload_us = 24
+      ret 1
+    if mode == 3: ret -41
+    sample.submit_us = 56
+    ctx[0] = 1 as char
+    ret 0
+
+fn main() -> int:
+  unsafe:
+    c:char
+    let first = gui.acceleration.configure(&p,80,32,320,20480,true,10240)
+    if first != 1 || gui.acceleration.inspect(&p).reserved_bytes != 20480: ret 1
+    if gui.kit.open(&kit,80,32,14) != 0 || gui.kit.begin(&kit,1,1,0) != 0: ret 2
+    if gui.kit.toggle(&kit,1,5,GuiDamage{w:80,h:32},"Loop",true,true) != 0 || gui.kit.submit(&kit,1,1) != 0: ret 3
+    if gui.acceleration.present(&p,first,1,send,&c) != 1 || gui.acceleration.inspect(&p).last.upload_us != 24: ret 4
+    if gui.kit.presented(&kit,1,2,true) != 0 || gui.kit.tab(&kit,1,false) != 5: ret 5
+    if gui.acceleration.configure(&p,80,32,324,10240,true,0) != GUI_FRAME_LIMIT: ret 6
+    mode = 1
+    if gui.acceleration.present(&p,first,2,send,&c) != 0 || c != 1 as char || calls != 3: ret 7
+    let stats = gui.acceleration.inspect(&p)
+    if stats.last_error != -42 || stats.fallbacks != 1 || stats.hardware || stats.last.submit_us != 56: ret 8
+    if gui.kit.activate(&kit,1) != 5: ret 9
+    item:GuiFrameItem
+    if gui.kit.item(&kit,1,0,&item) != 0 || (item.style & KIT_CHECKED) == 0: ret 10
+    if gui.acceleration.present(&p,first,2,send,&c) != GUI_FRAME_STALE || calls != 3: ret 11
+    mode = 3
+    if gui.acceleration.present(&p,first,3,send,&c) != -41 || gui.acceleration.inspect(&p).serial != 2: ret 12
+    mode = 0
+    if gui.acceleration.present(&p,first,3,send,&c) != 0 || calls != 5: ret 13
+    let low = gui.acceleration.configure(&p,80,32,320,10240,true,9223372036854775807)
+    if gui.acceleration.present(&p,low,1,send,&c) != 0: ret 14
+    let off = gui.acceleration.configure(&p,80,32,320,20480,false,0)
+    if gui.acceleration.present(&p,off,1,send,&c) != 0: ret 15
+    let again = gui.acceleration.configure(&p,80,32,320,20480,true,10240)
+    mode = 2
+    if gui.acceleration.present(&p,off,2,send,&c) != GUI_FRAME_STALE: ret 16
+    if gui.acceleration.present(&p,again,1,send,&c) != 0 || calls != 8: ret 17
+    if gui.acceleration.close(&p,again) != 0 || gui.acceleration.present(&p,again,2,send,&c) != GUI_FRAME_STALE: ret 18
+    ret gui.kit.close(&kit)

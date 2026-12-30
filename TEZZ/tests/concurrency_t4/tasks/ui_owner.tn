@@ -1,0 +1,37 @@
+import "core.ui_state"
+
+struct Counter:
+  samples:[int;2]
+
+@ui
+static let model:UIState<Counter>
+
+@isolated
+async fn compute(input:UISnapshot<Counter>) -> Counter:
+  let a = input.value.samples[0]
+  let b = input.value.samples[1]
+  ret Counter{samples:[a*b,0]}
+
+@ui
+fn publish(expected:int, next:Counter) -> int:
+  let fresh = core.ui_state.replace(model,expected,next)
+  if result_is_err(fresh): ret result_error(fresh)
+  model = result_value(fresh)
+  ret 0
+
+@ui
+fn main() -> int:
+  if publish(0,Counter{samples:[3,4]}) != 0: ret 1
+  let stale = core.ui_state.snapshot(model)
+  let first = compute(stale)
+  if publish(1,Counter{samples:[6,7]}) != 0: ret 2
+  let current = core.ui_state.snapshot(model)
+  let second = compute(current)
+  let old = await first
+  if result_is_err(old) || result_value(old).samples[0] != 12: ret 3
+  if publish(stale.revision,result_value(old)) != UI_STATE_STALE: ret 4
+  let fresh = await second
+  if result_is_err(fresh) || publish(current.revision,result_value(fresh)) != 0: ret 5
+  let final = core.ui_state.snapshot(model)
+  if final.revision != 3: ret 6
+  ret final.value.samples[0]

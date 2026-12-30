@@ -12,6 +12,7 @@ with a one-child limit. These are three different execution models.
 | Need | Interface | Contract |
 | --- | --- | --- |
 | Suspend a TEZX call and resume it later | [Language tasks](../TEZZC/docs/LANGUAGE_CONCURRENCY.md) | One owner, eight slots, ready tasks rotate at suspension points |
+| Collect related jobs in one scope | [core.task_group](../TEZZ/lib/core/task_group.tn) | One batch of up to eight integer jobs, cancellation on failure, automatic join on scope exit |
 | Bound the work done during a UI tick | [core.concurrency](../TEZZ/tests/concurrency_t4/portable/README.md) | The caller advances explicit steps and owns the clock and GUI identity |
 | Restart a failed step | [core.supervisor](ACTOR_RUNTIME.md) | A stable logical ID, fresh tickets and a finite retry budget |
 | Exchange a shared integer | [core.atomic](../TEZZ/lib/core/atomic.tn) | Sequentially consistent 64-bit load, store, fetch-add, compare-exchange and fence |
@@ -21,7 +22,9 @@ with a one-child limit. These are three different execution models.
 ### Scheduling and ownership
 
 The compiler embeds [the provider](../TEZZC/runtime/tezx_tasks.tn) and links it
-on demand. Each of eight slots has a 64 KiB stack with alignment space and
+on demand. [Timer-only applications](TEZX_CLOCK_RECLAIM.md) avoid the full
+pool when `sleep_ms` is their sole scheduler import. With cooperative tasks,
+each of eight slots has a 64 KiB stack with alignment space and
 a 4 KiB typed frame. Stacks and frames reserve 557,184 bytes of zero-initialized
 storage in total, plus scheduler metadata. The compiler checks the task stack
 on function entry. The stack-limit fixture expects the guest to stop with
@@ -52,6 +55,78 @@ all participants finish.
   an async entry point and combining kernel worker creation with language
   scheduling, including scheduler calls in emitted root helpers. Kernel workers
   can still use standalone atomics.
+
+### L3 scoped task groups
+
+Keep a group on the owner of the event loop. Submit plain functions taking an
+integer and returning `Result<int,int>`. Only apply their results to UI state
+on the owner. The compiler rejects a group parameter on an async function.
+The callback signature keeps UI pointers out of ordinary arguments. Code
+accessing globals or using unsafe casts still needs a synchronization policy.
+For a bounded computation, mark its declaration
+[`@isolated`](../TEZZC/docs/LANGUAGE_CONCURRENCY.md#isolated-computations)
+to reject both. Groups also accept ordinary callbacks that cooperate with
+the scheduler and observe cancellation.
+
+```tn
+import "core.task_group"
+
+@isolated
+fn twice(value:int) -> Result<int,int>:
+  ret Ok<int,int>(value * 2)
+
+fn main() -> int:
+  let jobs = core.task_group.open_group()
+  let ticket = jobs.submit(twice,21)
+  if ticket < 0: ret ticket
+  let done = jobs.finish()
+  if result_is_err(done): ret result_error(done)
+  ret result_value(result_value(jobs.outcome(ticket)))
+```
+
+* `submit` returns a one-based ticket within this batch. Check every
+  submission. The group has eight entries, and the underlying scheduler may
+  have fewer free slots. A full batch returns `GROUP_FULL`. A failed provider
+  submission returns `GROUP_UNAVAILABLE`. The group retains earlier jobs.
+* The first `poll()` or `finish()` closes admission. Poll collects terminal
+  children in ticket order without waiting on unfinished work. It returns
+  true when all children are collected. On TEZX the owner must give the
+  scheduler time between polls, for example with `task.yield()`. Use
+  `finish()` for a blocking join or after the final poll. Repeated calls
+  report the same count or error without repeating cleanup.
+* The first observed child error requests sibling cancellation and remains
+  the group error. When multiple failures are ready together the lowest
+  ticket wins. `failed_ticket()` reports that child, or zero for owner
+  cancellation and success. Check `outcome(ticket)` after collection for
+  each individual result. Its outer `Result` reports invalid tickets,
+  uncollected work and scheduler errors. Its inner `Result` preserves the
+  callback's value or application error. An application can return `Err(-125)`
+  and callers can still distinguish it from actual cancellation.
+* Calling `cancel()` requests cancellation of pending work. Returning early
+  from the scope also cancels and joins remaining children. The group checks
+  for owner cancellation during submission, polling and joining. Running
+  callbacks need to check `task.cancelled()` and return normally for cleanup.
+  A noncooperative child can delay scope exit indefinitely.
+
+[The guest fixture](../TEZZ/tests/concurrency_t4/tasks/group.tn) runs in
+both modes of the integrated T4 suite below. It exercises queued work, a
+sleeping child, parent cancellation, admission pressure, error order and
+slot reuse. The [hosted test](../TEZZ/tests/concurrency_t4/hosted/group_parallel.tn)
+uses a bounded atomic rendezvous without yielding to check distinct workers
+when two or four are configured. It also checks disabled admission with
+no workers. Both runners stage the current library from source and record
+the group module hash. The following focused checks passed six SDK launches,
+eight hosted executions and two expected compiler rejections on Windows
+with an x64 compiler. Choose fresh output directories for repeat runs.
+
+```powershell
+$cc = "build/lang-integrated/TEZZC/tezzc.exe"
+$vm = "TEZZ-OS/build/tezx-n10/sdk/bin/sdk.iso"
+python -B TEZZ/tests/concurrency_t4/check.py --tezzc $cc --guest $vm --out build/l3-agent/sdk-final --guest-task group --guest-task cancel_join --guest-task stop
+python -B TEZZ/tests/concurrency_t4/hosted/check.py --tezzc $cc --out build/l3-agent/hosted-final --case group_parallel --case group_capture --pin-cpus
+```
+
+The historical T4 totals below predate the L3 additions.
 
 ### Explicit pools and hosted workers
 

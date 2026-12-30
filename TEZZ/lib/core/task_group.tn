@@ -1,0 +1,119 @@
+// One owner, one batch. Only the integer input crosses into each callback.
+// The owner collects results and can apply them to the UI in submission order.
+import "task"
+
+enum GroupError:
+  GROUP_INVALID = -1
+  GROUP_FULL = -2
+  GROUP_CLOSED = -3
+  GROUP_PENDING = -5
+  GROUP_UNAVAILABLE = -7
+  GROUP_CANCELLED = -125
+
+async fn _invoke(work:fn(int)->Result<int,int>, input:int) -> Result<int,int>:
+  ret work(input)
+
+struct GroupState:
+  priv children:[Task<Result<int,int>>;8]
+  priv outcomes:[Result<Result<int,int>,int>;8]
+  priv joined:[bool;8]
+  priv count:int
+  priv pending:int
+  priv closed:bool
+  priv stopping:bool
+  priv failure:int
+  priv code:int
+
+fn _collect(state:*GroupState, index:int) -> void:
+  if state == 0 || index < 0 || index >= state.count || state.joined[index]: ret
+  let child = state.children[index]
+  let joined = await child
+  state.outcomes[index] = joined
+  state.joined[index] = true
+  state.pending -= 1
+  // Preserve the first observed cause, including an application Err(0).
+  if state.stopping: ret
+  if result_is_err(joined):
+    state.code = result_error(joined)
+  else:
+    let answer = result_value(joined)
+    if result_is_ok(answer): ret
+    state.code = result_error(answer)
+  state.failure = index + 1
+
+@scoped
+class TaskGroup:
+  priv state:GroupState
+
+  // Each successful submission returns a one-based ticket. Rejections
+  // leave previously accepted children owned by this group.
+  fn submit(self:*TaskGroup, work:fn(int)->Result<int,int>, input:int) -> int:
+    if self.state.closed: ret GROUP_CLOSED
+    if work == 0: ret GROUP_INVALID
+    if task.cancelled() != 0:
+      self.cancel()
+      ret GROUP_CANCELLED
+    if self.state.count == len(self.state.children): ret GROUP_FULL
+    let child = _invoke(work,input)
+    if child.status() < 0: ret GROUP_UNAVAILABLE
+    self.state.children[self.state.count] = child
+    self.state.count += 1
+    self.state.pending += 1
+    ret self.state.count
+
+  fn cancel(self:*TaskGroup) -> void:
+    self.state.closed = true
+    if self.state.stopping || (self.state.pending == 0 && self.state.failure == 0): ret
+    self.state.stopping = true
+    if self.state.failure == 0: self.state.code = GROUP_CANCELLED
+    for i = 0; i < self.state.count; i++:
+      if self.state.joined[i]: continue
+      let child = self.state.children[i]
+      child.cancel()
+
+  // Seal admission and collect only terminal children. No yield, sleep or
+  // wait on unfinished work. The caller drives the scheduler between polls.
+  fn poll(self:*TaskGroup) -> bool:
+    self.state.closed = true
+    if task.cancelled() != 0: self.cancel()
+    for i = 0; i < self.state.count; i++:
+      if self.state.joined[i]: continue
+      let child = self.state.children[i]
+      let status = child.status()
+      if status == 0 || status == 1: continue  // queued or running
+      unsafe: _collect(&self.state,i)
+      if self.state.failure != 0: self.cancel()
+    ret self.state.pending == 0
+
+  fn finish(self:*TaskGroup) -> Result<int,int>:
+    while !self.poll():
+      for i = 0; i < self.state.count; i++:
+        if self.state.joined[i]: continue
+        if self.state.stopping:
+          // A cancelled parent's timed waits can be interrupted. Join
+          // directly so each child can run deferred cleanup before return.
+          unsafe: _collect(&self.state,i)
+        else:
+          // Recheck every sibling rather than blocking on a slow first job.
+          let child = self.state.children[i]
+          child.wait_timeout(1)
+          break
+    if self.state.stopping: ret Err<int,int>(self.state.code)
+    ret Ok<int,int>(self.state.count)
+
+  fn failed_ticket(self:*TaskGroup) -> int:
+    ret self.state.failure
+
+  // The outer result distinguishes a cancelled task from an application
+  // returning the same numeric error. Preserve the inner result verbatim.
+  fn outcome(self:*TaskGroup, ticket:int) -> Result<Result<int,int>,int>:
+    if ticket < 1 || ticket > self.state.count: ret Err<Result<int,int>,int>(GROUP_INVALID)
+    ret self.state.outcomes[ticket-1]
+
+  fn drop(self:*TaskGroup) -> void:
+    self.cancel()
+    self.finish()
+
+fn open_group() -> TaskGroup:
+  let p = Err<Result<int,int>,int>(GROUP_PENDING)
+  ret TaskGroup{state:GroupState{outcomes:[p,p,p,p,p,p,p,p]}}

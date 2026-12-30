@@ -1,0 +1,41 @@
+// Replay the three exact XRGB frames captured by window_glass.tn.
+// Separate presentation from software drawing. No input injection.
+import "gui_win"
+import "io.filesystem"
+import "time"
+
+static let images:[u32;3147264]
+static let timing:[int;120]
+
+@ui
+fn main() -> int:
+  let w = 1366
+  let h = 768
+  unsafe:
+    let stream = fopen("frames.xrgb","rb")
+    if stream == 0: ret 1
+    defer fclose(stream)
+    if fread((&images[0]) as *char,1,sizeof(images),stream) != sizeof(images): ret 2
+    if gui_win.fb_init_ex("TezzKit presentation check",w,h) != 0: ret 3
+    defer gui_win.fb_close()
+    if gui_win.fb_width() != w || gui_win.fb_height() != h || gui_win.fb_bpp() != 32: ret 4
+    if gui_win.fb_present_set_mode(TZ_PRESENT_HARDWARE) != 0:
+      if gui_win.fb_present_set_mode(TZ_PRESENT_GDI) != 0: ret 5
+    for f = 0; f < 24; f++:
+      gui_win.fb_pump_events()
+      if gui_win.fb_is_open() != 1: ret 6
+      let pitch = gui_win.fb_pitch()
+      let dst = gui_win.fb_addr() as *char
+      if pitch < w*4 || dst == 0: ret 7
+      let offset = f%3*w*h
+      let start = time.monotonic_ns()
+      for y = 0; y < h; y++:
+        memcpy(&dst[y*pitch],(&images[offset+y*w]) as *char,w*4)
+      let copied = time.monotonic_ns()
+      let i = f*5
+      if gui_win.fb_present_timed(0,0,w,h,&timing[i+3],2) != 0: ret 8
+      timing[i] = gui_win.fb_present_mode()
+      timing[i+1] = copied-start
+      timing[i+2] = time.monotonic_ns()-copied
+    if io.filesystem.write_all_bytes("present.ns",(&timing[0]) as *char,sizeof(timing)) != sizeof(timing): ret 9
+  ret 0

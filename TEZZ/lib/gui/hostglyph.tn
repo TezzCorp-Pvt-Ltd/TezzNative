@@ -1,0 +1,40 @@
+// Optional hosted fallback for one TezzKit owner on the GUI thread. Keep
+// the portable provider first. Host coverage and logical edges come from
+// one shaped line, so marks, bidi context and ligatures cross tile seams.
+import "gui_win"
+import "gui.typography"
+import "gui.glyphs"
+import "gui.multiscript"
+
+struct GuiHostGlyphScratch:
+  priv mask:[u8;16384]
+
+// The host selects its system UI family and font cascade. A run stores
+// consecutive strips of grayscale coverage, not platform glyph indices.
+// Each strip describes the whole logical range. The host never retains
+// offsets, mask or text, nor does this code retain its scratch context.
+fn provide(text:str,size:int,weight:int,family:str,offsets:*u16,count:int,edges:*i32,run:*GuiGlyphRun,context:*char) -> int:
+  if context == 0 || run == 0 || count < 2 || count > 513: ret GUI_TEXT_LAYOUT
+  unsafe:
+    let scratch = context as *GuiHostGlyphScratch
+    style:[int;6] = [size,weight,0,0,0,0]
+    let advance = gui_win.fb_text_mask(text,&style[0],offsets,count,edges,&scratch.mask[0],len(scratch.mask))
+    if advance == -2: ret GUI_TEXT_LIMIT
+    if advance < 0: ret GUI_TEXT_LAYOUT
+    let width = style[4]
+    let height = style[5]
+    if width == 0 && height == 0: ret advance
+    if width <= 0 || height <= 0 || height > 128 || width > len(scratch.mask)/height: ret GUI_TEXT_LIMIT
+    left:int = 0
+    while left < width:
+      span:int = width-left
+      if span > 64: span = 64
+      let g = GuiGlyph{face:2,id:left/64,first:0,last:count-1,x:style[2]+left,y:style[3],w:span,h:height}
+      let rc = gui.glyphs.emit(run,g,&scratch.mask[left],width,len(scratch.mask)-left)
+      if rc != 0: ret rc
+      left += span
+    ret advance
+
+unsafe fn shape(run:*GuiGlyphRun,text:str,size:int,weight:int,scratch:*GuiHostGlyphScratch) -> int:
+  let fallback = GuiScriptFallback{provider:provide,context:scratch as *char}
+  ret gui.glyphs.shape(run,text,size,weight,"ui",gui.multiscript.provide,(&fallback) as *char)

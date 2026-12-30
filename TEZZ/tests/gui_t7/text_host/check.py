@@ -84,7 +84,7 @@ def main():
         fonts = report["glyph_ids"] = {face: glyphs(face) for face in ("Consolas", "Nirmala UI")}
         assert fonts["Consolas"][0] != 65535 and fonts["Consolas"][1:] == [65535] * 4, fonts
         assert 65535 not in fonts["Nirmala UI"], fonts
-        for source in (HERE / "directwrite.tn", HERE / "borrowed.tn", HERE.parents[1] / "gui/retained_bidi.tn",
+        for source in (HERE / "directwrite.tn", HERE / "hostglyph.tn", HERE / "borrowed.tn", HERE.parents[1] / "gui/retained_bidi.tn",
                        HERE.parents[1] / "gui/retained_input.tn"):
             copied = shutil.copyfile(source, out / source.name)
             row = report["runs"][source.stem] = {"source": digest(copied)}

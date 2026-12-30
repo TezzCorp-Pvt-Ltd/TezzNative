@@ -1,0 +1,65 @@
+// One controller per interactive glass surface. Sample input once per
+// event batch. Hosts choose refresh and policy, never a global timer.
+import "gui.frames"
+import "gui.effects"
+import "gui.motion"
+import "gui.material"
+import "gui.kitglass"
+
+struct GuiKitMotion:
+  priv profile:GuiEffectsProfile
+  priv light:GuiMotion
+  priv destination:int
+  priv still:bool
+  priv clock:int
+  priv ready:bool
+
+unsafe fn configure(m:*GuiKitMotion,hz:int,saver:bool,allowed:bool,reduced:bool,now:int) -> int:
+  if m == 0 || now < m.clock: ret GUI_FRAME_INVALID
+  if gui.effects.configure(&m.profile,hz,saver,allowed,reduced) != 0: ret GUI_FRAME_INVALID
+  m.ready = true
+  m.still = reduced || !allowed
+  m.clock = now
+  m.destination = 52
+  ret gui.motion.target(&m.light,52,now,0,true)
+
+// A change of rendering tier invalidates a prepared tray. The owner
+// discards the old backing before presenting the next frame.
+unsafe fn observe(m:*GuiKitMotion,work_us:int) -> int:
+  if m == 0 || !m.ready: ret GUI_FRAME_INVALID
+  ret gui.effects.observe(&m.profile,work_us)
+
+unsafe fn appearance(m:*GuiKitMotion,requested:GuiLiquid) -> GuiLiquid:
+  let result = requested
+  result.prepared = false
+  result.light_x = 52
+  if m == 0 || !m.ready:
+    result.opaque = true
+    ret result
+  let g = gui.effects.choose(m.profile,gui.material.style(28,requested.dark,requested.opaque,requested.contrast,requested.economy))
+  result.opaque = g.reduced_transparency || g.high_contrast
+  result.economy = g.low_cost
+  if !result.opaque && !m.still: result.light_x = gui.motion.value(&m.light)
+  ret result
+
+// Ignore duplicate destinations. Continuous motion cannot restart a
+// stationary transition. Pointer capture outside the surface returns home.
+unsafe fn point(m:*GuiKitMotion,x:int,width:int,held:bool,visible:bool,now:int) -> int:
+  if m == 0 || !m.ready || width < 1 || width > 8192 || now < m.clock: ret GUI_FRAME_INVALID
+  m.clock = now
+  target:int = 52
+  if visible && !m.still && x >= 0 && x < width:
+    target = 20+x*216/width
+    if held: target = 256-target
+  if m.destination == target: ret 0
+  m.destination = target
+  ret gui.effects.target(m.profile,&m.light,target,now,160000)
+
+unsafe fn tick(m:*GuiKitMotion,now:int) -> int:
+  if m == 0 || !m.ready || now < m.clock: ret GUI_FRAME_INVALID
+  m.clock = now
+  ret gui.effects.sample(m.profile,&m.light,now)
+
+unsafe fn delay(m:*GuiKitMotion) -> int:
+  if m == 0 || !m.ready: ret GUI_FRAME_INVALID
+  ret gui.effects.delay(m.profile,&m.light)

@@ -1,0 +1,151 @@
+// Single-owner provider state. One accepted operation per ticket. The
+// provider keeps the kit and editor alive through consumption or cancel.
+// This adapter has no global clipboard or ambient OS access.
+import "gui.frames"
+import "gui.kit"
+import "gui.typography"
+
+enum GuiExchangeKind:
+  EXCHANGE_COPY = 1
+  EXCHANGE_CUT
+  EXCHANGE_PASTE
+  EXCHANGE_DRAG
+  EXCHANGE_DROP
+
+enum GuiExchangeError:
+  EXCHANGE_DENIED = -8
+  EXCHANGE_PROVIDER = -9
+
+struct GuiExchange:
+  priv generation:int
+  priv busy:bool
+  priv operation:int
+  priv view:*GuiKit
+  priv serial:int
+  priv id:int
+  priv editor:*GuiTextEditor
+  priv anchor:int
+  priv caret:int
+
+// The grant must refer to a currently presented, enabled field. Bind
+// selection independently of the painted selection as it can change on
+// pointer down before the next paint. An IME preedit is never exported.
+unsafe fn _field(view:*GuiKit,serial:int,id:int,e:*GuiTextEditor,focus:bool) -> bool:
+  if view == 0 || e == 0 || id <= 0: ret false
+  if focus && gui.kit.focused(view,serial) != id: ret false
+  let info = gui.kit.target(view,serial,id)
+  if result_is_err(info) || result_value(info).role != GUI_FRAME_FIELD: ret false
+  let value = gui.typography.value(e)
+  if gui.typography.display(e) as *char != value as *char: ret false
+  item:GuiFrameItem
+  for i = 0; i < 128; i++:
+    if gui.kit.item(view,serial,i,&item) != 0: ret false
+    if item.id == id: ret strcmp(value,(&item.text[0]) as str) == 0
+  ret false
+
+// The trusted provider calls grant only after checking policy for this
+// surface, operation and user gesture. Never give an application the
+// provider state or use this portable check as a process boundary.
+unsafe fn grant(x:*GuiExchange,view:*GuiKit,serial:int,id:int,e:*GuiTextEditor,operation:int,approved:bool) -> int:
+  if x == 0 || operation < EXCHANGE_COPY || operation > EXCHANGE_DROP: ret GUI_FRAME_INVALID
+  if !approved: ret EXCHANGE_DENIED
+  if x.busy || x.operation != 0: ret GUI_FRAME_AGAIN
+  if x.generation == 9223372036854775807: ret GUI_FRAME_LIMIT
+  if !_field(view,serial,id,e,true): ret GUI_FRAME_STALE
+  if operation != EXCHANGE_PASTE && operation != EXCHANGE_DROP && e.anchor == e.caret: ret GUI_FRAME_INVALID
+  x.generation += 1
+  x.operation = operation
+  x.view = view
+  x.serial = serial
+  x.id = id
+  x.editor = e
+  x.anchor = e.anchor
+  x.caret = e.caret
+  ret x.generation
+
+unsafe fn _active(x:*GuiExchange,ticket:int) -> bool:
+  ret x != 0 && ticket > 0 && x.generation == ticket && x.operation != 0 && !x.busy
+
+unsafe fn _live(x:*GuiExchange) -> bool:
+  if !_field(x.view,x.serial,x.id,x.editor,x.operation != EXCHANGE_DRAG): ret false
+  ret x.anchor == x.editor.anchor && x.caret == x.editor.caret
+
+unsafe fn _finish(x:*GuiExchange,status:int) -> int:
+  let serial = x.generation
+  *x = GuiExchange{generation:serial}
+  ret status
+
+unsafe fn cancel(x:*GuiExchange,ticket:int) -> int:
+  if !_active(x,ticket): ret GUI_FRAME_STALE
+  ret _finish(x,0)
+
+// Synchronous provider returns zero only after copying the complete
+// selection. Publish a cut to the editor only on successful delivery.
+unsafe fn publish(x:*GuiExchange,ticket:int,write:fn(str,int,*char)->int,context:*char) -> int:
+  if !_active(x,ticket): ret GUI_FRAME_STALE
+  if x.operation != EXCHANGE_COPY && x.operation != EXCHANGE_CUT: ret EXCHANGE_DENIED
+  if !_live(x): ret _finish(x,GUI_FRAME_STALE)
+  if write == 0: ret _finish(x,GUI_FRAME_INVALID)
+  x.busy = true
+  let next = *x.editor
+  let result = gui.typography.copy(&next,x.operation == EXCHANGE_CUT,write,context)
+  if result == GUI_TEXT_CLIPBOARD: ret _finish(x,EXCHANGE_PROVIDER)
+  if result != 1: ret _finish(x,GUI_FRAME_INVALID)
+  if !_live(x): ret _finish(x,GUI_FRAME_STALE)
+  if x.operation == EXCHANGE_CUT: *x.editor = next
+  ret _finish(x,1)
+
+unsafe fn _insert(x:*GuiExchange,source:str,size:int,position:int) -> int:
+  if !_live(x): ret GUI_FRAME_STALE
+  if size > 63: ret GUI_FRAME_LIMIT
+  let next = *x.editor
+  if x.operation == EXCHANGE_DROP && gui.typography.select(&next,position,position) != 0: ret GUI_FRAME_INVALID
+  let changed = gui.typography.paste(&next,source,size)
+  if changed < 0: ret GUI_FRAME_INVALID
+  let value = gui.typography.value(&next)
+  for i = 0; i < 64; i++:
+    if value[i] == 0 as char:
+      *x.editor = next
+      ret changed
+  ret GUI_FRAME_LIMIT
+
+// The provider fills at most capacity bytes and returns the complete
+// length, a larger required length or a negative error. Never truncate.
+unsafe fn paste(x:*GuiExchange,ticket:int,read:fn(*char,int,*char)->int,context:*char) -> int:
+  if !_active(x,ticket): ret GUI_FRAME_STALE
+  if x.operation != EXCHANGE_PASTE: ret EXCHANGE_DENIED
+  if !_live(x): ret _finish(x,GUI_FRAME_STALE)
+  if read == 0: ret _finish(x,GUI_FRAME_INVALID)
+  x.busy = true
+  bytes:[char;63]
+  let size = read(&bytes[0],len(bytes),context)
+  if size < 0: ret _finish(x,EXCHANGE_PROVIDER)
+  let result = _insert(x,(&bytes[0]) as str,size,0)
+  ret _finish(x,result)
+
+struct GuiDropText:
+  data:[char;63]
+  bytes:int
+
+fn _capture(value:str,size:int,context:*char) -> int:
+  unsafe:
+    let data = context as *GuiDropText
+    if size < 1 || size > len(data.data): ret -1
+    for i = 0; i < size; i++: data.data[i] = value[i]
+    data.bytes = size
+  ret 0
+
+// Copy-only text drop. Use the destination's shaped hit-test position.
+// The source may have lost focus during the drag. Both fields must still
+// have the same frame, text and selection that their providers approved.
+unsafe fn drop(source:*GuiExchange,drag:int,target:*GuiExchange,receive:int,position:int) -> int:
+  if !_active(source,drag) || !_active(target,receive): ret GUI_FRAME_STALE
+  if source.operation != EXCHANGE_DRAG || target.operation != EXCHANGE_DROP: ret EXCHANGE_DENIED
+  status:int = GUI_FRAME_STALE
+  if _live(source) && _live(target):
+    let text = GuiDropText{}
+    let copied = gui.typography.copy(source.editor,false,_capture,(&text) as *char)
+    status = GUI_FRAME_INVALID
+    if copied == 1: status = _insert(target,(&text.data[0]) as str,text.bytes,position)
+  _finish(source,status)
+  ret _finish(target,status)

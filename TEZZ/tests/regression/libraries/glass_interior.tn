@@ -1,0 +1,46 @@
+// Compare a fully covered, blurred tile with the general optics path.
+// Include saturated channels, alpha garbage, changing neighbours and clips.
+import "gui.frames"
+import "gui.viewport"
+import "gui.optics"
+import "gui.tiles"
+import "gui.kitglass"
+
+static let src:[u32;24963]
+static let expected:[u32;4096]
+static let actual:[u32;4096]
+static let surface:GuiTileSurface
+static let temp:GuiLiquidScratch
+
+unsafe fn check(dark:bool,clip:bool) -> int:
+  let b = GuiDamage{x:1,y:1,w:157,h:156}
+  let style = GuiLiquid{dark:dark,tray:b}
+  let box = GuiPixelBox{x:b.x,y:b.y,w:b.w,h:b.h}
+  let region = GuiPixelBox{x:64,y:64,w:64,h:64}
+  let lens = GuiLens{radius:28,dark:dark,blur:7,bend:6}
+  gui.optics.raster(&src[0],159,159,157,&expected[0],64,box,region,lens,false)
+  let g = gui.tiles.configure_region(&surface,159,157,GuiDamage{x:80,y:80,w:2,h:2})
+  if g <= 0: ret 1
+  defer gui.tiles.close(&surface,g)
+  let token = gui.tiles.begin(&surface,g,gui.tiles.next_tile(&surface,g),0xabcdef)
+  if token <= 0: ret 2
+  if clip && gui.tiles.set_clip(&surface,token,GuiDamage{x:71,y:76,w:29,h:36}) != 0: ret 3
+  if gui.kitglass._background(&surface,token,&temp,&src[0],style) != 0: ret 4
+  if gui.tiles.submit(&surface,token,&actual[0],256,sizeof(actual),true) != 4096: ret 5
+  for y = 0; y < 64; y++:
+    for x = 0; x < 64; x++:
+      let i = y*64+x
+      if clip && (x < 7 || x >= 36 || y < 12 || y >= 48):
+        if actual[i] != 0xabcdef: ret 6
+      else if actual[i] != expected[i]: ret 7
+  ret 0
+
+fn main() -> int:
+  unsafe:
+    for i = 0; i < len(src); i++: src[i] = 0xffffffff as u32
+    if check(false,false) != 0: ret 1
+    for i = 0; i < len(src); i++: src[i] = (i*0x67db3ab1+i*i*53) as u32
+    if check(false,false) != 0: ret 2
+    if check(true,false) != 0: ret 3
+    if check(true,true) != 0: ret 4
+  ret 0

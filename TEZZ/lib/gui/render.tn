@@ -1,0 +1,75 @@
+// One software renderer per scene and surface. Constant scratch space,
+// independent of window size. No backing store or host pointers retained.
+import "gui.frames"
+import "gui.ui"
+import "gui.kit"
+import "gui.kitpaint"
+import "gui.tiles"
+import "gui.multiscript"
+import "gui.effects"
+
+struct GuiRender:
+  priv serial:int
+  priv generation:int
+  priv count:int
+  priv bounds:[GuiDamage;128]
+  priv prepared:int
+  priv scratch:GuiKitPaint
+  priv estimate:int
+
+// Choose the next cooperative work slice from measured time per tile.
+// Reserve at least three quarters of a presentation interval for other work.
+unsafe fn budget(r:*GuiRender,profile:GuiEffectsProfile) -> int:
+  let period = gui.effects.interval(profile)
+  if r == 0 || period <= 0: ret GUI_FRAME_INVALID
+  if r.estimate <= 0: ret 1
+  let amount = period/4/r.estimate
+  if amount < 1: ret 1
+  if amount > 16: ret 16
+  ret amount
+
+unsafe fn observe(r:*GuiRender,count:int,elapsed_us:int) -> int:
+  if r == 0 || count < 1 || count > 16 || elapsed_us < 0 || elapsed_us > 60000000: ret GUI_FRAME_INVALID
+  let cost = (elapsed_us+count-1)/count
+  if cost < 1: cost = 1
+  if cost >= r.estimate: r.estimate = cost
+  else: r.estimate = (3*r.estimate+cost)/4
+  ret 0
+
+// Call after submit. The tile provider starts fully dirty and subsequently
+// gets just the damage from this frame plus any caller-supplied animation.
+unsafe fn schedule(r:*GuiRender,s:*GuiTileSurface,g:int,tree:*GuiUI,view:*GuiKit,serial:int) -> int:
+  if r == 0 || serial <= r.serial: ret GUI_FRAME_STALE
+  let info = gui.ui.stats(tree,serial)
+  if info.count <= 0 || info.count > len(r.bounds) || gui.tiles.pending(s,g) < 0: ret GUI_FRAME_STALE
+  item:GuiFrameItem
+  for i = 0; i < info.count; i++:
+    if gui.kit.item(view,serial,i,&item) != 0: ret GUI_FRAME_STALE
+    r.bounds[i] = GuiDamage{x:item.x,y:item.y,w:item.w,h:item.h}
+  for j = 0; j < info.regions; j++:
+    let rc = gui.tiles.invalidate(s,g,gui.ui.dirty(tree,serial,j))
+    if rc < 0: ret rc
+  r.count = info.count
+  r.generation = g
+  r.serial = serial
+  r.prepared = -1
+  ret gui.tiles.pending(s,g)
+
+// Replay only intersecting controls. Adjacent tiles can reuse the last
+// shaped caption and outline. A new schedule always drops that identity.
+unsafe fn controls(r:*GuiRender,s:*GuiTileSurface,token:int,view:*GuiKit,serial:int,ink:int) -> int:
+  if r == 0 || r.serial != serial || !gui.kit.available(view,serial): ret GUI_FRAME_STALE
+  let info = gui.tiles.info(s,token)
+  if info.generation != r.generation: ret GUI_FRAME_STALE
+  painted:int = 0
+  for i = 0; i < r.count; i++:
+    if gui.tiles._intersect(info.tile,r.bounds[i]).w == 0: continue
+    if r.prepared != i:
+      r.prepared = -1
+      let rc = gui.kitpaint.prepare(&r.scratch,view,serial,i,"ui",gui.multiscript.provide,0 as *char)
+      if rc != 0: ret rc
+      r.prepared = i
+    let status = gui.kitpaint.paint_ink(&r.scratch,serial,s,token,ink)
+    if status != 0: ret status
+    painted += 1
+  ret painted

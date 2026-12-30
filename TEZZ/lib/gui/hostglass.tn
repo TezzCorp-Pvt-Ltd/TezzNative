@@ -1,0 +1,76 @@
+// Windows host adapter. Keep gui.kitbatch portable for TEZX guests.
+import "gui_win"
+import "gui.kitbatch"
+import "gui.frames"
+import "gui.kitpaint"
+import "gui.kitglass"
+import "gui.tiles"
+
+// Start before decoding or generating content. This is separate from
+// deciding whether to pay for a full CPU frame during initialization.
+fn warm_before_content(width:int,height:int,style:GuiLiquid) -> bool:
+  if width < 56 || height < 56 || width > 4096 || height > 4096: ret false
+  let b = style.tray
+  if style.opaque || style.contrast || style.economy || style.prepared: ret false
+  if b.x < 0 || b.y < 0 || b.w < 56 || b.h < 56 || b.w > width-b.x || b.h > height-b.y: ret false
+  ret b.w*b.h >= 98304 && style.light_x >= 0 && style.light_x <= 256
+
+// With a ready-made backdrop only small surfaces default to racing
+// the GPU with CPU tiles. Large dynamic surfaces can use early warmup.
+fn parallel_start(width:int,height:int,style:GuiLiquid) -> bool:
+  ret warm_before_content(width,height,style) && width*height <= 262144
+
+// Pass two scalar dimensions, never a surface pointer. Await before
+// close. On a large surface join on the renderer after building the
+// backdrop to avoid both a synchronous cold device and a CPU repaint.
+fn warm_surface(width:int,height:int) -> int:
+  if width < 56 || height < 56 || width > 4096 || height > 4096: ret -1
+  unsafe:
+    ret gui_win.fb_glass_prepare((width << 16) | height)
+
+// Use offload(warm()) once at application startup. Join before close.
+// The job never sees pixels, a UI handle or borrowed app state.
+fn warm() -> int:
+  unsafe:
+    ret gui_win.fb_glass_prepare(1)
+
+fn ready() -> bool:
+  unsafe:
+    ret gui_win.fb_glass_prepare(0) == 1
+
+// Unlike refresh, never synchronously initialize a device on the UI thread.
+// A pending warmup is not a device loss and must not latch a failure.
+unsafe fn refresh_ready(cache:*GuiKitBackdrop,serial:int,s:*GuiTileSurface,temp:*GuiLiquidScratch,width:int,height:int,src:*u32,count:int,dst:*u32,capacity:int,style:GuiLiquid,dirty:GuiDamage) -> int:
+  if ready(): ret refresh(cache,serial,s,temp,width,height,src,count,dst,capacity,style,dirty)
+  ret gui.kitbatch.refresh_glass(cache,serial,s,temp,width,height,src,count,dst,capacity,style,dirty)
+
+// Resolve the material and return the complete presentation damage. An
+// exposed window may need every output pixel without any change to the
+// underlying image. Cache misses and serial gaps rebuild the backing plane.
+// The owner must pass all old and new source bounds, and keep the source,
+// prepared plane and final window pixels in separate, persistent buffers.
+unsafe fn prepare_frame(cache:*GuiKitBackdrop,serial:int,s:*GuiTileSurface,temp:*GuiLiquidScratch,width:int,height:int,src:*u32,count:int,plane:*u32,capacity:int,style:GuiLiquid,background:GuiDamage,foreground:GuiDamage,allow_device:bool) -> Result<GuiDamage,int>:
+  if !gui.tiles._valid(foreground): ret Err<GuiDamage,int>(GUI_FRAME_INVALID)
+  rc:int = 0
+  if allow_device:
+    rc = refresh_ready(cache,serial,s,temp,width,height,src,count,plane,capacity,style,background)
+  else:
+    rc = gui.kitbatch.refresh_glass(cache,serial,s,temp,width,height,src,count,plane,capacity,style,background)
+  if rc != 0: ret Err<GuiDamage,int>(rc)
+  let changed = gui.kitbatch.glass_damage(cache,serial)
+  let clipped = gui.tiles._intersect(GuiDamage{w:width,h:height},foreground)
+  if clipped.w == 0: ret Ok<GuiDamage,int>(changed)
+  ret Ok<GuiDamage,int>(gui.kitpaint._union(changed,clipped))
+
+fn _dispatch(src:*u32,count:int,dst:*u32,capacity:int,params:*int,n:int) -> int:
+  unsafe:
+    ret gui_win.fb_glass(src,count,dst,capacity,params,n)
+
+unsafe fn refresh(cache:*GuiKitBackdrop,serial:int,s:*GuiTileSurface,temp:*GuiLiquidScratch,width:int,height:int,src:*u32,count:int,dst:*u32,capacity:int,style:GuiLiquid,dirty:GuiDamage) -> int:
+  let provider = GuiGlassProvider{render:_dispatch}
+  ret gui.kitbatch.refresh_glass_with(cache,serial,s,temp,width,height,src,count,dst,capacity,style,dirty,&provider)
+
+// Release host resources after the last drawing operation.
+fn close() -> int:
+  unsafe:
+    ret gui_win.fb_glass_close()

@@ -1,0 +1,156 @@
+// Hosted TezzKit bridge. Use one zero-initialized owner per native window.
+// Keep it alive across navigation. The native host copies names at publish.
+import "event"
+import "core.text"
+import "gui_win"
+import "gui.frames"
+import "gui.kit"
+import "tzgui.state"
+
+struct GuiKitAccessRef:
+  node:int
+  serial:int
+  role:int
+  group:int
+  key:int
+  col:int
+  scope:int
+  actions:int
+
+struct GuiKitAccess:
+  priv views:[GuiKitAccessRef;512]
+  priv active:int
+  priv clock:int
+  priv serial:int
+  priv live_node:int
+  priv live_bytes:int
+  priv live_text:[char;257]
+
+fn _mask(action:int) -> int:
+  if action < 1 || action > 8: ret 0
+  ret 1 << (action-1)
+
+unsafe fn _node(access:*GuiKitAccess,index:int,p:*GuiFrameItem,d:GuiKitDetail,serial:int) -> int:
+  let active = &access.views[access.active+p.id]
+  let next = &access.views[index+p.id]
+  // A recycled row or a button in a different scope gets a fresh host ID.
+  // An off-screen row returning later must also get a fresh ID.
+  if active.node > 0 && active.serial == access.serial && active.role == d.role && active.group == d.group && active.key == d.key && active.col == d.col && active.scope == d.scope:
+    next.node = active.node
+  else:
+    if access.clock >= 2147483647: ret GUI_FRAME_LIMIT
+    access.clock += 1
+    next.node = access.clock
+  next.serial = serial
+  next.role = d.role
+  next.group = d.group
+  next.key = d.key
+  next.col = d.col
+  next.scope = d.scope
+  parent:int = 0
+  if d.scope > 0:
+    let group = &access.views[index+d.scope]
+    if group.serial != serial: ret GUI_FRAME_STALE
+    parent = group.node
+  role:int = TZ_ROLE_LABEL
+  flags:int = 0
+  actions:int = 0
+  step:int = 0
+  maximum:int = 0
+  value:int = 0
+  if p.kind == GUI_FRAME_BUTTON: role = TZ_ROLE_BUTTON
+  else if p.kind == GUI_FRAME_CHECK: role = TZ_ROLE_CHECK
+  // Expose only the field's accessible name and focus. Never export draft text.
+  else if p.kind == GUI_FRAME_FIELD: role = TZ_ROLE_EDIT
+  else if p.kind == GUI_FRAME_PROGRESS:
+    role = TZ_ROLE_PROGRESS
+    maximum = 100
+    if p.text[0] == 0 as char: ret GUI_FRAME_INVALID
+    for j = 0; j < 4; j++:
+      let c = p.text[j] as int
+      if c == 0: break
+      if c < 48 || c > 57 || j == 3: ret GUI_FRAME_INVALID
+      value = value*10+c-48
+    if value > maximum: ret GUI_FRAME_INVALID
+  else if p.kind == GUI_FRAME_LIST:
+    role = TZ_ROLE_ITEM
+    if d.role == KIT_CELL && d.row < 1000000 && d.col < 64:
+      role = TZ_ROLE_CELL
+      maximum = d.row
+      step = d.col
+  else if d.role == KIT_DIALOG: role = TZ_ROLE_DIALOG
+  else if d.role == KIT_MENU: role = TZ_ROLE_LIST
+  else if d.role == KIT_BADGE: role = TZ_ROLE_STATUS
+  if (p.style & KIT_DISABLED) != 0: flags = TZ_ACCESS_DISABLED
+  else if p.kind != GUI_FRAME_LABEL && p.kind != GUI_FRAME_PROGRESS:
+    flags = TZ_ACCESS_FOCUSABLE
+    actions = _mask(TZ_ACCESS_FOCUS)
+    if p.kind != GUI_FRAME_FIELD: actions |= _mask(TZ_ACCESS_PRESS)
+    if p.kind == GUI_FRAME_LIST: actions |= _mask(TZ_ACCESS_SELECT)
+  if (p.style & KIT_CHECKED) != 0: flags |= TZ_ACCESS_CHECKED
+  if (p.style & KIT_SELECTED) != 0: flags |= TZ_ACCESS_SELECTED
+  next.actions = actions
+  fields:[int;13] = [next.node,parent,role,flags,actions,p.x,p.y,p.w,p.h,0,maximum,step,value]
+  ret gui_win.fb_access_node(&fields[0],(&p.label[0]) as str,0 as str,0 as str)
+
+// Call after a successful presentation. A missing native provider leaves
+// ordinary input intact. Only a successful commit enables action routing.
+unsafe fn publish(access:*GuiKitAccess,view:*GuiKit,serial:int) -> int:
+  if access == 0: ret GUI_FRAME_INVALID
+  let focus = gui.kit.focused(view,serial)
+  if focus < 0 || serial <= access.serial: ret GUI_FRAME_STALE
+  let start = gui.kit.access_first(view,serial)
+  let end = gui.kit.access_end(view,serial)
+  let bank = 256-access.active
+  let status = gui_win.fb_access_begin()
+  if status == -3: ret GUI_FRAME_UNSUPPORTED
+  if status != 0: ret GUI_FRAME_INVALID
+  p:GuiFrameItem
+  for i = start; i < end; i++:
+    if gui.kit.item(view,serial,i,&p) != 0: ret GUI_FRAME_STALE
+    let meta = gui.kit.detail(view,serial,i)
+    if result_is_err(meta): ret result_error(meta)
+    let rc = _node(access,bank,&p,result_value(meta),serial)
+    if rc != 0: ret rc
+  target:int = 0
+  if focus > 0 && access.views[bank+focus].serial == serial:
+    target = access.views[bank+focus].node
+  if gui_win.fb_access_commit(target) != 0: ret GUI_FRAME_INVALID
+  access.active = bank
+  access.serial = serial
+  ret 0
+
+// Explicit status only. The caller supplies public copy, never field values.
+// Require the visible semantic identity from this exact presented frame.
+// Coalesce repeated draws without suppressing recycled rows or new dialogs.
+unsafe fn announce(access:*GuiKitAccess,view:*GuiKit,serial:int,id:int,text:str) -> int:
+  if access == 0 || id < 1 || id > 255: ret GUI_FRAME_INVALID
+  if serial <= 0 || access.serial != serial || gui.kit.focused(view,serial) < 0: ret GUI_FRAME_STALE
+  let entry = &access.views[access.active+id]
+  if entry.serial != serial || entry.node <= 0: ret GUI_FRAME_STALE
+  let message = core.text.terminated(text,len(access.live_text))
+  if message.bytes <= 0: ret GUI_FRAME_INVALID
+  if access.live_node == entry.node && access.live_bytes == message.bytes:
+    if core.text.equal(message,core.text.view((&access.live_text[0]) as str,access.live_bytes)): ret 0
+  if gui_win.fb_access_announce(entry.node,text) != 0: ret GUI_FRAME_UNSUPPORTED
+  for i = 0; i <= message.bytes; i++:
+    access.live_text[i] = text[i]
+  access.live_bytes = message.bytes
+  access.live_node = entry.node
+  ret 1
+
+// Feed event.data and event.key from TZ_EVENT_ACCESS. A positive result
+// is a normal application command, zero is focus only, negatives are stale
+// or unsupported requests. Route on this surface's owning event loop.
+unsafe fn route(access:*GuiKitAccess,view:*GuiKit,serial:int,node:int,action:int) -> int:
+  if access == 0 || node <= 0: ret GUI_FRAME_INVALID
+  if access.serial != serial || gui.kit.focused(view,serial) < 0: ret GUI_FRAME_STALE
+  for id = 1; id <= 255; id++:
+    let entry = &access.views[access.active+id]
+    if entry.serial != serial || entry.node != node: continue
+    if (entry.actions & _mask(action)) == 0: ret GUI_FRAME_UNSUPPORTED
+    let moved = gui.kit.access_focus(view,serial,id)
+    if moved != 0: ret moved
+    if action == TZ_ACCESS_FOCUS: ret 0
+    ret id
+  ret GUI_FRAME_STALE

@@ -2,6 +2,7 @@
 import "io"
 import "str"
 import "str.grapheme"
+import "core.text"
 
 fn hex_digit(byte:int) -> int:
     if byte >= '0' && byte <= '9': ret byte - '0'
@@ -12,7 +13,9 @@ fn hex_digit(byte:int) -> int:
 fn check_case(file:*char, start:int, end:int) -> int:
     text:[char;256]
     expected:[int;128]
+    expected_units:[int;128]
     bytes:int = 0
+    units:int = 0
     count:int = 0
     i:int = start
     unsafe:
@@ -28,6 +31,7 @@ fn check_case(file:*char, start:int, end:int) -> int:
                 if marker == 183:
                     if count >= len(expected): ret -1
                     expected[count] = bytes
+                    expected_units[count] = units
                     count += 1
                 else if marker != 151:
                     ret -1
@@ -43,6 +47,8 @@ fn check_case(file:*char, start:int, end:int) -> int:
                 digits += 1
                 i += 1
             if digits == 0 || bytes + 4 >= len(text): ret -1
+            units += 1
+            if scalar > 65535: units += 1
             if scalar == 0:
                 text[bytes] = 0 as char
                 bytes += 1
@@ -55,9 +61,17 @@ fn check_case(file:*char, start:int, end:int) -> int:
                 bytes += size
         if count == 0 && bytes == 0: ret 0
         if count < 2 || expected[0] != 0 || expected[count - 1] != bytes: ret -1
-        i = 1
+        let span = core.text.view((&text[0]) as str,bytes)
+        i = 0
         while i < count:
-            if str.grapheme.next(&text[0],bytes,expected[i - 1]) != expected[i]: ret -1
+            if i > 0 && str.grapheme.next(&text[0],bytes,expected[i - 1]) != expected[i]: ret -1
+            let pos = core.text.position(span,i)
+            if pos.bytes != expected[i] || pos.utf16 != expected_units[i]: ret -1
+            if core.text.from_bytes(span,expected[i]).cluster != i: ret -1
+            if core.text.from_utf16(span,expected_units[i]).cluster != i: ret -1
+            if i > 0:
+                for u = expected_units[i-1]+1; u < expected_units[i]; u++:
+                    if core.text.from_utf16(span,u).cluster != -1: ret -1
             i += 1
     ret 1
 

@@ -1,0 +1,51 @@
+// Scroll a million-entry model one row per frame. Validate identity, focus,
+// dirty regions and hit routing in the retained toolkit without a compositor.
+import "gui.frames"
+import "gui.kit"
+import "gui.ui"
+import "time"
+
+static let view:GuiKit
+static let tree:GuiUI
+
+@ui
+fn measure(rows:int,base:int) -> int:
+  unsafe:
+    let height = 24*rows
+    if gui.kit.open(&view,640,height,14) != 0: ret 1
+    let start = time.monotonic_ns()
+    retained:int = 0
+    checksum:int = 0
+    for i = 0; i < 1001; i++:
+      let serial = base+i
+      let range = gui.ui.window(1000000,base+i,rows)
+      if result_is_err(range): ret 2
+      let span = result_value(range)
+      let first = span.first + 100
+      if gui.ui.begin(&tree,serial,GuiUIEnv{width:640,height:height,focus_key:first}) != 0: ret 3
+      if gui.ui.stack(&tree,1,false,GuiUIMod{}) != 0: ret 4
+      for j = 0; j < span.count; j++:
+        if gui.ui.row(&tree,first+j,span.first+j,"File",j == 0,GuiUIMod{}) != 0: ret 5
+      if gui.ui.end(&tree) != 0 || gui.ui.submit(&tree,&view,serial,serial) != 0: ret 6
+      if gui.ui.presented(&tree,&view,serial,serial,true) != 0: ret 7
+      let stats = gui.ui.stats(&tree,serial)
+      if stats.count != rows || stats.regions < 1: ret 8
+      if i > 0 && (stats.moved != rows-1 || stats.added != 1 || stats.removed != 1): ret 9
+      let focused = gui.kit.focused(&view,serial)
+      if (i > 0 && retained != focused) || gui.ui.command(&tree,serial,focused) != first: ret 10
+      let next = gui.ui.item(&tree,serial,first+1)
+      if result_is_err(next) || result_value(next).box.y != 24: ret 11
+      retained = result_value(next).id
+      checksum += focused*31 + stats.regions
+    let elapsed = time.monotonic_ns()-start
+    say rows, checksum, elapsed
+    ret gui.kit.close(&view)
+
+@ui
+fn main() -> int:
+  say sizeof(tree), sizeof(view)
+  let a = measure(8,10000)
+  if a != 0: ret a
+  let b = measure(32,20000)
+  if b != 0: ret b
+  ret measure(128,30000)

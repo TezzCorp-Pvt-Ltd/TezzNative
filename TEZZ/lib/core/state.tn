@@ -1,0 +1,313 @@
+import "str.utf8"
+
+// One zero-initialized store per UI owner. Transactions never publish a
+// prefix of a graph. A subscription holds one coalesced invalidation.
+enum ReactiveStatus:
+  STATE_INVALID = -22
+  STATE_STALE = -116
+  STATE_BUSY = -16
+  STATE_FULL = -28
+  STATE_CYCLE = -40
+  STATE_DERIVED = -30
+  STATE_CLOSED = -9
+
+enum ReactiveOp:
+  STATE_SOURCE = 0
+  STATE_COPY = 1
+  STATE_EQUAL = 2
+  STATE_LESS = 3
+  STATE_BOTH = 4
+
+struct ReactiveRule:
+  kind:int
+  lhs:int
+  rhs:int
+
+struct ReactiveWatch:
+  ticket:int
+  control:int
+  fields:int
+  pending:int
+
+struct ReactiveChange:
+  ticket:int
+  control:int
+  changed:int
+  revision:int
+  priv delivery:int
+
+// A retry may have exactly the same public fields. Never recycle its receipt,
+// even when a later store occupies the same address in the UI process.
+@ui
+static let _deliveries:int
+
+// The caption and the integer on a key share one invalidation bit. Graph
+// operations compute integers only. A caption never aliases caller memory.
+struct ReactiveCaption:
+  bytes:[char;64]
+
+struct ReactiveStore:
+  priv captions:[ReactiveCaption;32]
+  priv edits:[ReactiveCaption;32]
+  priv staged:int
+  priv current:[int;32]
+  priv published:[int;32]
+  priv draft:[int;32]
+  priv rules:[ReactiveRule;32]
+  priv proposed:[ReactiveRule;32]
+  priv observers:[ReactiveWatch;32]
+  priv revision:int
+  priv sequence:int
+  priv active:int
+  priv delivery:int
+  priv editing:bool
+  priv closed:bool
+
+fn field(key:int) -> int:
+  if key < 0 || key >= 32: ret 0
+  ret 1 << key
+
+@ui
+@borrow
+fn revision(s:*ReactiveStore) -> int:
+  unsafe:
+    if s == 0 || s.closed: ret STATE_CLOSED
+    ret s.revision
+
+@ui
+@borrow
+fn changed_since(s:*ReactiveStore,previous:int) -> int:
+  unsafe:
+    if s == 0 || s.closed: ret STATE_CLOSED
+    if previous < 0 || previous > s.revision: ret STATE_STALE
+    if previous == s.revision: ret 0
+    mask:int = 0
+    for i = 0; i < 32; i++:
+      if s.published[i] > previous: mask = mask | field(i)
+    ret mask
+
+@ui
+@borrow
+fn read(s:*ReactiveStore,key:int) -> Result<int,int>:
+  unsafe:
+    if s == 0 || s.closed: ret Err<int,int>(STATE_CLOSED)
+    if field(key) == 0: ret Err<int,int>(STATE_INVALID)
+    ret Ok<int,int>(s.current[key])
+
+@ui
+@borrow
+fn caption(s:*ReactiveStore,key:int) -> Result<ReactiveCaption,int>:
+  unsafe:
+    if s == 0 || s.closed: ret Err<ReactiveCaption,int>(STATE_CLOSED)
+    if field(key) == 0: ret Err<ReactiveCaption,int>(STATE_INVALID)
+    ret Ok<ReactiveCaption,int>(s.captions[key])
+
+@ui
+@mut
+fn write_caption(s:*ReactiveStore,key:int,value:str) -> int:
+  unsafe:
+    if s == 0 || s.closed: ret STATE_CLOSED
+    if !s.editing: ret STATE_BUSY
+    if field(key) == 0 || value == 0: ret STATE_INVALID
+    next:ReactiveCaption
+    used:int = 0
+    while used < 64 && value[used] != 0 as char:
+      if (value[used] as u8) < 32 as u8 || value[used] == 127 as char: ret STATE_INVALID
+      next.bytes[used] = value[used]
+      used += 1
+    if used == 64: ret STATE_FULL
+    next.bytes[used] = 0 as char
+    pos:int = 0
+    while pos < used:
+      let width = str.utf8.width((&next.bytes[pos]) as str,used-pos)
+      if width == 0: ret STATE_INVALID
+      pos += width
+    s.edits[key] = next
+    s.staged = s.staged | field(key)
+    ret 0
+
+@ui
+@mut
+fn begin(s:*ReactiveStore,expected:int) -> int:
+  unsafe:
+    if s == 0 || s.closed: ret STATE_CLOSED
+    if s.editing || s.active != 0: ret STATE_BUSY
+    if expected != s.revision: ret STATE_STALE
+    if expected == 9223372036854775807: ret STATE_FULL
+    s.staged = 0
+    for i = 0; i < 32; i++:
+      s.draft[i] = s.current[i]
+      s.proposed[i] = s.rules[i]
+    s.editing = true
+  ret 0
+
+@ui
+@mut
+fn cancel(s:*ReactiveStore) -> int:
+  unsafe:
+    if s == 0 || s.closed: ret STATE_CLOSED
+    if !s.editing: ret STATE_BUSY
+    s.editing = false
+  ret 0
+
+@ui
+@mut
+fn write(s:*ReactiveStore,key:int,value:int) -> int:
+  unsafe:
+    if s == 0 || s.closed: ret STATE_CLOSED
+    if !s.editing: ret STATE_BUSY
+    if field(key) == 0: ret STATE_INVALID
+    if s.proposed[key].kind != STATE_SOURCE: ret STATE_DERIVED
+    s.draft[key] = value
+  ret 0
+
+// Binding changes are part of the same transaction as source changes.
+// Returning to SOURCE freezes the last committed value until the next write.
+@ui
+@mut
+fn bind(s:*ReactiveStore,key:int,kind:int,left:int,right:int) -> int:
+  unsafe:
+    if s == 0 || s.closed: ret STATE_CLOSED
+    if !s.editing: ret STATE_BUSY
+    if field(key) == 0 || kind < STATE_SOURCE || kind > STATE_BOTH: ret STATE_INVALID
+    if kind == STATE_SOURCE:
+      s.proposed[key] = ReactiveRule{}
+      s.draft[key] = s.current[key]
+      ret 0
+    if field(left) == 0: ret STATE_INVALID
+    if kind != STATE_COPY && field(right) == 0: ret STATE_INVALID
+    let rule = ReactiveRule{kind:kind,lhs:left,rhs:right}
+    if kind == STATE_COPY: rule.rhs = left
+    s.proposed[key] = rule
+  ret 0
+
+// A failed graph validation aborts the transaction. The next begin always
+// starts from committed values. Return the mask of changed values on success.
+@ui
+@mut
+fn commit(s:*ReactiveStore) -> int:
+  unsafe:
+    if s == 0 || s.closed: ret STATE_CLOSED
+    if !s.editing: ret STATE_BUSY
+    s.editing = false
+    done:int = 0
+    graph:bool = false
+    for pass = 0; pass < 32; pass++:
+      let previous = done
+      for i = 0; i < 32; i++:
+        let bit = field(i)
+        if (done & bit) != 0: continue
+        let rule = s.proposed[i]
+        if rule.kind != STATE_SOURCE:
+          let inputs = field(rule.lhs) | field(rule.rhs)
+          if (done & inputs) != inputs: continue
+          let a = s.draft[rule.lhs]
+          let b = s.draft[rule.rhs]
+          value:int = 0
+          if rule.kind == STATE_COPY: value = a
+          if rule.kind == STATE_EQUAL && a == b: value = 1
+          if rule.kind == STATE_LESS && a < b: value = 1
+          if rule.kind == STATE_BOTH && a != 0 && b != 0: value = 1
+          s.draft[i] = value
+        let old = s.rules[i]
+        if rule.kind != old.kind || rule.lhs != old.lhs || rule.rhs != old.rhs: graph = true
+        done = done | bit
+      if done == 4294967295: break
+      if done == previous: ret STATE_CYCLE
+    if done != 4294967295: ret STATE_CYCLE
+    dirty:int = 0
+    for k = 0; k < 32; k++:
+      changed:bool = s.current[k] != s.draft[k]
+      if (s.staged & field(k)) != 0:
+        for j = 0; j < 64; j++:
+          if s.captions[k].bytes[j] != s.edits[k].bytes[j]:
+            s.captions[k] = s.edits[k]
+            changed = true
+            break
+          if s.edits[k].bytes[j] == 0 as char: break
+      if changed:
+        dirty = dirty | field(k)
+        s.published[k] = s.revision+1
+      s.current[k] = s.draft[k]
+      s.rules[k] = s.proposed[k]
+    if dirty != 0 || graph: s.revision += 1
+    if dirty != 0:
+      for j = 0; j < 32; j++:
+        let hit = dirty & s.observers[j].fields
+        s.observers[j].pending = s.observers[j].pending | hit
+    ret dirty
+
+@ui
+@mut
+fn subscribe(s:*ReactiveStore,control:int,fields:int) -> int:
+  unsafe:
+    if s == 0 || s.closed: ret STATE_CLOSED
+    if s.editing || s.active != 0: ret STATE_BUSY
+    if fields < 1 || fields > 4294967295 || control <= 0: ret STATE_INVALID
+    if s.sequence == 9223372036854775807: ret STATE_FULL
+    for i = 0; i < 32; i++:
+      if s.observers[i].ticket == 0:
+        s.sequence += 1
+        s.observers[i] = ReactiveWatch{ticket:s.sequence,control:control,fields:fields}
+        ret s.sequence
+    ret STATE_FULL
+
+@ui
+@mut
+fn unsubscribe(s:*ReactiveStore,ticket:int) -> int:
+  unsafe:
+    if s == 0 || s.closed: ret STATE_CLOSED
+    if s.editing || s.active != 0: ret STATE_BUSY
+    if ticket <= 0: ret STATE_INVALID
+    for i = 0; i < 32; i++:
+      if s.observers[i].ticket == ticket:
+        s.observers[i] = ReactiveWatch{}
+        ret 0
+    ret STATE_STALE
+
+// A zero ticket is an empty queue. Read the current values while dispatch
+// holds the revision stable. A rejected paint can retry without losing work.
+@ui
+@mut
+fn poll(s:*ReactiveStore) -> Result<ReactiveChange,int>:
+  unsafe:
+    if s == 0 || s.closed: ret Err<ReactiveChange,int>(STATE_CLOSED)
+    if s.editing || s.active != 0: ret Err<ReactiveChange,int>(STATE_BUSY)
+    for i = 0; i < 32; i++:
+      let w = s.observers[i]
+      if w.pending != 0:
+        if _deliveries == 9223372036854775807: ret Err<ReactiveChange,int>(STATE_FULL)
+        _deliveries += 1
+        let receipt = _deliveries
+        s.active = i+1
+        s.delivery = receipt
+        let change = ReactiveChange{ticket:w.ticket,control:w.control,changed:w.pending,revision:s.revision,delivery:receipt}
+        ret Ok<ReactiveChange,int>(change)
+    ret Ok<ReactiveChange,int>(ReactiveChange{})
+
+@ui
+@mut
+fn finish(s:*ReactiveStore,change:ReactiveChange,accepted:bool) -> int:
+  unsafe:
+    if s == 0 || s.closed: ret STATE_CLOSED
+    if s.active == 0 || s.delivery != change.delivery: ret STATE_STALE
+    let index = s.active-1
+    let w = s.observers[index]
+    if change.ticket != w.ticket || change.revision != s.revision || change.changed != w.pending || change.control != w.control: ret STATE_STALE
+    if accepted: s.observers[index].pending = 0
+    s.active = 0
+  ret 0
+
+@ui
+@mut
+fn close(s:*ReactiveStore) -> int:
+  unsafe:
+    if s == 0 || s.closed: ret STATE_CLOSED
+    if s.active != 0: ret STATE_BUSY
+    for i = 0; i < 32; i++:
+      s.observers[i] = ReactiveWatch{}
+      s.captions[i] = ReactiveCaption{}
+      s.edits[i] = ReactiveCaption{}
+    s.editing = false
+    s.closed = true
+  ret 0

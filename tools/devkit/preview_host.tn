@@ -1,0 +1,54 @@
+// Preview harness. The Python driver substitutes the bounded dimensions.
+import "gui.frames"
+import "gui.kit"
+import "gui.kitpaint"
+import "gui.kitbatch"
+import "gui.kitglass"
+import "gui.tiles"
+import "io.filesystem"
+import "./component.tn"
+
+struct PreviewNode:
+  item:GuiFrameItem
+  detail:GuiKitDetail
+
+static let canvas:GuiKit
+static let cache:[GuiKitPaint;128]
+static let tiles:GuiTileSurface
+static let image:[u32;PREVIEW_PIXELS]
+static let backdrop:[u32;PREVIEW_PIXELS]
+static let scratch:GuiLiquidScratch
+static let nodes:[PreviewNode;128]
+
+@ui
+fn main() -> int:
+  unsafe:
+    let w = PREVIEW_WIDTH
+    let h = PREVIEW_HEIGHT
+    if gui.kit.open(&canvas,w,h,14) != 0: ret 1
+    defer gui.kit.close(&canvas)
+    let count = component.preview(&canvas,w,h)
+    if count < 1 || count > len(nodes) || !gui.kit.matches(&canvas,1,w,h,count): ret 2
+    let first = gui.kit.detail(&canvas,1,0)
+    if result_is_err(first): ret 3
+    tray = GuiDamage{x:6,y:6,w:w-12,h:h-12}
+    if result_value(first).role == KIT_BADGE && count > 1:
+      next:GuiFrameItem
+      if gui.kit.item(&canvas,1,1,&next) != 0: ret 3
+      if next.y > 40: tray = GuiDamage{x:16,y:next.y-16,w:w-32,h:h-next.y}
+    style = GuiLiquid{tray:tray,dark:true,light_x:PREVIEW_LIGHT,opaque:PREVIEW_OPAQUE,contrast:PREVIEW_CONTRAST,economy:PREVIEW_ECONOMY}
+    if !style.opaque && !style.contrast && gui.kitglass.aurora(&backdrop[0],len(backdrop),w,h) != 0: ret 3
+    if PREVIEW_AUTO: style = gui.kitglass.adapt(&backdrop[0],len(backdrop),w,h,style)
+    if PREVIEW_BRIGHT: style.dark = false
+    if gui.kitbatch.draw_glass(&canvas,1,count,&cache[0],len(cache),&tiles,w,h,&image[0],w*4,sizeof(image),&scratch,&backdrop[0],len(backdrop),style) != 0: ret 3
+    if gui.kit.presented(&canvas,1,1,true) != 0: ret 4
+    if sizeof(PreviewNode) != 256: ret 5
+    for i = 0; i < count; i++:
+      if gui.kit.item(&canvas,1,i,&nodes[i].item) != 0: ret 5
+      let info = gui.kit.detail(&canvas,1,i)
+      if result_is_err(info): ret 5
+      nodes[i].detail = result_value(info)
+    let bytes = count*sizeof(PreviewNode)
+    if io.filesystem.write_all_bytes("nodes.bin",(&nodes[0]) as *char,bytes) != bytes: ret 6
+    if io.filesystem.write_all_bytes("image.xrgb",(&image[0]) as *char,sizeof(image)) != sizeof(image): ret 6
+    ret 0

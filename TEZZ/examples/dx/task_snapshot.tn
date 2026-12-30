@@ -1,0 +1,107 @@
+// Self-checking task table. Only the owner builds display lists. The
+// synthetic provider computes four visible records per job, even at EOF.
+import "core.ui_state"
+import "gui.frames"
+import "gui.kit"
+import "task"
+
+@ui
+static let request:UIState<int>
+static let table:GuiKit
+
+struct TaskPage:
+  revision:int
+  first:int
+  ids:[int;4]
+  cpu:[int;4]
+
+@isolated
+async fn sample(query:UISnapshot<int>) -> TaskPage:
+  let page = TaskPage{revision:query.revision,first:query.value}
+  for i = 0; i < 4; i++:
+    let id = query.value+i+1
+    page.ids[i] = id
+    page.cpu[i] = (id*17 + query.revision%100)%100
+  ret page
+
+@ui
+fn select_page(first:int) -> int:
+  if first < 0 || first > 999996: ret GUI_FRAME_INVALID
+  let current = core.ui_state.snapshot(request)
+  let next = core.ui_state.replace(request,current.revision,first)
+  if result_is_err(next): ret result_error(next)
+  request = result_value(next)
+  ret 0
+
+// The frame copies each caption before this scratch buffer goes away.
+unsafe fn number(serial:int,grid:GuiKitRows,i:int,col:int,key:int,value:int) -> int:
+  if value < 0 || value > 1000000: ret GUI_FRAME_INVALID
+  digits:[u8;9]
+  pos:int = 8
+  digits[pos] = 0 as u8
+  n:int = value
+  while true:
+    pos -= 1
+    digits[pos] = (48+n%10) as u8
+    n = n/10
+    if n == 0: break
+  let caption = (&digits[pos]) as str
+  ret gui.kit.cell(&table,serial,3+i*2+col,grid,i,col,key,caption,caption,false,true)
+
+@ui
+fn present(page:TaskPage) -> int:
+  let live = core.ui_state.snapshot(request)
+  if live.revision != page.revision || live.value != page.first: ret GUI_FRAME_STALE
+  let serial = page.revision
+  let viewport = GuiDamage{x:12,y:48,w:320,h:128}
+  let rows = gui.kit.rows(1,viewport,1000000,page.first,32,2,8)
+  if result_is_err(rows): ret GUI_FRAME_INVALID
+  let grid = result_value(rows)
+  if grid.count != 4 || grid.first != page.first: ret GUI_FRAME_INVALID
+  for i = 0; i < 4; i++:
+    if page.ids[i] != page.first+i+1 || page.cpu[i] < 0 || page.cpu[i] > 100: ret GUI_FRAME_INVALID
+  unsafe:
+    if gui.kit.begin(&table,serial,11,serial) != 0: ret 11
+    if gui.kit.control(&table,serial,1,GUI_FRAME_LABEL,GuiDamage{x:12,y:8,w:156,h:32},"Task ID","Task ID",0) != 0: ret 12
+    if gui.kit.control(&table,serial,2,GUI_FRAME_LABEL,GuiDamage{x:176,y:8,w:156,h:32},"CPU %","CPU percent",0) != 0: ret 13
+    for i = 0; i < 4; i++:
+      if number(serial,grid,i,0,page.ids[i],page.ids[i]) != 0: ret 14
+      if number(serial,grid,i,1,page.ids[i],page.cpu[i]) != 0: ret 15
+    if gui.kit.button(&table,serial,11,GuiDamage{x:12,y:188,w:320,h:32},"Cancel refresh",false,true) != 0: ret 16
+    if gui.kit.submit(&table,serial,serial) != 0: ret 17
+    ret gui.kit.presented(&table,serial,serial,true)
+
+@ui
+fn main() -> int:
+  unsafe:
+    if gui.kit.open(&table,344,232,14) != 0: ret 1
+    defer gui.kit.close(&table)
+    if select_page(0) != 0: ret 2
+    let first = await sample(core.ui_state.snapshot(request))
+    if result_is_err(first) || present(result_value(first)) != 0: ret 3
+    if gui.kit.press(&table,1,30,60) != 3: ret 4
+    if select_page(32) != 0: ret 5
+    let delayed = sample(core.ui_state.snapshot(request))
+    if select_page(999996) != 0: ret 6
+    let last = await sample(core.ui_state.snapshot(request))
+    let old = await delayed
+    if result_is_err(last) || result_is_err(old): ret 7
+    if present(result_value(last)) != 0 || present(result_value(old)) != GUI_FRAME_STALE: ret 8
+    if gui.kit.release(&table,3,30,60) != 0: ret 9
+    let target = gui.kit.target(&table,3,10)
+    if result_is_err(target) || result_value(target).key != 1000000: ret 10
+    if select_page(400) != 0: ret 20
+    let refresh = sample(core.ui_state.snapshot(request))
+    if gui.kit.press(&table,3,30,200) != 11 || gui.kit.release(&table,3,30,200) != 11: ret 21
+    // Invalidate first. Even a job that finished before cancellation
+    // cannot overwrite the visible page. Always consume its terminal state.
+    if select_page(999996) != 0: ret 22
+    let stopped = refresh.cancel()
+    let reply = await refresh
+    if result_is_err(reply):
+      if stopped != 1 || result_error(reply) != -125: ret 23
+    else:
+      if present(result_value(reply)) != GUI_FRAME_STALE: ret 24
+    if result_is_err(gui.kit.target(&table,3,10)): ret 25
+    if select_page(999997) != GUI_FRAME_INVALID: ret 26
+  ret 0

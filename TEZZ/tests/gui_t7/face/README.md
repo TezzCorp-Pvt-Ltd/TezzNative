@@ -68,3 +68,20 @@ invalid input checks.
 
 For an intentional atlas rebuild, omit `--check`, inspect the changes,
 update the GUI package and lock checksums together and repeat the checks.
+
+## Portable Devanagari
+
+The independent [Devanagari generator](devanagari.py) uses Pillow 12.3.0 and
+uharfbuzz 0.57.0 (HarfBuzz 15.0.0) during the offline build. Pass a folder
+containing the pinned `NotoSansDevanagari-Regular.ttf` and
+`NotoSansDevanagari-Bold.ttf` from the Linux fonts-noto-core package.
+The generator rejects other font digests. Preserve the [font notice](OFL-Devanagari.txt).
+
+```powershell
+python -B TEZZ/tests/gui_t7/face/devanagari.py $noto --check
+```
+
+The output contains positions in 1/2048 em units and a 24 px atlas per
+weight. Glyphs without public codepoints get temporary private mappings
+only during rasterization. Six base-128 digits plus a leading sentinel
+preserve exact sequence identity, including a possible U+0900.

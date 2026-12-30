@@ -1,0 +1,56 @@
+// Portable lookup for an already selected locale. Providers resolve the
+// locale and supply layers in any order. No files or host locale are read.
+import "str.utf8"
+
+enum MessageLayer:
+  MESSAGE_DEFAULT = 0
+  MESSAGE_LANGUAGE = 1
+  MESSAGE_REGION = 2
+
+enum MessageStatus:
+  MESSAGE_MISSING = -2
+  MESSAGE_DUPLICATE = -17
+  MESSAGE_INVALID = -22
+  MESSAGE_FULL = -28
+
+struct LocalMessage:
+  bytes:[char;128]
+  size:int
+  layer:int
+
+struct MessageEntry:
+  key:int
+  value:LocalMessage
+
+class MessageTable:
+  priv rows:[MessageEntry;32]
+  priv used:int
+
+  // Each key may have one entry in each layer. Publish only complete copies.
+  fn add(self:*MessageTable,key:int,layer:int,text:str) -> int:
+    if key < 0 || layer < MESSAGE_DEFAULT || layer > MESSAGE_REGION || text == 0: ret MESSAGE_INVALID
+    for i = 0; i < self.used; i++:
+      if self.rows[i].key == key && self.rows[i].value.layer == layer: ret MESSAGE_DUPLICATE
+    if self.used >= 32: ret MESSAGE_FULL
+    value:LocalMessage
+    while value.size < 128 && text[value.size] != 0 as char:
+      value.bytes[value.size] = text[value.size]
+      value.size += 1
+    if value.size == 128: ret MESSAGE_FULL
+    value.bytes[value.size] = 0 as char
+    unsafe:
+      if str.utf8.count((&value.bytes[0]) as str,value.size) < 0: ret MESSAGE_INVALID
+    value.layer = layer
+    self.rows[self.used] = MessageEntry{key:key,value:value}
+    self.used += 1
+    ret 0
+
+  fn lookup(self:*MessageTable,key:int) -> Result<LocalMessage,int>:
+    if key < 0: ret Err<LocalMessage,int>(MESSAGE_INVALID)
+    best:int = -1
+    for i = 0; i < self.used; i++:
+      if self.rows[i].key != key: continue
+      if best < 0 || self.rows[i].value.layer > self.rows[best].value.layer: best = i
+      if self.rows[best].value.layer == MESSAGE_REGION: break
+    if best < 0: ret Err<LocalMessage,int>(MESSAGE_MISSING)
+    ret Ok<LocalMessage,int>(self.rows[best].value)

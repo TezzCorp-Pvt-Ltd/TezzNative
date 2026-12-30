@@ -1,0 +1,45 @@
+// Send a value snapshot to a layout worker. The surface, destination and
+// preferences stay with the owner. A stale layout cannot draw after resize.
+import "core.preferences"
+import "gui.frames"
+import "gui.tiles"
+
+static let surface:GuiTileSurface
+static let pixels:[u32;4096]
+
+struct Layout:
+  generation:int
+  area:GuiDamage
+
+@isolated
+async fn inset(generation:int, margin:int) -> Layout:
+  let width = 64 - margin * 2
+  ret Layout{generation:generation,area:GuiDamage{x:margin,y:margin,w:width,h:width}}
+
+@borrow
+fn sample(data:*u32) -> int:
+  unsafe: ret data[0] as int
+
+fn main() -> int:
+  let prefs = Preferences{}
+  if prefs.put(0,4) != 0: ret 1
+  let margin = result_value(prefs.read(0))
+  if margin < 0 || margin >= 32: ret 2
+  unsafe:
+    let old = gui.tiles.configure(&surface,64,64)
+    let earlier = inset(old,margin)
+    let g = gui.tiles.configure(&surface,64,64)
+    let current = inset(g,margin)
+    let first = await earlier
+    let last = await current
+    if result_is_err(first) || result_is_err(last): ret 3
+    let stale = result_value(first)
+    if gui.tiles.begin(&surface,stale.generation,0,0) != GUI_FRAME_STALE: ret 4
+    let frame = result_value(last)
+    let token = gui.tiles.begin(&surface,frame.generation,0,0)
+    if token <= 0: ret 5
+    if gui.tiles.fill(&surface,token,frame.area,0x0088ee,255) != 3136: ret 6
+    if gui.tiles.submit(&surface,token,&pixels[0],256,16384,true) != 4096: ret 7
+    if sample(&pixels[0]) != 0 || sample(&pixels[260]) != 0x0088ee: ret 8
+    if gui.tiles.close(&surface,g) != 0: ret 9
+  ret 0

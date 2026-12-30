@@ -1,0 +1,131 @@
+// TezzMotion glass adapter for portable 64x64 tiles. No implicit screen,
+// global cache or OS dependencies. Use one private cache per surface owner.
+import "gui.frames"
+import "gui.tiles"
+import "gui.viewport"
+import "gui.optics"
+
+struct GuiMaterial:
+  radius:int
+  dark:bool
+  reduced_transparency:bool
+  high_contrast:bool
+  low_cost:bool
+
+struct GuiGlassCache:
+  priv generation:int
+  priv revision:int
+  priv stride:int
+  priv reach:int
+  priv pane:GuiDamage
+  priv region:GuiDamage
+  priv key:int
+  priv pixels:[u32;4096]
+
+fn style(radius:int,dark:bool,reduced_transparency:bool,high_contrast:bool,low_cost:bool) -> GuiMaterial:
+  let r = gui.optics._max(0,gui.optics._min(radius,8192))
+  ret GuiMaterial{radius:r,dark:dark,reduced_transparency:reduced_transparency,high_contrast:high_contrast,low_cost:low_cost}
+
+fn _lens(g:GuiMaterial,opaque:bool) -> GuiLens:
+  let lens = GuiLens{radius:g.radius,dark:g.dark,solid:opaque || g.high_contrast || g.reduced_transparency,contrast:g.high_contrast}
+  if !lens.solid && !g.low_cost:
+    lens.blur = gui.optics._min(7,2+g.radius/3)
+    lens.bend = gui.optics._min(6,g.radius/4)
+  ret lens
+
+fn ink(g:GuiMaterial) -> int:
+  ret gui.optics.ink(_lens(g,false))
+
+fn halo(g:GuiMaterial) -> int:
+  let lens = _lens(g,false)
+  ret gui.optics._max(lens.blur,lens.bend)
+
+// Only invalidate the part of the pane affected by changed source pixels.
+fn damage(pane:GuiDamage,changed:GuiDamage,g:GuiMaterial) -> Result<GuiDamage,int>:
+  if !gui.tiles._valid(pane) || !gui.tiles._valid(changed) || g.radius < 0 || g.radius > 8192: ret Err<GuiDamage,int>(GUI_FRAME_INVALID)
+  if g.high_contrast || g.reduced_transparency || changed.w == 0 || changed.h == 0: ret Ok<GuiDamage,int>(GuiDamage{})
+  let h = halo(g)
+  let expanded = GuiDamage{x:changed.x-h,y:changed.y-h,w:changed.w+2*h,h:changed.h+2*h}
+  ret Ok<GuiDamage,int>(gui.tiles._intersect(pane,expanded))
+
+fn _same(a:GuiDamage,b:GuiDamage) -> bool:
+  ret a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h
+
+fn _box(b:GuiDamage) -> GuiPixelBox:
+  ret GuiPixelBox{x:b.x,y:b.y,w:b.w,h:b.h}
+
+// Scrub derived pixels before sharing storage across owners or sessions.
+unsafe fn clear(cache:*GuiGlassCache):
+  if cache == 0: ret
+  cache.generation = 0
+  cache.revision = 0
+  cache.stride = 0
+  cache.reach = 0
+  cache.key = 0
+  cache.pane = GuiDamage{}
+  cache.region = GuiDamage{}
+  for i = 0; i < 4096; i++: cache.pixels[i] = 0
+
+// Carry a transparent tile across a revision only when *all* changed
+// source pixels lie outside its expanded sampling bounds. The caller owns
+// the image and supplies the enclosing damage rectangle for this step.
+// If the change set is unknown, skip this call and pass the new revision
+// to paint. The cache will then miss normally.
+unsafe fn advance(cache:*GuiGlassCache,previous:int,revision:int,changed:GuiDamage) -> int:
+  if cache == 0 || previous <= 0 || revision <= previous || !gui.tiles._valid(changed): ret GUI_FRAME_INVALID
+  if cache.revision != previous: ret GUI_FRAME_STALE
+  let h = cache.reach
+  let b = cache.region
+  let footprint = GuiDamage{x:b.x-h,y:b.y-h,w:b.w+2*h,h:b.h+2*h}
+  if gui.tiles._intersect(footprint,changed).w != 0: ret 0
+  cache.revision = revision
+  ret 1
+
+// A non-null backdrop is a caller-approved, immutable XRGB image covering
+// this surface. It must not overlap the cache or surface. Increase revision
+// whenever the source changes, including replacement. No pointer is kept.
+// Null, reduced transparency and high contrast never sample the source.
+unsafe fn paint(s:*GuiTileSurface,token:int,cache:*GuiGlassCache,pane:GuiDamage,g:GuiMaterial,backdrop:*u32,pitch_bytes:int,capacity_bytes:int,revision:int) -> int:
+  let info = gui.tiles.info(s,token)
+  if info.generation == 0: ret GUI_FRAME_STALE
+  if cache == 0 || !gui.tiles._valid(pane) || pane.w < 1 || pane.h < 1 || g.radius < 0 || g.radius > 8192: ret GUI_FRAME_INVALID
+  let storage = cache as int
+  let surface = s as int
+  if storage < surface+sizeof(GuiTileSurface) && surface < storage+sizeof(GuiGlassCache): ret GUI_FRAME_INVALID
+  let lens = _lens(g,backdrop == 0)
+  if lens.solid && cache.revision != 0: clear(cache)
+  let region = gui.tiles._intersect(pane,info.tile)
+  if gui.tiles._intersect(region,info.clip).w == 0: ret 0
+  let key = g.radius*16
+  if lens.dark: key += 1
+  if lens.contrast: key += 2
+  if lens.solid: key += 4
+  if g.low_cost: key += 8
+  let version = revision
+  let stride = 0
+  let source = 0 as *u32
+  if lens.solid:
+    version = 0
+  else:
+    let base = backdrop as int
+    if revision <= 0 || base <= 0 || base%4 != 0 || pitch_bytes < info.width*4 || pitch_bytes > 2147483647 || pitch_bytes%4 != 0: ret GUI_FRAME_INVALID
+    let span = pitch_bytes*info.height
+    if capacity_bytes < span || base > 9223372036854775807-span: ret GUI_FRAME_LIMIT
+    if base < storage+sizeof(GuiGlassCache) && storage < base+span: ret GUI_FRAME_INVALID
+    if base < surface+sizeof(GuiTileSurface) && surface < base+span: ret GUI_FRAME_INVALID
+    stride = pitch_bytes/4
+    source = backdrop
+  let hit = cache.generation == info.generation && cache.revision == version && cache.stride == stride && cache.key == key && _same(cache.pane,pane) && _same(cache.region,region)
+  if !hit:
+    gui.optics.raster(source,stride,info.width,info.height,&cache.pixels[0],region.w,_box(pane),_box(region),lens,true)
+    cache.key = key
+    cache.reach = gui.optics._max(lens.blur,lens.bend)
+    cache.region = region
+    cache.pane = pane
+    cache.generation = info.generation
+    cache.revision = version
+    cache.stride = stride
+  let count = gui.tiles.layer(s,token,region,&cache.pixels[0],region.w*region.h)
+  if count <= 0: ret count
+  if hit: ret 2
+  ret 1

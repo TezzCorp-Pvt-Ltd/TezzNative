@@ -1,0 +1,356 @@
+// Portable TezzGraphics. One owner per zero-initialized surface.
+// Only the active 64x64 tile and a fixed damage bitset live here.
+// Destination memory belongs to the provider and is never retained.
+import "gui.frames"
+
+struct GuiTileSurface:
+  priv clock:int
+  priv generation:int
+  priv active:int
+  priv width:int
+  priv height:int
+  priv cols:int
+  priv count:int
+  priv waiting:int
+  priv first:int
+  priv bits:[int;256]
+  priv box:GuiDamage
+  priv clip:GuiDamage
+  priv pixels:[u32;4096]
+
+fn _smaller(a:int,b:int) -> int:
+  if a < b: ret a
+  ret b
+
+fn _larger(a:int,b:int) -> int:
+  if a > b: ret a
+  ret b
+
+// Half-open pixel coordinates. Bound operands before adding extents.
+fn _valid(r:GuiDamage) -> bool:
+  ret r.x >= -1073741824 && r.y >= -1073741824 && r.x <= 1073741824 && r.y <= 1073741824 && r.w >= 0 && r.h >= 0 && r.w <= 1073741824 && r.h <= 1073741824
+
+fn _intersect(a:GuiDamage,b:GuiDamage) -> GuiDamage:
+  let x = _larger(a.x,b.x)
+  let y = _larger(a.y,b.y)
+  let w = _smaller(a.x+a.w,b.x+b.w)-x
+  let h = _smaller(a.y+a.h,b.y+b.h)-y
+  if w <= 0 || h <= 0: ret GuiDamage{}
+  ret GuiDamage{x:x,y:y,w:w,h:h}
+
+// Integer DPI scale followed by device-pixel translation.
+fn transform(r:GuiDamage,scale:int,dx:int,dy:int) -> Result<GuiDamage,int>:
+  if !_valid(r) || scale < 1 || scale > 8 || dx < -1073741824 || dx > 1073741824 || dy < -1073741824 || dy > 1073741824: ret Err<GuiDamage,int>(GUI_FRAME_INVALID)
+  let mapped = GuiDamage{x:r.x*scale+dx,y:r.y*scale+dy,w:r.w*scale,h:r.h*scale}
+  if !_valid(mapped): ret Err<GuiDamage,int>(GUI_FRAME_LIMIT)
+  ret Ok<GuiDamage,int>(mapped)
+
+unsafe fn _current(s:*GuiTileSurface,g:int) -> bool:
+  ret s != 0 && g > 0 && s.generation == g
+
+unsafe fn _drawing(s:*GuiTileSurface,token:int) -> bool:
+  ret s != 0 && token > 0 && s.active == token
+
+// Successful reconfiguration revokes any outstanding tile. Old IDs never
+// recur. Preserve the old frame if the new dimensions cannot be admitted.
+unsafe fn configure(s:*GuiTileSurface,width:int,height:int) -> int:
+  if s == 0 || width < 1 || height < 1 || width > 8192 || height > 8192: ret GUI_FRAME_INVALID
+  if s.clock >= 9223372036854775806: ret GUI_FRAME_LIMIT
+  s.clock += 1
+  s.generation = s.clock
+  s.active = 0
+  s.width = width
+  s.height = height
+  s.cols = (width+63)/64
+  s.count = s.cols*((height+63)/64)
+  s.waiting = s.count
+  s.first = 0
+  for i = 0; i < (s.count+63)/64; i++: s.bits[i] = -1
+  ret s.generation
+
+unsafe fn close(s:*GuiTileSurface,g:int) -> int:
+  if !_current(s,g): ret GUI_FRAME_STALE
+  s.active = 0
+  s.generation = 0
+  ret 0
+
+unsafe fn pending(s:*GuiTileSurface,g:int) -> int:
+  if !_current(s,g): ret GUI_FRAME_STALE
+  if s.active != 0: ret s.waiting+1
+  ret s.waiting
+
+// Reopen an existing backing store for a partial repaint. All modified
+// pixels must be covered by area. Redraw whole intersecting tiles.
+unsafe fn configure_region(s:*GuiTileSurface,width:int,height:int,area:GuiDamage) -> int:
+  if !_valid(area): ret GUI_FRAME_INVALID
+  let g = configure(s,width,height)
+  if g <= 0: ret g
+  for i = 0; i < (s.count+63)/64; i++: s.bits[i] = 0
+  s.waiting = 0
+  invalidate(s,g,area)
+  ret g
+
+unsafe fn invalidate(s:*GuiTileSurface,g:int,area:GuiDamage) -> int:
+  if !_current(s,g): ret GUI_FRAME_STALE
+  if !_valid(area): ret GUI_FRAME_INVALID
+  let box = _intersect(area,GuiDamage{w:s.width,h:s.height})
+  if box.w == 0: ret 0
+  let old = s.waiting
+  for y = box.y/64; y <= (box.y+box.h-1)/64; y++:
+    for x = box.x/64; x <= (box.x+box.w-1)/64; x++:
+      let i = y*s.cols+x
+      let flag = 1 << (i%64)
+      if (s.bits[i/64] & flag) != 0: continue
+      s.bits[i/64] = s.bits[i/64] | flag
+      s.waiting += 1
+      if i < s.first: s.first = i
+  ret s.waiting-old
+
+// Return the first dirty tile index, or -1 when clean.
+unsafe fn next_tile(s:*GuiTileSurface,g:int) -> int:
+  if !_current(s,g): ret GUI_FRAME_STALE
+  if s.waiting == 0: ret -1
+  while s.first < s.count:
+    if s.bits[s.first/64] == 0:
+      s.first = (s.first/64+1)*64
+    else:
+      if (s.bits[s.first/64] & (1 << (s.first%64))) != 0: ret s.first
+      s.first += 1
+  ret GUI_FRAME_INVALID
+
+unsafe fn begin(s:*GuiTileSurface,g:int,index:int,background:int) -> int:
+  if !_current(s,g): ret GUI_FRAME_STALE
+  if s.active != 0: ret GUI_FRAME_AGAIN
+  if index < 0 || index >= s.count || background < 0 || background > 0xffffff: ret GUI_FRAME_INVALID
+  let flag = 1 << (index%64)
+  if (s.bits[index/64] & flag) == 0: ret GUI_FRAME_AGAIN
+  if s.clock == 9223372036854775807: ret GUI_FRAME_LIMIT
+  s.clock += 1
+  s.active = s.clock
+  s.bits[index/64] = s.bits[index/64] ^ flag
+  s.waiting -= 1
+  let x = (index%s.cols)*64
+  let y = (index/s.cols)*64
+  s.box = GuiDamage{x:x,y:y,w:_smaller(64,s.width-x),h:_smaller(64,s.height-y)}
+  s.clip = s.box
+  let count = s.box.w*s.box.h
+  // Expand the initialized prefix in disjoint copies, including narrow
+  // edge tiles whose row length is not a power of two.
+  s.pixels[0] = background as u32
+  for i = 1; i < count; i *= 2:
+    let chunk = _smaller(i,count-i)
+    memcpy((&s.pixels[i]) as *char,(&s.pixels[0]) as *char,chunk*4)
+  ret s.active
+
+unsafe fn bounds(s:*GuiTileSurface,token:int) -> GuiDamage:
+  if !_drawing(s,token): ret GuiDamage{}
+  ret s.box
+
+struct GuiTileInfo:
+  generation:int
+  width:int
+  height:int
+  tile:GuiDamage
+  clip:GuiDamage
+
+unsafe fn info(s:*GuiTileSurface,token:int) -> GuiTileInfo:
+  if !_drawing(s,token): ret GuiTileInfo{}
+  ret GuiTileInfo{generation:s.generation,width:s.width,height:s.height,tile:s.box,clip:s.clip}
+
+unsafe fn set_clip(s:*GuiTileSurface,token:int,r:GuiDamage) -> int:
+  if !_drawing(s,token): ret GUI_FRAME_STALE
+  if !_valid(r): ret GUI_FRAME_INVALID
+  s.clip = _intersect(s.box,r)
+  ret 0
+
+unsafe fn cancel(s:*GuiTileSurface,token:int) -> int:
+  if !_drawing(s,token): ret GUI_FRAME_STALE
+  s.active = 0
+  invalidate(s,s.generation,s.box)
+  ret 0
+
+// The provider has written every pixel of this tile directly to its target.
+// Unlike cancel, this consumes the damage. Never expose the tile scratch.
+unsafe fn complete_direct(s:*GuiTileSurface,token:int) -> int:
+  if !_drawing(s,token): ret GUI_FRAME_STALE
+  s.active = 0
+  ret 0
+
+fn _blend(base:int,color:int,alpha:int) -> int:
+  if alpha == 255: ret color
+  // Independent 16-bit lanes. (x+128+((x+128)>>8))>>8 rounds x/255
+  // exactly for each weighted channel in 0..65025 without crossing lanes.
+  let a = 255-alpha
+  let rb = (base & 0xff00ff)*a+(color & 0xff00ff)*alpha+0x800080
+  let green = ((base >> 8) & 255)*a+((color >> 8) & 255)*alpha+128
+  ret (((rb+((rb >> 8) & 0xff00ff)) >> 8) & 0xff00ff) | ((green+(green >> 8)) & 0xff00)
+
+// Straight ARGB8888, tightly packed within one tile. The source must be
+// readable for count pixels and disjoint from the destination surface.
+unsafe fn layer(s:*GuiTileSurface,token:int,r:GuiDamage,src:*u32,count:int) -> int:
+  if !_drawing(s,token): ret GUI_FRAME_STALE
+  if src == 0 || (src as int)%4 != 0 || !_valid(r) || r.w < 1 || r.h < 1 || r.w > 64 || r.h > 64: ret GUI_FRAME_INVALID
+  if count < r.w*r.h: ret GUI_FRAME_LIMIT
+  let b = _intersect(r,s.clip)
+  let origin = s.box
+  for y = b.y; y < b.y+b.h; y++:
+    let row = (y-r.y)*r.w+b.x-r.x
+    let dst = (y-origin.y)*origin.w+b.x-origin.x
+    for i = 0; i < b.w; i++:
+      let pixel = src[row+i] as int
+      let alpha = (pixel >> 24) & 255
+      if alpha == 255: s.pixels[dst+i] = (pixel & 0xffffff) as u32
+      else if alpha > 0: s.pixels[dst+i] = _blend(s.pixels[dst+i] as int,pixel & 0xffffff,alpha) as u32
+  ret b.w*b.h
+
+// Copy a full-size contiguous XRGB backdrop into the current clipped tile.
+// This avoids packing and extracting an opaque alpha channel per pixel.
+unsafe fn backdrop(s:*GuiTileSurface,token:int,src:*u32,count:int) -> int:
+  if !_drawing(s,token): ret GUI_FRAME_STALE
+  let address = src as int
+  let owner = s as int
+  let pixels = s.width*s.height
+  if address <= 0 || address%4 != 0: ret GUI_FRAME_INVALID
+  if count < pixels || address > 9223372036854775807-pixels*4: ret GUI_FRAME_LIMIT
+  if address < owner+sizeof(GuiTileSurface) && owner < address+pixels*4: ret GUI_FRAME_INVALID
+  let b = s.clip
+  for y = b.y; y < b.y+b.h; y++:
+    let dst = (y-s.box.y)*s.box.w+b.x-s.box.x
+    let row = y*s.width+b.x
+    for x = 0; x < b.w; x++:
+      s.pixels[dst+x] = ((src[row+x] as int) & 0xffffff) as u32
+  ret b.w*b.h
+
+// Source contains one complete, disjoint tile of resolved XRGB8888.
+unsafe fn _resolved(s:*GuiTileSurface,token:int,src:*u32) -> int:
+  if !_drawing(s,token): ret GUI_FRAME_STALE
+  let b = s.box
+  if src == 0 || s.clip.w != b.w || s.clip.h != b.h: ret GUI_FRAME_INVALID
+  memcpy((&s.pixels[0]) as *char,src as *char,b.w*b.h*4)
+  ret 0
+
+// A8 mask in device coordinates, shared by glyph and vector rasterizers.
+// The caller provides count readable bytes, disjoint from the surface.
+unsafe fn coverage_row(s:*GuiTileSurface,token:int,x:int,y:int,mask:*u8,count:int,color:int,alpha:int) -> int:
+  if !_drawing(s,token): ret GUI_FRAME_STALE
+  if mask == 0 || count < 1 || count > 64 || color < 0 || color > 0xffffff || alpha < 0 || alpha > 255: ret GUI_FRAME_INVALID
+  let r = GuiDamage{x:x,y:y,w:count,h:1}
+  if !_valid(r): ret GUI_FRAME_INVALID
+  if alpha == 0: ret 0
+  let b = _intersect(r,s.clip)
+  if b.w == 0: ret 0
+  let start = (y-s.box.y)*s.box.w+b.x-s.box.x
+  written:int = 0
+  for j = 0; j < b.w; j++:
+    let opacity = ((mask[b.x-x+j] as int)*alpha+127)/255
+    if opacity == 0: continue
+    let i = start+j
+    s.pixels[i] = _blend(s.pixels[i] as int,color,opacity) as u32
+    written += 1
+  ret written
+
+unsafe fn fill(s:*GuiTileSurface,token:int,r:GuiDamage,color:int,alpha:int) -> int:
+  if !_drawing(s,token): ret GUI_FRAME_STALE
+  if !_valid(r) || color < 0 || color > 0xffffff || alpha < 0 || alpha > 255: ret GUI_FRAME_INVALID
+  if alpha == 0: ret 0
+  let b = _intersect(r,s.clip)
+  for y = b.y; y < b.y+b.h; y++:
+    let i = (y-s.box.y)*s.box.w+b.x-s.box.x
+    for j = i; j < i+b.w; j++:
+      s.pixels[j] = _blend(s.pixels[j] as int,color,alpha) as u32
+  ret b.w*b.h
+
+// One straight segment of a path. Clip the major axis before stepping
+// but keep the original slope so adjacent tiles agree at their seam.
+unsafe fn stroke(s:*GuiTileSurface,token:int,x0:int,y0:int,x1:int,y1:int,color:int,alpha:int) -> int:
+  if !_drawing(s,token): ret GUI_FRAME_STALE
+  if color < 0 || color > 0xffffff || alpha < 0 || alpha > 255: ret GUI_FRAME_INVALID
+  if !_valid(GuiDamage{x:x0,y:y0}) || !_valid(GuiDamage{x:x1,y:y1}): ret GUI_FRAME_INVALID
+  if alpha == 0 || s.clip.w == 0: ret 0
+  let dx = _larger(x0,x1)-_smaller(x0,x1)
+  let dy = _larger(y0,y1)-_smaller(y0,y1)
+  if dx+dy == 0: ret fill(s,token,GuiDamage{x:x0,y:y0,w:1,h:1},color,alpha)
+  a:int = x0
+  b:int = x1
+  c:int = y0
+  d:int = y1
+  bounds:GuiDamage = s.clip
+  if dy > dx:
+    a = y0
+    b = y1
+    c = x0
+    d = x1
+    bounds = GuiDamage{x:s.clip.y,y:s.clip.x,w:s.clip.h,h:s.clip.w}
+  if a > b:
+    let old_a = a
+    let old_c = c
+    a = b
+    b = old_a
+    c = d
+    d = old_c
+  let begin_at = _larger(a,bounds.x)
+  let end_at = _smaller(b,bounds.x+bounds.w-1)
+  total:int = 0
+  for x = begin_at; x <= end_at; x++:
+    let y = c+(x-a)*(d-c)/(b-a)
+    if y < bounds.y || y >= bounds.y+bounds.h: continue
+    index:int = (y-s.box.y)*s.box.w+x-s.box.x
+    if dy > dx: index = (x-s.box.y)*s.box.w+y-s.box.x
+    s.pixels[index] = _blend(s.pixels[index] as int,color,alpha) as u32
+    total += 1
+  ret total
+
+// Optional, one entry per caller-owned cache. A cache belongs to exactly
+// one surface. Keep its content revision stable until that layer changes.
+struct GuiTileCache:
+  priv generation:int
+  priv revision:int
+  priv x:int
+  priv y:int
+  priv pixels:[u32;4096]
+
+unsafe fn save_layer(s:*GuiTileSurface,token:int,cache:*GuiTileCache,revision:int) -> int:
+  if !_drawing(s,token): ret GUI_FRAME_STALE
+  if cache == 0 || revision <= 0: ret GUI_FRAME_INVALID
+  cache.generation = s.generation
+  cache.revision = revision
+  cache.x = s.box.x
+  cache.y = s.box.y
+  for i = 0; i < s.box.w*s.box.h; i++: cache.pixels[i] = s.pixels[i]
+  ret 0
+
+unsafe fn restore_layer(s:*GuiTileSurface,token:int,cache:*GuiTileCache,revision:int) -> int:
+  if !_drawing(s,token): ret GUI_FRAME_STALE
+  if cache == 0 || revision <= 0: ret GUI_FRAME_INVALID
+  if cache.generation != s.generation || cache.revision != revision || cache.x != s.box.x || cache.y != s.box.y: ret GUI_FRAME_STALE
+  for y = s.clip.y; y < s.clip.y+s.clip.h; y++:
+    let start = (y-s.box.y)*s.box.w+s.clip.x-s.box.x
+    for i = start; i < start+s.clip.w; i++: s.pixels[i] = cache.pixels[i]
+  ret 0
+
+// Copy XRGB8888 to a provider-owned tile or full surface. pitch and
+// capacity are bytes. Bad destinations leave the token available for retry.
+unsafe fn submit(s:*GuiTileSurface,token:int,dst:*u32,pitch:int,capacity:int,tile_only:bool) -> int:
+  if !_drawing(s,token): ret GUI_FRAME_STALE
+  let b = s.box
+  width:int = s.width
+  height:int = s.height
+  offset:int = 0
+  if tile_only:
+    width = b.w
+    height = b.h
+  let base = dst as int
+  let owner = s as int
+  if base <= 0 || base%4 != 0 || pitch < width*4 || pitch > 2147483647 || pitch%4 != 0: ret GUI_FRAME_INVALID
+  let span = pitch*height
+  if capacity < span || base > 9223372036854775807-span: ret GUI_FRAME_LIMIT
+  if base < owner+sizeof(GuiTileSurface) && owner < base+span: ret GUI_FRAME_INVALID
+  let stride = pitch/4
+  if !tile_only: offset = b.y*stride+b.x
+  for y = 0; y < b.h; y++:
+    let row = offset+y*stride
+    let start = y*b.w
+    // Both spans were checked above. Preserve caller-owned row padding.
+    memcpy((&dst[row]) as *char,(&s.pixels[start]) as *char,b.w*4)
+  s.active = 0
+  ret b.w*b.h

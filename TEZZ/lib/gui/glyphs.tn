@@ -1,0 +1,221 @@
+// TezzText single-line shaped runs. A provider emits ink in visual paint
+// order, naming logical grapheme ranges. No input or glyph pointer survives
+// shape(). Keep this single-owner storage off the guest stack.
+import "gui.typography"
+import "gui.frames"
+import "gui.tiles"
+
+struct GuiGlyph:
+  face:int
+  id:int
+  first:int
+  last:int
+  x:int
+  y:int
+  w:int
+  h:int
+
+struct GuiGlyphMetrics:
+  advance:int
+  clusters:int
+  glyphs:int
+  ink:GuiDamage
+
+struct GuiGlyphRun:
+  priv serial:int
+  priv valid:bool
+  priv shaping:bool
+  priv error:int
+  priv layout:GuiTextLayout
+  priv stats:GuiGlyphMetrics
+  priv visual:[GuiGlyph;128]
+  priv starts:[int;128]
+  priv used:int
+  priv masks:[u8;16384]
+
+struct GuiShaperCall:
+  run:*GuiGlyphRun
+  provider:fn(str,int,int,str,*u16,int,*i32,*GuiGlyphRun,*char)->int
+  context:*char
+
+// One candidate for a whole-line fallback. Null family inherits the
+// requested family. Providers and contexts live only through shape_fonts.
+struct GuiFontCandidate:
+  family:str
+  provider:fn(str,int,int,str,*u16,int,*i32,*GuiGlyphRun,*char)->int
+  context:*char
+
+struct GuiFontSearch:
+  candidates:*GuiFontCandidate
+  count:int
+
+unsafe fn _active(run:*GuiGlyphRun,serial:int) -> bool:
+  ret run != 0 && run.valid && serial == run.serial
+
+// The provider may emit multiple glyphs per grapheme and ligatures spanning
+// several graphemes. Empty ink (including spaces) requires edges only.
+unsafe fn emit(run:*GuiGlyphRun,g:GuiGlyph,mask:*u8,pitch:int,capacity:int) -> int:
+  if run == 0 || !run.shaping: ret GUI_TEXT_LAYOUT
+  if run.error != 0: ret run.error
+  run.error = GUI_TEXT_INVALID
+  if g.first < 0 || g.first >= g.last || g.last > run.stats.clusters || g.id < 0 || g.face < 0: ret run.error
+  if g.x < -1048576 || g.y < -1048576 || g.x > 1048576 || g.y > 1048576: ret run.error
+  if g.w < 1 || g.h < 1 || g.w > 64 || g.h > 128 || mask == 0: ret run.error
+  if pitch < g.w || pitch > 2147483647 || capacity < (g.h-1)*pitch+g.w: ret run.error
+  let index = run.stats.glyphs
+  run.error = GUI_TEXT_LIMIT
+  if index >= len(run.visual) || g.w*g.h > len(run.masks)-run.used: ret run.error
+  run.visual[index] = g
+  run.starts[index] = run.used
+  for y = 0; y < g.h; y++:
+    for x = 0; x < g.w; x++:
+      run.masks[run.used] = mask[y*pitch+x]
+      run.used += 1
+  let box = run.stats.ink
+  if index == 0:
+    box = GuiDamage{x:g.x,y:g.y,w:g.w,h:g.h}
+  else:
+    let right = box.x+box.w
+    let bottom = box.y+box.h
+    if g.x < box.x: box.x = g.x
+    if g.y < box.y: box.y = g.y
+    box.w = right-box.x
+    box.h = bottom-box.y
+    if g.x+g.w > right: box.w = g.x+g.w-box.x
+    if g.y+g.h > bottom: box.h = g.y+g.h-box.y
+  run.stats.ink = box
+  run.stats.glyphs += 1
+  run.error = 0
+  ret 0
+
+fn _forward(text:str,size:int,weight:int,family:str,offsets:*u16,count:int,edges:*i32,context:*char) -> int:
+  unsafe:
+    let call = context as *GuiShaperCall
+    let run = call.run
+    run.stats.clusters = count-1
+    let provider = call.provider
+    let rc = provider(text,size,weight,family,offsets,count,edges,run,call.context)
+    if rc == GUI_TEXT_LIMIT && run.error == 0: run.error = GUI_TEXT_LIMIT
+    ret rc
+
+// Return the new serial. Failure invalidates the previous layout and any
+// partial mask writes. Never retain provider, text or context on the run.
+unsafe fn shape(run:*GuiGlyphRun,text:str,size:int,weight:int,family:str,provider:fn(str,int,int,str,*u16,int,*i32,*GuiGlyphRun,*char)->int,context:*char) -> int:
+  if run == 0 || run.shaping: ret GUI_TEXT_INVALID
+  run.valid = false
+  if run.serial == 9223372036854775807: ret GUI_TEXT_LIMIT
+  if provider == 0: ret GUI_TEXT_INVALID
+  run.stats = GuiGlyphMetrics{}
+  run.used = 0
+  run.error = 0
+  let call = GuiShaperCall{run:run,provider:provider,context:context}
+  run.shaping = true
+  let width = gui.typography.shape(&run.layout,text,size,weight,family,_forward,(&call) as *char)
+  run.shaping = false
+  if run.error != 0: ret run.error
+  if width < 0: ret width
+  run.stats.advance = width
+  run.serial += 1
+  run.valid = true
+  ret run.serial
+
+unsafe fn _valid_fonts(candidates:*GuiFontCandidate,count:int) -> bool:
+  if candidates == 0 || count < 1 || count > 8: ret false
+  for i = 0; i < count; i++:
+    if candidates[i].provider == 0: ret false
+  ret true
+
+// Pass a GuiFontSearch pointer as context to e.g. gui.kitpaint.prepare.
+fn provide_fonts(text:str,size:int,weight:int,family:str,offsets:*u16,count:int,edges:*i32,run:*GuiGlyphRun,context:*char) -> int:
+  unsafe:
+    if context == 0 || run == 0 || !run.shaping: ret GUI_TEXT_INVALID
+    let request = context as *GuiFontSearch
+    if !_valid_fonts(request.candidates,request.count):
+      run.error = GUI_TEXT_INVALID
+      ret run.error
+    for i = 0; i < request.count; i++:
+      let candidate = &request.candidates[i]
+      let provider = candidate.provider
+      name:str = candidate.family
+      if name == 0: name = family
+      let advance = provider(text,size,weight,name,offsets,count,edges,run,candidate.context)
+      if run.error != 0: ret run.error
+      if advance >= 0: ret advance
+      if advance != GUI_TEXT_LAYOUT:
+        run.error = GUI_TEXT_INVALID
+        if advance == GUI_TEXT_LIMIT: run.error = GUI_TEXT_LIMIT
+        ret run.error
+      // The candidate may have emitted partial masks or positioned edges
+      // before discovering missing glyphs. Do not mix fonts or geometry
+      // across shaping attempts. Only the next provider's writes are live.
+      run.used = 0
+      run.stats = GuiGlyphMetrics{clusters:count-1}
+      for j = 0; j < count*2; j++: edges[j] = -1 as i32
+  ret GUI_TEXT_LAYOUT
+
+// Try at most eight synchronous providers. Only an explicit layout miss
+// advances the chain. Emission limits and malformed geometry abort the run.
+unsafe fn shape_fonts(run:*GuiGlyphRun,text:str,size:int,weight:int,family:str,candidates:*GuiFontCandidate,count:int) -> int:
+  if run == 0 || run.shaping: ret GUI_TEXT_INVALID
+  run.valid = false
+  if !_valid_fonts(candidates,count): ret GUI_TEXT_INVALID
+  let request = GuiFontSearch{candidates:candidates,count:count}
+  ret shape(run,text,size,weight,family,provide_fonts,(&request) as *char)
+
+unsafe fn measure(run:*GuiGlyphRun,serial:int) -> GuiGlyphMetrics:
+  if !_active(run,serial): ret GuiGlyphMetrics{advance:GUI_TEXT_LAYOUT}
+  ret run.stats
+
+unsafe fn glyph(run:*GuiGlyphRun,serial:int,index:int) -> GuiGlyph:
+  if !_active(run,serial) || index < 0 || index >= run.stats.glyphs: ret GuiGlyph{id:-1}
+  ret run.visual[index]
+
+unsafe fn hit(run:*GuiGlyphRun,serial:int,x:int) -> int:
+  if !_active(run,serial): ret GUI_TEXT_LAYOUT
+  ret gui.typography.hit(&run.layout,x)
+
+// preceding=true chooses the trailing edge of the previous logical cluster.
+unsafe fn caret(run:*GuiGlyphRun,serial:int,index:int,preceding:bool) -> int:
+  if !_active(run,serial): ret GUI_TEXT_LAYOUT
+  if index < 0 || index > run.stats.clusters: ret GUI_TEXT_INVALID
+  if preceding: ret run.layout.edges[index*2+1] as int
+  ret run.layout.edges[index*2] as int
+
+// One span per selected logical grapheme. Keep disjoint visual rectangles
+// at bidi boundaries. The provider owns enough writable entries.
+unsafe fn selection(run:*GuiGlyphRun,serial:int,anchor:int,cursor:int,out:*GuiTextSpan,capacity:int) -> int:
+  if !_active(run,serial): ret GUI_TEXT_LAYOUT
+  if anchor < 0 || anchor > run.stats.clusters || cursor < 0 || cursor > run.stats.clusters: ret GUI_TEXT_INVALID
+  first:int = anchor
+  last:int = cursor
+  if first > last:
+    first = cursor
+    last = anchor
+  if capacity < last-first: ret GUI_TEXT_LIMIT
+  if last > first && out == 0: ret GUI_TEXT_INVALID
+  for i = first; i < last; i++:
+    out[i-first] = gui.typography.span(&run.layout,i)
+  ret last-first
+
+// Replay the immutable run at a device-pixel origin. Skip any off-tile ink.
+unsafe fn paint(run:*GuiGlyphRun,serial:int,s:*GuiTileSurface,token:int,x:int,y:int,color:int,alpha:int) -> int:
+  if !_active(run,serial): ret GUI_TEXT_LAYOUT
+  let tile = gui.tiles.bounds(s,token)
+  if tile.w == 0: ret GUI_FRAME_STALE
+  if x < -1048576 || y < -1048576 || x > 1048576 || y > 1048576: ret GUI_TEXT_INVALID
+  if color < 0 || color > 0xffffff || alpha < 0 || alpha > 255: ret GUI_TEXT_INVALID
+  if alpha == 0: ret 0
+  writes:int = 0
+  for i = 0; i < run.stats.glyphs; i++:
+    let g = run.visual[i]
+    let left = x+g.x
+    let top = y+g.y
+    if left+g.w <= tile.x || left >= tile.x+tile.w: continue
+    if top+g.h <= tile.y || top >= tile.y+tile.h: continue
+    for row = 0; row < g.h; row++:
+      if top+row < tile.y || top+row >= tile.y+tile.h: continue
+      let mask = &run.masks[run.starts[i]+row*g.w]
+      let written = gui.tiles.coverage_row(s,token,left,top+row,mask,g.w,color,alpha)
+      if written < 0: ret written
+      writes += written
+  ret writes

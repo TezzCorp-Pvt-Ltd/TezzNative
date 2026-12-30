@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$Compiler, [Parameter(Mandatory=$true)][string]$Output, [string]$SdkRoot = "", [string]$NotificationProbe = "")
+param([Parameter(Mandatory=$true)][string]$Compiler, [Parameter(Mandatory=$true)][string]$Output, [string]$SdkRoot = "", [string]$NotificationProbe = "", [switch]$KitAccess, [switch]$KitGallery)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName Accessibility
 Add-Type -ReferencedAssemblies Accessibility -TypeDefinition @"
@@ -47,13 +47,17 @@ public static class SemanticWindow {
     private static extern IntPtr FindWindow(string cls,string title);
     [DllImport("user32.dll")]
     private static extern int GetWindowThreadProcessId(IntPtr hwnd,out int process);
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hwnd, int cmd);
     [DllImport("oleacc.dll")]
     private static extern int AccessibleObjectFromWindow(IntPtr hwnd,int obj,
         ref Guid iid,[MarshalAs(UnmanagedType.Interface)] out IAccessible result);
-    public static SemanticNode Root(int pid) {
-        IntPtr window = FindWindow("TezzGuiWnd","TezzNative Workspace");
+    public static SemanticNode Root(int pid) { return Root(pid,"TezzNative Workspace"); }
+    public static SemanticNode Root(int pid, string title) {
+        IntPtr window = FindWindow("TezzGuiWnd",title);
         int owner;
         if(window == IntPtr.Zero || GetWindowThreadProcessId(window,out owner)==0 || owner!=pid) return null;
+        if(title == "TezzKit Access" || title == "TezzKit Gallery") ShowWindow(window,4); // SW_SHOWNOACTIVATE
         Guid iid = typeof(IAccessible).GUID;
         IAccessible result;
         return AccessibleObjectFromWindow(window,-4,ref iid,out result)==0 ? new SemanticNode(result,0) : null;
@@ -88,6 +92,104 @@ $previousRoot = $env:TEZZ_SDK_ROOT
 if ($SdkRoot) { $env:TEZZ_SDK_ROOT = (Resolve-Path $SdkRoot).Path }
 elseif (!$previousRoot) { $env:TEZZ_SDK_ROOT = $repo }
 try {
+    if ($KitAccess -or $KitGallery) {
+        $exe = Join-Path $outputPath 'kit-access.exe'
+        $sample = "$repo/TEZZ/tests/gui_t7/text_host/kitaccess.tn"
+        if ($KitGallery) {
+            if ($KitAccess -or !$SdkRoot) { throw 'Use KitGallery alone with the extracted SdkRoot' }
+            $sample = Join-Path $env:TEZZ_SDK_ROOT 'examples/gallery_window.tn'
+            $exe = Join-Path $outputPath 'kit-gallery.exe'
+        }
+        & $compilerPath buildexe $sample $exe --windows-gui --verify --repro
+        if ($LASTEXITCODE) { throw 'Kit access build failed' }
+        # MSAA can read a hidden tree, but Windows actions require a visible,
+        # enabled window. Only interact with this probe's checked process ID.
+        $app = Start-Process -FilePath $exe -WorkingDirectory $outputPath -WindowStyle Hidden -PassThru
+        try {
+            $null = $app.Handle
+            if ($KitGallery) {
+                $root = Wait-Node {
+                    if ($app.HasExited) { throw "Gallery exited $($app.ExitCode)" }
+                    $candidate = [SemanticWindow]::Root($app.Id,'TezzKit Gallery')
+                    if ($candidate -and $candidate.Find('Playlist name')) { $candidate }
+                } 'gallery field'
+            }
+            if ($probePath) {
+                $mode = if ($KitGallery) { '--kit-gallery' } else { '--kit-access' }
+                $probeLog = Join-Path $outputPath "$mode-uia-notifications.log"
+                $probe = Start-Process -WindowStyle Hidden -FilePath $probePath -ArgumentList @([string]$app.Id,$mode) -RedirectStandardOutput $probeLog -PassThru
+                $null = $probe.Handle
+                $null = Wait-Node { (Get-Content -LiteralPath $probeLog -Raw -ErrorAction SilentlyContinue) -match 'listener ready' } 'kit notification listener'
+            }
+            if ($KitGallery) {
+                $field = $root.FindRole('Playlist name',42)
+                if (!$field -or !($field.State -band 0x100000)) { throw 'Missing focusable gallery edit role' }
+                if (![string]::IsNullOrEmpty($field.Value) -or ![string]::IsNullOrEmpty($field.Description)) { throw 'Gallery edit exposed a draft' }
+                'PASS gallery edit has an MSAA text role, accessible name, focus capability and no draft'
+                $root.FindRole('Clear name',43).Invoke()
+                $cancel = Wait-Node { $root.FindRole('Cancel',43) } 'gallery confirmation'
+                if ($root.Find('Playlist name')) { throw 'Modal exposed the underlying field' }
+                $cancel.Invoke()
+                (Wait-Node { $root.FindRole('Library',43) } 'restored navigation').Invoke()
+                $null = Wait-Node { $root.Find('Select WAV') } 'format picker'
+                $root.FindRole('Activity',43).Invoke()
+                $null = Wait-Node { $root.FindRole('Conflict',43) } 'transfer actions'
+                if ($probePath) {
+                    # The gallery only toggles simulated transport state.
+                    $root.FindRole('Play media',43).Invoke()
+                    $null = Wait-Node { (Get-Content -LiteralPath $probeLog -Raw) -match 'notification: Playing' } 'gallery play notification'
+                    (Wait-Node { $root.FindRole('Pause media',43) } 'gallery pause').Invoke()
+                    if (!$probe.WaitForExit(5000) -or $probe.ExitCode -ne 0) { throw "Gallery notification missing. See $probeLog" }
+                    if ((Get-Content -LiteralPath $probeLog -Raw) -notmatch 'found the focusable gallery edit') {
+                        throw 'Missing UI Automation edit check. Rebuild uia_notification.c'
+                    }
+                    'PASS external UI Automation found a focusable Edit and received gallery play and pause status'
+                }
+                $root.FindRole('Playlist',43).Invoke()
+                $null = Wait-Node { $root.Find('Playlist name') } 'restored playlist'
+                if (!$app.CloseMainWindow() -or !$app.WaitForExit(4000) -or $app.ExitCode -ne 0) {
+                    throw 'Gallery failed to close normally'
+                }
+                'PASS packaged gallery navigation, modal scope and cancellation via MSAA'
+                return
+            }
+            $root = Wait-Node {
+                if ($app.HasExited) { throw "Kit access exited $($app.ExitCode)" }
+                $candidate = [SemanticWindow]::Root($app.Id,'TezzKit Access')
+                if ($candidate -and $candidate.Find('Apply')) { $candidate }
+            } 'presented kit'
+            $button = $root.FindRole('Apply',43)
+            if (!$button) { throw 'Button missing' }
+            if (($root.FindRole('Dark',44).State -band 16) -ne 16) { throw 'Toggle not checked' }
+            if (($root.Find('Blocked').State -band 1) -ne 1) { throw 'Button not disabled' }
+            if ($root.FindRole('Import 62%',48).Value -ne '62') { throw 'Incorrect progress value' }
+            $arabic = [string][char]0x634 + [char]0x628 + [char]0x651
+            if (!$root.FindRole($arabic,29)) { throw 'Arabic table cell missing' }
+            $entry = $root.FindRole('Track name',42)
+            if (!$entry -or !($entry.State -band 0x100000)) { throw 'Expected focusable editor' }
+            if (![string]::IsNullOrEmpty($entry.Value) -or ![string]::IsNullOrEmpty($entry.Description) -or $root.Find('Test draft')) {
+                throw 'Editor exposed a draft'
+            }
+            $button.Invoke()
+            $dialog = Wait-Node { $root.FindRole('Confirm',18) } 'dialog'
+            if ($root.Find('Apply') -or $root.Find('Track name')) { throw 'Inactive control exposed behind popup' }
+            if ($probePath) {
+                if (!$probe.WaitForExit(5000) -or $probe.ExitCode -ne 0) { throw "Kit notification missing. See $probeLog" }
+                'PASS external UI Automation received TezzKit modal status'
+            }
+            $dialog.Find('Cancel').Invoke()
+            if (!$app.WaitForExit(4000) -or $app.ExitCode -ne 0) { throw "Kit access failed, exit $($app.ExitCode)" }
+            'PASS TezzKit MSAA names, roles, values, scope and command routing'
+        } finally {
+            if ($probe) {
+                if (!$probe.HasExited) { $probe.Kill(); $probe.WaitForExit() }
+                $probe.Dispose()
+            }
+            if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }
+            $app.Dispose()
+        }
+        return
+    }
     & $compilerPath buildexe "$repo/TEZZ/examples/dx/workspace.tn" $exe --windows-gui --verify
     if ($LASTEXITCODE) { throw "Workspace build failed" }
     $app = Start-Process -FilePath $exe -WorkingDirectory $repo -PassThru

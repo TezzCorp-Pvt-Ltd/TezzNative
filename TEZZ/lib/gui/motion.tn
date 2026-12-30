@@ -1,0 +1,102 @@
+// TezzMotion. The surface owner supplies a monotonic microsecond clock.
+// One zero-initialized scalar timeline per independently animated value.
+import "gui.frames"
+
+struct GuiMotion:
+  priv clock:int
+  priv start:int
+  priv finish:int
+  priv phase:int
+  priv duration:int
+  priv backward:bool
+  priv active:bool
+  priv current:int
+  priv shown:int
+
+unsafe fn value(m:*GuiMotion) -> int:
+  if m == 0: ret 0
+  ret m.current
+
+unsafe fn running(m:*GuiMotion) -> bool:
+  ret m != 0 && m.active
+
+unsafe fn remaining(m:*GuiMotion) -> int:
+  if m == 0 || !m.active: ret 0
+  if m.backward: ret m.phase
+  ret m.duration-m.phase
+
+unsafe fn _settle(m:*GuiMotion):
+  m.active = false
+  m.phase = m.duration
+  m.current = m.finish
+  if m.backward:
+    m.phase = 0
+    m.current = m.start
+
+unsafe fn _advance(m:*GuiMotion,now_us:int,reduced:bool):
+  let delta = now_us-m.clock
+  m.clock = now_us
+  if !m.active: ret
+  let remaining = m.duration-m.phase
+  if m.backward: remaining = m.phase
+  if reduced || delta >= remaining:
+    _settle(m)
+    ret
+  if delta == 0: ret
+  if m.backward: m.phase -= delta
+  else: m.phase += delta
+  // Smoothstep at one part per million. The largest intermediate is
+  // bounded by 3e18 even when interpolating across both signed endpoints.
+  let t = m.phase*1000000/m.duration
+  let eased = t*t*(3000000-2*t)/1000000000000
+  let distance = (m.finish-m.start)*eased
+  if distance < 0: distance -= 500000
+  else: distance += 500000
+  m.current = m.start+distance/1000000
+
+// Retarget from the sampled value. Reversing an active transition with
+// unchanged duration retraces its original timing curve exactly.
+unsafe fn target(m:*GuiMotion,destination:int,now_us:int,duration_us:int,reduced:bool) -> int:
+  if m == 0 || now_us < m.clock || duration_us < 0 || duration_us > 60000000: ret GUI_FRAME_INVALID
+  if destination < -2147483648 || destination > 2147483647: ret GUI_FRAME_INVALID
+  _advance(m,now_us,false)
+  if m.active && duration_us == m.duration && (destination == m.start || destination == m.finish):
+    m.backward = destination == m.start
+    if reduced || (m.backward && m.phase == 0): _settle(m)
+    ret 0
+  m.start = m.current
+  m.finish = destination
+  m.duration = duration_us
+  m.phase = 0
+  m.backward = false
+  m.active = m.start != destination && duration_us > 0 && !reduced
+  if !m.active: _settle(m)
+  ret 0
+
+// Return a paint signal only when the integer value has changed. An
+// unchanged sample can still need another tick, as reported by running().
+unsafe fn tick(m:*GuiMotion,now_us:int,reduced:bool) -> int:
+  if m == 0 || now_us < m.clock: ret GUI_FRAME_INVALID
+  _advance(m,now_us,reduced)
+  if m.current == m.shown: ret 0
+  m.shown = m.current
+  ret 1
+
+fn _valid(b:GuiDamage) -> bool:
+  ret b.x >= -8192 && b.y >= -8192 && b.x <= 8192 && b.y <= 8192 && b.w >= 0 && b.h >= 0 && b.w <= 8192 && b.h <= 8192
+
+// Union of old and new half-open paint bounds. Empty bounds represent
+// entering or leaving the scene. The tile provider applies viewport clipping.
+fn damage(before:GuiDamage,after:GuiDamage) -> Result<GuiDamage,int>:
+  if !_valid(before) || !_valid(after): ret Err<GuiDamage,int>(GUI_FRAME_INVALID)
+  if before.w == 0 || before.h == 0: ret Ok<GuiDamage,int>(after)
+  if after.w == 0 || after.h == 0: ret Ok<GuiDamage,int>(before)
+  let x = before.x
+  let y = before.y
+  let r = before.x+before.w
+  let b = before.y+before.h
+  if after.x < x: x = after.x
+  if after.y < y: y = after.y
+  if after.x+after.w > r: r = after.x+after.w
+  if after.y+after.h > b: b = after.y+after.h
+  ret Ok<GuiDamage,int>(GuiDamage{x:x,y:y,w:r-x,h:b-y})

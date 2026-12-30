@@ -37,6 +37,11 @@ and expected diagnostics. Hosted maturity labels below still apply to hosted API
 | --- | --- | --- |
 | Strings and Unicode | `len`, `strcmp`, `str.str_eq`, `str.str_cmp`, [core.text](../TEZZ/lib/core/text.tn) over `str.utf8` and `str.grapheme` | `str.str_dup` needs a hosted allocator. Keep text storage alive for borrowed views. |
 | Collections and memory | [core.memory](../TEZZ/lib/core/memory.tn) with checked sizes, a bounded vector, arena or injected allocator, handles and maps | Hosted `vec.vec_new` and `arena.arena_new` use malloc. OS handle adapters follow in T5. |
+| Undo and redo | [core.history](../TEZZ/lib/core/history.tn) stores 32 small value snapshots inline | The caller chooses transaction boundaries and serializes edits. |
+| Preferences | [core.preferences](../TEZZ/lib/core/preferences.tn) stores 32 signed integer values with presence and revision tracking | Experimental. Persistence and write ordering belong to the application's storage provider. |
+| Async storage | [core.storage](../TEZZ/lib/core/storage.tn) runs one preference request per scoped service | Trusted provider, caller-issued capability and cooperative cancellation. |
+| UI state | [core.ui_state](../TEZZ/lib/core/ui_state.tn) publishes transferable snapshots with revision checks | Experimental. Requires an owner entry point. |
+| Reactive UI | [core.state](TEZZSTATE.md) stages edits and derived values, then routes coalesced changes to control IDs | Experimental. 32 fields and 32 subscriptions per UI owner store. |
 | Math and localization | `math.gcd`, `math.clamp`, [core.numbers](../TEZZ/lib/core/numbers.tn) for integer parsing, formatting, digit grouping and integer square root | `math.atan2` has a compile probe. Full locale data and collation belong to a later SDK extension. |
 | Time | [core.calendar](../TEZZ/lib/core/calendar.tn) converts POSIX seconds with an explicit offset | `time.now` needs a clock provider. T4 owns monotonic time and waits. Time zone rules need a later data provider. |
 | JSON | [core.json](../TEZZ/lib/core/json.tn) validates spans and emits token events | Hosted DOM parsing reaches `tn_decimal_f64`. Decimal conversion and mutable documents need a target adapter. |
@@ -50,6 +55,65 @@ and expected diagnostics. Hosted maturity labels below still apply to hosted API
 | Private SDK services | [core.providers](../TEZZ/lib/core/providers.tn) checks negotiated versions, operation arguments, permissions and optional providers | [T9 catalog](../TEZZ/tests/packages_t9/providers/README.md) covers 74 bindings. Only the host enforces grants and validates live handles and memory. |
 | Media providers | [media.delivery](../TEZZ/lib/media/delivery.tn) negotiates media, surface completion and DMA handback independently | The host supplies verified and available operations. Missing support preserves the software or disconnected path. |
 | Cryptographic services | Hosted TLS and OTP only | T6 exercised Schannel and OpenSSL. `tls.last_error` and `otp.random_u32` remain explicit TEZX provider rejections. |
+
+## Preferences
+
+Import `core.preferences` and create one `Preferences{}` per owner. Keys range from 0 to 31. A successful `read` may return zero. Missing and invalid keys return distinct errors. Only effective changes to `put` and `remove` advance the revision. Overflow returns `PREF_OVERFLOW` without wrapping.
+
+1. Call `snapshot()` to obtain a value copy. Send only its 264 bytes to storage. Keep the revision as local completion metadata. The bytes contain ASCII TP, version 1, a reserved zero, a 32-bit presence mask and 32 signed 64-bit slots, all numbers little-endian. An absent slot contains zero.
+2. Serialize provider writes and call `acknowledge(packet.revision, status)` on completion. Only success for the current revision clears `dirty()`. For example, acknowledging revision 1 after editing revision 2 returns `PREF_STALE` and leaves revision 2 dirty. This check cannot undo reordered writes on disk.
+3. Capture `revision()` before reading from storage. Call `restore(expected, packet, actualSize)` using that captured revision and the actual byte count. A stale read or invalid packet leaves the model untouched. A successful replacement advances the revision and marks it saved.
+
+The module performs no I/O. See the [round-trip and failure cases](../TEZZ/tests/regression/libraries/preferences.tn) and [layout example](../TEZZ/examples/dx/isolated_tile.tn).
+
+## Asynchronous preference storage
+
+Create one `core.storage.open_service()` per model and storage capability. Submit a provider, positive capability, `STORAGE_READ` or `STORAGE_WRITE`, and the current `Preferences.snapshot()`. The service validates the packet and returns a positive local ticket or a negative error. Only a write sends the packet contents to the provider. Keep the association stable. Two owners with identical packets and revisions cannot be distinguished. Tickets expire when a service closes.
+
+The provider receives a `StorageRequest` by value. It must enforce access policy, perform the actual read or write and return a `StorageReply` with zero status and exactly 264 bytes transferred on success. Use a negative terminal error on failure. The service treats positive statuses and the reserved `STORAGE_PENDING` as protocol errors. An integer alone supplies no access to the filesystem. Keep callbacks short on cooperative TEZX tasks. A blocking provider can delay the entire event loop.
+
+Call `poll(ticket)` on each event-loop turn. Pending means return to the loop. A stale ticket ends the request. Zero means call `apply(ticket, &owner)` to join and consume the reply once. A successful read replaces the model and a successful write acknowledges it only if both the revision and the original bytes still match. In an `@ui` handler, use a local copy of the current model for the address-taking step and publish only on success.
+
+On cancellation, continue polling until collection or let scope exit cancel and join the child. Already committed provider writes can survive cancellation. The [service tests](../TEZZ/tests/concurrency_t4/hosted/preference_service.tn) include stale reads, wrong models, denied access, malformed packets, teardown and late cancellation. The provider in these tests uses synthetic data.
+
+## UI components
+
+[TezzUI](TEZZUI.md) adds keyed trees, [adaptive layouts](TEZZLAYOUT.md), reactive navigation and tiled rendering through `gui.ui`, `gui.scene` and `gui.render`. [TezzMotion](TEZZMOTION.md) supplies reversible timelines and glass materials with provider-controlled accessibility and performance settings.
+
+The experimental [component gallery](TEZZGALLERY.md) combines `gui.choices`, `gui.actions`, `gui.gallery` and `gui.kitbatch`. [Presentation recovery](TEZZACCELERATION.md) lives in `gui.acceleration`. These APIs share TezzKit's single-owner model and require a platform provider for display and device access.
+
+[TezzKit](TEZZKIT.md) provides frame-backed controls, input routing, a tile painter and a two-frame example. [TezzText](TEZZTEXT.md) shares glyph runs between drawing and editing geometry. [TezzGraphics](TEZZGRAPHICS.md) documents surface lifetimes and vector painting. The portable components can run offscreen.
+
+## Value history
+
+Import `core.history` for single-owner undo and redo. Record a snapshot after
+each completed edit, grouping related changes such as a drag into one edit.
+
+```tn
+import "core.history"
+
+fn main() -> int:
+  let sizes = core.history.start(12)
+  sizes.record(14)
+  let previous = sizes.undo()
+  if result_is_err(previous) || result_value(previous) != 12: ret 1
+  sizes.record(18)
+  if sizes.redo_count() != 0: ret 2
+  ret 0
+```
+
+`ValueHistory<T:Sized + Copy>` keeps 32 states including the current one.
+`record` discards the redo branch and evicts the oldest state at capacity.
+Repeated values count as separate edits. Use `undo_count()` and `redo_count()`
+to enable controls. `current()`, `undo()` and `redo()` return `Result<T,int>`.
+A missing state returns error `-1` without moving the cursor. `clear()` resets
+the history logically. The next record becomes its initial state.
+
+The ring allocates no heap storage. Each edit copies one value, so keep
+snapshots small, especially on the stack. `Copy` excludes scoped owners but
+copies pointers and strings shallowly. Use self-contained values or stable
+IDs with separately managed lifetimes. Clearing leaves old bytes in private
+slots. Avoid sensitive data. See the [wraparound and branching tests](../TEZZ/tests/regression/libraries/value_history.tn).
 
 ## Labels
 

@@ -1,0 +1,96 @@
+// Test window only. F8 changes the playing state. The host observes the
+// caption *after* a successful synchronous paint and a committed frame.
+import "event"
+import "gui_win"
+import "gui.frames"
+import "gui.tiles"
+import "gui.kit"
+import "gui.kitpaint"
+import "gui.kitglass"
+import "gui.kitbatch"
+import "gui.optics"
+import "io.filesystem"
+import "time"
+
+static let view:GuiKit
+static let surface:GuiTileSurface
+static let scratch:GuiLiquidScratch
+static let controls:[GuiKitPaint;3]
+static let art:[u32;67584]
+static let reference:[u32;67584]
+static let rows:[int;168]
+
+@ui
+fn render(w:int,h:int,t:int,started:int) -> int:
+  unsafe:
+    let i = (t-1)*6
+    let cx = w/2
+    let cy = h/2
+    if gui.kit.begin(&view,t,3,started/1000) != 0: ret 11
+    if gui.kit.label(&view,t,1,GuiDamage{x:cx-106,y:cy-48,w:212,h:28},"TezzKit timing",KIT_TITLE,18) != 0: ret 12
+    caption:str = "Play"
+    if t%2 == 1: caption = "Pause"
+    if gui.kit.button(&view,t,2,GuiDamage{x:cx-106,y:cy,w:98,h:40},caption,t%2 == 1,true) != 0: ret 13
+    if gui.kit.button(&view,t,3,GuiDamage{x:cx+8,y:cy,w:98,h:40},"Next",false,true) != 0: ret 14
+    if gui.kit.submit(&view,t,time.monotonic_ns()/1000) != 0: ret 15
+    let style = GuiLiquid{dark:true,tray:GuiDamage{x:24,y:24,w:w-48,h:h-48},light_x:96}
+    let pitch = gui_win.fb_pitch()
+    let pixels = gui_win.fb_addr() as *u32
+    if pitch < w*4 || pitch%4 != 0 || pixels == 0: ret 16
+    let retained = true
+    dirty:GuiDamage = GuiDamage{w:w,h:h}
+    if retained && t > 1:
+      dirty = gui.kitpaint.damage(&view,t,&controls[0],3,3,3,w,h,GuiDamage{})
+      if dirty.x != cx-106 || dirty.y != cy || dirty.w != 98 || dirty.h != 40: ret 22
+    if gui.kitbatch.redraw_glass(&view,t,3,&controls[0],3,&surface,w,h,pixels,pitch,h*pitch,&scratch,&art[0],len(art),style,dirty) != 0: ret 17
+    let painted = time.monotonic_ns()
+    if gui_win.fb_present_timed(dirty.x,dirty.y,dirty.w,dirty.h,&rows[i+3],2) != 0: ret 18
+    let submitted = time.monotonic_ns()
+    if gui.kit.presented(&view,t,submitted/1000,true) != 0: ret 19
+    rows[i] = gui_win.fb_present_mode()
+    rows[i+1] = painted-started
+    rows[i+2] = submitted-painted
+    // Observe a pixel in the changing button's fill, outside its glyphs.
+    rows[i+5] = pixels[(cy+20)*(pitch/4)+cx-96] as int
+    // Both retained states must equal rebuilding every pixel. Run during
+    // warmup only and exclude comparison work from the latency population.
+    if retained && (t == 2 || t == 3):
+      if gui.kitbatch.draw_glass(&view,t,3,&controls[0],3,&surface,w,h,&reference[0],w*4,sizeof(reference),&scratch,&art[0],len(art),style) != 0: ret 20
+      for y = 0; y < h; y++:
+        for x = 0; x < w; x++:
+          if reference[y*w+x] != pixels[y*(pitch/4)+x]: ret 21
+    if t%2 == 1: ret gui_win.fb_window_title("TezzKit timing - playing")
+    ret gui_win.fb_window_title("TezzKit timing - paused")
+
+@ui
+fn main() -> int:
+  let w = 352
+  let h = 192
+  unsafe:
+    if gui_win.fb_init_ex("TezzKit timing",w,h) != 0: ret 1
+    defer gui_win.fb_close()
+    if gui_win.fb_bpp() != 32 || gui_win.fb_width() != w || gui_win.fb_height() != h: ret 2
+    let requested = TZ_PRESENT_HARDWARE
+    if gui_win.fb_present_set_mode(requested) != 0:
+      if requested == TZ_PRESENT_GDI: ret 3
+      if gui_win.fb_present_set_mode(TZ_PRESENT_GDI) != 0: ret 3
+    if gui.kit.open(&view,w,h,14) != 0: ret 4
+    defer gui.kit.close(&view)
+    if gui.kitglass.aurora(&art[0],len(art),w,h) != 0: ret 5
+    if gui_win.fb_window_title("TezzKit timing - ready") != 0: ret 6
+    events:[int;7]
+    t:int = 0
+    while gui_win.fb_is_open() == 1:
+      gui_win.fb_pump_events()
+      while gui_win.fb_poll_event(&events[0],7) == 1:
+        if events[0] != TZ_EVENT_KEY || events[6] != 0: continue
+        if events[1] == 27:
+          if t != len(rows)/6: ret 7
+          if io.filesystem.write_all_bytes("samples",(&rows[0]) as *char,sizeof(rows)) != sizeof(rows): ret 8
+          ret 0
+        if events[1] != 119 || t == len(rows)/6: continue
+        t += 1
+        let result = render(w,h,t,time.monotonic_ns())
+        if result != 0: ret result
+      if gui_win.fb_is_open() == 1 && gui_win.fb_wait_events() < 0: ret 9
+    ret 10

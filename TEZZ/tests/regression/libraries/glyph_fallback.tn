@@ -1,0 +1,74 @@
+import "gui.typography"
+import "gui.glyphs"
+import "gui.glyphface"
+import "gui.multiscript"
+
+static let line:GuiGlyphRun
+
+fn partial(text:str,size:int,weight:int,family:str,offsets:*u16,count:int,edges:*i32,run:*GuiGlyphRun,context:*char) -> int:
+  unsafe:
+    if strcmp(family,"ui") != 0: ret GUI_TEXT_INVALID
+    for i = 0; i < count*2; i++: edges[i] = 1 as i32
+    let ink = 123 as u8
+    let status = gui.glyphs.emit(run,GuiGlyph{face:4,id:99,last:1,x:120,w:1,h:1},&ink,1,1)
+    if status != 0: ret status
+    if context != 0:
+      let mode = (context as *int)[0]
+      if mode == 1: ret GUI_TEXT_LIMIT
+      if mode == 2: gui.glyphs.emit(run,GuiGlyph{id:3,last:1,w:1,h:2},&ink,1,1)
+  ret GUI_TEXT_LAYOUT
+
+// Synthetic host to exercise the fallback ABI and cluster indices. These
+// tiny masks verify selection bounds, not script-specific glyph outlines.
+fn host(text:str,size:int,weight:int,family:str,offsets:*u16,count:int,edges:*i32,run:*GuiGlyphRun,context:*char) -> int:
+  unsafe:
+    if context == 0 || strcmp(family,"host") != 0: ret GUI_TEXT_INVALID
+    let calls = context as *int
+    calls[0] += 1
+    if count != 5 || offsets[1] != 1 || offsets[2] != 10 || offsets[3] != 13 || offsets[4] != 28: ret GUI_TEXT_INVALID
+    let ink = 255 as u8
+    for i = 0; i < count; i++:
+      if edges[i*2] != -1 || edges[i*2+1] != -1: ret GUI_TEXT_INVALID
+      edges[i*2] = (i*size) as i32
+      if i == 0 && calls[0] > 1: continue
+      edges[i*2+1] = (i*size) as i32
+      if i == count-1: break
+      let glyph = GuiGlyph{face:3,id:i,first:i,last:i+1,x:i*size,w:1,h:1}
+      if gui.glyphs.emit(run,glyph,&ink,1,1) != 0: ret GUI_TEXT_INVALID
+    ret (count-1)*size
+
+fn main() -> int:
+  unsafe:
+    let sample = "Aक्ष中👩🏽‍💻"
+    calls:int = 0
+    mode:int = 0
+    fonts:[GuiFontCandidate;4]
+    fonts[0] = GuiFontCandidate{provider:gui.glyphface.provide}
+    fonts[1] = GuiFontCandidate{provider:gui.multiscript.provide}
+    fonts[2] = GuiFontCandidate{provider:partial,context:(&mode) as *char}
+    fonts[3] = GuiFontCandidate{family:"host",provider:host,context:(&calls) as *char}
+    let latin = gui.glyphs.shape_fonts(&line,"AV Tech",18,400,"ui",&fonts[0],4)
+    if latin <= 0 || gui.glyphs.measure(&line,latin).advance != 70: ret 1
+    let rtl = gui.glyphs.shape_fonts(&line,"سلام",24,400,"ui",&fonts[0],4)
+    if rtl <= latin || gui.glyphs.measure(&line,rtl).advance != 49 || calls != 0: ret 2
+    if gui.glyphs.shape_fonts(&line,sample,16,400,"ui",&fonts[0],3) != GUI_TEXT_LAYOUT: ret 3
+    if gui.glyphs.measure(&line,rtl).advance != GUI_TEXT_LAYOUT: ret 4
+    let id = gui.glyphs.shape_fonts(&line,sample,16,400,"ui",&fonts[0],4)
+    let m = gui.glyphs.measure(&line,id)
+    if id <= rtl || m.clusters != 4 || m.glyphs != 4 || m.advance != 64 || calls != 1: ret 5
+    if m.ink.w != 49 || gui.glyphs.glyph(&line,id,0).face != 3: ret 6
+    highlights:[GuiTextSpan;3]
+    if gui.glyphs.selection(&line,id,4,1,&highlights[0],3) != 3: ret 7
+    if highlights[0].left != 16 || highlights[2].right != 64: ret 8
+    if gui.glyphs.hit(&line,id,50) != 3 || gui.glyphs.caret(&line,id,3,true) != 48: ret 9
+    mode = 1
+    if gui.glyphs.shape_fonts(&line,sample,16,400,"ui",&fonts[0],4) != GUI_TEXT_LIMIT || calls != 1: ret 10
+    mode = 2
+    if gui.glyphs.shape_fonts(&line,sample,16,400,"ui",&fonts[0],4) != GUI_TEXT_INVALID || calls != 1: ret 11
+    mode = 0
+    if gui.glyphs.shape_fonts(&line,sample,16,400,"ui",&fonts[0],4) != GUI_TEXT_LAYOUT || calls != 2: ret 12
+    let empty = gui.glyphs.shape_fonts(&line,"",16,400,"ui",&fonts[0],4)
+    if empty <= id || calls != 2: ret 13
+    if gui.glyphs.shape_fonts(&line,"",16,400,"ui",&fonts[0],9) != GUI_TEXT_INVALID: ret 14
+    if gui.glyphs.hit(&line,empty,0) != GUI_TEXT_LAYOUT: ret 15
+  ret 0

@@ -1,0 +1,85 @@
+// A synchronous presentation policy. UI state, the XRGB backing surface and
+// platform handles remain with the caller. No retained pointers or allocation.
+import "gui.frames"
+
+struct GuiPresentSample:
+  upload_us:int
+  submit_us:int
+
+struct GuiPresentStats:
+  serial:int
+  surface_bytes:int
+  reserved_bytes:int
+  hardware:bool
+  hardware_frames:int
+  software_frames:int
+  fallbacks:int
+  last_error:int
+  last:GuiPresentSample
+
+struct GuiPresenter:
+  priv epoch:int
+  priv live:bool
+  priv busy:bool
+  priv width:int
+  priv height:int
+  priv stats:GuiPresentStats
+
+// A provider declares its extra allocation before the first submission.
+// Include padding in the CPU reservation. Reconfigure on resize or reprobe.
+unsafe fn configure(p:*GuiPresenter,width:int,height:int,pitch:int,budget:int,available:bool,extra:int) -> int:
+  if p == 0 || width < 1 || height < 1 || pitch%4 != 0 || extra < 0: ret GUI_FRAME_INVALID
+  if p.busy: ret GUI_FRAME_AGAIN
+  if width > 8192 || height > 8192 || pitch > 2147483647 || pitch < width*4 || p.epoch == 9223372036854775807: ret GUI_FRAME_LIMIT
+  let bytes = pitch*height
+  if budget < bytes: ret GUI_FRAME_LIMIT
+  p.epoch += 1
+  p.width = width
+  p.height = height
+  p.live = true
+  p.stats = GuiPresentStats{surface_bytes:bytes,reserved_bytes:bytes}
+  if available && extra <= budget-bytes:
+    p.stats.hardware = true
+    p.stats.reserved_bytes += extra
+  ret p.epoch
+
+unsafe fn inspect(p:*GuiPresenter) -> GuiPresentStats:
+  if p == 0 || !p.live: ret GuiPresentStats{}
+  ret p.stats
+
+unsafe fn close(p:*GuiPresenter,g:int) -> int:
+  if p == 0 || !p.live || g != p.epoch: ret GUI_FRAME_STALE
+  if p.busy: ret GUI_FRAME_AGAIN
+  p.live = false
+  ret 0
+
+// Callback returns 1 for hardware, 0 for software, negative on failure.
+// Some hosts complete in software themselves. Never present those twice.
+// On a failed device submission replay the *same* backing pixels once.
+// The backend owns any device resource release, including on device loss.
+unsafe fn present(p:*GuiPresenter,g:int,serial:int,send:fn(bool,int,int,*GuiPresentSample,*char)->int,ctx:*char) -> int:
+  if p == 0 || !p.live || g != p.epoch || serial <= p.stats.serial: ret GUI_FRAME_STALE
+  if p.busy: ret GUI_FRAME_AGAIN
+  if send == 0: ret GUI_FRAME_INVALID
+  p.busy = true
+  let requested = p.stats.hardware
+  sample:GuiPresentSample
+  status:int = send(requested,p.width,p.height,&sample,ctx)
+  if requested && status != 1:
+    p.stats.hardware = false
+    p.stats.fallbacks += 1
+    if status < 0:
+      p.stats.last_error = status
+      sample = GuiPresentSample{}
+      status = send(false,p.width,p.height,&sample,ctx)
+  p.busy = false
+  if status < 0:
+    p.stats.last_error = status
+    ret status
+  if status > 1 || (status == 1 && !p.stats.hardware): ret GUI_FRAME_INVALID
+  if sample.upload_us < 0 || sample.submit_us < 0: sample = GuiPresentSample{}
+  p.stats.last = sample
+  p.stats.serial = serial
+  if status == 1: p.stats.hardware_frames += 1
+  else: p.stats.software_frames += 1
+  ret status

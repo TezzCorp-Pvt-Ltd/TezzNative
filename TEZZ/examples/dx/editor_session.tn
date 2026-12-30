@@ -1,0 +1,110 @@
+// Headless editor tour. The provider holds one pending write and a private
+// in-memory document. No file access, clipboard or OS dialog is required.
+import "gui.frames"
+import "gui.kit"
+import "gui.typography"
+
+struct EditorSession:
+  view:GuiKit
+  text:GuiTextEditor
+  revision:int
+  confirm:bool
+  closed:bool
+
+struct SaveProvider:
+  serial:int
+  pending:int
+  revision:int
+  snapshot:[char;64]
+  saved:[char;64]
+
+static let app:EditorSession
+static let store:SaveProvider
+
+unsafe fn dirty() -> bool:
+  ret strcmp(gui.typography.value(&app.text),(&store.saved[0]) as str) != 0
+
+unsafe fn show(t:int) -> int:
+  let view = &app.view
+  n:int = 1
+  focus:int = 1
+  if app.confirm:
+    n = 4
+    focus = 4
+  if gui.kit.begin(view,t,n,t) != 0 || gui.kit.request_focus(view,t,focus) != 0: ret -1
+  if gui.kit.field(view,t,1,GuiDamage{x:12,y:12,w:296,h:36},&app.text,"Note",true) != 0: ret -1
+  if app.confirm:
+    if gui.kit.popup(view,t,2,GuiDamage{x:12,y:56,w:296,h:96},"Save changes?",true,4) != 0: ret -1
+    if gui.kit.button(view,t,3,GuiDamage{x:24,y:100,w:130,h:36},"Save",true,true) != 0: ret -1
+    if gui.kit.button(view,t,4,GuiDamage{x:166,y:100,w:130,h:36},"Cancel",false,true) != 0: ret -1
+  if gui.kit.submit(view,t,t) != 0: ret -1
+  ret gui.kit.presented(view,t,t,true)
+
+unsafe fn commit(t:int,value:str) -> int:
+  let status = gui.kit.edit(&app.view,t,1,&app.text,value)
+  if status > 0: app.revision += 1
+  ret status
+
+// The modal asks the user. The provider separately checks write access.
+unsafe fn answer(t:int,id:int,granted:bool) -> int:
+  if !app.confirm || result_is_err(gui.kit.target(&app.view,t,id)): ret GUI_FRAME_STALE
+  if id == 4:
+    app.confirm = false
+    ret 0
+  if id != 3: ret GUI_FRAME_INVALID
+  if !granted: ret -13
+  if store.pending != 0: ret GUI_FRAME_AGAIN
+  let data = gui.typography.value(&app.text)
+  for i = 0; i < len(store.snapshot); i++:
+    store.snapshot[i] = data[i]
+    if data[i] == 0 as char:
+      store.serial += 1
+      store.pending = store.serial
+      store.revision = app.revision
+      app.confirm = false
+      ret store.pending
+  ret GUI_FRAME_LIMIT
+
+// The provider stages privately. Only a current successful completion
+// publishes the bytes and closes the document. Cancellation retires its ID.
+unsafe fn finish(ticket:int,canceled:bool) -> int:
+  if ticket <= 0 || ticket != store.pending: ret GUI_FRAME_STALE
+  store.pending = 0
+  if canceled: ret -125
+  if store.revision != app.revision: ret GUI_FRAME_STALE
+  for i = 0; i < len(store.saved); i++:
+    store.saved[i] = store.snapshot[i]
+    if store.saved[i] == 0 as char: break
+  app.closed = true
+  ret 0
+
+@ui
+fn main() -> int:
+  unsafe:
+    let v = &app.view
+    let e = &app.text
+    if gui.kit.open(v,320,168,14) != 0 || show(1) != 0: ret 1
+    if commit(1,"Café ") != 1: ret 2
+    if gui.kit.preedit_utf16(v,1,1,e,"क्षि",4,0) != 1 || show(2) != 0: ret 3
+    if gui.typography.display_anchor(e) != 6 || gui.typography.display_caret(e) != 5: ret 4
+    if strcmp(gui.typography.value(e),"Café ") != 0 || commit(2,"क्षि") != 1: ret 5
+    app.confirm = dirty()
+    if !app.confirm || show(3) != 0 || commit(3,"blocked") >= 0: ret 6
+    if answer(3,gui.kit.escape(v,3),false) != 0 || !dirty() || app.closed: ret 7
+    app.confirm = dirty()
+    if show(4) != 0 || answer(3,3,true) != GUI_FRAME_STALE: ret 8
+    if answer(4,3,false) != -13 || store.pending != 0 || !dirty(): ret 9
+    let first = answer(4,3,true)
+    if first < 1 || finish(first,true) != -125 || !dirty(): ret 10
+    app.confirm = dirty()
+    if show(5) != 0: ret 11
+    let second = answer(5,3,true)
+    if second <= first || finish(first,false) != GUI_FRAME_STALE: ret 12
+    if show(6) != 0 || commit(6," 中文 😄") != 1: ret 13
+    if finish(second,false) != GUI_FRAME_STALE || app.closed || store.saved[0] != 0 as char: ret 14
+    app.confirm = dirty()
+    if show(7) != 0 || gui.kit.tab(v,7,true) != 3: ret 15
+    let final_ticket = answer(7,gui.kit.activate(v,7),true)
+    if final_ticket <= second || finish(final_ticket,false) != 0 || !app.closed || dirty(): ret 16
+    if strcmp((&store.saved[0]) as str,"Café क्षि 中文 😄") != 0: ret 17
+    ret gui.kit.close(v)

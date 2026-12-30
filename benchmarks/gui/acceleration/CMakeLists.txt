@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.20)
+project(TezzOffscreenParity LANGUAGES CXX)
+add_executable(parity d3d11.cpp)
+target_compile_features(parity PRIVATE cxx_std_17)
+target_link_libraries(parity PRIVATE d3d11 dxgi d3dcompiler)

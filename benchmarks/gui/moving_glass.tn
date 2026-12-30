@@ -1,0 +1,79 @@
+// Test the complete retained result against rebuilding both layers.
+// Each path sees identical source pixels, coverage and foreground controls.
+import "gui.frames"
+import "gui.tiles"
+import "gui.kit"
+import "gui.kitpaint"
+import "gui.kitglass"
+import "gui.kitbatch"
+import "gui.optics"
+import "io.filesystem"
+import "time"
+
+static let owner:GuiKit
+static let s:GuiTileSurface
+static let temp:GuiLiquidScratch
+static let cache:GuiKitBackdrop
+static let controls:[GuiKitPaint;4]
+static let art:[u32;67584]
+static let scene:[u32;67584]
+static let tray:[u32;67584]
+static let full:[u32;67584]
+static let output:[u32;67584]
+static let expected:[u32;67584]
+static let times:[int;52]
+
+unsafe fn paint(t:int,b:GuiDamage,style:GuiLiquid,retain:bool) -> int:
+  let surface = &s
+  area:GuiDamage = GuiDamage{w:352,h:192}
+  src:*u32 = &full[0]
+  dst:*u32 = &expected[0]
+  if retain:
+    src = &tray[0]
+    dst = &output[0]
+    if gui.kitbatch.refresh_glass(&cache,t,surface,&temp,352,192,&scene[0],len(scene),src,len(tray),style,b) != 0: ret 1
+    area = gui.kitbatch.glass_damage(&cache,t)
+  else:
+    if gui.kitbatch.prepare_glass(surface,&temp,352,192,&scene[0],len(scene),src,len(full),style) != 0: ret 2
+  style.prepared = true
+  ret gui.kitbatch.redraw_glass(&owner,1,4,&controls[0],4,surface,352,192,dst,1408,sizeof(output),&temp,src,len(tray),style,area)
+
+fn main() -> int:
+  unsafe:
+    if gui.kit.open(&owner,352,192,14) != 0: ret 1
+    defer gui.kit.close(&owner)
+    if gui.kit.begin(&owner,1,4,1) != 0: ret 2
+    if gui.kit.button(&owner,1,1,GuiDamage{x:70,y:108,w:94,h:40},"Pause",false,true) != 0: ret 3
+    if gui.kit.button(&owner,1,2,GuiDamage{x:178,y:108,w:104,h:40},"Next",true,true) != 0: ret 4
+    if gui.kit.label(&owner,1,3,GuiDamage{x:70,y:54,w:212,h:20},"Now playing",KIT_SUBTITLE,12) != 0: ret 14
+    if gui.kit.label(&owner,1,4,GuiDamage{x:70,y:75,w:212,h:26},"Evening tide",KIT_TITLE,19) != 0: ret 15
+    if gui.kit.submit(&owner,1,1) != 0: ret 5
+    if gui.kitglass.aurora(&art[0],len(art),352,192) != 0: ret 6
+    memcpy((&scene[0]) as *char,(&art[0]) as *char,sizeof(scene))
+    let style = GuiLiquid{dark:true,tray:GuiDamage{x:36,y:44,w:280,h:122},light_x:80}
+    let stream = fopen("frames.xrgb","wb")
+    if stream == 0: ret 12
+    defer fclose(stream)
+    old:int = 38
+    for f = 0; f < 26; f++:
+      let x = 38+f*11
+      for y = 30; y < 102; y++:
+        for i = old-36; i < x+36; i++:
+          let idx = y*352+i
+          let square = (y-66)*(y-66)+(i-x)*(i-x)
+          let gleam = gui.optics._mix(0xfff2cb,0xff6484,gui.kitglass._smooth((y-35)*4))
+          scene[idx] = gui.optics._mix(art[idx] as int,gleam,gui.kitglass._smooth((1296-square)*2)) as u32
+      let b = GuiDamage{x:old-36,y:30,w:x-old+72,h:72}
+      old = x
+      for k = 0; k < 2; k++:
+        let path = (f+k)%2
+        let begin = time.monotonic_ns()
+        if paint(f+1,b,style,path == 1) != 0: ret 7
+        times[2*f+path] = time.monotonic_ns()-begin
+      for i = 0; i < len(output); i++:
+        if tray[i] != full[i]: ret 8
+        if output[i] != expected[i]: ret 9
+      if fwrite((&output[0]) as *char,1,sizeof(output),stream) != sizeof(output): ret 10
+    if fflush(stream) != 0: ret 13
+    if io.filesystem.write_all_bytes("timing.ns",(&times[0]) as *char,sizeof(times)) != sizeof(times): ret 11
+  ret 0

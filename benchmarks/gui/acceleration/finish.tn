@@ -1,0 +1,58 @@
+// Re-enter the real TezzKit material pass with the matched D3D11 XRGB
+// output. Only prepare_glass may generate the CPU reference.
+import "gui.frames"
+import "gui.tiles"
+import "gui.kitglass"
+import "gui.kitbatch"
+import "io.filesystem"
+import "time"
+
+static let tiles:GuiTileSurface
+static let scratch:GuiLiquidScratch
+static let source:[u32;1049088]
+static let gpu:[u32;1049088]
+static let actual:[u32;1049088]
+static let reference:[u32;1049088]
+static let times:[int;42]
+
+fn main() -> int:
+  let width = 1366
+  let height = 768
+  unsafe:
+    let frames = fopen("finished.xrgb","wb")
+    if frames == 0: ret 1
+    defer fclose(frames)
+    for round = 0; round < 7; round++:
+      let backgrounds = fopen("sources.xrgb","rb")
+      let readback = fopen("gpu.xrgb","rb")
+      if backgrounds == 0 || readback == 0: ret 2
+      for mode = 0; mode < 2; mode++:
+        if fread((&source[0]) as *char,1,sizeof(source),backgrounds) != sizeof(source): ret 3
+        if fread((&gpu[0]) as *char,1,sizeof(gpu),readback) != sizeof(gpu): ret 4
+        let style = GuiLiquid{tray:GuiDamage{x:0,y:0,w:width,h:height},dark:mode == 0,light_x:52}
+        let offset = 6*round + 3*mode
+        for j = 0; j < 2; j++:
+          let path = (round+mode+j)%2
+          if path == 0:
+            let start = time.monotonic_ns()
+            if gui.kitbatch.prepare_glass(&tiles,&scratch,width,height,&source[0],len(source),&reference[0],len(reference),style) != 0: ret 5
+            times[offset] = time.monotonic_ns()-start
+          else:
+            let start = time.monotonic_ns()
+            memcpy((&actual[0]) as *char,(&gpu[0]) as *char,sizeof(gpu))
+            let copied = time.monotonic_ns()
+            if gui.kitbatch.finish_glass(&tiles,&scratch,width,height,&source[0],len(source),&actual[0],len(actual),style) != 0: ret 6
+            times[offset+1] = copied-start
+            times[offset+2] = time.monotonic_ns()-copied
+        for i = 0; i < len(reference); i++:
+          if actual[i] != reference[i]:
+            say(i)
+            say(actual[i])
+            say(reference[i])
+            ret 7
+        if round == 0 && fwrite((&actual[0]) as *char,1,sizeof(actual),frames) != sizeof(actual): ret 8
+      fclose(backgrounds)
+      fclose(readback)
+    if fflush(frames) != 0: ret 9
+    if io.filesystem.write_all_bytes("finish.ns",(&times[0]) as *char,sizeof(times)) != sizeof(times): ret 10
+  ret 0

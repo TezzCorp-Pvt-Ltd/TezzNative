@@ -1,0 +1,102 @@
+import "task"
+import "core.task_group"
+
+static let started:int
+static let released:int
+static let parent_done:int
+
+fn record() -> void:
+  released += 1
+
+fn slow(value:int) -> Result<int,int>:
+  started += 1
+  defer record()
+  while task.cancelled() == 0:
+    sleep_ms(1000)
+  ret Ok<int,int>(value)
+
+fn reject(code:int) -> Result<int,int>:
+  ret Err<int,int>(code)
+
+@isolated
+fn double(value:int) -> Result<int,int>:
+  ret Ok<int,int>(value * 2)
+
+fn abandon() -> int:
+  let group = core.task_group.open_group()
+  if group.submit(slow,1) != 1: ret 1
+  task.yield()
+  if group.submit(slow,2) != 2: ret 2
+  // Drop must join the running child and skip the queued one.
+  ret 0
+
+async fn parent() -> bool:
+  let group = core.task_group.open_group()
+  if group.submit(slow,0) != 1: ret false
+  let done = group.finish()
+  if result_is_err(done): parent_done = result_error(done)
+  ret false
+
+fn main() -> int:
+  let empty = core.task_group.open_group()
+  if !empty.poll() || result_value(empty.finish()) != 0: ret 1
+  if empty.submit(double,1) != GROUP_CLOSED: ret 2
+  let failed = core.task_group.open_group()
+  if failed.submit(slow,10) != 1 || failed.submit(reject,0) != 2: ret 3
+  if failed.poll() || started != 0: ret 4
+  if result_error(failed.outcome(1)) != GROUP_PENDING: ret 5
+  let failure = failed.finish()
+  if result_is_ok(failure) || result_error(failure) != 0: ret 6
+  if failed.failed_ticket() != 2 || result_error(result_value(failed.outcome(2))) != 0: ret 7
+  if result_error(failed.outcome(1)) != GROUP_CANCELLED || released != 1: ret 8
+  if result_error(failed.outcome(0)) != GROUP_INVALID: ret 9
+  if abandon() != 0 || started != 2 || released != 2: ret 10
+
+  let owner = parent()
+  for i = 0; i < 20 && started != 3; i++: task.yield()
+  if started != 3 || owner.cancel() != 1: ret 11
+  let ended = await owner
+  if result_is_ok(ended) || result_error(ended) != GROUP_CANCELLED: ret 12
+  if parent_done != GROUP_CANCELLED || released != 3: ret 13
+
+  let single = core.task_group.open_group()
+  if single.submit(double,21) != 1: ret 14
+  let partial = core.task_group.open_group()
+  for i = 1; i <= 7; i++:
+    if partial.submit(slow,i) != i: ret 15
+  if partial.submit(double,21) != GROUP_UNAVAILABLE: ret 16
+  partial.cancel()
+  partial.cancel()
+  if result_error(partial.finish()) != GROUP_CANCELLED || started != 3: ret 17
+  if result_value(single.finish()) != 1 || result_value(result_value(single.outcome(1))) != 42: ret 18
+  // Both failures are terminal before polling. Ticket order breaks the tie.
+  let both = core.task_group.open_group()
+  if both.submit(reject,32) != 1 || both.submit(reject,33) != 2: ret 23
+  task.yield()
+  task.yield()
+  if !both.poll() || both.failed_ticket() != 1 || result_error(both.finish()) != 32: ret 24
+  if result_error(result_value(both.outcome(2))) != 33: ret 25
+  for pass = 0; pass < 8; pass++:
+    let batch = core.task_group.open_group()
+    for i = 1; i <= 8; i++:
+      if batch.submit(double,i + pass) != i: ret 19
+    if batch.submit(double,10) != GROUP_FULL: ret 20
+    if result_value(batch.finish()) != 8 || result_value(batch.finish()) != 8: ret 21
+    for i = 8; i > 0; i--:
+      if result_value(result_value(batch.outcome(i))) != (i + pass) * 2: ret 22
+
+  // The application can use any error number, even the provider's -125.
+  let domain = core.task_group.open_group()
+  if domain.submit(reject,GROUP_CANCELLED) != 1: ret 26
+  if result_error(domain.finish()) != GROUP_CANCELLED: ret 27
+  let delivered = domain.outcome(1)
+  if result_is_err(delivered) || result_error(result_value(delivered)) != GROUP_CANCELLED: ret 28
+  let stopped = core.task_group.open_group()
+  if stopped.submit(slow,8) != 1: ret 29
+  task.yield()
+  if task.shutdown_cancel() != 0 || released != 4: ret 30
+  if result_error(stopped.finish()) != GROUP_CANCELLED || stopped.failed_ticket() != 1: ret 31
+  if result_error(stopped.outcome(1)) != GROUP_CANCELLED: ret 32
+  let denied = core.task_group.open_group()
+  if denied.submit(double,21) != GROUP_UNAVAILABLE || result_value(denied.finish()) != 0: ret 33
+  ret 42

@@ -1,0 +1,68 @@
+import "task"
+import "time"
+import "core.atomic"
+import "core.task_group"
+
+static let entered:int
+static let cleaned:int
+
+fn rendezvous(value:int) -> Result<int,int>:
+  let worker = core.atomic.worker_id()
+  if worker < 0: ret Err<int,int>(11)
+  // With two or more workers, both callbacks must run simultaneously.
+  // The first stays on its worker without yielding until its peer arrives.
+  if task.workers() > 1:
+    let start = time.monotonic_ns()
+    unsafe:
+      core.atomic.fetch_add(&entered,1)
+      while result_value(core.atomic.load(&entered)) < 2:
+        if time.monotonic_ns() - start > 3000000000: ret Err<int,int>(12)
+  ret Ok<int,int>(100 * value + worker)
+
+fn mark() -> void:
+  unsafe: core.atomic.fetch_add(&cleaned,1)
+
+fn wait_for_cancel(value:int) -> Result<int,int>:
+  defer mark()
+  unsafe: core.atomic.store(&entered,1)
+  while task.cancelled() == 0:
+    sleep_ms(100)
+  ret Ok<int,int>(value)
+
+fn reject(value:int) -> Result<int,int>:
+  unsafe:
+    while result_value(core.atomic.load(&entered)) == 0: task.yield()
+  ret Err<int,int>(value)
+
+fn main() -> int:
+  let jobs = core.task_group.open_group()
+  if task.workers() == 0:
+    if jobs.submit(rendezvous,1) != GROUP_UNAVAILABLE: ret 13
+    if result_value(jobs.finish()) != 0 || task.pending() != 0: ret 14
+    ret 0
+  if jobs.submit(rendezvous,1) != 1 || jobs.submit(rendezvous,2) != 2: ret 1
+  let complete = jobs.finish()
+  if result_is_err(complete): ret result_error(complete)
+  let a = result_value(result_value(jobs.outcome(1))) - 100
+  let b = result_value(result_value(jobs.outcome(2))) - 200
+  if a < 0 || a >= task.workers() || b < 0 || b >= task.workers(): ret 2
+  if task.workers() > 1 && a == b: ret 3
+
+  for i = 1; i <= 8; i++:
+    unsafe: core.atomic.store(&entered,0)
+    let batch = core.task_group.open_group()
+    if batch.submit(wait_for_cancel,i) != 1 || batch.poll(): ret 4
+    if batch.submit(reject,77) != GROUP_CLOSED: ret 5
+    batch.cancel()
+    if result_error(batch.finish()) != GROUP_CANCELLED: ret 6
+    unsafe: core.atomic.store(&entered,0)
+    let previous = 0
+    unsafe: previous = result_value(core.atomic.load(&cleaned))
+    let group = core.task_group.open_group()
+    if group.submit(wait_for_cancel,i) != 1 || group.submit(reject,77) != 2: ret 7
+    let failure = group.finish()
+    if result_is_ok(failure) || result_error(failure) != 77 || group.failed_ticket() != 2: ret 8
+    if result_error(group.outcome(1)) != GROUP_CANCELLED: ret 9
+    unsafe:
+      if result_value(core.atomic.load(&cleaned)) != previous + 1: ret 10
+  ret 0

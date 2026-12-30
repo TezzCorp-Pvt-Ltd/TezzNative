@@ -1,0 +1,197 @@
+// The owner supplies the same model, layout and kit throughout a scene.
+// A pending frame holds values and keys only. No caller pointers survive.
+import "core.state"
+import "gui.frames"
+import "gui.ui"
+import "gui.kit"
+
+struct GuiPage:
+  route:int
+  argument:int
+  selection:int
+  first:int
+  focus:int
+
+struct GuiScene:
+  priv pages:[GuiPage;16]
+  priv count:int
+  priv cursor:int
+  priv epoch:int
+  priv serial:int
+  priv visible:int
+  priv revision:int
+  priv dependencies:int
+  priv draft:int
+  priv reads:int
+  priv pending:bool
+  priv restore:bool
+  priv dirty:bool
+  priv environment:GuiUIEnv
+
+fn _valid(page:GuiPage) -> bool:
+  ret page.route > 0 && page.focus >= 0 && page.first >= 0 && page.selection >= 0
+
+@ui
+fn open(s:*GuiScene,root:GuiPage) -> int:
+  unsafe:
+    if s == 0 || !_valid(root): ret GUI_FRAME_INVALID
+    if s.epoch != 0: ret GUI_FRAME_AGAIN
+    s.pages[0] = root
+    s.count = 1
+    s.epoch = 1
+    s.restore = true
+    ret 0
+
+@ui
+fn page(s:*GuiScene) -> GuiPage:
+  unsafe:
+    if s == 0 || s.count == 0: ret GuiPage{}
+    ret s.pages[s.cursor]
+
+@ui
+fn generation(s:*GuiScene) -> int:
+  unsafe:
+    if s == 0 || s.count == 0: ret 0
+    ret s.epoch
+
+@ui
+fn remember(s:*GuiScene,epoch:int,selection:int,first:int,focus:int) -> int:
+  unsafe:
+    if s == 0 || epoch < 1 || s.epoch != epoch: ret GUI_FRAME_STALE
+    if s.serial != 0: ret GUI_FRAME_AGAIN
+    if selection < 0 || first < 0 || focus < 0: ret GUI_FRAME_INVALID
+    let p = &s.pages[s.cursor]
+    if p.selection != selection || p.first != first: s.dirty = true
+    p.selection = selection
+    p.first = first
+    p.focus = focus
+    ret 0
+
+// A new push truncates forward history only after validation.
+@ui
+fn push(s:*GuiScene,epoch:int,next:GuiPage) -> int:
+  unsafe:
+    if s == 0 || epoch < 1 || s.epoch != epoch: ret GUI_FRAME_STALE
+    if s.serial != 0: ret GUI_FRAME_AGAIN
+    if !_valid(next): ret GUI_FRAME_INVALID
+    if s.cursor+1 >= len(s.pages) || s.epoch == 9223372036854775807: ret GUI_FRAME_LIMIT
+    s.cursor += 1
+    s.count = s.cursor+1
+    s.pages[s.cursor] = next
+    s.epoch += 1
+    s.restore = true
+    s.visible = 0
+    ret 0
+
+@ui
+fn travel(s:*GuiScene,epoch:int,forward:bool) -> int:
+  unsafe:
+    if s == 0 || epoch < 1 || s.epoch != epoch: ret GUI_FRAME_STALE
+    if s.serial != 0: ret GUI_FRAME_AGAIN
+    if s.epoch == 9223372036854775807: ret GUI_FRAME_LIMIT
+    let dest = s.cursor-1
+    if forward: dest = s.cursor+1
+    if dest < 0 || dest >= s.count: ret GUI_FRAME_LIMIT
+    s.cursor = dest
+    s.epoch += 1
+    s.restore = true
+    s.visible = 0
+    ret 0
+
+// Use for input feedback and changes in provider state.
+@ui
+fn invalidate(s:*GuiScene) -> int:
+  unsafe:
+    if s == 0 || s.count == 0: ret GUI_FRAME_STALE
+    s.dirty = true
+    ret 0
+
+// Returns 1 for composition, 0 for idle and negative on failure.
+// Only the last successfully presented dependencies gate the next redraw.
+@ui
+fn begin(s:*GuiScene,model:*ReactiveStore,tree:*GuiUI,serial:int,env:GuiUIEnv) -> int:
+  unsafe:
+    if s == 0 || s.count == 0 || serial <= 0 || serial <= s.visible: ret GUI_FRAME_STALE
+    if s.serial != 0: ret GUI_FRAME_AGAIN
+    let changed = core.state.changed_since(model,s.revision)
+    if changed < 0: ret changed
+    let old = s.environment
+    if !s.restore && !s.dirty && (changed & s.dependencies) == 0 && env.focus_key == 0 && !env.clear_focus:
+      if env.width == old.width && env.height == old.height && env.gap == old.gap && env.padding == old.padding && env.rtl == old.rtl && env.disabled == old.disabled:
+        ret 0
+    if s.restore:
+      env.focus_key = s.pages[s.cursor].focus
+      env.clear_focus = true
+    let rc = gui.ui.begin(tree,serial,env)
+    if rc != 0: ret rc
+    s.serial = serial
+    s.draft = core.state.revision(model)
+    s.reads = 0
+    s.environment = env
+    s.dirty = false
+    ret 1
+
+@ui
+fn read(s:*GuiScene,model:*ReactiveStore,key:int) -> Result<int,int>:
+  unsafe:
+    if s == 0 || s.serial == 0 || s.pending || core.state.revision(model) != s.draft: ret Err<int,int>(GUI_FRAME_STALE)
+    let value = core.state.read(model,key)
+    if !result_is_err(value): s.reads = s.reads | core.state.field(key)
+    ret value
+
+@ui
+fn caption(s:*GuiScene,model:*ReactiveStore,key:int) -> Result<ReactiveCaption,int>:
+  unsafe:
+    if s == 0 || s.serial == 0 || s.pending || core.state.revision(model) != s.draft: ret Err<ReactiveCaption,int>(GUI_FRAME_STALE)
+    let value = core.state.caption(model,key)
+    if !result_is_err(value): s.reads = s.reads | core.state.field(key)
+    ret value
+
+@ui
+fn cancel(s:*GuiScene,tree:*GuiUI,serial:int) -> int:
+  unsafe:
+    if s == 0 || serial <= 0 || serial != s.serial || s.pending: ret GUI_FRAME_STALE
+    // Invalid component declarations may already have cancelled the tree.
+    gui.ui.cancel(tree,serial)
+    s.serial = 0
+    s.dirty = true
+    ret 0
+
+@ui
+fn submit(s:*GuiScene,model:*ReactiveStore,tree:*GuiUI,view:*GuiKit,serial:int,now:int) -> int:
+  unsafe:
+    if s == 0 || serial <= 0 || serial != s.serial || s.pending: ret GUI_FRAME_STALE
+    if core.state.revision(model) != s.draft:
+      cancel(s,tree,serial)
+      ret GUI_FRAME_STALE
+    let status = gui.ui.submit(tree,view,serial,now)
+    if status != 0:
+      cancel(s,tree,serial)
+      ret status
+    s.pending = true
+    s.visible = 0
+    ret 0
+
+@ui
+fn presented(s:*GuiScene,tree:*GuiUI,view:*GuiKit,serial:int,now:int,shown:bool) -> int:
+  unsafe:
+    if s == 0 || serial <= 0 || serial != s.serial || !s.pending: ret GUI_FRAME_STALE
+    let status = gui.ui.presented(tree,view,serial,now,shown)
+    if status != 0: ret status
+    if shown:
+      s.revision = s.draft
+      s.dependencies = s.reads
+      s.visible = serial
+      s.restore = false
+    else:
+      s.dirty = true
+      s.restore = true
+    s.pending = false
+    s.serial = 0
+    ret 0
+
+@ui
+fn command(s:*GuiScene,tree:*GuiUI,serial:int,id:int) -> int:
+  unsafe:
+    if s == 0 || s.visible != serial || serial <= 0 || s.serial != 0: ret GUI_FRAME_STALE
+    ret gui.ui.command(tree,serial,id)

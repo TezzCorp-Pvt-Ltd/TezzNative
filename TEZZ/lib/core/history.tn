@@ -1,0 +1,60 @@
+// Fixed storage for small, self-contained snapshots. Copy is shallow, so
+// callers should store values or stable IDs, never borrowed addresses.
+class ValueHistory<T:Sized + Copy>:
+  priv slots:[T;32]
+  priv cursor:int
+  priv before:int
+  priv after:int
+  priv present:bool
+
+  fn capacity(self:*ValueHistory<T>) -> int:
+    ret len(self.slots)
+
+  fn undo_count(self:*ValueHistory<T>) -> int:
+    ret self.before
+
+  fn redo_count(self:*ValueHistory<T>) -> int:
+    ret self.after
+
+  fn current(self:*ValueHistory<T>) -> Result<T,int>:
+    if !self.present: ret Err<T,int>(-1)
+    ret Ok<T,int>(self.slots[self.cursor])
+
+  // Cursor points at the live state. Recording after undo discards the
+  // forward branch. At capacity the next slot contains the oldest state.
+  fn record(self:*ValueHistory<T>, value:T) -> void:
+    if self.present:
+      self.cursor += 1
+      if self.cursor == len(self.slots): self.cursor = 0
+      if self.before < len(self.slots) - 1: self.before += 1
+    self.slots[self.cursor] = value
+    self.present = true
+    self.after = 0
+
+  fn undo(self:*ValueHistory<T>) -> Result<T,int>:
+    if self.before == 0: ret Err<T,int>(-1)
+    if self.cursor == 0: self.cursor = len(self.slots)
+    self.cursor -= 1
+    self.before -= 1
+    self.after += 1
+    ret self.current()
+
+  fn redo(self:*ValueHistory<T>) -> Result<T,int>:
+    if self.after == 0: ret Err<T,int>(-1)
+    self.cursor += 1
+    if self.cursor == len(self.slots): self.cursor = 0
+    self.before += 1
+    self.after -= 1
+    ret self.current()
+
+  // Logical reset only. Unused slots remain private until overwritten.
+  fn clear(self:*ValueHistory<T>) -> void:
+    self.present = false
+    self.cursor = 0
+    self.before = 0
+    self.after = 0
+
+fn start<T:Sized + Copy>(initial:T) -> ValueHistory<T>:
+  let states = ValueHistory<T>{}
+  states.record(initial)
+  ret states

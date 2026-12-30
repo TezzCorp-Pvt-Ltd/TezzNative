@@ -1,0 +1,97 @@
+import "gui"
+import "gui_win"
+import "gui.tiles"
+import "gui.typography"
+import "gui.glyphs"
+import "gui.multiscript"
+import "gui.hostglyph"
+import "gui.frames"
+import "gui.kit"
+import "gui.kitglass"
+import "gui.kitbatch"
+import "gui.kitpaint"
+
+static let run:GuiGlyphRun
+static let scratch:GuiHostGlyphScratch
+static let tile:GuiTileSurface
+static let image:[u32;30720]
+static let view:GuiKit
+static let cache:GuiKitPaint
+static let glass:GuiLiquidScratch
+
+unsafe fn field() -> int:
+  if gui.kit.open(&view,320,96,14) != 0: ret 80
+  defer gui.kit.close(&view)
+  let editor = GuiTextEditor{}
+  if gui.typography.commit(&editor,"स्त्रि स्त्रि") != 1: ret 81
+  if gui.kit.begin(&view,1,1,1) != 0 || gui.kit.request_focus(&view,1,1) != 0: ret 82
+  if gui.kit.field(&view,1,1,GuiDamage{x:4,y:4,w:224,h:32},&editor,"Search",true) != 0: ret 83
+  if gui.kit.submit(&view,1,1) != 0: ret 84
+  let fallback = GuiScriptFallback{provider:gui.hostglyph.provide,context:(&scratch) as *char}
+  let area = GuiDamage{w:320,h:96}
+  let style = GuiLiquid{opaque:true,dark:true}
+  if gui.kitbatch.redraw_glass_fallback(&view,1,1,&cache,1,&tile,320,96,&image[0],1280,sizeof(image),&glass,0 as *u32,0,style,area,&fallback) != 0: ret 85
+  if gui.kit.presented(&view,1,2,true) != 0: ret 86
+  if gui.kitpaint.field_hit(&cache,1,1,12) != 0: ret 87
+  if gui.kitpaint.field_hit(&cache,1,1,216) != 3: ret 88
+  ret 0
+
+unsafe fn verify(surface:*GuiSurface,size:int) -> int:
+  // This three-consonant syllable exceeds the portable two-consonant recipes.
+  let text = "Aאבस्त्रि स्त्रि स्त्रि"
+  if gui.multiscript.shape(&run,text,size,400) != GUI_TEXT_LAYOUT: ret 1
+  if gui.gui_surface_fill(surface,0,0,320,96,0x112233) != 0: ret 2
+  let serial = gui.hostglyph.shape(&run,text,size,400,&scratch)
+  if serial < 1: ret 3
+  let metrics = gui.glyphs.measure(&run,serial)
+  if metrics.clusters != 8 || metrics.glyphs < 2 || metrics.advance != gui.gui_text_measure(text,size,400,"Segoe UI"): ret 4
+  let spans:[GuiTextSpan;8]
+  if gui.glyphs.selection(&run,serial,0,8,&spans[0],8) != 8: ret 5
+  if spans[0].rtl || !spans[1].rtl || !spans[2].rtl || spans[3].rtl: ret 6
+  if spans[2].right != spans[1].left || spans[1].right != spans[3].left: ret 7
+  let pixels = surface.addr as *u32
+  let stride = surface.pitch/4
+  for y = 0; y < 96; y++:
+    for x = 0; x < 320; x++:
+      if (pixels[y*stride+x] & 0xffffff) != 0x112233: ret 8
+  if gui.gui_surface_fill(surface,0,0,320,96,0) != 0: ret 9
+  if gui.gui_text_style(surface,8,8,text,0xffffff,size,400,"Segoe UI") != 0: ret 10
+  let gen = gui.tiles.configure(&tile,320,96)
+  if gen <= 0: ret 11
+  defer gui.tiles.close(&tile,gen)
+  while gui.tiles.pending(&tile,gen) > 0:
+    let token = gui.tiles.begin(&tile,gen,gui.tiles.next_tile(&tile,gen),0)
+    if token <= 0: ret 12
+    if gui.glyphs.paint(&run,serial,&tile,token,8,8,0xffffff,255) < 0: ret 13
+    if gui.tiles.submit(&tile,token,&image[0],1280,sizeof(image),false) <= 0: ret 14
+  ink:int = 0
+  for y = 0; y < 96; y++:
+    for x = 0; x < 320; x++:
+      let expected = pixels[y*stride+x] & 0xffffff
+      if expected != (image[y*320+x] & 0xffffff): ret 15
+      if expected != 0: ink += 1
+  if ink == 0: ret 16
+  if gui.hostglyph.shape(&run,"स्त्रि",size,400,0 as *GuiHostGlyphScratch) != GUI_TEXT_LAYOUT: ret 17
+  if gui.glyphs.measure(&run,serial).advance != GUI_TEXT_LAYOUT: ret 18
+  ret 0
+
+fn main() -> int:
+  if gui_win.fb_init_ex("Kit host coverage",320,200) != 0: ret 1
+  defer gui_win.fb_close()
+  unsafe:
+    let surface = GuiSurface{}
+    if gui.gui_surface(&surface) != 0: ret 2
+    let small = verify(&surface,18)
+    if small != 0: ret 10+small
+    let large = verify(&surface,36)
+    if large != 0: ret 40+large
+    let too_long = "स्त्रि स्त्रि स्त्रि स्त्रि स्त्रि स्त्रि स्त्रि स्त्रि स्त्रि स्त्रि स्त्रि स्त्रि"
+    if gui.hostglyph.shape(&run,too_long,64,400,&scratch) != GUI_TEXT_LIMIT: ret 70
+    if gui.hostglyph.shape(&run,"स्त्रि",18,400,&scratch) <= 0: ret 71
+    let offsets:[u16;2] = [0,3]
+    let edges:[i32;4]
+    style:[int;6] = [18,400,0,0,0,0]
+    guard:[u8;2] = [125,126]
+    if gui_win.fb_text_mask("क",&style[0],&offsets[0],2,&edges[0],&guard[0],1) != -2: ret 72
+    if guard[0] != 125 || guard[1] != 126: ret 73
+    ret field()

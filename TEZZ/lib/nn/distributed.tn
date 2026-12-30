@@ -33,6 +33,7 @@ struct Lane:
   operation:int
   scale:float
   pending:*char
+  worker:*char
   report:TrainingReport
 
 fn _worker(pointer:*char) -> int:
@@ -81,10 +82,21 @@ fn _run_lanes(lanes:*Vector<Lane>, report:*TrainingReport) -> int:
   let status = 0
   for i = 1; i < lanes.len; i++:
     let lane = vector.vector_get<Lane>(lanes,i)
-    lane.pending = task.spawn_ptr(_worker,lane as *char).handle
-    if lane.pending == 0:
+    // The worker owns a stable snapshot until join. It never keeps an
+    // element address borrowed from the resizable lane vector.
+    let storage = malloc(sizeof(Lane))
+    if storage == 0:
       status = -1
       break
+    unsafe:
+      let context = storage as *Lane
+      *context = *lane
+    lane.pending = task.spawn_ptr(_worker,storage).handle
+    if lane.pending == 0:
+      free(storage)
+      status = -1
+      break
+    lane.worker = storage
   let root = vector.vector_get<Lane>(lanes,0)
   unsafe:
     if status == 0:
@@ -94,6 +106,12 @@ fn _run_lanes(lanes:*Vector<Lane>, report:*TrainingReport) -> int:
     let lane = vector.vector_get<Lane>(lanes,i)
     if lane.pending != 0:
       let completed = task.join(lane.pending)
+      unsafe:
+        let context = lane.worker as *Lane
+        lane.report = context.report
+      free(lane.worker)
+      lane.worker = 0 as *char
+      lane.pending = 0 as *char
       if completed != 0 && (status == 0 || completed == _OVERFLOW): status = completed
     report.mean_loss = report.mean_loss + lane.report.mean_loss
     report.microbatches = report.microbatches + lane.report.microbatches

@@ -1,0 +1,428 @@
+// Portable shaping for short UI labels in the pinned primary and supplemental
+// faces. Resolve whole graphemes before painting. The restricted bidi policy
+// handles one paragraph with implicit levels and no explicit formatting.
+import "gui.typography"
+import "gui.glyphs"
+import "gui.glyphface"
+import "gui.face"
+import "gui.facedata"
+import "gui.scriptdata"
+import "gui.devanagari"
+import "gui.bengali"
+import "str.utf8"
+
+struct GuiScriptItem:
+  code:int
+  first:int
+  last:int
+  face:int
+  id:int
+  level:int
+
+struct GuiScriptLine:
+  items:[GuiScriptItem;128]
+  order:[int;128]
+  marks:[i32;256]
+  anchors:[i32;256]
+  separated:[bool;128]
+  count:int
+
+// Optional final whole-line provider for unsupported clusters. The context
+// is borrowed only during the synchronous call to provide().
+struct GuiScriptFallback:
+  provider:fn(str,int,int,str,*u16,int,*i32,*GuiGlyphRun,*char)->int
+  context:*char
+
+// Two independent marks can each use a base anchor. Arabic shadda and a
+// vowel use one combined glyph. Normalize both orders before resolution.
+fn _zone(mark:int) -> int:
+  if mark == 0x323 || mark == 0x327: ret 1
+  if mark == 0x301 || mark == 0x307 || mark == 0x308: ret 2
+  if (mark >= 0x5b0 && mark <= 0x5b8) || mark == 0x5bb: ret 3
+  if mark == 0x5bc: ret 4
+  if mark == 0x651: ret 5
+  if mark >= 0x64b && mark <= 0x650: ret 6
+  ret 0
+
+unsafe fn _composed(text:str,start:int,stop:int,mark:*i32,separated:*bool) -> int:
+  code:int = -1
+  pos:int = start
+  mark[0] = -1 as i32
+  mark[1] = -1 as i32
+  separated[0] = false
+  while pos < stop:
+    let scalar = str.utf8.decode((text as *char+pos) as str,stop-pos)
+    if scalar.size < 1 || (scalar.value >= 0xfe80 && scalar.value <= 0xfefc) || (scalar.value >= 0xfb50 && scalar.value <= 0xfbff): ret -1
+    if code < 0: code = scalar.value
+    else if scalar.value == 0x200c && pos+scalar.size == stop && gui.scriptdata.form(code,0) >= 0:
+      // Persian half-space belongs to the preceding grapheme. It suppresses
+      // joining and ligation across this boundary without adding an advance.
+      separated[0] = true
+    else if mark[0] >= 0:
+      if mark[1] >= 0: ret -1
+      let a = _zone(mark[0] as int)
+      let b = _zone(scalar.value)
+      if !((a == 1 && b == 2) || (a == 2 && b == 1) || (a == 3 && b == 4) || (a == 4 && b == 3) || (a == 5 && b == 6) || (a == 6 && b == 5)): ret -1
+      if a < b: mark[1] = scalar.value as i32
+      else:
+        mark[1] = mark[0]
+        mark[0] = scalar.value as i32
+    else:
+      let folded = gui.scriptdata.compose(code,scalar.value)
+      if folded < 0: mark[0] = scalar.value as i32
+      else: code = folded
+    if code < 0: ret -1
+    pos += scalar.size
+  ret code
+
+fn _lam_alef(after:int) -> int:
+  if after == 0x622: ret 0xfef5
+  if after == 0x623: ret 0xfef7
+  if after == 0x625: ret 0xfef9
+  if after == 0x627: ret 0xfefb
+  ret -1
+
+unsafe fn _resolve(line:*GuiScriptLine,text:str,offsets:*u16,n:int,weight:int) -> bool:
+  codes:[int;128]
+  for i = 0; i < n; i++:
+    let start = offsets[i] as int
+    let stop = offsets[i+1] as int
+    // Keep each supported syllable intact through bidi resolution. Resolve
+    // all masks before painting so unsupported clusters can delegate cleanly.
+    if stop-start >= 3 && text[start] as u8 == 224 as u8:
+      let first = str.utf8.decode((text as *char+start) as str,stop-start)
+      if first.value >= 0x900 && first.value < 0xa00:
+        if stop-start > 18: ret false
+        let base = first.value & 0xff80
+        key:int = 1
+        pos:int = start
+        while pos < stop:
+          let next = str.utf8.decode((text as *char+pos) as str,stop-pos)
+          if next.size != 3 || next.value < base || next.value >= base+128: ret false
+          key = key*128+next.value-base
+          pos += 3
+        record:int = -1
+        if base == 0x980: record = gui.bengali.index(key)
+        else: record = gui.devanagari.index(key)
+        if record < 0: ret false
+        codes[i] = 0x110000+record
+        if base == 0x980: codes[i] += 0x10000
+        continue
+    codes[i] = _composed(text,start,stop,&line.marks[2*i],&line.separated[i])
+    if codes[i] < 0: ret false
+  i:int = 0
+  while i < n:
+    let code = codes[i]
+    let item = &line.items[line.count]
+    item.first = i
+    item.last = i+1
+    item.code = code
+    if code >= 0x110000:
+      item.face = 3+(code-0x110000)/65536
+      item.id = (code-0x110000)%65536
+      item.level = 0
+      line.order[line.count] = line.count
+      line.count += 1
+      i += 1
+      continue
+    let form = gui.scriptdata.form(code,0)
+    if form >= 0:
+      prev:int = 0
+      if i > 0 && !line.separated[i-1] && gui.scriptdata.form(codes[i-1],2) >= 0 && gui.scriptdata.form(code,1) >= 0: prev = 1
+      following:int = -1
+      if i+1 < n && !line.separated[i]: following = codes[i+1]
+      let combined = _lam_alef(following)
+      if code == 0x644 && combined >= 0:
+        item.code = combined+prev
+        item.last += 1
+      else:
+        state:int = prev
+        if gui.scriptdata.form(code,2) >= 0 && gui.scriptdata.form(following,1) >= 0: state += 2
+        item.code = gui.scriptdata.form(code,state)
+    item.face = 0
+    item.id = gui.facedata.index(item.code)
+    if item.id < 0:
+      item.face = 1
+      item.id = gui.scriptdata.index(item.code)
+      if item.id < 0: ret false
+    item.level = gui.scriptdata.direction(item.face == 0,item.id)
+    if item.level < 0: ret false
+    for j = 2*item.first; j < 2*item.last; j++:
+      let mark = line.marks[j] as int
+      if mark < 0: continue
+      let placement = gui.scriptdata.anchor(item.code,mark,j/2-item.first,weight)
+      mask:int = gui.scriptdata.index(mark)
+      if mark == 0x651 && j%2 == 0 && line.marks[j+1] >= 0:
+        // The offline extractor checks identical GPOS placement for all
+        // contextual forms and both halves of lam-alef in both strikes.
+        mask = gui.scriptdata.shadda(line.marks[j+1] as int)
+        line.marks[j+1] = -1 as i32
+      if placement < 0 || mask < 0: ret false
+      line.marks[j] = mask as i32
+      line.anchors[j] = placement as i32
+    line.order[line.count] = line.count
+    line.count += 1
+    i = item.last
+  ret true
+
+fn _mirror(code:int) -> int:
+  if code == 40: ret 41
+  if code == 60 || code == 91 || code == 123: ret code+2
+  if code == 41: ret 40
+  if code == 62 || code == 93 || code == 125: ret code-2
+  if code == 171: ret 187
+  if code == 187: ret 171
+  if code == 8249: ret 8250
+  if code == 8250: ret 8249
+  if code == 8804: ret 8805
+  if code == 8805: ret 8804
+  ret code
+
+// Resolve paired ASCII brackets in opening order. Enclosed content in
+// paragraph direction wins. Otherwise use the surrounding strong context.
+unsafe fn _brackets(line:*GuiScriptLine,base:int) -> void:
+  stack:[int;128]
+  pairs:[int;128]
+  depth:int = 0
+  for i = 0; i < line.count; i++:
+    pairs[i] = -1
+    let cp = line.items[i].code
+    if cp == 40 || cp == 91 || cp == 123:
+      stack[depth] = i
+      depth += 1
+    if cp == 41 || cp == 93 || cp == 125:
+      for j = depth-1; j >= 0; j--:
+        let start = stack[j]
+        if line.items[start].code != _mirror(cp): continue
+        pairs[start] = i
+        depth = j
+        break
+  before:int = base
+  for i = 0; i < line.count; i++:
+    if pairs[i] > i:
+      direction:int = -1
+      for k = i+1; k < pairs[i]; k++:
+        let level = line.items[k].level
+        if level == 3: continue
+        if level == base || (level == 2 && base == 1):
+          direction = base
+          break
+        direction = before
+      if direction >= 0:
+        line.items[i].level = direction
+        line.items[pairs[i]].level = direction
+    let level = line.items[i].level
+    if level != 3: before = level
+    if before == 2: before = 1
+
+// Resolve weak types before paired brackets and other neutrals. Input
+// classes are 0 L, 1 R, 2 AN, 3 neutral, 4 AL, 5 EN, 6 ET, 7 ES, 8 CS.
+unsafe fn _weak(line:*GuiScriptLine,base:int) -> void:
+  strong:int = base
+  for i = 0; i < line.count; i++:
+    let item = &line.items[i]
+    if item.level < 2 || item.level == 4: strong = item.level
+    if item.level == 5 && strong == 4: item.level = 2
+    if item.level == 4: item.level = 1
+  for i = 1; i+1 < line.count; i++:
+    let cls = line.items[i].level
+    if cls != 7 && cls != 8: continue
+    let before = line.items[i-1].level
+    if before != line.items[i+1].level: continue
+    if before == 5 || (before == 2 && cls == 8): line.items[i].level = before
+  i:int = 0
+  while i < line.count:
+    if line.items[i].level != 6:
+      i += 1
+      continue
+    let start = i
+    while i < line.count && line.items[i].level == 6: i += 1
+    if (start > 0 && line.items[start-1].level == 5) || (i < line.count && line.items[i].level == 5):
+      for j = start; j < i; j++: line.items[j].level = 5
+  strong = base
+  for k = 0; k < line.count; k++:
+    let item = &line.items[k]
+    if item.level < 2: strong = item.level
+    if item.level > 5: item.level = 3
+    if item.level == 5:
+      item.level = 2
+      if strong == 0: item.level = 0
+
+unsafe fn _levels(line:*GuiScriptLine) -> void:
+  base:int = 0
+  for i = 0; i < line.count; i++:
+    if line.items[i].level == 4:
+      base = 1
+      break
+    if line.items[i].level < 2:
+      base = line.items[i].level
+      break
+  _weak(line,base)
+  _brackets(line,base)
+  i:int = 0
+  while i < line.count:
+    if line.items[i].level != 3:
+      i += 1
+      continue
+    let start = i
+    while i < line.count && line.items[i].level == 3: i += 1
+    before:int = base
+    after:int = base
+    if start > 0: before = line.items[start-1].level
+    if i < line.count: after = line.items[i].level
+    if before == 2: before = 1
+    if after == 2: after = 1
+    if before != after: before = base
+    for j = start; j < i; j++: line.items[j].level = before
+  for k = 0; k < line.count; k++:
+    let item = &line.items[k]
+    if item.level == 0 && base == 1: item.level = 2
+    if item.level == 1:
+      let mirror = _mirror(item.code)
+      if mirror != item.code: item.id = gui.facedata.index(mirror)
+
+unsafe fn _reorder(line:*GuiScriptLine,level:int) -> void:
+  i:int = 0
+  while i < line.count:
+    if line.items[line.order[i]].level < level:
+      i += 1
+      continue
+    left:int = i
+    while i < line.count && line.items[line.order[i]].level >= level: i += 1
+    right:int = i-1
+    while left < right:
+      let temp = line.order[left]
+      line.order[left] = line.order[right]
+      line.order[right] = temp
+      left += 1
+      right -= 1
+
+// Glyph substitutions, advance and anchor offsets are precomputed in the
+// pinned font at 2048 units per em. A pre-base vowel is first in visual
+// order but shares the complete syllable's logical range and caret stops.
+unsafe fn _syllable(run:*GuiGlyphRun,item:*GuiScriptItem,size:int,weight:int,baseline:int,units:int) -> int:
+  let layer = gui.devanagari.strike(weight)
+  let records = gui.devanagari.records(weight)
+  let pieces = gui.devanagari.pieces(weight)
+  let metrics = gui.devanagari.metrics(weight)
+  if item.face == 4:
+    layer = gui.bengali.strike(weight)
+    records = gui.bengali.records(weight)
+    pieces = gui.bengali.pieces(weight)
+    metrics = gui.bengali.metrics(weight)
+  let face = GuiFaceRun{strike:layer,size:24,px:size}
+  let adjust = baseline-gui.face._scale(gui.face._digit(layer,1),size,24)
+  let start = gui.devanagari.read(records,item.id*3,3)
+  let stop = gui.devanagari.read(records,item.id*3+3,3)
+  for i = start; i < stop; i++:
+    let rec = gui.devanagari.read(pieces,i*2,2)*10
+    let id = gui.devanagari.read(metrics,rec,2)
+    let dx = gui.devanagari.read(metrics,rec+4,3)-4096
+    let dy = gui.devanagari.read(metrics,rec+7,3)-4096
+    let g = gui.face._glyph(&face,id,0)
+    // Unpack the 16-pixel origin bias before scaling left overhangs.
+    let bearing = gui.face._digit(layer,2+id*12+7)-26
+    g.x = gui.face._scale(units+dx,size,2048)+gui.face._scale(bearing,size,24)
+    g.y += adjust-gui.face._scale(dy,size,2048)
+    let result = gui.glyphface._emit(run,layer,g,item.face,id,item.first,item.last)
+    if result != 0: ret result
+    units += gui.devanagari.read(metrics,rec+2,2)
+  ret units
+
+// Bengali pair positioning across two graphemes. The table contains only
+// changes to the last advance of the first syllable, in 1/2048 em units.
+unsafe fn _bn_pair(a:int,b:int,weight:int) -> int:
+  let records = gui.bengali.records(weight)
+  let pieces = gui.bengali.pieces(weight)
+  let metrics = gui.bengali.metrics(weight)
+  let last = gui.devanagari.read(records,a*3+3,3)-1
+  let first = gui.devanagari.read(records,b*3,3)
+  let left = gui.devanagari.read(metrics,gui.devanagari.read(pieces,last*2,2)*10,2)
+  let right = gui.devanagari.read(metrics,gui.devanagari.read(pieces,first*2,2)*10,2)
+  let table = gui.bengali.pairs(weight)
+  let target = left*3025+right
+  lo:int = 0
+  hi:int = gui.devanagari.read(table,0,3)
+  while lo < hi:
+    let mid = (lo+hi)/2
+    let at = 3+mid*6
+    let key = gui.devanagari.read(table,at,2)*3025+gui.devanagari.read(table,at+2,2)
+    if key == target: ret gui.devanagari.read(table,at+4,2)-1500
+    if key < target: lo = mid+1
+    else: hi = mid
+  ret 0
+
+unsafe fn _layout(line:*GuiScriptLine,run:*GuiGlyphRun,size:int,weight:int,edges:*i32,n:int) -> int:
+  let atlas = gui.facedata.strike(size,weight)
+  let other = gui.scriptdata.strike(weight)
+  let primary = GuiFaceRun{strike:atlas,size:gui.face._digit(atlas,0),px:size,pairs:gui.facedata.pairs(weight),pair_count:gui.facedata.pair_count(weight)}
+  let extra = GuiFaceRun{strike:other,size:gui.face._digit(other,0),px:size}
+  let baseline = gui.face._scale(gui.face._digit(atlas,1),size,primary.size)
+  let correction = baseline-gui.face._scale(gui.face._digit(other,1),size,extra.size)
+  units:int = 0
+  for i = 0; i < line.count; i++:
+    let item = &line.items[line.order[i]]
+    let left = (units*size+1024)/2048
+    if item.face == 3 || item.face == 4:
+      units = _syllable(run,item,size,weight,baseline,units)
+      if units < 0: ret units
+      if item.face == 4 && i+1 < line.count:
+        let neighbor = &line.items[line.order[i+1]]
+        if neighbor.face == 4: units += _bn_pair(item.id,neighbor.id,weight)
+      edges[2*item.first] = left as i32
+      edges[2*item.last+1] = ((units*size+1024)/2048) as i32
+      continue
+    face:*GuiFaceRun = &primary
+    if item.face == 1: face = &extra
+    let g = gui.face._glyph(face,item.id,left)
+    if item.face == 1: g.y += correction
+    let result = gui.glyphface._emit(run,face.strike,g,item.face,item.id,item.first,item.last)
+    if result != 0: ret result
+    // Attach at the unadvanced pen. GPOS y is positive upward. Marks share
+    // the base's logical grapheme and never allocate a separate caret.
+    for j = 2*item.first; j < 2*item.last; j++:
+      let mask = line.marks[j] as int
+      if mask < 0: continue
+      let packed = line.anchors[j] as int
+      let x = gui.face._scale(units+(packed >> 13)-4096,size,2048)
+      let mark = gui.face._glyph(&extra,mask,x)
+      mark.y += correction-gui.face._scale((packed & 8191)-4096,size,2048)
+      let status = gui.glyphface._emit(run,extra.strike,mark,1,mask,j/2,j/2+1)
+      if status != 0: ret status
+    units += g.advance
+    if item.face == 0 && i+1 < line.count:
+      let neighbor = &line.items[line.order[i+1]]
+      if neighbor.face == 0 && neighbor.level == item.level: units += gui.face._kern(face,item.id,neighbor.id)
+    let right = (units*size+1024)/2048
+    lead:int = left
+    trail:int = right
+    if item.level == 1:
+      lead = right
+      trail = left
+    edges[2*item.first] = lead as i32
+    edges[2*item.last+1] = trail as i32
+    if item.last-item.first == 2:
+      let mid = (left+right)/2
+      edges[2*item.first+2] = mid as i32
+      edges[2*item.first+3] = mid as i32
+  edges[1] = edges[0]
+  edges[2*n] = edges[2*n+1]
+  ret (units*size+1024)/2048
+
+fn provide(text:str,size:int,weight:int,family:str,offsets:*u16,count:int,edges:*i32,run:*GuiGlyphRun,context:*char) -> int:
+  if run == 0 || offsets == 0 || edges == 0 || count < 2 || count > 513: ret GUI_TEXT_LAYOUT
+  unsafe:
+    let line = GuiScriptLine{}
+    if size < 10 || size > 64 || count > 129 || !_resolve(&line,text,offsets,count-1,weight):
+      if context == 0: ret GUI_TEXT_LAYOUT
+      let fallback = context as *GuiScriptFallback
+      let provider = fallback.provider
+      if provider == 0: ret GUI_TEXT_LAYOUT
+      ret provider(text,size,weight,family,offsets,count,edges,run,fallback.context)
+    _levels(&line)
+    _reorder(&line,2)
+    _reorder(&line,1)
+    ret _layout(&line,run,size,weight,edges,count-1)
+
+unsafe fn shape(run:*GuiGlyphRun,text:str,size:int,weight:int) -> int:
+  ret gui.glyphs.shape(run,text,size,weight,"ui",provide,0 as *char)

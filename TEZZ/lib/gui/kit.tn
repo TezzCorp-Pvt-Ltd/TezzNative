@@ -1,0 +1,507 @@
+// One kit per native surface. The scene stays with its event-loop owner.
+// The provider paints the committed frame and reports presentation before
+// routing input. No hit rectangles or caller string pointers are retained.
+import "gui.frames"
+import "gui.typography"
+
+enum KitStyle:
+  KIT_CHECKED = 1
+  KIT_FOCUS = 2
+  KIT_PRIMARY = 4
+  KIT_DISABLED = 8
+  KIT_PRESSED = 16
+  KIT_SELECTED = 32
+  KIT_PANEL = 128
+
+// Additional roles travel beside the V2 list. Its wire kinds remain stable.
+enum KitRole:
+  KIT_MENU = 7
+  KIT_DIALOG = 8
+  KIT_MENU_ITEM = 9
+  KIT_CELL = 10
+  KIT_TITLE = 11
+  KIT_SUBTITLE = 12
+  KIT_BADGE = 13
+  KIT_PLAY = 14
+  KIT_PAUSE = 15
+
+struct GuiKitDetail:
+  role:int
+  scope:int
+  group:int
+  key:int
+  row:int
+  col:int
+  anchor:int
+  caret:int
+
+struct GuiKitPopup:
+  id:int
+  first:int
+  escape_id:int
+  box:GuiDamage
+  dialog:bool
+  dismissible:bool
+
+struct GuiKitRows:
+  first:int
+  count:int
+  priv group:int
+  priv box:GuiDamage
+  priv height:int
+  priv cols:int
+  priv gap:int
+
+struct GuiKit:
+  priv frame:GuiRetainedSurface
+  priv visible:int
+  priv focus:int
+  priv pressed:int
+  priv pending:int
+  priv building:int
+  priv count:int
+  priv font:int
+  priv focused:GuiKitDetail
+  priv captured:GuiKitDetail
+  priv override_focus:bool
+  priv wanted:int
+  priv replace_press:bool
+  priv stage:[GuiKitDetail;128]
+  priv row_bits:[int;8]
+  priv key_bits:[int;8]
+  priv live:[GuiKitDetail;128]
+  priv popup:GuiKitPopup
+  priv next:GuiKitPopup
+
+// Distribute indivisible pixels across the row without gaps or drift.
+fn column(row:GuiDamage, count:int, gap:int, index:int) -> Result<GuiDamage,int>:
+  if row.x < 0 || row.y < 0 || row.w < 1 || row.h < 1 || row.w > 8192-row.x || row.h > 8192-row.y: ret Err<GuiDamage,int>(GUI_FRAME_INVALID)
+  if count < 1 || count > 128 || index < 0 || index >= count || gap < 0 || gap > 8192: ret Err<GuiDamage,int>(GUI_FRAME_INVALID)
+  let room = row.w - gap*(count-1)
+  if room < count: ret Err<GuiDamage,int>(GUI_FRAME_LIMIT)
+  let left = room*index/count
+  let right = room*(index+1)/count
+  ret Ok<GuiDamage,int>(GuiDamage{x:row.x+left+gap*index,y:row.y,w:right-left,h:row.h})
+
+unsafe fn open(s:*GuiKit,w:int,h:int,font:int) -> int:
+  if s == 0 || font < 12 || font > 32: ret GUI_FRAME_INVALID
+  let rc = gui.frames.open(&s.frame,2,w,h,0)
+  if rc == 0: s.font = font
+  ret rc
+
+unsafe fn close(s:*GuiKit) -> int:
+  if s == 0: ret GUI_FRAME_INVALID
+  s.visible = 0
+  s.focus = 0
+  s.pressed = 0
+  s.pending = 0
+  s.building = 0
+  ret gui.frames.close(&s.frame)
+
+unsafe fn resize(s:*GuiKit,w:int,h:int) -> int:
+  if s == 0: ret GUI_FRAME_INVALID
+  let rc = gui.frames.resize(&s.frame,w,h)
+  if rc == 0:
+    s.visible = 0
+    s.pressed = 0
+  ret rc
+
+unsafe fn begin(s:*GuiKit,serial:int,count:int,now:int) -> int:
+  if s == 0: ret GUI_FRAME_INVALID
+  let rc = gui.frames.begin(&s.frame,serial,count,now)
+  if rc == 0:
+    s.building = serial
+    s.count = 0
+    for i = 0; i < len(s.row_bits); i++:
+      s.row_bits[i] = 0
+      s.key_bits[i] = 0
+    s.next = GuiKitPopup{}
+    s.override_focus = false
+    s.replace_press = false
+  ret rc
+
+// Stage an explicit keyboard target for a page transition. Keep the
+// displayed page's focus and capture intact if composition is cancelled.
+unsafe fn request_focus(s:*GuiKit,serial:int,id:int) -> int:
+  if s == 0 || serial <= 0 || serial != s.building: ret GUI_FRAME_STALE
+  if id < 0 || id > 255 || s.count != 0: ret GUI_FRAME_INVALID
+  s.override_focus = true
+  s.wanted = id
+  s.replace_press = true
+  ret 0
+
+unsafe fn retire_id(s:*GuiKit,serial:int,id:int) -> int:
+  if s == 0 || serial <= 0 || serial != s.building: ret GUI_FRAME_STALE
+  if id < 1 || id > 255 || s.count != 0: ret GUI_FRAME_INVALID
+  if s.pressed == id: s.replace_press = true
+  if !s.override_focus && s.focus == id:
+    s.override_focus = true
+    s.wanted = 0
+  ret 0
+
+unsafe fn focused(s:*GuiKit,serial:int) -> int:
+  if s == 0 || serial <= 0 || serial != s.visible: ret GUI_FRAME_STALE
+  ret s.focus
+
+// Only the visible scope is reachable by assistive technologies. The
+// overlay's panel precedes its children. Pending controls are paint-only.
+unsafe fn access_first(s:*GuiKit,serial:int) -> int:
+  if focused(s,serial) < 0: ret GUI_FRAME_STALE
+  if s.popup.id > 0: ret s.popup.first-1
+  ret 0
+
+unsafe fn access_end(s:*GuiKit,serial:int) -> int:
+  if focused(s,serial) < 0: ret GUI_FRAME_STALE
+  ret gui.frames.stats(&s.frame).count
+
+unsafe fn cancel(s:*GuiKit,serial:int) -> int:
+  if s == 0 || s.building != serial || serial < 1: ret GUI_FRAME_STALE
+  s.building = 0
+  ret gui.frames.cancel(&s.frame,serial)
+
+fn _interactive(kind:int,style:int) -> bool:
+  ret (style & KIT_DISABLED) == 0 && (kind == GUI_FRAME_BUTTON || kind == GUI_FRAME_CHECK || kind == GUI_FRAME_FIELD || kind == GUI_FRAME_LIST)
+
+fn _same(a:GuiKitDetail,b:GuiKitDetail) -> bool:
+  ret a.role == b.role && a.scope == b.scope && a.group == b.group && a.key == b.key && a.col == b.col
+
+unsafe fn _reject(s:*GuiKit,serial:int) -> int:
+  if cancel(s,serial) != 0: ret GUI_FRAME_STALE
+  ret GUI_FRAME_INVALID
+
+unsafe fn _emit(s:*GuiKit,serial:int,id:int,kind:int,box:GuiDamage,caption:str,name:str,style:int,detail:GuiKitDetail) -> int:
+  if s == 0: ret GUI_FRAME_STALE
+  ret _sized(s,serial,id,kind,box,caption,name,style,detail,s.font)
+
+unsafe fn _sized(s:*GuiKit,serial:int,id:int,kind:int,box:GuiDamage,caption:str,name:str,style:int,detail:GuiKitDetail,font:int) -> int:
+  if s == 0 || serial < 1 || s.building != serial: ret GUI_FRAME_STALE
+  if s.next.id > 0:
+    let panel = s.next.box
+    if !s.next.dialog && detail.role != KIT_MENU_ITEM: ret _reject(s,serial)
+    if box.x < panel.x || box.y < panel.y+s.font+8 || box.w > panel.x+panel.w-box.x || box.h > panel.y+panel.h-box.y:
+      ret _reject(s,serial)
+    detail.scope = s.next.id
+    if s.next.escape_id == id && kind == GUI_FRAME_BUTTON && (style & KIT_DISABLED) == 0: s.next.dismissible = true
+  flags:int = style
+  if _interactive(kind,style):
+    if s.override_focus:
+      if s.wanted == id: flags = flags | KIT_FOCUS
+    else if s.focus == id && _same(detail,s.focused): flags = flags | KIT_FOCUS
+    if !s.replace_press && s.pressed == id && _same(detail,s.captured): flags = flags | KIT_PRESSED
+  let rc = gui.frames.item(&s.frame,serial,s.count,id,kind,box.x,box.y,box.w,box.h,font,flags,caption,name)
+  if rc != 0:
+    cancel(s,serial)
+    ret rc
+  s.stage[s.count] = detail
+  if detail.role == KIT_CELL:
+    s.row_bits[(detail.row >> 5) & 7] |= 1 << (detail.row & 31)
+    s.key_bits[(detail.key >> 5) & 7] |= 1 << (detail.key & 31)
+  s.count += 1
+  ret 0
+
+// Semantic typography survives fallback to a simple label or display-list button.
+unsafe fn label(s:*GuiKit,serial:int,id:int,box:GuiDamage,title:str,role:int,font:int) -> int:
+  if role != GUI_FRAME_LABEL && role != KIT_TITLE && role != KIT_SUBTITLE && role != KIT_BADGE: ret _reject(s,serial)
+  if font < 12 || font > 32 || font > box.h: ret _reject(s,serial)
+  ret _sized(s,serial,id,GUI_FRAME_LABEL,box,title,title,0,GuiKitDetail{role:role},font)
+
+unsafe fn transport(s:*GuiKit,serial:int,id:int,box:GuiDamage,title:str,playing:bool,enabled:bool) -> int:
+  role:int = KIT_PLAY
+  if playing: role = KIT_PAUSE
+  flags:int = KIT_PRIMARY
+  if !enabled: flags = flags | KIT_DISABLED
+  ret _emit(s,serial,id,GUI_FRAME_BUTTON,box,title,title,flags,GuiKitDetail{role:role})
+
+unsafe fn control(s:*GuiKit,serial:int,id:int,kind:int,box:GuiDamage,caption:str,name:str,style:int) -> int:
+  if (style & 13) != style || ((style & KIT_CHECKED) != 0 && kind != GUI_FRAME_CHECK) || ((style & KIT_PRIMARY) != 0 && kind != GUI_FRAME_BUTTON):
+    ret _reject(s,serial)
+  ret _emit(s,serial,id,kind,box,caption,name,style,GuiKitDetail{role:kind})
+
+unsafe fn button(s:*GuiKit,serial:int,id:int,box:GuiDamage,title:str,primary:bool,enabled:bool) -> int:
+  ret keyed_button(s,serial,id,box,title,primary,enabled,0,0)
+
+// A fresh operation or a changed action must not inherit an earlier press
+// (e.g. Pause becoming Replace between pointer down and pointer up).
+unsafe fn keyed_button(s:*GuiKit,serial:int,id:int,box:GuiDamage,title:str,primary:bool,enabled:bool,group:int,key:int) -> int:
+  if group < 0 || key < 0: ret _reject(s,serial)
+  flags:int = 0
+  if primary: flags = KIT_PRIMARY
+  if !enabled: flags = flags | KIT_DISABLED
+  ret _emit(s,serial,id,GUI_FRAME_BUTTON,box,title,title,flags,GuiKitDetail{role:GUI_FRAME_BUTTON,group:group,key:key})
+
+unsafe fn toggle(s:*GuiKit,serial:int,id:int,box:GuiDamage,title:str,checked:bool,enabled:bool) -> int:
+  flags:int = 0
+  if checked: flags = KIT_CHECKED
+  if !enabled: flags = flags | KIT_DISABLED
+  ret control(s,serial,id,GUI_FRAME_CHECK,box,title,title,flags)
+
+fn _flags(selected:bool,enabled:bool) -> int:
+  style:int = 0
+  if selected: style = KIT_SELECTED
+  if !enabled: style = style | KIT_DISABLED
+  ret style
+
+unsafe fn field(s:*GuiKit,serial:int,id:int,box:GuiDamage,editor:*GuiTextEditor,name:str,enabled:bool) -> int:
+  if editor == 0: ret _reject(s,serial)
+  let text = gui.typography.display(editor)
+  let caret = gui.typography.display_caret(editor)
+  let anchor = gui.typography.display_anchor(editor)
+  let info = GuiKitDetail{role:GUI_FRAME_FIELD,anchor:anchor,caret:caret}
+  ret _emit(s,serial,id,GUI_FRAME_FIELD,box,text,name,_flags(false,enabled),info)
+
+// A popup is the final group in paint order. Dialog Escape must resolve to
+// an explicit live cancel button. A menu returns its panel ID to dismiss.
+unsafe fn popup(s:*GuiKit,serial:int,id:int,box:GuiDamage,title:str,dialog:bool,cancel_id:int) -> int:
+  if s == 0 || serial < 1 || s.building != serial: ret GUI_FRAME_STALE
+  if s.next.id != 0 || box.h <= s.font+8: ret _reject(s,serial)
+  role:int = KIT_MENU
+  dismiss:int = id
+  if dialog:
+    if cancel_id < 1 || cancel_id > 255 || cancel_id == id: ret _reject(s,serial)
+    role = KIT_DIALOG
+    dismiss = cancel_id
+  else:
+    if cancel_id != 0: ret _reject(s,serial)
+  let rc = _emit(s,serial,id,GUI_FRAME_LABEL,box,title,title,KIT_PANEL,GuiKitDetail{role:role})
+  if rc == 0:
+    s.next = GuiKitPopup{id:id,first:s.count,escape_id:dismiss,box:box,dialog:dialog,dismissible:!dialog}
+  ret rc
+
+unsafe fn menu_item(s:*GuiKit,serial:int,id:int,box:GuiDamage,title:str,selected:bool,enabled:bool) -> int:
+  if s == 0 || s.next.id == 0 || s.next.dialog: ret _reject(s,serial)
+  ret _emit(s,serial,id,GUI_FRAME_LIST,box,title,title,_flags(selected,enabled),GuiKitDetail{role:KIT_MENU_ITEM})
+
+// Only fully visible rows become controls. No multiplication by total.
+fn rows(group:int,box:GuiDamage,total:int,first:int,height:int,cols:int,gap:int) -> Result<GuiKitRows,int>:
+  if group < 1 || total < 0 || first < 0 || height < 1 || height > box.h || result_is_err(column(box,cols,gap,0)):
+    ret Err<GuiKitRows,int>(GUI_FRAME_INVALID)
+  count:int = box.h/height
+  if count > total: count = total
+  if count*cols > 128: ret Err<GuiKitRows,int>(GUI_FRAME_LIMIT)
+  start:int = first
+  if start > total-count: start = total-count
+  ret Ok<GuiKitRows,int>(GuiKitRows{first:start,count:count,box:box,height:height,group:group,cols:cols,gap:gap})
+
+// IDs may belong to recycled visual slots. A new key in the same slot
+// must never inherit the old row's focus or pending pointer command.
+unsafe fn cell(s:*GuiKit,serial:int,id:int,grid:GuiKitRows,slot:int,col:int,key:int,caption:str,name:str,selected:bool,enabled:bool) -> int:
+  if s == 0 || serial < 1 || s.building != serial: ret GUI_FRAME_STALE
+  if grid.group <= 0 || key <= 0 || slot < 0 || slot >= grid.count || slot >= 128 || grid.first < 0 || grid.first > 9223372036854775807-slot: ret _reject(s,serial)
+  let bounds = column(grid.box,grid.cols,grid.gap,col)
+  if result_is_err(bounds) || (slot+1)*grid.height > grid.box.h: ret _reject(s,serial)
+  let box = result_value(bounds)
+  box.y += slot*grid.height
+  box.h = grid.height
+  let meta = GuiKitDetail{role:KIT_CELL,group:grid.group,key:key,row:grid.first+slot,col:col}
+  ret _cell(s,serial,id,box,caption,name,_flags(selected,enabled),meta)
+
+// Negative membership tests skip scans of earlier rows. Shared low bytes,
+// multiple columns and popup scopes still require full identity checks.
+unsafe fn _cell(s:*GuiKit,serial:int,id:int,box:GuiDamage,caption:str,name:str,style:int,meta:GuiKitDetail) -> int:
+  if s == 0 || serial < 1 || s.building != serial: ret GUI_FRAME_STALE
+  let seen_row = s.row_bits[(meta.row >> 5) & 7] & (1 << (meta.row & 31))
+  let seen_key = s.key_bits[(meta.key >> 5) & 7] & (1 << (meta.key & 31))
+  if seen_row != 0 || seen_key != 0:
+    for i = s.next.first; i < s.count; i++:
+      let other = &s.stage[i]
+      if other.role != KIT_CELL || other.group != meta.group: continue
+      if (other.row == meta.row) != (other.key == meta.key): ret _reject(s,serial)
+      if other.key == meta.key && other.col == meta.col: ret _reject(s,serial)
+  ret _emit(s,serial,id,GUI_FRAME_LIST,box,caption,name,style,meta)
+
+unsafe fn submit(s:*GuiKit,serial:int,now:int) -> int:
+  if s == 0 || serial < 1 || serial != s.building: ret GUI_FRAME_STALE
+  if s.next.id != 0 && (!s.next.dismissible || s.count == s.next.first): ret _reject(s,serial)
+  let rc = gui.frames.submit(&s.frame,serial,now)
+  if rc != GUI_FRAME_AGAIN: s.building = 0
+  if rc == 0:
+    s.pending = serial
+    s.visible = 0
+    s.popup = s.next
+    for i = 0; i < s.count; i++:
+      s.live[i] = s.stage[i]
+  ret rc
+
+// Inspect pending items for drawing or presented items for accessibility.
+unsafe fn available(s:*GuiKit,serial:int) -> bool:
+  ret s != 0 && serial > 0 && (serial == s.visible || serial == s.pending)
+
+unsafe fn matches(s:*GuiKit,serial:int,width:int,height:int,count:int) -> bool:
+  ret available(s,serial) && gui.frames.matches(&s.frame,width,height) && gui.frames.stats(&s.frame).count == count
+
+unsafe fn item(s:*GuiKit,serial:int,index:int,out:*GuiFrameItem) -> int:
+  if !available(s,serial): ret GUI_FRAME_STALE
+  let rc = gui.frames.read(&s.frame,index,out)
+  if rc == 0 && index < s.popup.first-1: out.style = (out.style & (255-KIT_FOCUS-KIT_PRESSED)) | KIT_DISABLED
+  ret rc
+
+unsafe fn detail(s:*GuiKit,serial:int,index:int) -> Result<GuiKitDetail,int>:
+  if s == 0 || serial < 1 || (serial != s.visible && serial != s.pending): ret Err<GuiKitDetail,int>(GUI_FRAME_STALE)
+  if index < 0 || index >= gui.frames.stats(&s.frame).count: ret Err<GuiKitDetail,int>(GUI_FRAME_INVALID)
+  ret Ok<GuiKitDetail,int>(s.live[index])
+
+unsafe fn _index(s:*GuiKit,id:int) -> int:
+  if id == 0: ret -1
+  let n = gui.frames.stats(&s.frame).count
+  p:GuiFrameItem
+  for i = s.popup.first; i < n; i++:
+    if gui.frames.read(&s.frame,i,&p) == 0 && p.id == id && _interactive(p.kind,p.style): ret i
+  ret -1
+
+unsafe fn presented(s:*GuiKit,serial:int,now:int,shown:bool) -> int:
+  if s == 0 || serial <= 0 || s.pending != serial: ret GUI_FRAME_STALE
+  rc:int = 0
+  if shown:
+    rc = gui.frames.present(&s.frame,serial,now)
+  else:
+    rc = gui.frames.discard(&s.frame,serial,now)
+  if rc != 0: ret rc
+  s.pending = 0
+  if shown:
+    s.visible = serial
+    if s.override_focus: s.focus = s.wanted
+    if s.replace_press: s.pressed = 0
+    let focus = _index(s,s.focus)
+    let captured = _index(s,s.pressed)
+    if focus < 0 || (!s.override_focus && !_same(s.live[focus],s.focused)): s.focus = 0
+    else: s.focused = s.live[focus]
+    if captured < 0 || !_same(s.live[captured],s.captured): s.pressed = 0
+    else: s.captured = s.live[captured]
+  else:
+    s.pressed = 0
+  ret 0
+
+unsafe fn _hit(s:*GuiKit,x:int,y:int) -> int:
+  let n = gui.frames.stats(&s.frame).count
+  p:GuiFrameItem
+  for i = n; i > s.popup.first; i--:
+    if gui.frames.read(&s.frame,i-1,&p) != 0: ret 0
+    if x >= p.x && y >= p.y && x < p.x+p.w && y < p.y+p.h:
+      if _interactive(p.kind,p.style): ret p.id
+      ret 0
+  ret 0
+
+// Pointer down captures the ID. Only release over the same live control
+// produces a command. Repaint while held may change its bounds.
+unsafe fn press(s:*GuiKit,serial:int,x:int,y:int) -> int:
+  if s == 0 || serial <= 0 || serial != s.visible: ret GUI_FRAME_STALE
+  s.pressed = _hit(s,x,y)
+  s.focus = s.pressed
+  if s.focus != 0:
+    let idx = _index(s,s.focus)
+    s.focused = s.live[idx]
+    s.captured = s.focused
+  ret s.focus
+
+unsafe fn release(s:*GuiKit,serial:int,x:int,y:int) -> int:
+  if s == 0 || serial <= 0 || serial != s.visible: ret GUI_FRAME_STALE
+  let id = s.pressed
+  s.pressed = 0
+  if id > 0 && _hit(s,x,y) == id: ret id
+  ret 0
+
+unsafe fn blur(s:*GuiKit) -> void:
+  if s != 0:
+    s.pressed = 0
+    s.focus = 0
+
+unsafe fn tab(s:*GuiKit,serial:int,reverse:bool) -> int:
+  if s == 0 || serial <= 0 || serial != s.visible: ret GUI_FRAME_STALE
+  s.pressed = 0
+  let n = gui.frames.stats(&s.frame).count
+  idx:int = _index(s,s.focus)
+  if reverse && idx < 0: idx = 0
+  p:GuiFrameItem
+  for i = 0; i < n; i++:
+    if reverse: idx = (idx+n-1)%n
+    else: idx = (idx+1)%n
+    if idx >= s.popup.first && gui.frames.read(&s.frame,idx,&p) == 0 && _interactive(p.kind,p.style):
+      s.focus = p.id
+      s.focused = s.live[idx]
+      ret s.focus
+  s.focus = 0
+  ret 0
+
+unsafe fn activate(s:*GuiKit,serial:int) -> int:
+  if s == 0 || serial <= 0 || serial != s.visible: ret GUI_FRAME_STALE
+  s.pressed = 0
+  ret s.focus
+
+unsafe fn target(s:*GuiKit,serial:int,id:int) -> Result<GuiKitDetail,int>:
+  if s == 0 || serial <= 0 || serial != s.visible: ret Err<GuiKitDetail,int>(GUI_FRAME_STALE)
+  let index = _index(s,id)
+  if index < 0: ret Err<GuiKitDetail,int>(GUI_FRAME_INVALID)
+  ret Ok<GuiKitDetail,int>(s.live[index])
+
+// The provider can move keyboard focus without fabricating a pointer
+// press. Invalidate capture to prevent a trailing release acting twice.
+unsafe fn access_focus(s:*GuiKit,serial:int,id:int) -> int:
+  let detail = target(s,serial,id)
+  if result_is_err(detail): ret result_error(detail)
+  s.pressed = 0
+  s.focus = id
+  s.focused = result_value(detail)
+  ret 0
+
+// Keep arrow movement in the current grid. A zero result tells the owner
+// that no further enabled cell is visible, so it may scroll the viewport.
+unsafe fn arrow(s:*GuiKit,serial:int,horizontal:bool,forward:bool) -> int:
+  if s == 0 || serial <= 0 || serial != s.visible: ret GUI_FRAME_STALE
+  if s.focus == 0 || s.focused.role != KIT_CELL: ret GUI_FRAME_INVALID
+  s.pressed = 0
+  let n = gui.frames.stats(&s.frame).count
+  best:int = -1
+  distance:int = 9223372036854775807
+  id:int = 0
+  p:GuiFrameItem
+  for i = s.popup.first; i < n; i++:
+    let next = s.live[i]
+    if next.role != KIT_CELL || next.group != s.focused.group: continue
+    delta:int = next.row-s.focused.row
+    if horizontal:
+      if delta != 0: continue
+      delta = next.col-s.focused.col
+    else:
+      if next.col != s.focused.col: continue
+    if !forward: delta = 0-delta
+    if delta <= 0 || delta >= distance: continue
+    if gui.frames.read(&s.frame,i,&p) == 0 && _interactive(p.kind,p.style):
+      distance = delta
+      best = i
+      id = p.id
+  if best >= 0:
+    s.focus = id
+    s.focused = s.live[best]
+  ret id
+
+unsafe fn escape(s:*GuiKit,serial:int) -> int:
+  if s == 0 || serial <= 0 || serial != s.visible: ret GUI_FRAME_STALE
+  s.pressed = 0
+  ret s.popup.escape_id
+
+// Text input only targets a focused, enabled editor in a presented frame.
+// Mutate a candidate first so a too-long input cannot truncate history
+// or replace the last visible composition with unpresentable text.
+unsafe fn _input(s:*GuiKit,serial:int,id:int,editor:*GuiTextEditor,text:str,preview:bool,anchor:int,caret:int) -> int:
+  if s == 0 || serial <= 0 || serial != s.visible: ret GUI_FRAME_STALE
+  if editor == 0 || text == 0 || id <= 0 || s.focus != id || s.focused.role != GUI_FRAME_FIELD: ret GUI_FRAME_INVALID
+  let candidate = *editor
+  changed:int = 0
+  if preview: changed = gui.typography.preedit_utf16(&candidate,text,anchor,caret)
+  else: changed = gui.typography.commit(&candidate,text)
+  if changed == GUI_TEXT_LIMIT: ret GUI_FRAME_LIMIT
+  if changed < 0: ret GUI_FRAME_INVALID
+  let value = gui.typography.display(&candidate)
+  for i = 0; i < 64; i++:
+    if value[i] == 0 as char:
+      *editor = candidate
+      ret changed
+  ret GUI_FRAME_LIMIT
+
+unsafe fn edit(s:*GuiKit,serial:int,id:int,editor:*GuiTextEditor,text:str) -> int:
+  ret _input(s,serial,id,editor,text,false,0,0)
+
+// The host supplies a UTF-8 preedit and two UTF-16 offsets within it.
+// An empty composition with zero endpoints cancels without changing history.
+unsafe fn preedit_utf16(s:*GuiKit,serial:int,id:int,editor:*GuiTextEditor,text:str,anchor:int,caret:int) -> int:
+  ret _input(s,serial,id,editor,text,true,anchor,caret)

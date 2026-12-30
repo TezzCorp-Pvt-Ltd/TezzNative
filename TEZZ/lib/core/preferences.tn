@@ -1,0 +1,92 @@
+// One model owner. Providers exchange a copy of the packet, never a pointer
+// to live state. The revision is local metadata, not part of the wire bytes.
+enum PreferenceStatus:
+  PREF_INVALID = -22
+  PREF_MISSING = -2
+  PREF_STALE = -116
+  PREF_OVERFLOW = -75
+  PREF_FORMAT = -74
+
+struct PreferencePacket:
+  revision:int
+  bytes:[u8;264]
+
+class Preferences:
+  priv slots:[int;32]
+  priv present:int
+  priv serial:int
+  priv saved:int
+
+  fn revision(self:*Preferences) -> int:
+    ret self.serial
+
+  fn dirty(self:*Preferences) -> bool:
+    ret self.serial != self.saved
+
+  fn read(self:*Preferences, key:int) -> Result<int,int>:
+    if key < 0 || key >= len(self.slots): ret Err<int,int>(PREF_INVALID)
+    if (self.present & (1 << key)) == 0: ret Err<int,int>(PREF_MISSING)
+    ret Ok<int,int>(self.slots[key])
+
+  fn put(self:*Preferences, key:int, value:int) -> int:
+    if key < 0 || key >= len(self.slots): ret PREF_INVALID
+    let bit = 1 << key
+    if (self.present & bit) != 0 && self.slots[key] == value: ret 0
+    if self.serial == 9223372036854775807: ret PREF_OVERFLOW
+    self.slots[key] = value
+    self.present = self.present | bit
+    self.serial += 1
+    ret 0
+
+  fn remove(self:*Preferences, key:int) -> int:
+    if key < 0 || key >= len(self.slots): ret PREF_INVALID
+    let bit = 1 << key
+    if (self.present & bit) == 0: ret 0
+    if self.serial == 9223372036854775807: ret PREF_OVERFLOW
+    self.present = self.present ^ bit
+    self.slots[key] = 0
+    self.serial += 1
+    ret 0
+
+  // TP, format 1, reserved zero, little-endian presence mask and i64 values.
+  fn snapshot(self:*Preferences) -> PreferencePacket:
+    let packet = PreferencePacket{revision:self.serial}
+    packet.bytes[0] = 84 as u8
+    packet.bytes[1] = 80 as u8
+    packet.bytes[2] = 1 as u8
+    for i = 0; i < 4; i++:
+      packet.bytes[4+i] = ((self.present >> (8*i)) & 255) as u8
+    for k = 0; k < len(self.slots); k++:
+      for j = 0; j < 8; j++:
+        packet.bytes[8 + 8*k + j] = ((self.slots[k] >> (8*j)) & 255) as u8
+    ret packet
+
+  // Confirm only the current write. Failures and late completions must
+  // leave a newer edit dirty. Serialize writes in the backing provider.
+  fn acknowledge(self:*Preferences, revision:int, status:int) -> int:
+    if revision != self.serial: ret PREF_STALE
+    if status != 0: ret status
+    self.saved = self.serial
+    ret 0
+
+  // Pass the revision captured when requesting the read. Validate into
+  // fresh storage so truncated or inconsistent packets cannot partly apply.
+  fn restore(self:*Preferences, expected:int, packet:PreferencePacket, size:int) -> int:
+    if expected != self.serial: ret PREF_STALE
+    if self.serial == 9223372036854775807: ret PREF_OVERFLOW
+    if size != len(packet.bytes): ret PREF_FORMAT
+    if packet.bytes[0] != 84 || packet.bytes[1] != 80 || packet.bytes[2] != 1 || packet.bytes[3] != 0: ret PREF_FORMAT
+    let fresh = Preferences{}
+    for i = 0; i < 4; i++:
+      fresh.present = fresh.present | ((packet.bytes[4+i] as int) << (8*i))
+    for k = 0; k < len(self.slots); k++:
+      value:int = 0
+      for j = 0; j < 8; j++:
+        value = value | ((packet.bytes[8 + 8*k + j] as int) << (8*j))
+      if (fresh.present & (1 << k)) == 0 && value != 0: ret PREF_FORMAT
+      fresh.slots[k] = value
+    self.slots = fresh.slots
+    self.present = fresh.present
+    self.serial += 1
+    self.saved = self.serial
+    ret 0

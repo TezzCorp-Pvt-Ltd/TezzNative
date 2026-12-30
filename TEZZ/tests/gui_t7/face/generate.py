@@ -61,14 +61,15 @@ def kerning(sfnt):
     return "".join(packed(a, 2)+packed(b, 2)+packed(v+36, 1) for a,b,v in sorted(pairs))
 
 
-def bake(path, size, advances):
-    font = ImageFont.truetype(str(path), size, layout_engine=ImageFont.Layout.BASIC)
+def bake(path, size, advances, codes=CODES, *, x_bias=0):
+    font = ImageFont.truetype(path if hasattr(path, "read") else str(path), size, layout_engine=ImageFont.Layout.BASIC)
     baseline = (size - font.getbbox("H", anchor="ls")[1] + 1)//2
     info = [packed(size, 1), packed(baseline, 1)]
-    next_offset = 2 + len(CODES)*12
+    next_offset = 2 + len(codes)*12
     masks = {}
     missing = bytes(font.getmask(chr(0xffff),mode="L"))
-    for c, advance in zip(CODES, advances):
+    assert len(codes) == len(advances)
+    for c, advance in zip(codes, advances):
         mask, (x, y) = font.getmask2(chr(c), mode="L", anchor="ls")
         if bytes(mask) == missing:
             raise ValueError(f"missing U+{c:04X} in {path} at {size}")
@@ -81,7 +82,7 @@ def bake(path, size, advances):
             masks[data] = next_offset
             next_offset += len(data)
         info.extend((packed(masks[data], 3), packed(right-left, 2), packed(bottom-top, 2),
-                     packed(x+left+10, 1), packed(baseline+y+top+10, 2), packed(advance, 2)))
+                     packed(x+left+10+x_bias, 1), packed(baseline+y+top+10, 2), packed(advance, 2)))
     return "".join(info)+"".join(masks)
 
 

@@ -509,6 +509,13 @@ Every declared associated type must occur in a required signature, and all
 matching methods must agree on its concrete type. Associated types also
 work inside arrays, generic structs, and `Result<T, E>`.
 
+Use `type Item: Integer + Copy` when a consumer needs a copyable integer.
+Structural traits are valid bounds too. The compiler checks inferred values
+and explicit `TraitRef` arguments, including imported source templates.
+For a list with an integer key and identifiable row, see the
+[row source example](../TEZZ/tests/regression/generics/associated_bounds.tn).
+An associated type with no bounds retains its previous behavior.
+
 The compiler resolves projections when it specializes a generic. For a call
 whose only mention of `T` in the parameter types is through `T.Item`, pass
 the concrete type argument explicitly. Method calls use the concrete type's

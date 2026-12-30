@@ -1,0 +1,53 @@
+// Portable test for the failure and retry contract. No device or host imports.
+import "gui.frames"
+import "gui.tiles"
+import "gui.kitglass"
+import "gui.kitbatch"
+
+static let s:GuiTileSurface
+static let temp:GuiLiquidScratch
+static let cache:GuiKitBackdrop
+static let src:[u32;3192]
+static let dst:[u32;3193]
+static let expected:[u32;3192]
+static let calls:int
+static let style:GuiLiquid
+
+fn broken(input:*u32,count:int,output:*u32,capacity:int,params:*int,n:int) -> int:
+  unsafe:
+    if count != 3192 || capacity != count || n != 8: ret 0
+    if params[0] != 57 || params[1] != 56 || params[6] != 1 || params[7] != 128: ret 0
+    if gui.kitbatch.retry_glass(&cache) != GUI_FRAME_AGAIN: ret 0
+    if gui.kitbatch.refresh_glass(&cache,9,&s,&temp,57,56,input,count,output,capacity,style,GuiDamage{}) != GUI_FRAME_AGAIN: ret 0
+    calls += 1
+    output[0] = 0xffffffff
+    output[3191] = 0xffffffff
+  ret -1
+
+unsafe fn refresh(t:int,area:GuiDamage,p:*GuiGlassProvider,capacity:int) -> int:
+  ret gui.kitbatch.refresh_glass_with(&cache,t,&s,&temp,57,56,&src[0],3192,&dst[0],capacity,style,area,p)
+
+fn main() -> int:
+  unsafe:
+    let all = GuiDamage{w:57,h:56}
+    let p = GuiGlassProvider{render:broken,minimum_pixels:3192}
+    style = GuiLiquid{dark:true,tray:all,light_x:128}
+    dst[3192] = 123
+    if refresh(1,all,&p,3191) != GUI_FRAME_LIMIT || calls != 0: ret 1
+    if refresh(1,all,(&dst[0]) as *GuiGlassProvider,3192) != GUI_FRAME_INVALID: ret 2
+    if gui.kitbatch.prepare_glass(&s,&temp,57,56,&src[0],3192,&expected[0],3192,style) != 0: ret 3
+    if refresh(1,all,&p,3192) != 0 || calls != 1: ret 4
+    for i = 0; i < 3192; i++:
+      if dst[i] != expected[i]: ret 5
+    if refresh(2,all,&p,3192) != 0 || calls != 1: ret 6
+    if refresh(3,GuiDamage{},&p,3192) != 0: ret 7
+    let stats = gui.kitbatch.glass_stats(&cache)
+    if stats.accelerated != 0 || stats.fallback != 1 || !stats.suspended || stats.software != 2 || stats.reused != 1: ret 8
+    if gui.kitbatch.retry_glass(&cache) != 0 || refresh(3,all,&p,3192) != GUI_FRAME_STALE: ret 9
+    if refresh(4,GuiDamage{},&p,3192) != 0 || calls != 2: ret 10
+    style.economy = true
+    if gui.kitbatch.retry_glass(&cache) != 0 || refresh(5,all,&p,3192) != 0 || calls != 2: ret 11
+    style.economy = false
+    style.tray.w = 56
+    if refresh(6,all,&p,3192) != 0 || calls != 2 || dst[3192] != 123: ret 12
+  ret 0

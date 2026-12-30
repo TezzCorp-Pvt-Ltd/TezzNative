@@ -1,0 +1,96 @@
+// A two-tile, offscreen player strip. The same UI owner handles the
+// route, model, animation and provider feedback. No desktop is required.
+import "core.state"
+import "gui.frames"
+import "gui.scene"
+import "gui.ui"
+import "gui.kit"
+import "gui.tiles"
+import "gui.effects"
+import "gui.motion"
+import "gui.material"
+import "gui.render"
+
+// Keep the store's field and subscription tables off the guest stack.
+static let model:ReactiveStore
+static let tree:GuiUI
+static let kit:GuiKit
+static let tiles:GuiTileSurface
+static let renderer:GuiRender
+static let cache:GuiGlassCache
+static let pixels:[u32;4096]
+static let backdrop:[u32;4096]
+static let profile:GuiEffectsProfile
+
+// A reusable keyed component. Its text follows the active model field.
+@ui
+fn transport(s:*GuiScene,m:*ReactiveStore,key:int,field:int) -> int:
+  let state = gui.scene.read(s,m,field)
+  if result_is_err(state): ret result_error(state)
+  unsafe:
+    if result_value(state) != 0: ret gui.ui.button(&tree,key,"Stop",true,GuiUIMod{})
+    ret gui.ui.button(&tree,key,"Play",false,GuiUIMod{})
+
+@ui
+fn compose(s:*GuiScene,m:*ReactiveStore,serial:int,now:int) -> int:
+  unsafe:
+    let env = GuiUIEnv{width:128,height:32}
+    let rc = gui.scene.begin(s,m,&tree,serial,env)
+    if rc != 1: ret rc
+    if gui.ui.adaptive(&tree,1,64,2,GuiUIMod{}) != 0: ret -1
+    if gui.ui.label(&tree,2,"Audio",GuiUIMod{}) != 0: ret -2
+    if transport(s,m,3,0) != 0: ret -3
+    if gui.ui.end(&tree) != 0: ret -4
+    if gui.scene.submit(s,m,&tree,&kit,serial,now) != 0: ret -5
+    ret 1
+
+// Do one cooperative slice. A real provider measures elapsed microseconds
+// and calls render.observe before scheduling another slice.
+unsafe fn slice(g:int,serial:int,progress:int) -> int:
+  let material = gui.effects.choose(profile,gui.material.style(7,true,false,false,false))
+  let limit = gui.render.budget(&renderer,profile)
+  if limit < 1: ret -1
+  for i = 0; i < limit; i++:
+    let index = gui.tiles.next_tile(&tiles,g)
+    if index == -1: break
+    let token = gui.tiles.begin(&tiles,g,index,0x102030)
+    if token <= 0: ret -2
+    if gui.material.paint(&tiles,token,&cache,GuiDamage{w:128,h:32},material,&backdrop[0],512,sizeof(backdrop),1) <= 0: ret -3
+    if gui.render.controls(&renderer,&tiles,token,&kit,serial,gui.material.ink(material)) != 1: ret -4
+    if progress > 0:
+      if gui.tiles.fill(&tiles,token,GuiDamage{x:66,y:30,w:progress,h:1},0x50d9ff,255) < 0: ret -5
+    if gui.tiles.submit(&tiles,token,&pixels[0],512,sizeof(pixels),false) <= 0: ret -6
+  ret gui.tiles.pending(&tiles,g)
+
+@ui
+fn main() -> int:
+  owner:GuiScene
+  pulse:GuiMotion
+  unsafe:
+    if gui.effects.configure(&profile,60,false,true,false) != 0: ret 1
+    for i = 0; i < 4096; i++: backdrop[i] = (0x143050+i%128) as u32
+    let g = gui.tiles.configure(&tiles,128,32)
+    if g <= 0 || gui.kit.open(&kit,128,32,14) != 0: ret 2
+    if gui.scene.open(&owner,GuiPage{route:1}) != 0: ret 3
+    if compose(&owner,&model,1,10) != 1: ret 4
+    if gui.render.schedule(&renderer,&tiles,g,&tree,&kit,1) != 2: ret 5
+    if slice(g,1,0) != 1 || slice(g,1,0) != 0: ret 6
+    if gui.scene.presented(&owner,&tree,&kit,1,20,true) != 0: ret 7
+    if compose(&owner,&model,2,21) != 0: ret 8
+    if gui.kit.press(&kit,1,90,16) <= 0: ret 9
+    let cmd = gui.scene.command(&owner,&tree,1,gui.kit.release(&kit,1,90,16))
+    if cmd != 3: ret 10
+    if core.state.begin(&model,0) != 0 || core.state.write(&model,0,1) != 0 || core.state.commit(&model) != 1: ret 11
+    if gui.effects.target(profile,&pulse,60,30,200000) != 0 || gui.effects.sample(profile,&pulse,100030) != 1: ret 12
+    if compose(&owner,&model,2,100030) != 1: ret 13
+    if gui.render.schedule(&renderer,&tiles,g,&tree,&kit,2) != 1 || gui.tiles.next_tile(&tiles,g) != 1: ret 14
+    let first = pixels[16*128+30]
+    if slice(g,2,gui.motion.value(&pulse)) != 0 || pixels[16*128+30] != first || pixels[30*128+80] != 0x50d9ff: ret 15
+    if gui.scene.presented(&owner,&tree,&kit,2,100040,true) != 0: ret 16
+    if gui.effects.target(profile,&pulse,0,100030,200000) != 0 || gui.effects.sample(profile,&pulse,200030) != 1: ret 17
+    if gui.effects.delay(profile,&pulse) != 0 || gui.motion.value(&pulse) != 0: ret 18
+    if gui.tiles.invalidate(&tiles,g,GuiDamage{x:66,y:30,w:60,h:1}) != 1: ret 19
+    if slice(g,2,0) != 0 || pixels[30*128+80] == 0x50d9ff: ret 20
+    gui.material.clear(&cache)
+    if core.state.close(&model) != 0 || gui.tiles.close(&tiles,g) != 0: ret 21
+    ret gui.kit.close(&kit)

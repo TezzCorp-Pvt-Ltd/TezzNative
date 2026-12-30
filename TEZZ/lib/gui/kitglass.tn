@@ -1,0 +1,300 @@
+// TezzKit glass. No implicit desktop capture. The backdrop is an immutable
+// contiguous XRGB surface owned by the caller for one draw.
+import "gui.frames"
+import "gui.tiles"
+import "gui.viewport"
+import "gui.optics"
+import "gui.kit"
+
+struct GuiLiquid:
+  tray:GuiDamage
+  dark:bool
+  opaque:bool
+  contrast:bool
+  economy:bool
+  prepared:bool
+  light_x:int
+
+struct GuiLiquidScratch:
+  priv layer:[u32;4096]
+
+fn _clamp(v:int) -> int:
+  if v < 0: ret 0
+  if v > 256: ret 256
+  ret v
+
+fn _smooth(t:int) -> int:
+  if t <= 0: ret 0
+  if t >= 256: ret 256
+  ret (t*t*(768-2*t)+32768) >> 16
+
+// Normalized positions keep curves stable across preview sizes. A soft
+// leading edge and a narrow highlight sit over the body of each fold.
+fn _fold(base:int,d:int,rim:int,body:int,low:int,depth:int,shine:int) -> int:
+  if d <= -112: ret base
+  if d < -8:
+    let glow = _smooth((d+112)*2)
+    ret gui.optics._mix(base,rim,glow*shine/1024)
+  let t = _clamp(d*256/depth)
+  let wash = gui.optics._mix(body,low,_smooth(t))
+  let spec = _smooth(256-d*2)
+  let color = gui.optics._mix(wash,rim,spec*shine/256)
+  if d >= 12: ret color
+  let under = gui.optics._mix(base,rim,shine*59/256)
+  ret gui.optics._mix(under,color,_smooth((d+8)*13))
+
+// Immutable artwork for TezzKit samples. Compute the geometry once per
+// column. The short crossfades avoid stair steps at the glass boundary.
+unsafe fn aurora(dst:*u32,count:int,width:int,height:int) -> int:
+  if dst == 0 || width < 1 || height < 1 || width > 8192 || height > 8192 || (dst as int)%4 != 0: ret GUI_FRAME_INVALID
+  if count < width*height: ret GUI_FRAME_LIMIT
+  for x = 0; x < width; x++:
+    let u = (2*x+1)*2048/width
+    let warm = _smooth((u-1330)/9)
+    let sky = gui.optics._mix(0x101550,0x4d298a,warm)
+    let sun = gui.optics._mix(0x8055e8,0xffb59d,warm)
+    let edge = gui.optics._mix(0xc1acff,0xffecd6,warm)
+    let bloom = gui.optics._mix(0x7358eb,0xfc659b,warm)
+    let silk = gui.optics._mix(0x553ad0,0x84dcff,_smooth((u-220)/13))
+    let pool = gui.optics._mix(0x00bdec,0x4e4bda,_smooth((u-1400)/10))
+    let deep = gui.optics._mix(0x123896,0x27125c,_smooth(u/11))
+    let rise = 440+(u-3460)*(u-3460)/6010
+    let petal = 580+(u-650)*(u-650)/2900
+    let crest = 3050-u*3/4+(u-2300)*(u-2300)/5800
+    let twist = crest+32+(u-2750)*(u-2750)/5700
+    let wave = 2040+(u-3220)*(u-3220)/3460
+    let near = 3110+u/5+(u-990)*(u-990)/5800
+    for y = 0; y < height; y++:
+      let v = (2*y+1)*2048/height
+      color:int = deep
+      if v < wave+12 && v < near+12:
+        if v < crest+12:
+          color = gui.optics._mix(sky,sun,_smooth((v-rise+1024)/5))
+          color = _fold(color,v-rise,edge,bloom,0x38219e,1520,168)
+          color = _fold(color,v-petal,edge,bloom,0x281562,1640,222)
+        color = _fold(color,v-crest,0xe0fbff,silk,0x3422ad,1300,236)
+        color = _fold(color,v-twist,0xbbecff,0x6350da,0x201675,1240,128)
+      if v < near+12:
+        color = _fold(color,v-wave,0xbdfaff,pool,deep,1700,213)
+      color = _fold(color,v-near,0x95f7ff,0x206fe4,0x161450,1480,154)
+      dst[y*width+x] = color as u32
+  ret 0
+
+// Select one foreground for the entire control group. Never flip per tile.
+// A small dead band keeps the prior choice on nearly neutral backdrops.
+unsafe fn adapt(src:*u32,count:int,w:int,h:int,style:GuiLiquid) -> GuiLiquid:
+  if style.opaque || style.contrast || src == 0: ret style
+  let b = style.tray
+  if w < 1 || h < 1 || w > 8192 || h > 8192 || count < w*h || (src as int)%4 != 0: ret style
+  if b.x < 0 || b.y < 0 || b.w < 1 || b.h < 1 || b.w > w-b.x || b.h > h-b.y: ret style
+  sum:int = 0
+  for j = 1; j < 8; j += 2:
+    for i = 1; i < 8; i += 2:
+      let p = src[(b.y+b.h*j/8)*w+b.x+b.w*i/8] as int
+      sum += ((p >> 16) & 255)*54+((p >> 8) & 255)*183+(p & 255)*19
+  if sum < 126*4096: style.dark = true
+  if sum > 153*4096: style.dark = false
+  ret style
+
+fn ink(style:GuiLiquid) -> int:
+  if style.dark: ret 0xffffff
+  if style.contrast: ret 0
+  ret 0x101736
+
+// Along a straight edge the optical pass has already resolved 100%
+// coverage. Its normal is axial, so only the outgoing ray and the two
+// highlights remain. This pass never samples its own destination.
+unsafe fn _straight(src:*u32,dst:*u32,w:int,h:int,light_x:int,top:bool,bottom:bool,right:bool):
+  let horizontal = top || bottom
+  length:int = h
+  if horizontal: length = w
+  for d = 0; d < 5; d++:
+    let depth = d*16+8
+    let glint = 256-depth*3
+    let border = _clamp(368-depth*15)
+    let sample = gui.optics._max(0,d-glint*7/256)
+    for j = 28; j < length-28; j++:
+      x:int = d
+      y:int = j
+      ray:int = y*w+sample
+      if horizontal:
+        x = j
+        y = d
+        ray = sample*w+x
+        if bottom:
+          y = h-1-d
+          ray = (h-1-sample)*w+x
+      else if right:
+        x = w-1-d
+        ray = y*w+w-1-sample
+      let tx = x*256/w
+      let t = y*256/h
+      let spot = tx-light_x+t/4
+      let bounce = tx+light_x-267
+      let light = _smooth(256-spot*spot/24)
+      let reflected = _smooth(256-bounce*bounce/16)
+      let shine = (light*(256-t)+reflected*t)/256
+      let hue = gui.optics._mix(0xe6faff,0x91dfff,t)
+      let i = y*w+x
+      let c = gui.optics._mix(dst[i] as int,src[ray] as int,glint*3/8)
+      let tint = gui.optics._mix(c,hue,glint*(28+shine/4)/256)
+      dst[i] = gui.optics._mix(tint,0xffffff,border*(36+shine/2)/256) as u32
+
+// Refracted boundary, specular edge and press response share the same
+// rounded silhouette. Use the active tile only. No outer shadow.
+unsafe fn _pane(s:*GuiTileSurface,token:int,temp:*GuiLiquidScratch,src:*u32,style:GuiLiquid,b:GuiDamage,radius:int,control:bool,flags:int) -> int:
+  let info = gui.tiles.info(s,token)
+  let rect = gui.tiles._intersect(info.clip,b)
+  if rect.w == 0 || rect.h == 0: ret 0
+  let solid = style.opaque || style.contrast || src == 0
+  let primary = (flags & (KIT_PRIMARY | KIT_SELECTED | KIT_CHECKED)) != 0
+  let inside = control && b.x >= style.tray.x && b.y >= style.tray.y && b.x+b.w <= style.tray.x+style.tray.w && b.y+b.h <= style.tray.y+style.tray.h
+  let lens = GuiLens{radius:radius,dark:style.dark,solid:solid,contrast:style.contrast}
+  if !solid && !style.economy:
+    lens.blur = 7
+    lens.bend = 6
+  // Primary fills replace every sample. Nested controls use the pane
+  // already present in the tile and a single reflection along the rim.
+  if primary || inside: lens.solid = true
+  let box = GuiPixelBox{x:b.x,y:b.y,w:b.w,h:b.h}
+  let region = GuiPixelBox{x:rect.x,y:rect.y,w:rect.w,h:rect.h}
+  // A control with a uniform backing needs only its coverage mask. Compute
+  // that mask with the rim in one pass instead of rasterizing two lenses.
+  let flat = control && lens.solid
+  if !flat: gui.optics.raster(src,info.width,info.width,info.height,&temp.layer[0],rect.w,box,region,lens,true)
+  let focus = (flags & KIT_FOCUS) != 0
+  let pressed = (flags & KIT_PRESSED) != 0
+  let disabled = (flags & KIT_DISABLED) != 0
+  if control || !solid:
+    let r = gui.optics._min(radius*16,gui.optics._min(b.w,b.h)*8)
+    let edge = ink(style)
+    let panel = (flags & KIT_PANEL) != 0
+    let translucent = inside && !solid && !primary && !panel
+    for y = rect.y; y < rect.y+rect.h; y++:
+      let dy = gui.optics._min(y-b.y,b.y+b.h-1-y)*16+8
+      let t = (y-b.y)*256/b.h
+      let row = (y-rect.y)*rect.w
+      sheen:int = 0
+      if translucent: sheen = 26+_smooth(240-t*2)/6+_smooth(t*4-750)/12
+      main:int = 0xeef8ff
+      if flat:
+        if primary:
+          if style.dark: main = gui.optics._mix(0xffffff,0xa4e4ff,_smooth(t)*3/4)
+          else: main = gui.optics._mix(0x1568ef,0x172eae,_smooth(t))
+        else if inside && !solid:
+          if panel:
+            if style.dark: main = 0x242641
+            else: main = 0xf4f8ff
+        else if style.dark: main = gui.optics._mix(0x081425,0xeffaff,65-t/10)
+        else: main = gui.optics._mix(0xf4f9ff,0xffffff,92-t/6)
+        if pressed: main = gui.optics._mix(main,0x19319b,46)
+        if disabled: main = gui.optics._mix(main,0x8994ac,95)
+        if style.contrast:
+          main = 0xffffff-edge
+          if primary: main = edge
+      // Outside the corner arcs, pixels deeper than the strongest rim
+      // share a single value across the row. Clip the run to this tile.
+      inset:int = 5
+      if solid: inset = 2
+      if dy < r: inset = gui.optics._max(inset,(r+7)/16)
+      let start = gui.optics._max(rect.x,b.x+inset)
+      let end = gui.optics._min(rect.x+rect.w,b.x+b.w-inset)
+      let span = ((!control && !solid) || (flat && !translucent)) && (dy >= 86 || (solid && dy >= 36)) && start < end
+      x:int = rect.x
+      while x < rect.x+rect.w:
+        if span && x == start:
+          // A tray already has fully covered ARGB from the optics pass.
+          if !control:
+            x = end
+            continue
+          let packed = (0xff000000 | main) as u32
+          let offset = row+x-rect.x
+          for j = offset; j < offset+end-start; j++: temp.layer[j] = packed
+          x = end
+          continue
+        let idx = row+x-rect.x
+        dx:int = x-b.x
+        if dx*2 >= b.w: dx = b.w-1-dx
+        dx = dx*16+8
+        depth:int = dy
+        if dx < dy: depth = dx
+        if dx < r && dy < r:
+          let square = (r-dx)*(r-dx)+(r-dy)*(r-dy)
+          if square >= (r+8)*(r+8): depth = -8
+          else if solid && r >= 36 && square < (r-35)*(r-35): depth = 36
+          else: depth = r-gui.optics._distance(r-dx,r-dy)
+        if depth <= -8:
+          temp.layer[idx] = 0
+          x += 1
+          continue
+        color:int = main
+        if !flat: color = (temp.layer[idx] as int) & 0xffffff
+        coverage:int = 255
+        if depth < 8: coverage = (depth+8)*16
+        alpha:int = coverage
+        if translucent:
+          // Shallow reflection on the upper cap, transparent waist,
+          // and a faint return along the lower lip.
+          alpha = alpha*sheen/256
+          if !style.dark: alpha = alpha*2
+          if pressed: alpha = gui.optics._min(255,alpha*2)
+        if control && !flat:
+          if style.dark: color = gui.optics._mix(color,0xeffaff,65-t/10)
+          else: color = gui.optics._mix(color,0xffffff,92-t/6)
+          if pressed: color = gui.optics._mix(color,0x19319b,46)
+          if disabled: color = gui.optics._mix(color,0x8994ac,95)
+        if !solid && depth < 86:
+          let tx = (x-b.x)*256/b.w
+          let spot = tx-style.light_x+t/4
+          let bounce = tx+style.light_x-267
+          let light = _smooth(256-spot*spot/24)
+          let reflected = _smooth(256-bounce*bounce/16)
+          let shine = (light*(256-t)+reflected*t)/256
+          let glint = _clamp(256-depth*3)
+          let border = _clamp(368-depth*15)
+          let hue = gui.optics._mix(0xe6faff,0x91dfff,t)
+          if !style.economy && !primary && !panel && !inside:
+            // A second, outward-looking ray picks up the colour on the
+            // opposite side of the boundary. Bound it to the cached halo.
+            let reach = glint*7/256
+            nx:int = 0
+            ny:int = 0
+            if dx < r && dy < r && depth < r:
+              nx = (r-dx)*reach/(r-depth)
+              ny = (r-dy)*reach/(r-depth)
+            else if dx < dy: nx = reach
+            else: ny = reach
+            if tx < 128: nx = 0-nx
+            if t < 128: ny = 0-ny
+            let sx = gui.optics._max(0,gui.optics._min(info.width-1,x+nx))
+            let sy = gui.optics._max(0,gui.optics._min(info.height-1,y+ny))
+            let ray = src[sy*info.width+sx] as int
+            color = gui.optics._mix(color,ray,glint*3/8)
+          if !primary:
+            color = gui.optics._mix(color,hue,glint*(28+shine/4)/256)
+            if translucent: alpha = alpha+(coverage-alpha)*glint/660
+          color = gui.optics._mix(color,0xffffff,border*(36+shine/2)/256)
+          if translucent: alpha = alpha+(coverage-alpha)*border*(32+shine/2)/65536
+        if control && depth < 20 && (style.opaque || style.contrast): color = edge
+        if focus && depth < 36 && !disabled:
+          alpha = coverage
+          if style.contrast: color = 0xffffff-color
+          else if style.dark: color = 0x9adfff
+          else: color = 0x102d8c
+        temp.layer[idx] = ((alpha << 24) | color) as u32
+        x += 1
+  if gui.tiles.layer(s,token,rect,&temp.layer[0],rect.w*rect.h) < 0: ret GUI_FRAME_INVALID
+  ret 0
+
+unsafe fn _background(s:*GuiTileSurface,token:int,temp:*GuiLiquidScratch,src:*u32,style:GuiLiquid) -> int:
+  let info = gui.tiles.info(s,token)
+  if info.generation == 0: ret GUI_FRAME_STALE
+  if src != 0 && !style.opaque && !style.contrast:
+    let b = style.tray
+    let r = info.tile
+    if !style.prepared && !style.economy && info.clip.w == 64 && info.clip.h == 64 && r.x >= b.x+28 && r.y >= b.y+28 && r.x+r.w <= b.x+b.w-28 && r.y+r.h <= b.y+b.h-28:
+      gui.optics._interior(src,info.width,&temp.layer[0],64,b.y,b.h,r.x,r.y,style.dark)
+      ret gui.tiles._resolved(s,token,&temp.layer[0])
+    if gui.tiles.backdrop(s,token,src,info.width*info.height) < 0: ret GUI_FRAME_INVALID
+    if style.prepared: ret 0
+  ret _pane(s,token,temp,src,style,style.tray,28,false,0)

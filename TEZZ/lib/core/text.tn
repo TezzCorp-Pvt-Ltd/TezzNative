@@ -40,6 +40,45 @@ fn clusters(text:CoreText) -> int:
     count += 1
   ret count
 
+// All offsets name the same extended grapheme boundary. The end of the
+// span is valid. Positions inside a cluster are rejected, even when they
+// fall between two scalars or between UTF-16 code units in a surrogate.
+struct CoreTextPosition:
+  cluster:int
+  bytes:int
+  utf16:int
+
+fn _position(text:CoreText, offset:int, unit:int) -> CoreTextPosition:
+  let invalid = CoreTextPosition{cluster:-1,bytes:-1,utf16:-1}
+  if text.data == 0 || offset < 0 || offset > text.bytes || unit < 0 || unit > 2: ret invalid
+  let pos = CoreTextPosition{}
+  while true:
+    current:int = pos.cluster
+    if unit == 1: current = pos.bytes
+    if unit == 2: current = pos.utf16
+    if current == offset: ret pos
+    if current > offset || pos.bytes == text.bytes: ret invalid
+    let end = str.grapheme.next(text.data, text.bytes, pos.bytes)
+    if end <= pos.bytes: ret invalid
+    // next() validated every scalar through end. Count its leading byte
+    // once for a BMP scalar and twice for a supplementary scalar.
+    while pos.bytes < end:
+      let c = text.data[pos.bytes] as u8 as int
+      if c < 128 || c >= 192: pos.utf16 += 1
+      if c >= 240: pos.utf16 += 1
+      pos.bytes += 1
+    pos.cluster += 1
+  ret invalid
+
+fn position(text:CoreText, cluster:int) -> CoreTextPosition:
+  ret _position(text, cluster, 0)
+
+fn from_bytes(text:CoreText, offset:int) -> CoreTextPosition:
+  ret _position(text, offset, 1)
+
+fn from_utf16(text:CoreText, offset:int) -> CoreTextPosition:
+  ret _position(text, offset, 2)
+
 // Half-open range of extended grapheme clusters. Never add indices to the
 // pointer until the entire requested range has been checked.
 fn slice(text:CoreText, first:int, last:int) -> CoreText:

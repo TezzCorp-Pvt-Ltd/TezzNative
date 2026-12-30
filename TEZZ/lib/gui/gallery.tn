@@ -1,0 +1,205 @@
+// Shared display-list and input owner for the hosted and portable examples.
+// A gallery is single-use, zero-initialized, and belongs off the guest stack.
+import "gui.frames"
+import "gui.kit"
+import "gui.typography"
+import "gui.choices"
+import "gui.actions"
+
+struct GuiGallery:
+  view:GuiKit
+  editor:GuiTextEditor
+  folders:GuiChoices
+  format:GuiChoices
+  job:GuiOperation
+  width:int
+  page:int
+  row:int
+  track:int
+  playing:bool
+  modal:bool
+  notice:bool
+  priv focus:int
+  priv opened:bool
+
+@ui
+fn open(s:*GuiGallery,width:int) -> int:
+  unsafe:
+    if s == 0 || s.opened || width < 312 || width > 8192: ret GUI_FRAME_INVALID
+    if gui.kit.open(&s.view,width,272,14) != 0: ret GUI_FRAME_INVALID
+    s.width = width
+    s.opened = true
+    s.page = 1
+    s.notice = true
+    s.focus = 10
+    if gui.choices.add(&s.folders,1,0,"Library",true,true) != 0: ret -1
+    if gui.choices.add(&s.folders,2,1,"Music",true,false) != 0: ret -1
+    if gui.choices.add(&s.folders,3,1,"Offline",false,false) != 0: ret -1
+    if gui.choices.add(&s.folders,4,1,"Photos",true,false) != 0: ret -1
+    if gui.choices.add(&s.folders,5,1,"Videos",true,false) != 0: ret -1
+    if gui.choices.add(&s.folders,6,0,"Downloads",true,false) != 0: ret -1
+    if gui.choices.add(&s.format,1,0,"WAV",true,false) != 0: ret -1
+    if gui.choices.add(&s.format,2,0,"FLAC",true,false) != 0: ret -1
+    if gui.actions.start(&s.job,100) != 1: ret -1
+    ret gui.actions.advance(&s.job,1,42)
+
+fn _row(width:int,y:int,h:int) -> GuiDamage:
+  ret GuiDamage{x:16,y:y,w:width-32,h:h}
+
+fn _col(width:int,y:int,n:int,i:int) -> GuiDamage:
+  ret result_value(gui.kit.column(_row(width,y,32),n,8,i))
+
+unsafe fn _files(s:*GuiGallery,v:*GuiKit,t:int) -> int:
+  let w = s.width
+  if gui.kit.control(v,t,9,GUI_FRAME_LABEL,GuiDamage{x:16,y:60,w:52,h:32},"Name","Name",0) != 0: ret -1
+  if gui.kit.field(v,t,10,GuiDamage{x:76,y:60,w:w-92,h:32},&s.editor,"Playlist name",true) != 0: ret -1
+  let grid = result_value(gui.kit.rows(11,_row(w,104,96),3,0,32,2,8))
+  for i = 0; i < 3; i++:
+    name:str = "River"
+    time:str = "3 min"
+    if i == 1:
+      name = "Harbor"
+      time = "4 min"
+    if i == 2:
+      name = "Sky"
+      time = "2 min"
+    if gui.kit.cell(v,t,11+i*2,grid,i,0,i+1,name,name,s.row == i+1,true) != 0: ret -1
+    if gui.kit.cell(v,t,12+i*2,grid,i,1,i+1,time,time,s.row == i+1,true) != 0: ret -1
+  if gui.kit.button(v,t,17,_row(w,220,36),"Clear name",false,true) != 0: ret -1
+  if s.modal:
+    if gui.kit.popup(v,t,18,_row(w,96,112),"Clear playlist name?",true,20) != 0: ret -1
+    let buttons = GuiDamage{x:28,y:156,w:w-56,h:36}
+    if gui.kit.button(v,t,19,result_value(gui.kit.column(buttons,2,8,0)),"Clear",false,true) != 0: ret -1
+    if gui.kit.button(v,t,20,result_value(gui.kit.column(buttons,2,8,1)),"Cancel",true,true) != 0: ret -1
+  ret 0
+
+unsafe fn _options(s:*GuiGallery,v:*GuiKit,t:int) -> int:
+  let w = s.width
+  if gui.choices.draw(&s.folders,v,t,30,_row(w,60,112),28) != 0: ret -1
+  ret gui.choices.draw(&s.format,v,t,40,_row(w,188,68),34)
+
+unsafe fn _activity(s:*GuiGallery,v:*GuiKit,t:int) -> int:
+  let w = s.width
+  if gui.actions.transfer(v,t,50,_row(w,60,72),&s.job) != 0: ret -1
+  let busy = s.job.phase == OP_RUNNING
+  if gui.kit.button(v,t,53,_col(w,140,2,0),"Conflict",false,busy) != 0: ret -1
+  if gui.kit.button(v,t,54,_col(w,140,2,1),"Fail",false,busy) != 0: ret -1
+  if gui.actions.media(v,t,60,_row(w,184,32),s.playing,true) != 0: ret -1
+  if !s.notice: ret 0
+  name:str = "River"
+  if s.track == 1: name = "Harbor"
+  if s.track == 2: name = "Sky"
+  ret gui.actions.notice(v,t,70,_row(w,224,32),name)
+
+// Returns the item count. Present or discard before dispatching further input.
+@ui
+fn compose(s:*GuiGallery,t:int,now:int) -> int:
+  unsafe:
+    if s == 0 || !s.opened: ret GUI_FRAME_INVALID
+    let v = &s.view
+    let w = s.width
+    n:int = 11
+    if s.page == 1:
+      n += 1
+      if s.modal: n += 3
+    if s.page == 2: n = 3+gui.choices.count(&s.folders,4)+gui.choices.count(&s.format,2)
+    if s.page == 3 && s.notice: n += 2
+    let rc = gui.kit.begin(v,t,n,now)
+    if rc != 0: ret rc
+    if s.focus > 0 && gui.kit.request_focus(v,t,s.focus) != 0:
+      gui.kit.cancel(v,t)
+      ret GUI_FRAME_INVALID
+    if gui.kit.button(v,t,1,_col(w,16,3,0),"Playlist",s.page == 1,true) != 0: ret -1
+    if gui.kit.button(v,t,2,_col(w,16,3,1),"Library",s.page == 2,true) != 0: ret -1
+    if gui.kit.button(v,t,3,_col(w,16,3,2),"Activity",s.page == 3,true) != 0: ret -1
+    if s.page == 1 && _files(s,v,t) != 0: ret -1
+    if s.page == 2 && _options(s,v,t) != 0: ret -1
+    if s.page == 3 && _activity(s,v,t) != 0: ret -1
+    let submit = gui.kit.submit(v,t,now)
+    if submit != 0: ret submit
+    ret n
+
+@ui
+fn presented(s:*GuiGallery,t:int,now:int,ok:bool) -> int:
+  unsafe:
+    if s == 0: ret GUI_FRAME_INVALID
+    let rc = gui.kit.presented(&s.view,t,now,ok)
+    if rc == 0 && ok: s.focus = 0
+    ret rc
+
+@ui
+fn invoke(s:*GuiGallery,t:int,id:int) -> int:
+  unsafe:
+    if s == 0: ret GUI_FRAME_INVALID
+    let v = &s.view
+    let target = gui.kit.target(v,t,id)
+    if result_is_err(target): ret result_error(target)
+    if id <= 3:
+      s.page = id
+      s.focus = id
+    else if id >= 11 && id <= 16: s.row = result_value(target).key
+    else if id == 17:
+      s.modal = true
+      s.focus = 20
+    else if id == 19 || id == 20:
+      if id == 19: s.editor = GuiTextEditor{}
+      s.modal = false
+      s.focus = 17
+    else if id >= 30 && id <= 33: ret gui.choices.activate(&s.folders,v,t,id)
+    else if id >= 40 && id <= 41: ret gui.choices.activate(&s.format,v,t,id)
+    else if id == 51 || id == 52:
+      let result = gui.actions.dispatch(&s.job,v,t,50,id)
+      if result != 0: ret result
+      s.focus = 51
+    else if id == 53 || id == 54:
+      if id == 53: gui.actions.conflict(&s.job,s.job.generation)
+      else: gui.actions.fail(&s.job,s.job.generation)
+      s.focus = 52
+    else if id >= 60 && id <= 62:
+      if id == 61: s.playing = !s.playing
+      else: s.track = (s.track+id-61+3)%3
+      s.notice = true
+    else if id == 71:
+      s.notice = false
+      s.focus = 61
+    ret id
+
+// Desktop virtual-key codes. Text commits use kit.edit separately.
+@ui
+fn key(s:*GuiGallery,t:int,code:int,shift:bool) -> int:
+  unsafe:
+    if s == 0: ret GUI_FRAME_INVALID
+    let v = &s.view
+    let id = gui.kit.focused(v,t)
+    if id < 0: ret id
+    if code == 9: ret gui.kit.tab(v,t,shift)
+    if code == 13 && id > 0: ret invoke(s,t,gui.kit.activate(v,t))
+    if code == 27 && s.modal: ret invoke(s,t,gui.kit.escape(v,t))
+    if id == 10:
+      if code == 8 || code == 46: ret gui.typography.erase(&s.editor,code == 8)
+      if code == 37 || code == 39:
+        let next = s.editor.caret+code-38
+        if shift: ret gui.typography.select(&s.editor,s.editor.anchor,next)
+        ret gui.typography.select(&s.editor,next,next)
+    if code < 35 || code > 40: ret 0
+    if id >= 11 && id <= 16 && code >= 37: ret gui.kit.arrow(v,t,code == 37 || code == 39,code >= 39)
+    if id < 30 || id > 41: ret 0
+    let target = gui.kit.target(v,t,id)
+    if result_is_err(target): ret result_error(target)
+    command:int = CHOICE_UP
+    if code == 35: command = CHOICE_END
+    if code == 36: command = CHOICE_HOME
+    if code == 37: command = CHOICE_LEFT
+    if code == 39: command = CHOICE_RIGHT
+    if code == 40: command = CHOICE_DOWN
+    choices:*GuiChoices = &s.folders
+    slots:int = 4
+    base:int = 30
+    if id >= 40:
+      choices = &s.format
+      slots = 2
+      base = 40
+    let moved = gui.choices.move(choices,result_value(target).key,command,slots)
+    if moved <= 0: ret moved
+    s.focus = gui.choices.focus_id(choices,base,slots)
+    ret s.focus

@@ -5,6 +5,12 @@ Use Windows with x64 execution support, Python 3, Clang, LLD and WSL with
 requires Clang's Windows SDK environment and WSL's `x86_64-linux-gnu-gcc`.
 Run from the repository root with fresh output paths.
 
+The default suite includes annotated borrow acceptance and rejection,
+preference packet round trips and the graphics tile lifecycle and path
+fixtures. Use `--case parameter_borrow`, `--case preferences`,
+`--case graphics_tiles` or `--case graphics_tiles_path` with `--full` to
+exercise a single positive example across the optimization matrix.
+
 ```powershell
 python TEZZ/tests/abi_t2/run.py --tezzc build/t2/ms/TEZZC/tezzc.exe --out build/t2-diff-gate --full --c-abi
 python TEZZ/tests/abi_t2/format.py --tezzc build/t2/ms/TEZZC/tezzc.exe --out build/t2-diff-format
@@ -20,6 +26,19 @@ backend-only and combined optimization. The compiler cache is disabled.
   outcomes. Its old TEZX rejections document the original gaps. A T2 pass
   requires the same portable outcome on all three targets, including the
   compiler diagnostics for invalid programs.
+- The L1 associated type fixtures under `regression/generics/associated_bounds*`
+  exercise generic and runtime dispatch, forward layout, source packages
+  and constraint failures. Run `--case associated_bounds` for the integer
+  row-key example alone. Each negative fixture must reject before emission
+  and match its expected diagnostic on all three targets.
+- The `trait_defaults*` cases cover local and imported default methods,
+  explicit overrides, inheritance and ambiguity. The ownership cases cover
+  moves and suspension during a pending array access. `pending_snapshot`
+  checks that copying the value first still executes and drops each owner
+  once. The `value_history*` cases check the portable history container.
+- `stride_mul` tests signed and unsigned products, wraparound, side effects
+  and the immediate multiplier boundaries. Pair it with the
+  [backend measurements](../optimizer_t1/README.md).
 - The packet probe appends `packet_main.tn` to the record definitions and
   transformations from [the C ABI example](../../../docs/C_ABI.md). The
   optional C bridge runs the example's C caller on Windows and Linux.

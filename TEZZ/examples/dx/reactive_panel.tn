@@ -1,0 +1,59 @@
+// A switch controls a derived button state. Bind to stable control IDs.
+// The UI owner acknowledges a change only after presentation.
+import "core.state"
+import "gui.kit"
+import "gui.frames"
+import "gui.kitpaint"
+import "gui.multiscript"
+import "gui.tiles"
+
+static let view:GuiKit
+static let surface:GuiTileSurface
+static let paint:[GuiKitPaint;2]
+static let pixels:[u32;8192]
+
+@ui
+fn draw(model:*ReactiveStore,serial:int) -> int:
+  unsafe:
+    let enabled = result_value(core.state.read(model,0)) != 0
+    let ready = result_value(core.state.read(model,2)) != 0
+    if gui.kit.begin(&view,serial,2,serial) != 0: ret 1
+    if gui.kit.toggle(&view,serial,1,GuiDamage{x:0,y:0,w:120,h:32},"Enable",enabled,true) != 0: ret 2
+    if gui.kit.button(&view,serial,2,GuiDamage{x:128,y:0,w:128,h:32},"Play",true,ready) != 0: ret 3
+    if gui.kit.submit(&view,serial,serial) != 0: ret 4
+    for i = 0; i < 2; i++:
+      if gui.kitpaint.prepare(&paint[i],&view,serial,i,"ui",gui.multiscript.provide,0 as *char) != 0: ret 5
+    let generation = gui.tiles.configure(&surface,256,32)
+    if generation <= 0: ret 6
+    for j = 0; j < 4; j++:
+      let token = gui.tiles.begin(&surface,generation,j,0x112235)
+      if token <= 0: ret 7
+      for k = 0; k < 2; k++:
+        if gui.kitpaint.paint(&paint[k],serial,&surface,token) != 0: ret 8
+      if gui.tiles.submit(&surface,token,&pixels[0],1024,sizeof(pixels),false) <= 0: ret 9
+    if gui.tiles.close(&surface,generation) != 0: ret 10
+    ret gui.kit.presented(&view,serial,serial,true)
+
+@ui
+fn main() -> int:
+  model:ReactiveStore
+  unsafe:
+    if gui.kit.open(&view,256,32,14) != 0: ret 11
+    if core.state.begin(&model,0) != 0 || core.state.write(&model,1,1) != 0: ret 12
+    if core.state.bind(&model,2,STATE_BOTH,0,1) != 0 || core.state.commit(&model) != 2: ret 13
+    let ticket = core.state.subscribe(&model,2,core.state.field(2))
+    if ticket <= 0: ret 14
+    let initial = draw(&model,1)
+    if initial != 0: ret initial
+    if gui.kit.press(&view,1,150,14) != 0: ret 15
+    if gui.kit.press(&view,1,20,14) != 1 || gui.kit.release(&view,1,20,14) != 1: ret 16
+    if core.state.begin(&model,1) != 0 || core.state.write(&model,0,1) != 0: ret 17
+    if core.state.commit(&model) != 5: ret 18
+    let event = result_value(core.state.poll(&model))
+    if event.ticket != ticket || event.control != 2: ret 19
+    let status = draw(&model,event.revision)
+    if core.state.finish(&model,event,status == 0) != 0: ret 20
+    if status != 0: ret status
+    if gui.kit.press(&view,2,150,14) != 2 || gui.kit.release(&view,2,150,14) != 2: ret 21
+    if core.state.unsubscribe(&model,ticket) != 0 || core.state.close(&model) != 0: ret 22
+    ret gui.kit.close(&view)

@@ -1,0 +1,303 @@
+// Bounded provider for small panels. Each caption is shaped once per frame.
+// Caller supplies N scratch records, a tile surface and a complete XRGB buffer.
+import "gui.frames"
+import "gui.kit"
+import "gui.kitpaint"
+import "gui.kitglass"
+import "gui.multiscript"
+import "gui.tiles"
+import "gui.viewport"
+import "gui.optics"
+
+unsafe fn draw(v:*GuiKit,t:int,n:int,items:*GuiKitPaint,slots:int,s:*GuiTileSurface,width:int,height:int,dst:*u32,pitch:int,bytes:int) -> int:
+  ret _batch(v,t,n,items,slots,s,width,height,dst,pitch,bytes,0 as *GuiLiquidScratch,0 as *u32,0,GuiLiquid{},GuiDamage{w:width,h:height},0 as *GuiScriptFallback)
+
+fn _touches(a:int,na:int,b:int,nb:int) -> bool:
+  if a <= b: ret b-a < na
+  ret a-b < nb
+
+// An owner keeps one zero-initialized record per pair of backing buffers.
+// Addresses are compared for identity only and are never dereferenced later.
+// Reset the record before replacing a buffer at the same address.
+struct GuiKitBackdrop:
+  priv serial:int
+  priv source:int
+  priv target:int
+  priv width:int
+  priv height:int
+  priv style:GuiLiquid
+  priv changed:GuiDamage
+  priv valid:bool
+  priv busy:bool
+  priv stats:GuiGlassStats
+
+struct GuiGlassStats:
+  accelerated:int
+  fallback:int
+  software:int
+  reused:int
+  suspended:bool
+
+// The provider is borrowed for one call. Return 1 only after every XRGB
+// pixel is ready. Neither buffer nor the parameter array may be retained.
+struct GuiGlassProvider:
+  render:fn(*u32,int,*u32,int,*int,int)->int
+  // Zero uses the default crossover. A measured provider can override it.
+  minimum_pixels:int
+
+unsafe fn glass_stats(cache:*GuiKitBackdrop) -> GuiGlassStats:
+  if cache == 0: ret GuiGlassStats{}
+  ret cache.stats
+
+// Explicit recovery after replacing the device. Keep the last serial so
+// replies from an older scene remain stale even during a device reset.
+unsafe fn retry_glass(cache:*GuiKitBackdrop) -> int:
+  if cache == 0: ret GUI_FRAME_INVALID
+  if cache.busy: ret GUI_FRAME_AGAIN
+  cache.stats.suspended = false
+  cache.valid = false
+  ret 0
+
+fn _expand_damage(area:GuiDamage,w:int,h:int,pad:int) -> GuiDamage:
+  let all = GuiDamage{w:w,h:h}
+  let b = gui.tiles._intersect(all,area)
+  if b.w == 0 || b.h == 0: ret GuiDamage{}
+  ret gui.tiles._intersect(all,GuiDamage{x:b.x-pad,y:b.y-pad,w:b.w+2*pad,h:b.h+2*pad})
+
+// Includes the second filter footprint for controls outside the tray.
+// Union this with any independently changed foreground before redrawing.
+unsafe fn glass_damage(cache:*GuiKitBackdrop,serial:int) -> GuiDamage:
+  if cache == 0 || !cache.valid || serial != cache.serial: ret GuiDamage{}
+  ret cache.changed
+
+// Damage covers both the old and new positions of all moving content.
+// A frame gap or appearance change forces a full rebuild. The blur radius
+// is seven pixels and the maximum refractive displacement is six.
+unsafe fn refresh_glass(cache:*GuiKitBackdrop,serial:int,s:*GuiTileSurface,temp:*GuiLiquidScratch,width:int,height:int,src:*u32,count:int,dst:*u32,capacity:int,style:GuiLiquid,dirty:GuiDamage) -> int:
+  ret refresh_glass_with(cache,serial,s,temp,width,height,src,count,dst,capacity,style,dirty,0 as *GuiGlassProvider)
+
+unsafe fn refresh_glass_with(cache:*GuiKitBackdrop,serial:int,s:*GuiTileSurface,temp:*GuiLiquidScratch,width:int,height:int,src:*u32,count:int,dst:*u32,capacity:int,style:GuiLiquid,dirty:GuiDamage,provider:*GuiGlassProvider) -> int:
+  let addr = cache as int
+  let size = sizeof(GuiKitBackdrop)
+  if addr <= 0 || addr%8 != 0 || addr > 9223372036854775807-size || serial <= 0 || !gui.tiles._valid(dirty): ret GUI_FRAME_INVALID
+  if width < 1 || height < 1 || width > 8192 || height > 8192: ret GUI_FRAME_INVALID
+  let bytes = width*height*4
+  if (s as int) <= 0 || (temp as int) <= 0 || (src as int) <= 0 || (dst as int) <= 0: ret GUI_FRAME_INVALID
+  if _touches(addr,size,s as int,sizeof(GuiTileSurface)) || _touches(addr,size,temp as int,sizeof(GuiLiquidScratch)): ret GUI_FRAME_INVALID
+  if _touches(addr,size,src as int,bytes) || _touches(addr,size,dst as int,bytes): ret GUI_FRAME_INVALID
+  if provider != 0:
+    let p = provider as int
+    let np = sizeof(GuiGlassProvider)
+    if p <= 0 || p%8 != 0 || p > 9223372036854775807-np: ret GUI_FRAME_INVALID
+    if _touches(p,np,addr,size) || _touches(p,np,s as int,sizeof(GuiTileSurface)) || _touches(p,np,temp as int,sizeof(GuiLiquidScratch)): ret GUI_FRAME_INVALID
+    if _touches(p,np,src as int,bytes) || _touches(p,np,dst as int,bytes): ret GUI_FRAME_INVALID
+  if cache.busy: ret GUI_FRAME_AGAIN
+  if serial <= cache.serial: ret GUI_FRAME_STALE
+  let old = cache.style
+  let a = old.tray
+  let b = style.tray
+  let same = a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h && old.dark == style.dark && old.economy == style.economy && old.light_x == style.light_x
+  let keep = cache.valid && same && cache.width == width && cache.height == height && cache.source == (src as int) && cache.target == (dst as int)
+  area:GuiDamage = GuiDamage{w:width,h:height}
+  if keep && serial-cache.serial == 1: area = _expand_damage(dirty,width,height,7)
+  cache.valid = false
+  let valid = _check_plane(s,temp,width,height,src,count,dst,capacity,style)
+  if valid != 0: ret valid
+  let full = area.w == width && area.h == height
+  minimum:int = 98304
+  if provider != 0 && provider.minimum_pixels > 0: minimum = provider.minimum_pixels
+  let eligible = full && !style.economy && width <= 4096 && height <= 4096 && b.w >= 56 && b.h >= 56 && b.w*b.h >= minimum
+  cache.busy = true
+  accelerated:bool = false
+  if eligible && !cache.stats.suspended && provider != 0 && provider.render != 0:
+    let gen = gui.tiles.configure_region(s,width,height,GuiDamage{})
+    if gen <= 0:
+      cache.busy = false
+      ret gen
+    let n = width*height
+    params:[int;8] = [width,height,b.x,b.y,b.w,b.h,0,style.light_x]
+    if style.dark: params[6] = 1
+    let dispatch = provider.render
+    accelerated = dispatch(src,n,dst,n,&params[0],8) == 1
+    gui.tiles.close(s,gen)
+    if accelerated: cache.stats.accelerated += 1
+    else:
+      // A provider may have written a prefix. Repaint the whole plane
+      // before publishing damage and stop probing until explicit recovery.
+      cache.stats.fallback += 1
+      cache.stats.suspended = true
+  if !accelerated:
+    if area.w == 0 || area.h == 0: cache.stats.reused += 1
+    else:
+      let result = _resolve_checked(s,temp,width,height,src,dst,style,area,false)
+      if result != 0:
+        cache.busy = false
+        ret result
+      cache.stats.software += 1
+  cache.source = src as int
+  cache.target = dst as int
+  cache.width = width
+  cache.height = height
+  cache.serial = serial
+  cache.style = style
+  cache.changed = _expand_damage(area,width,height,7)
+  cache.valid = true
+  cache.busy = false
+  ret 0
+
+// Full preparation for callers that do not retain a change history.
+unsafe fn prepare_glass(s:*GuiTileSurface,temp:*GuiLiquidScratch,width:int,height:int,src:*u32,count:int,dst:*u32,capacity:int,style:GuiLiquid) -> int:
+  ret _prepare_region(s,temp,width,height,src,count,dst,capacity,style,GuiDamage{w:width,h:height})
+
+unsafe fn _prepare_region(s:*GuiTileSurface,temp:*GuiLiquidScratch,width:int,height:int,src:*u32,count:int,dst:*u32,capacity:int,style:GuiLiquid,area:GuiDamage) -> int:
+  ret _resolve(s,temp,width,height,src,count,dst,capacity,style,area,false)
+
+// Complete a synchronous, fully written XRGB optics pass. The owner must
+// have verified the provider and fenced readback before passing dst here.
+// Its input, dimensions and appearance must still match the submitted job.
+// If the device failed, discard that frame and call prepare_glass instead.
+unsafe fn finish_glass(s:*GuiTileSurface,temp:*GuiLiquidScratch,width:int,height:int,src:*u32,count:int,dst:*u32,capacity:int,style:GuiLiquid) -> int:
+  let b = style.tray
+  if b.x != 0 || b.y != 0 || b.w != width || b.h != height || style.economy: ret GUI_FRAME_INVALID
+  if width < 56 || height < 56: ret prepare_glass(s,temp,width,height,src,count,dst,capacity,style)
+  ret _resolve(s,temp,width,height,src,count,dst,capacity,style,GuiDamage{},true)
+
+unsafe fn _resolve(s:*GuiTileSurface,temp:*GuiLiquidScratch,width:int,height:int,src:*u32,count:int,dst:*u32,capacity:int,style:GuiLiquid,area:GuiDamage,finish:bool) -> int:
+  let valid = _check_plane(s,temp,width,height,src,count,dst,capacity,style)
+  if valid != 0: ret valid
+  ret _resolve_checked(s,temp,width,height,src,dst,style,area,finish)
+
+unsafe fn _check_plane(s:*GuiTileSurface,temp:*GuiLiquidScratch,width:int,height:int,src:*u32,count:int,dst:*u32,capacity:int,style:GuiLiquid) -> int:
+  if width < 1 || height < 1 || width > 8192 || height > 8192 || style.prepared || style.opaque || style.contrast: ret GUI_FRAME_INVALID
+  if style.light_x < 0 || style.light_x > 256: ret GUI_FRAME_INVALID
+  let b = style.tray
+  if !gui.tiles._valid(b) || b.x < 0 || b.y < 0 || b.w > width-b.x || b.h > height-b.y: ret GUI_FRAME_INVALID
+  let a = s as int
+  let c = temp as int
+  let x = src as int
+  let y = dst as int
+  let bytes = width*height*4
+  let na = sizeof(GuiTileSurface)
+  let nc = sizeof(GuiLiquidScratch)
+  if a > 9223372036854775807-na || c > 9223372036854775807-nc: ret GUI_FRAME_INVALID
+  if a <= 0 || a%8 != 0 || c <= 0 || c%4 != 0 || x <= 0 || x%4 != 0 || y <= 0 || y%4 != 0: ret GUI_FRAME_INVALID
+  if count < width*height || capacity < width*height || x > 9223372036854775807-bytes || y > 9223372036854775807-bytes: ret GUI_FRAME_LIMIT
+  if _touches(a,na,c,nc) || _touches(x,bytes,y,bytes) || _touches(a,na,x,bytes) || _touches(a,na,y,bytes) || _touches(c,nc,x,bytes) || _touches(c,nc,y,bytes): ret GUI_FRAME_INVALID
+  ret 0
+
+unsafe fn _resolve_checked(s:*GuiTileSurface,temp:*GuiLiquidScratch,width:int,height:int,src:*u32,dst:*u32,style:GuiLiquid,area:GuiDamage,finish:bool) -> int:
+  let b = style.tray
+  let bytes = width*height*4
+  let g = gui.tiles.configure_region(s,width,height,area)
+  if g <= 0: ret g
+  defer gui.tiles.close(s,g)
+  if finish:
+    // Rebuild antialiased arcs from the original source, including any
+    // partial tiles at the right and bottom. Preserve all other pixels.
+    for i = 0; i < 4; i++:
+      let corner = GuiDamage{x:(i%2)*(width-28),y:(i/2)*(height-28),w:28,h:28}
+      gui.tiles.invalidate(s,g,corner)
+      while gui.tiles.pending(s,g) > 0:
+        let token = gui.tiles.begin(s,g,gui.tiles.next_tile(s,g),0)
+        if token <= 0: ret token
+        if gui.tiles.backdrop(s,token,dst,width*height) < 0: ret GUI_FRAME_INVALID
+        if gui.tiles.set_clip(s,token,corner) != 0: ret GUI_FRAME_INVALID
+        if gui.kitglass._background(s,token,temp,src,style) != 0: ret GUI_FRAME_INVALID
+        if gui.tiles.submit(s,token,dst,width*4,bytes,false) < 1: ret GUI_FRAME_INVALID
+    gui.kitglass._straight(src,dst,width,height,style.light_x,true,false,false)
+    gui.kitglass._straight(src,dst,width,height,style.light_x,false,true,false)
+    gui.kitglass._straight(src,dst,width,height,style.light_x,false,false,false)
+    gui.kitglass._straight(src,dst,width,height,style.light_x,false,false,true)
+    ret 0
+  // Deep inside the tray coverage is opaque and neither rim nor corner
+  // modifies the optics result. Resolve directly to the prepared plane.
+  let box = GuiPixelBox{x:b.x,y:b.y,w:b.w,h:b.h}
+  let lens = GuiLens{radius:28,dark:style.dark}
+  if !style.economy:
+    lens.blur = 7
+    lens.bend = 6
+  while gui.tiles.pending(s,g) > 0:
+    let token = gui.tiles.begin(s,g,gui.tiles.next_tile(s,g),0)
+    if token <= 0: ret token
+    let r = gui.tiles.bounds(s,token)
+    if r.x >= b.x+28 && r.y >= b.y+28 && r.x+r.w <= b.x+b.w-28 && r.y+r.h <= b.y+b.h-28:
+      if !style.economy && r.w == 64 && r.h == 64:
+        gui.optics._interior(src,width,&dst[r.y*width+r.x],width,b.y,b.h,r.x,r.y,style.dark)
+      else:
+        let region = GuiPixelBox{x:r.x,y:r.y,w:r.w,h:r.h}
+        gui.optics.raster(src,width,width,height,&dst[r.y*width+r.x],width,box,region,lens,false)
+      if gui.tiles.complete_direct(s,token) != 0: ret GUI_FRAME_STALE
+      continue
+    if gui.kitglass._background(s,token,temp,src,style) != 0: ret GUI_FRAME_INVALID
+    let copied = gui.tiles.submit(s,token,dst,width*4,bytes,false)
+    if copied < 1: ret copied
+  ret 0
+
+// All memory belongs to the caller and stays disjoint throughout the draw.
+// Modes with no transparency never read the backdrop, including its edges.
+unsafe fn draw_glass(v:*GuiKit,t:int,n:int,items:*GuiKitPaint,slots:int,s:*GuiTileSurface,width:int,height:int,dst:*u32,pitch:int,bytes:int,temp:*GuiLiquidScratch,src:*u32,count:int,style:GuiLiquid) -> int:
+  ret redraw_glass(v,t,n,items,slots,s,width,height,dst,pitch,bytes,temp,src,count,style,GuiDamage{w:width,h:height})
+
+unsafe fn redraw_glass(v:*GuiKit,t:int,n:int,items:*GuiKitPaint,slots:int,s:*GuiTileSurface,width:int,height:int,dst:*u32,pitch:int,bytes:int,temp:*GuiLiquidScratch,src:*u32,count:int,style:GuiLiquid,dirty:GuiDamage) -> int:
+  ret redraw_glass_fallback(v,t,n,items,slots,s,width,height,dst,pitch,bytes,temp,src,count,style,dirty,0 as *GuiScriptFallback)
+
+// The optional fallback and its disjoint scratch are borrowed for preparation.
+unsafe fn redraw_glass_fallback(v:*GuiKit,t:int,n:int,items:*GuiKitPaint,slots:int,s:*GuiTileSurface,width:int,height:int,dst:*u32,pitch:int,bytes:int,temp:*GuiLiquidScratch,src:*u32,count:int,style:GuiLiquid,dirty:GuiDamage,fallback:*GuiScriptFallback) -> int:
+  if temp == 0 || style.light_x < 0 || style.light_x > 256: ret GUI_FRAME_INVALID
+  if style.opaque || style.contrast || src == 0:
+    src = 0 as *u32
+    style.opaque = true
+  ret _batch(v,t,n,items,slots,s,width,height,dst,pitch,bytes,temp,src,count,style,dirty,fallback)
+
+unsafe fn _batch(v:*GuiKit,t:int,n:int,items:*GuiKitPaint,slots:int,s:*GuiTileSurface,width:int,height:int,dst:*u32,pitch:int,bytes:int,temp:*GuiLiquidScratch,src:*u32,count:int,style:GuiLiquid,dirty:GuiDamage,fallback:*GuiScriptFallback) -> int:
+  if !gui.kit.available(v,t): ret GUI_FRAME_STALE
+  if n < 1 || n > 128 || slots < n: ret GUI_FRAME_LIMIT
+  if items == 0 || s == 0 || dst == 0: ret GUI_FRAME_INVALID
+  if width < 1 || height < 1 || width > 8192 || height > 8192: ret GUI_FRAME_INVALID
+  if pitch < width*4 || pitch > 2147483647 || pitch%4 != 0 || bytes < pitch*height: ret GUI_FRAME_LIMIT
+  if !gui.kit.matches(v,t,width,height,n): ret GUI_FRAME_INVALID
+  let start = dst as int
+  let cache = items as int
+  let size = pitch*height
+  let item_bytes = n*sizeof(GuiKitPaint)
+  if start <= 0 || start%4 != 0 || cache <= 0 || cache%8 != 0: ret GUI_FRAME_INVALID
+  if start > 9223372036854775807-size || cache > 9223372036854775807-item_bytes: ret GUI_FRAME_LIMIT
+  if start < cache+item_bytes && cache < start+size: ret GUI_FRAME_INVALID
+  let view = v as int
+  let surface = s as int
+  if start < view+sizeof(GuiKit) && view < start+size: ret GUI_FRAME_INVALID
+  if start < surface+sizeof(GuiTileSurface) && surface < start+size: ret GUI_FRAME_INVALID
+  if cache < view+sizeof(GuiKit) && view < cache+item_bytes: ret GUI_FRAME_INVALID
+  if cache < surface+sizeof(GuiTileSurface) && surface < cache+item_bytes: ret GUI_FRAME_INVALID
+  if surface < view+sizeof(GuiKit) && view < surface+sizeof(GuiTileSurface): ret GUI_FRAME_INVALID
+  base:int = 0x0c1729
+  if temp != 0:
+    let b = style.tray
+    if !gui.tiles._valid(b) || b.x < 0 || b.y < 0 || b.w > width-b.x || b.h > height-b.y: ret GUI_FRAME_INVALID
+    if !style.dark: base = 0xe3eaff
+    let scratch = temp as int
+    let length = sizeof(GuiLiquidScratch)
+    if scratch <= 0 || scratch%4 != 0 || scratch > 9223372036854775807-length: ret GUI_FRAME_INVALID
+    if _touches(scratch,length,start,size) || _touches(scratch,length,cache,item_bytes) || _touches(scratch,length,surface,sizeof(GuiTileSurface)) || _touches(scratch,length,view,sizeof(GuiKit)): ret GUI_FRAME_INVALID
+    if src != 0:
+      let addr = src as int
+      let span = width*height*4
+      if addr <= 0 || addr%4 != 0 || addr > 9223372036854775807-span: ret GUI_FRAME_INVALID
+      if count < width*height: ret GUI_FRAME_LIMIT
+      if _touches(addr,span,start,size) || _touches(addr,span,cache,item_bytes) || _touches(addr,span,surface,sizeof(GuiTileSurface)) || _touches(addr,span,view,sizeof(GuiKit)) || _touches(addr,span,scratch,length): ret GUI_FRAME_INVALID
+  for i = 0; i < n; i++:
+    let rc = gui.kitpaint.prepare(&items[i],v,t,i,"ui",gui.multiscript.provide,fallback as *char)
+    if rc != 0: ret rc
+  let gen = gui.tiles.configure_region(s,width,height,dirty)
+  if gen <= 0: ret gen
+  defer gui.tiles.close(s,gen)
+  while gui.tiles.pending(s,gen) > 0:
+    let token = gui.tiles.begin(s,gen,gui.tiles.next_tile(s,gen),base)
+    if token <= 0: ret token
+    if temp != 0 && gui.kitglass._background(s,token,temp,src,style) != 0: ret GUI_FRAME_INVALID
+    for i = 0; i < n; i++:
+      let rc = gui.kitpaint._render(&items[i],t,s,token,0xf4f8ff,temp,src,style)
+      if rc != 0: ret rc
+    let copied = gui.tiles.submit(s,token,dst,pitch,bytes,false)
+    if copied < 1: ret copied
+  ret 0

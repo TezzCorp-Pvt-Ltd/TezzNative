@@ -26,6 +26,12 @@ def digest(path):
 
 def fixtures():
     yield from sorted(HERE.glob("*.tn"))
+    yield ROOT / "TEZZ/examples/dx/selection_history.tn"
+    yield ROOT / "TEZZ/examples/dx/isolated_tile.tn"
+    yield ROOT / "TEZZ/examples/dx/kit_panel.tn"
+    yield ROOT / "TEZZ/examples/dx/reactive_panel.tn"
+    yield ROOT / "TEZZ/examples/dx/glass_scene.tn"
+    yield ROOT / "TEZZ/examples/dx/component_gallery.tn"
     for name in ("actor_handler", "actor_mailbox", "compiler_typed_await",
                  "typed_task_futures", "cancel_shutdown", "reactor_suspend"):
         yield TESTS / "regression/async" / (name + ".tn")
@@ -101,8 +107,9 @@ def scenarios(name, shutdown_repeats):
         for seed in SEEDS if name == "interleave" else (None,):
             limit = {"interleave": 16, "admission": workers + 8, "blocked": 3}.get(name, 4096)
             yield workers, limit, seed
-    if name == "admission":
+    if name in ("admission", "group_parallel"):
         yield 0, 8, None
+    if name == "admission":
         for _ in range(shutdown_repeats - 1):
             yield 4, 12, None
 
@@ -212,6 +219,7 @@ def main():
                TEZZ_PACKAGE_CACHE=str(args.out / "cache"), LD_LIBRARY_PATH=str(args.out))
     report = dict(compiler=digest(args.tezzc), runtime=digest(lib), host=platform.platform(),
                   atomic_module=digest(sdk / "lib/core/atomic.tn"), pinned=args.pin_cpus,
+                  group_module=digest(sdk / "lib/core/task_group.tn"),
                   target=args.target, sources={}, builds=[], runs=[], passed=False)
     try:
         for source in fixtures():

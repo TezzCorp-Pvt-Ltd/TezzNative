@@ -43,6 +43,25 @@ unsafe fn display_caret(e:*GuiTextEditor) -> int:
   if e.composing: ret e.preview.caret
   ret e.caret
 
+unsafe fn display_anchor(e:*GuiTextEditor) -> int:
+  if e == 0: ret GUI_TEXT_INVALID
+  if e.composing: ret e.preview.anchor
+  ret e.anchor
+
+struct GuiUtf16Selection:
+  anchor:int
+  caret:int
+
+// Relative to display(), including a pending preedit. Preserve direction.
+unsafe fn display_utf16(e:*GuiTextEditor) -> GuiUtf16Selection:
+  let bad = GuiUtf16Selection{anchor:-1,caret:-1}
+  if e == 0: ret bad
+  let text = core.text.terminated(display(e),513)
+  let a = core.text.position(text,display_anchor(e))
+  let b = core.text.position(text,display_caret(e))
+  if a.cluster < 0 || b.cluster < 0: ret bad
+  ret GuiUtf16Selection{anchor:a.utf16,caret:b.utf16}
+
 unsafe fn cancel(e:*GuiTextEditor) -> int:
   if e == 0: ret GUI_TEXT_INVALID
   if !e.composing: ret 0
@@ -57,6 +76,15 @@ unsafe fn select(e:*GuiTextEditor, anchor:int, caret:int) -> int:
   e.anchor = anchor
   e.caret = caret
   ret 0
+
+// Relative to the committed text. Reject both ends together before
+// cancelling any preedit or changing the committed selection.
+unsafe fn select_utf16(e:*GuiTextEditor, anchor:int, caret:int) -> int:
+  if e == 0: ret GUI_TEXT_INVALID
+  let text = core.text.view(value(e),e.lines[e.slot].bytes)
+  let a = core.text.from_utf16(text,anchor)
+  let b = core.text.from_utf16(text,caret)
+  ret select(e,a.cluster,b.cluster)
 
 // Match the retained field's single-line policy, including C1 controls.
 unsafe fn _single_line(input:CoreText) -> bool:
@@ -99,7 +127,7 @@ unsafe fn redo(e:*GuiTextEditor) -> int:
 
 // Resolve both ends before writing, then build a complete line in scratch
 // storage. The insertion may alias the current line or composition.
-unsafe fn _replace(e:*GuiTextEditor, a:int, b:int, insert:CoreText, preview:bool, cursor:int) -> int:
+unsafe fn _replace(e:*GuiTextEditor, a:int, b:int, insert:CoreText, preview:bool, anchor_byte:int, caret_byte:int) -> int:
   if !_single_line(insert): ret GUI_TEXT_INVALID
   let current = &e.lines[e.slot]
   if a < 0 || b < 0 || a > current.clusters || b > current.clusters: ret GUI_TEXT_INVALID
@@ -113,13 +141,14 @@ unsafe fn _replace(e:*GuiTextEditor, a:int, b:int, insert:CoreText, preview:bool
   let size = left + insert.bytes + current.bytes - right
   if size >= len(current.data): ret GUI_TEXT_LIMIT
   target:int = left + insert.bytes
+  origin:int = target
   if preview:
-    let prefix = core.text.slice(insert, 0, cursor)
-    if prefix.data == 0: ret GUI_TEXT_INVALID
+    if anchor_byte < 0 || caret_byte < 0 || anchor_byte > insert.bytes || caret_byte > insert.bytes: ret GUI_TEXT_INVALID
     // A provider ends composition with an empty preedit. Preserve any
     // original selection until a committed edit explicitly replaces it.
     if insert.bytes == 0: ret cancel(e)
-    target = left + prefix.bytes
+    target = left + caret_byte
+    origin = left + anchor_byte
   let line = GuiTextLine{}
   line.bytes = size
   for i = 0; i < left; i++:
@@ -135,10 +164,10 @@ unsafe fn _replace(e:*GuiTextEditor, a:int, b:int, insert:CoreText, preview:bool
   offset:int = 0
   while offset < size:
     if offset < target: line.caret += 1
+    if offset < origin: line.anchor += 1
     offset = str.grapheme.next(result, size, offset)
     if offset < 0: ret GUI_TEXT_INVALID
     line.clusters += 1
-  line.anchor = line.caret
   if preview:
     e.preview = line
     e.composing = true
@@ -157,11 +186,23 @@ unsafe fn _replace(e:*GuiTextEditor, a:int, b:int, insert:CoreText, preview:bool
 // preserves the previous preview, selection, text and history.
 unsafe fn preedit(e:*GuiTextEditor, text:str, cursor:int) -> int:
   if e == 0: ret GUI_TEXT_INVALID
-  ret _replace(e, e.anchor, e.caret, core.text.terminated(text, 513), true, cursor)
+  let insert = core.text.terminated(text, 513)
+  let pos = core.text.position(insert,cursor)
+  ret _replace(e, e.anchor, e.caret, insert, true, pos.bytes, pos.bytes)
+
+// Both offsets are UTF-16 code units relative to the new composition.
+// The selected clause is transient. Committing replaces the original
+// selection exactly once and discards the clause selection.
+unsafe fn preedit_utf16(e:*GuiTextEditor, text:str, anchor:int, caret:int) -> int:
+  if e == 0: ret GUI_TEXT_INVALID
+  let insert = core.text.terminated(text, 513)
+  let a = core.text.from_utf16(insert,anchor)
+  let b = core.text.from_utf16(insert,caret)
+  ret _replace(e, e.anchor, e.caret, insert, true, a.bytes, b.bytes)
 
 unsafe fn commit(e:*GuiTextEditor, text:str) -> int:
   if e == 0: ret GUI_TEXT_INVALID
-  ret _replace(e, e.anchor, e.caret, core.text.terminated(text, 513), false, 0)
+  ret _replace(e, e.anchor, e.caret, core.text.terminated(text, 513), false, 0, 0)
 
 unsafe fn erase(e:*GuiTextEditor, backward:bool) -> int:
   if e == 0: ret GUI_TEXT_INVALID
@@ -174,7 +215,7 @@ unsafe fn erase(e:*GuiTextEditor, backward:bool) -> int:
     else:
       if other == e.lines[e.slot].clusters: ret 0
       other += 1
-  ret _replace(e, other, e.caret, core.text.view("", 0), false, 0)
+  ret _replace(e, other, e.caret, core.text.view("", 0), false, 0, 0)
 
 // The synchronous provider copies the borrowed span before returning zero.
 // The span may have text after it. The provider must not reenter the editor.
@@ -194,7 +235,7 @@ unsafe fn paste(e:*GuiTextEditor, text:str, bytes:int) -> int:
   if e == 0 || text == 0 || bytes < 0 || e.composing: ret GUI_TEXT_INVALID
   if bytes > 512: ret GUI_TEXT_LIMIT
   if bytes == 0: ret 0
-  ret _replace(e, e.anchor, e.caret, core.text.view(text, bytes), false, 0)
+  ret _replace(e, e.anchor, e.caret, core.text.view(text, bytes), false, 0, 0)
 
 // Preserve both affinities at direction changes. The following cluster's
 // leading edge and the preceding cluster's trailing edge can be far apart.

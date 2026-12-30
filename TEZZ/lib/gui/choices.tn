@@ -1,0 +1,223 @@
+// Single-owner option picker and outline tree. Only the viewport is emitted.
+// The model owns the strings. Caller keys are stable across row recycling.
+import "gui.frames"
+import "gui.kit"
+import "str.utf8"
+
+enum GuiChoiceCommand:
+  CHOICE_UP = 1
+  CHOICE_DOWN = 2
+  CHOICE_HOME = 3
+  CHOICE_END = 4
+  CHOICE_LEFT = 5
+  CHOICE_RIGHT = 6
+
+struct GuiChoiceNode:
+  key:int
+  parent:int
+  depth:int
+  enabled:bool
+  expanded:bool
+  shown:bool
+  title:[char;49]
+
+struct GuiChoices:
+  priv nodes:[GuiChoiceNode;64]
+  priv order:[int;64]
+  priv used:int
+  priv visible:int
+  priv first:int
+  priv picked:int
+  priv cursor:int
+  priv group:int
+  priv since:int
+
+unsafe fn _include(s:*GuiChoices,i:int) -> int:
+  let p = &s.nodes[i]
+  p.shown = p.parent < 0 || (s.nodes[p.parent].shown && s.nodes[p.parent].expanded)
+  if p.shown:
+    s.order[s.visible] = i
+    s.visible += 1
+  ret 0
+
+// Append in preorder. An existing sibling closes the preceding subtree.
+unsafe fn add(s:*GuiChoices,key:int,parentKey:int,title:str,enabled:bool,expanded:bool) -> int:
+  if s == 0 || title == 0 || key <= 0 || parentKey < 0: ret GUI_FRAME_INVALID
+  if s.used >= 64: ret GUI_FRAME_LIMIT
+  for i = 0; i < s.used; i++:
+    if s.nodes[i].key == key: ret GUI_FRAME_INVALID
+  parent:int = -1
+  depth:int = 0
+  if parentKey != 0:
+    parent = s.used-1
+    while parent >= 0 && s.nodes[parent].key != parentKey:
+      parent = s.nodes[parent].parent
+    if parent < 0: ret GUI_FRAME_INVALID
+    depth = s.nodes[parent].depth+1
+    if depth > 6: ret GUI_FRAME_LIMIT
+  n:int = 0
+  while n <= 48 && title[n] != 0 as char: n++
+  if n == 0: ret GUI_FRAME_INVALID
+  if n > 48: ret GUI_FRAME_LIMIT
+  pos:int = 0
+  while pos < n:
+    let cp = str.utf8.decode((title as *char + pos) as str,n-pos)
+    if cp.size == 0 || cp.value < 32 || (cp.value >= 127 && cp.value <= 159) || cp.value == 8232 || cp.value == 8233: ret GUI_FRAME_INVALID
+    pos += cp.size
+  let p = &s.nodes[s.used]
+  p.key = key
+  p.parent = parent
+  p.depth = depth
+  p.enabled = enabled
+  p.expanded = expanded
+  for j = 0; j <= n; j++: p.title[j] = title[j]
+  // Appending the first child converts a choice into a disclosure row.
+  if parentKey != 0 && parentKey == s.picked: s.picked = 0
+  _include(s,s.used)
+  s.used += 1
+  s.since = 0
+  ret 0
+
+unsafe fn count(s:*GuiChoices,capacity:int) -> int:
+  if s == 0 || capacity <= 0: ret GUI_FRAME_INVALID
+  if s.visible == 0: ret 1
+  if s.visible < capacity: ret s.visible
+  ret capacity
+
+unsafe fn selected(s:*GuiChoices) -> int:
+  if s == 0: ret GUI_FRAME_INVALID
+  ret s.picked
+
+unsafe fn _start(s:*GuiChoices,capacity:int) -> int:
+  if s.visible <= capacity: ret 0
+  if s.first > s.visible-capacity: ret s.visible-capacity
+  ret s.first
+
+unsafe fn scroll(s:*GuiChoices,delta:int,capacity:int) -> int:
+  if s == 0 || capacity <= 0: ret GUI_FRAME_INVALID
+  let start = _start(s,capacity)
+  if delta <= -start || s.visible <= capacity: s.first = 0
+  else if delta >= s.visible-capacity-start: s.first = s.visible-capacity
+  else: s.first = start+delta
+  if s.first != start: s.since = 0
+  ret s.first
+
+unsafe fn _branch(s:*GuiChoices,i:int) -> bool:
+  ret i+1 < s.used && s.nodes[i+1].parent == i
+
+unsafe fn _toggle(s:*GuiChoices,i:int) -> int:
+  s.nodes[i].expanded = !s.nodes[i].expanded
+  s.visible = 0
+  for j = 0; j < s.used; j++: _include(s,j)
+  s.since = 0
+  ret 0
+
+// Navigation moves keyboard focus only. Enter commits a leaf or toggles a branch.
+unsafe fn move(s:*GuiChoices,key:int,command:int,capacity:int) -> int:
+  if s == 0 || capacity <= 0 || command < CHOICE_UP || command > CHOICE_RIGHT: ret GUI_FRAME_INVALID
+  row:int = 0
+  step:int = 1
+  if command == CHOICE_END:
+    row = s.visible-1
+    step = -1
+  else if command != CHOICE_HOME:
+    while row < s.visible && s.nodes[s.order[row]].key != key: row++
+    if row == s.visible: ret GUI_FRAME_STALE
+    let i = s.order[row]
+    let p = &s.nodes[i]
+    if !p.enabled: ret GUI_FRAME_INVALID
+    if command == CHOICE_UP: step = -1
+    if command == CHOICE_LEFT || command == CHOICE_RIGHT:
+      if _branch(s,i) && p.expanded == (command == CHOICE_LEFT):
+        _toggle(s,i)
+        step = 0
+      else if command == CHOICE_RIGHT:
+        row++
+        while row < s.visible && s.nodes[s.order[row]].depth > p.depth && !s.nodes[s.order[row]].enabled: row++
+        if row == s.visible || s.nodes[s.order[row]].depth <= p.depth: ret 0
+        step = 0
+      else:
+        ancestor:int = p.parent
+        while ancestor >= 0 && !s.nodes[ancestor].enabled: ancestor = s.nodes[ancestor].parent
+        if ancestor < 0: ret 0
+        while row > 0 && s.order[row] != ancestor: row--
+        step = 0
+    row += step
+  while row >= 0 && row < s.visible:
+    let node = &s.nodes[s.order[row]]
+    if node.enabled:
+      let start = _start(s,capacity)
+      if row < start: scroll(s,row-start,capacity)
+      else if row-start >= capacity: scroll(s,row-start-capacity+1,capacity)
+      s.cursor = node.key
+      ret s.cursor
+    if step == 0: ret 0
+    row += step
+  ret 0
+
+unsafe fn focus_id(s:*GuiChoices,base:int,capacity:int) -> int:
+  let n = count(s,capacity)
+  if n < 1 || base < 1 || base > 256-n: ret GUI_FRAME_INVALID
+  let start = _start(s,capacity)
+  for slot = 0; slot < n && slot < s.visible; slot++:
+    if s.nodes[s.order[start+slot]].key == s.cursor: ret base+slot
+  ret 0
+
+unsafe fn _cell(s:*GuiChoices,kit:*GuiKit,serial:int,id:int,grid:GuiKitRows,slot:int) -> int:
+  let i = s.order[grid.first+slot]
+  let p = &s.nodes[i]
+  caption:[char;64]
+  name:[char;64]
+  width:int = p.depth*2
+  for j = 0; j < width; j++: caption[j] = 32 as char
+  action:str = "Select "
+  if _branch(s,i):
+    if p.expanded:
+      caption[width] = 45 as char
+      action = "Collapse "
+    else:
+      caption[width] = 43 as char
+      action = "Expand "
+    caption[width+1] = 32 as char
+    width += 2
+  size:int = 0
+  while action[size] != 0 as char:
+    name[size] = action[size]
+    size++
+  for j = 0; j <= 48; j++:
+    caption[width+j] = p.title[j]
+    name[size+j] = p.title[j]
+    if p.title[j] == 0 as char: break
+  ret gui.kit.cell(kit,serial,id,grid,slot,0,p.key,(&caption[0]) as str,(&name[0]) as str,s.picked == p.key,p.enabled)
+
+unsafe fn draw(s:*GuiChoices,kit:*GuiKit,serial:int,base:int,box:GuiDamage,rowHeight:int) -> int:
+  if s == 0 || kit == 0: ret GUI_FRAME_INVALID
+  total:int = s.visible
+  if total == 0: total = 1
+  let result = gui.kit.rows(base,box,total,s.first,rowHeight,1,0)
+  if result_is_err(result): ret GUI_FRAME_INVALID
+  let grid = result_value(result)
+  if base > 256-grid.count: ret GUI_FRAME_INVALID
+  if s.visible == 0: ret gui.kit.cell(kit,serial,base,grid,0,0,1,"Empty","No choices",false,false)
+  for slot = 0; slot < grid.count; slot++:
+    let status = _cell(s,kit,serial,base+slot,grid,slot)
+    if status < 0: ret status
+  // A canceled redraw of unchanged content must preserve the old page.
+  // A projection change instead requires a newly presented serial.
+  if s.since == 0 || s.group != base: s.since = serial
+  s.group = base
+  ret 0
+
+unsafe fn activate(s:*GuiChoices,kit:*GuiKit,serial:int,id:int) -> int:
+  if s == 0 || kit == 0: ret GUI_FRAME_INVALID
+  if s.since == 0 || serial < s.since: ret GUI_FRAME_STALE
+  let target = gui.kit.target(kit,serial,id)
+  if result_is_err(target): ret result_error(target)
+  let cell = result_value(target)
+  if cell.role != KIT_CELL || cell.group != s.group || cell.row < 0 || cell.row >= s.visible: ret GUI_FRAME_INVALID
+  let i = s.order[cell.row]
+  if s.nodes[i].key != cell.key || !s.nodes[i].enabled: ret GUI_FRAME_STALE
+  s.cursor = cell.key
+  if _branch(s,i): _toggle(s,i)
+  else: s.picked = cell.key
+  ret cell.key

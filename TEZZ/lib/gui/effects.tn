@@ -1,0 +1,89 @@
+// Per-surface presentation policy. The provider supplies display refresh,
+// energy policy, backdrop permission and measured frame work in microseconds.
+// Keep user preferences separate from the adaptive cost tier.
+import "gui.frames"
+import "gui.motion"
+import "gui.material"
+
+struct GuiEffectsProfile:
+  priv hz:int
+  priv saver:bool
+  priv allowed:bool
+  priv reduced:bool
+  priv misses:int
+  priv spare:int
+  priv tier:int
+
+unsafe fn configure(p:*GuiEffectsProfile,refresh_hz:int,power_save:bool,allow_backdrop:bool,reduced_motion:bool) -> int:
+  if p == 0 || refresh_hz < 1 || refresh_hz > 1000: ret GUI_FRAME_INVALID
+  if p.hz != refresh_hz || p.saver != power_save || p.allowed != allow_backdrop:
+    p.hz = refresh_hz
+    p.saver = power_save
+    p.allowed = allow_backdrop
+    p.misses = 0
+    p.spare = 0
+    p.tier = 0
+    if p.saver: p.tier = 1
+    if !p.allowed: p.tier = 2
+  p.reduced = reduced_motion
+  ret 0
+
+// Use a whole number of display periods. On battery saver, for example,
+// a 144 Hz monitor samples every fifth presentation rather than tearing
+// between refreshes. The timeline still uses elapsed time.
+fn interval(p:GuiEffectsProfile) -> int:
+  if p.hz <= 0: ret 0
+  step:int = 1
+  if p.saver: step = (p.hz+29)/30
+  ret (1000000*step+p.hz/2)/p.hz
+
+// Feed one sample after a completed frame, excluding time asleep. Signal
+// a material change once. The owner then invalidates affected glass panes.
+unsafe fn observe(p:*GuiEffectsProfile,render_us:int) -> int:
+  if p == 0 || p.hz <= 0 || render_us < 0: ret GUI_FRAME_INVALID
+  if !p.allowed: ret 0
+  let window = interval(*p)
+  if render_us > window && p.tier < 2:
+    p.spare = 0
+    p.misses += 1
+    if p.misses == 3:
+      p.tier += 1
+      p.misses = 0
+      ret 1
+  else if render_us <= window/2 && p.tier > 0 && (!p.saver || p.tier > 1):
+    p.misses = 0
+    p.spare += 1
+    if p.spare == 12:
+      p.tier -= 1
+      p.spare = 0
+      ret 1
+  else:
+    p.spare = 0
+    p.misses = 0
+  ret 0
+
+// An unconfigured profile has no backdrop authority. A cost reduction
+// cannot override high contrast, opaque surfaces or a low-cost request.
+fn choose(p:GuiEffectsProfile,g:GuiMaterial) -> GuiMaterial:
+  let result = g
+  if !p.allowed || p.tier == 2: result.reduced_transparency = true
+  if p.tier > 0: result.low_cost = true
+  ret result
+
+unsafe fn target(p:GuiEffectsProfile,m:*GuiMotion,destination:int,now_us:int,duration_us:int) -> int:
+  if p.hz <= 0: ret GUI_FRAME_INVALID
+  ret gui.motion.target(m,destination,now_us,duration_us,p.reduced)
+
+// Sample only on presentation or input. Return 1 when paint is needed.
+unsafe fn sample(p:GuiEffectsProfile,m:*GuiMotion,now_us:int) -> int:
+  if p.hz <= 0: ret GUI_FRAME_INVALID
+  ret gui.motion.tick(m,now_us,p.reduced)
+
+// Delay after a successful sample. Zero means there is no callback due.
+unsafe fn delay(p:GuiEffectsProfile,m:*GuiMotion) -> int:
+  if p.hz <= 0 || m == 0: ret GUI_FRAME_INVALID
+  if !gui.motion.running(m): ret 0
+  let left = gui.motion.remaining(m)
+  let period = interval(p)
+  if left < period: ret left
+  ret period

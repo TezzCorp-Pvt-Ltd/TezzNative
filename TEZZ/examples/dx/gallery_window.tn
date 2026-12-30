@@ -1,0 +1,252 @@
+// Live keyboard and mouse host. This sample uses a fixed logical canvas.
+// The desktop backend maps input coordinates and presents the backing store.
+import "event"
+import "gui_win"
+import "gui.frames"
+import "gui.acceleration"
+import "gui.gallery"
+import "gui.tiles"
+import "gui.kit"
+import "gui.kitaccess"
+import "gui.kitpaint"
+import "gui.kitbatch"
+import "gui.hostglass"
+import "gui.kitglass"
+import "gui.kitmotion"
+import "gui.optics"
+import "gui.glyphs"
+import "gui.multiscript"
+import "gui.hostglyph"
+import "gui.typography"
+import "str"
+import "time"
+
+static let sample:GuiGallery
+static let access:GuiKitAccess
+static let tiles:GuiTileSurface
+static let items:[GuiKitPaint;15]
+static let presenter:GuiPresenter
+static let check_run:GuiGlyphRun
+static let fontScratch:GuiHostGlyphScratch
+static let announcedPlaying:bool
+static let art:[u32;106624]
+static let scene:[u32;106624]
+static let strip:[u32;20384]
+static let plane:GuiKitBackdrop
+static let revision:int
+static let previous:int
+static let scratch:GuiLiquidScratch
+static let reflection:GuiKitMotion
+static let requested:GuiLiquid
+static let theme:GuiLiquid
+static let reduced:bool
+static let saver:bool
+static let refresh:bool
+static let last_count:int
+static let update_area:GuiDamage
+static let parallel:bool
+
+unsafe fn policy() -> int:
+  refresh = true
+  ret gui.kitmotion.configure(&reflection,60,saver,!requested.opaque && !requested.contrast,reduced,time.monotonic_ns()/1000)
+
+// Move a small light behind the top edge. Restore the old pixels before
+// drawing the new position so repeated reversals never accumulate tint.
+unsafe fn illuminate(light:int,reset:bool) -> int:
+  let x = 26+light*340/256
+  if !reset && x == previous: ret 0
+  let left = gui.optics._min(x,previous)-26
+  let right = gui.optics._max(x,previous)+26
+  dirty:GuiDamage = GuiDamage{x:left,y:0,w:right-left,h:52}
+  if reset: dirty = GuiDamage{w:392,h:272}
+  if !reset:
+    for y = 0; y < 52; y++:
+      let offset = y*392+previous-26
+      memcpy((&scene[offset]) as *char,(&strip[offset]) as *char,52*4)
+  for y = 0; y < 52; y++:
+    for i = x-26; i < x+26; i++:
+      let distance = (i-x)*(i-x)+(y-26)*(y-26)
+      if distance >= 676: continue
+      let index = y*392+i
+      let glow = gui.kitglass._smooth((676-distance)*256/676)
+      scene[index] = gui.optics._mix(strip[index] as int,0xacfaff,glow*3/4) as u32
+  previous = x
+  revision += 1
+  let base = theme
+  base.prepared = false
+  base.light_x = 52
+  if !parallel: ret gui.hostglass.refresh(&plane,revision,&tiles,&scratch,392,272,&scene[0],len(scene),&art[0],len(art),base,dirty)
+  ret gui.hostglass.refresh_ready(&plane,revision,&tiles,&scratch,392,272,&scene[0],len(scene),&art[0],len(art),base,dirty)
+
+unsafe fn background() -> int:
+  theme = gui.kitmotion.appearance(&reflection,requested)
+  refresh = false
+  if theme.opaque:
+    for i = 0; i < len(art); i++:
+      scene[i] = 0
+      art[i] = 0
+    for i = 0; i < len(strip); i++: strip[i] = 0
+    plane = GuiKitBackdrop{}
+    ret 0
+  if gui.kitglass.aurora(&scene[0],len(scene),392,272) != 0: ret -1
+  memcpy((&strip[0]) as *char,(&scene[0]) as *char,sizeof(strip))
+  if illuminate(theme.light_x,true) != 0: ret -1
+  theme.prepared = true
+  ret 0
+
+// Platform callback, synchronous on the owning thread. On Windows a
+// successful call may already have fallen back to GDI.
+fn send_frame(hw:bool,w:int,h:int,timing:*GuiPresentSample,context:*char) -> int:
+  unsafe:
+    if !hw && gui_win.fb_present_mode() != TZ_PRESENT_GDI:
+      if gui_win.fb_present_set_mode(TZ_PRESENT_GDI) != 0: ret -1
+    counter:[int;2]
+    let area = update_area
+    if area.w == 0 || area.h == 0: area = GuiDamage{w:w,h:h}
+    let rc = gui_win.fb_present_timed(area.x,area.y,area.w,area.h,&counter[0],2)
+    if rc != 0: ret -1
+    timing.upload_us = counter[0]
+    timing.submit_us = counter[1]
+    if hw && gui_win.fb_present_mode() == TZ_PRESENT_HARDWARE: ret 1
+    ret 0
+
+@ui
+fn draw(g:int,t:int) -> int:
+  unsafe:
+    let reset = refresh
+    let old_light = theme.light_x
+    let old_revision = revision
+    if refresh && background() != 0: ret -1
+    let start = time.monotonic_ns()/1000
+    let n = gui.gallery.compose(&sample,t,start)
+    if n <= 0: ret -1
+    let stride = gui_win.fb_pitch()
+    theme.light_x = gui.kitmotion.appearance(&reflection,requested).light_x
+    if !theme.opaque && illuminate(theme.light_x,false) != 0: ret -1
+    changed:GuiDamage = GuiDamage{}
+    if revision != old_revision: changed = gui.kitbatch.glass_damage(&plane,revision)
+    // Changing light direction also affects the rim on every control.
+    if reset || old_light != theme.light_x: changed = GuiDamage{w:sample.width,h:272}
+    update_area = gui.kitpaint.damage(&sample.view,t,&items[0],len(items),last_count,n,sample.width,272,changed)
+    let fallback = GuiScriptFallback{provider:gui.hostglyph.provide,context:(&fontScratch) as *char}
+    let rc = gui.kitbatch.redraw_glass_fallback(&sample.view,t,n,&items[0],len(items),&tiles,sample.width,272,gui_win.fb_addr() as *u32,stride,stride*272,&scratch,&art[0],len(art),theme,update_area,&fallback)
+    if gui.kitmotion.observe(&reflection,time.monotonic_ns()/1000-start) == 1: refresh = true
+    if rc != 0 || gui.acceleration.present(&presenter,g,t,send_frame,0 as *char) < 0:
+      gui.gallery.presented(&sample,t,time.monotonic_ns()/1000,false)
+      ret -1
+    let shown = gui.gallery.presented(&sample,t,time.monotonic_ns()/1000,true)
+    if shown == 0: last_count = n
+    // A host without accessibility support can still present and accept input.
+    if shown == 0 && gui.kitaccess.publish(&access,&sample.view,t) == 0:
+      if !sample.modal && sample.playing != announcedPlaying:
+        announcedPlaying = sample.playing
+        if sample.playing: gui.kitaccess.announce(&access,&sample.view,t,61,"Playing")
+        else: gui.kitaccess.announce(&access,&sample.view,t,61,"Paused")
+    ret shown
+
+// Validate the complete grapheme run before changing visible text.
+// Unsupported input leaves the last usable selection and value intact.
+unsafe fn insert(t:int,scalar:int) -> bool:
+  if gui.kit.focused(&sample.view,t) != 10: ret false
+  let text = str.str_utf8_from_codepoint(scalar)
+  if text == 0: ret false
+  defer free(text)
+  let candidate = sample.editor
+  if gui.kit.edit(&sample.view,t,10,&candidate,text) < 0: ret false
+  if gui.hostglyph.shape(&check_run,gui.typography.value(&candidate),14,400,&fontScratch) <= 0: ret false
+  sample.editor = candidate
+  ret true
+
+@ui
+fn main() -> int:
+  requested = GuiLiquid{tray:GuiDamage{x:6,y:6,w:380,h:260},dark:true}
+  parallel = gui.hostglass.parallel_start(392,272,requested)
+  defer gui.hostglass.close()
+  if !parallel: ret run_window()
+  let job = offload(gui.hostglass.warm_surface(392,272))
+  let status = run_window()
+  let completion = await job
+  ret status
+
+@ui
+fn run_window() -> int:
+  unsafe:
+    let width = 392
+    if gui_win.fb_init_ex("TezzKit Gallery",width,272) != 0: ret 1
+    defer gui_win.fb_close()
+    if gui_win.fb_bpp() != 32 || gui_win.fb_width() != width || gui_win.fb_height() != 272: ret 2
+    if gui.gallery.open(&sample,width) != 0: ret 3
+    defer gui.kit.close(&sample.view)
+    if policy() != 0: ret 3
+    let hw = gui_win.fb_present_set_mode(TZ_PRESENT_HARDWARE) == 0
+    let g = gui.acceleration.configure(&presenter,width,272,gui_win.fb_pitch(),4194304,hw,width*272*8)
+    if g < 1: ret 4
+    defer gui.acceleration.close(&presenter,g)
+    t:int = 1
+    if draw(g,t) != 0: ret 5
+    event_data:[int;7]
+    down:bool = false
+    while gui_win.fb_is_open() == 1:
+      gui_win.fb_pump_events()
+      pointer:int = -1
+      moved:bool = false
+      while gui_win.fb_poll_event(&event_data[0],7) == 1:
+        let kind = event_data[0]
+        let code = event_data[1]
+        if kind == TZ_EVENT_WINDOW && code == TZ_WINDOW_CLOSED: ret 0
+        if gui_win.fb_is_open() != 1: ret 0
+        if kind == TZ_EVENT_WINDOW && code == TZ_WINDOW_INPUT_CANCEL:
+          gui.kit.blur(&sample.view)
+          down = false
+          pointer = -1
+          moved = true
+        else if kind == TZ_EVENT_ACCESS:
+          let command = gui.kitaccess.route(&access,&sample.view,t,event_data[6],code)
+          if command < 0: continue
+          if command > 0: gui.gallery.invoke(&sample,t,command)
+        else if kind == TZ_EVENT_POINTER:
+          pointer = event_data[2]
+          moved = true
+          continue
+        else if kind == TZ_EVENT_KEY:
+          if code == 27 && !sample.modal: ret 0
+          if code >= 113 && code <= 117:
+            if event_data[6] != 0: continue
+            if code == 113: requested.dark = !requested.dark
+            if code == 114: requested.contrast = !requested.contrast
+            if code == 115: saver = !saver
+            if code == 116: reduced = !reduced
+            if code == 117: requested.opaque = !requested.opaque
+            if policy() != 0: ret 3
+          else:
+            if code != 8 && code != 9 && code != 13 && code != 27 && code != 46 && (code < 35 || code > 40): continue
+            gui.gallery.key(&sample,t,code,(event_data[5] & 1) != 0)
+        else if kind == TZ_EVENT_TEXT:
+          if !insert(t,code): continue
+        else if kind == TZ_EVENT_BUTTON:
+          let left = (event_data[4] & 1) != 0
+          if left == down: continue
+          down = left
+          moved = true
+          pointer = event_data[2]
+          if down:
+            let id = gui.kit.press(&sample.view,t,event_data[2],event_data[3])
+            if id == 10:
+              let index = gui.kitpaint.field_hit(&items[4],t,id,event_data[2])
+              if index >= 0: gui.typography.select(&sample.editor,index,index)
+          else:
+            let id = gui.kit.release(&sample.view,t,event_data[2],event_data[3])
+            if id > 0: gui.gallery.invoke(&sample,t,id)
+        else: continue
+        t += 1
+        if draw(g,t) != 0: ret 6
+      let now = time.monotonic_ns()/1000
+      if moved && gui.kitmotion.point(&reflection,pointer,width,down,!theme.opaque,now) != 0: ret 6
+      if gui.kitmotion.tick(&reflection,now) > 0 && !theme.opaque:
+        t += 1
+        if draw(g,t) != 0: ret 6
+      let wait = gui.kitmotion.delay(&reflection)-(time.monotonic_ns()/1000-now)
+      if wait > 0: sleep_ms((wait+999)/1000)
+      else if gui.kitmotion.delay(&reflection) > 0: continue
+      else if gui_win.fb_is_open() == 1 && gui_win.fb_wait_events() < 0: ret 7
+    ret 0

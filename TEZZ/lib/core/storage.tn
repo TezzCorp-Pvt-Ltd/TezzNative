@@ -1,0 +1,126 @@
+// One owner per storage capability. Providers receive copies, never the
+// live preferences. Providers must finish promptly on cooperative targets.
+import "core.preferences"
+import "task"
+
+enum StorageOp:
+  STORAGE_READ = 1
+  STORAGE_WRITE = 2
+
+enum StorageStatus:
+  STORAGE_INVALID = -22
+  STORAGE_BUSY = -16
+  STORAGE_PENDING = -11
+  STORAGE_STALE = -116
+  STORAGE_CANCELLED = -125
+  STORAGE_LIMIT = -75
+  STORAGE_SHORT = -5
+  STORAGE_UNAVAILABLE = -7
+  STORAGE_PROTOCOL = -71
+
+struct StorageRequest:
+  capability:int
+  operation:int
+  ticket:int
+  packet:PreferencePacket
+
+struct StorageReply:
+  status:int
+  size:int
+  packet:PreferencePacket
+
+async fn _request(provider:fn(StorageRequest)->StorageReply, request:StorageRequest) -> StorageReply:
+  if task.cancelled() != 0: ret StorageReply{status:STORAGE_CANCELLED}
+  ret provider(request)
+
+// Preserve request identity and expected revision on the owner side.
+// An interrupted write may already have reached its provider. Never mark
+// the owner clean on cancellation, even if the provider happened to finish.
+struct PreferenceWork:
+  priv job:Task<StorageReply>
+  priv serial:int
+  priv baseline:PreferencePacket
+  priv operation:int
+  priv cancelled:bool
+
+@scoped
+class PreferenceService:
+  priv work:PreferenceWork
+
+  fn submit(self:*PreferenceService, provider:fn(StorageRequest)->StorageReply, capability:int, operation:int, snapshot:PreferencePacket) -> int:
+    if self.work.operation != 0: ret STORAGE_BUSY
+    if capability <= 0 || provider == 0 || snapshot.revision < 0: ret STORAGE_INVALID
+    if operation != STORAGE_READ && operation != STORAGE_WRITE: ret STORAGE_INVALID
+    if self.work.serial == 9223372036854775807: ret STORAGE_LIMIT
+    if task.cancelled() != 0: ret STORAGE_CANCELLED
+    // Validate before an external write can be attempted. A read also
+    // needs an exact baseline, but the provider receives no live values.
+    let check = Preferences{}
+    let valid = check.restore(0,snapshot,len(snapshot.bytes))
+    if valid != 0: ret valid
+    let request = StorageRequest{capability:capability,operation:operation,ticket:self.work.serial+1}
+    if operation == STORAGE_WRITE: request.packet = snapshot
+    let pending = _request(provider,request)
+    if pending.status() < 0: ret STORAGE_UNAVAILABLE
+    self.work.job = pending
+    self.work.serial += 1
+    self.work.operation = operation
+    self.work.baseline = snapshot
+    self.work.cancelled = false
+    ret self.work.serial
+
+  fn cancel(self:*PreferenceService, ticket:int) -> int:
+    if self.work.operation == 0 || ticket != self.work.serial: ret STORAGE_STALE
+    if !self.work.cancelled:
+      self.work.cancelled = true
+      let child = self.work.job
+      child.cancel()
+    ret 0
+
+  // Zero means collectable, including provider errors and cancellations.
+  // Tickets belong to this service instance only.
+  fn poll(self:*PreferenceService, ticket:int) -> int:
+    if self.work.operation == 0 || ticket != self.work.serial: ret STORAGE_STALE
+    if task.cancelled() != 0: self.cancel(ticket)
+    let child = self.work.job
+    let status = child.status()
+    if status == 0 || status == 1: ret STORAGE_PENDING
+    ret 0
+
+  fn ready(self:*PreferenceService, ticket:int) -> bool:
+    ret self.poll(ticket) == 0
+
+  fn apply(self:*PreferenceService, ticket:int, owner:*Preferences) -> int:
+    if owner == 0: ret STORAGE_INVALID
+    let status = self.poll(ticket)
+    if status != 0: ret status
+    let child = self.work.job
+    let joined = await child
+    let operation = self.work.operation
+    let cancelled = self.work.cancelled
+    let baseline = self.work.baseline
+    self.work = PreferenceWork{serial:ticket}
+    if cancelled || task.cancelled() != 0: ret STORAGE_CANCELLED
+    if result_is_err(joined): ret result_error(joined)
+    let reply = result_value(joined)
+    // A terminal provider status cannot ask the caller to poll again.
+    if reply.status == STORAGE_PENDING || reply.status > 0: ret STORAGE_PROTOCOL
+    if reply.status != 0: ret reply.status
+    if reply.size != len(baseline.bytes): ret STORAGE_SHORT
+    if owner.revision() != baseline.revision: ret STORAGE_STALE
+    // Distinct or reset models can have the same local revision.
+    let current = owner.snapshot()
+    for i = 0; i < len(baseline.bytes); i++:
+      if current.bytes[i] != baseline.bytes[i]: ret STORAGE_STALE
+    if operation == STORAGE_WRITE: ret owner.acknowledge(baseline.revision,0)
+    ret owner.restore(baseline.revision,reply.packet,reply.size)
+
+  fn drop(self:*PreferenceService) -> void:
+    if self.work.operation != 0:
+      self.cancel(self.work.serial)
+      let child = self.work.job
+      let joined = await child
+      self.work.operation = 0
+
+fn open_service() -> PreferenceService:
+  ret PreferenceService{work:PreferenceWork{}}

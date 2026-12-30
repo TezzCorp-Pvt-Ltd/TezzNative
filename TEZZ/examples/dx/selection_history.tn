@@ -1,0 +1,53 @@
+// A model owner submits integer snapshots. Workers never edit the model.
+// This batch runs outside the UI event loop. Use poll() on a UI thread.
+import "core.history"
+import "core.task_group"
+
+trait Row:
+  type Index: Integer + Copy
+  fn index(self:*Self) -> Index
+  fn top(self:*Self) -> int:
+    ret self.index() * 32
+
+struct Item:
+  number:int
+  fn index(self:*Item) -> int:
+    ret self.number
+
+struct Selection:
+  first:int
+  last:int
+
+fn position<T:Row>(item:T) -> int:
+  ret item.top()
+
+fn locate(number:int) -> Result<int,int>:
+  if number < 0 || number >= 1000000: ret Err<int,int>(1)
+  ret Ok<int,int>(position(Item{number:number}))
+
+fn select_rows(first:int, last:int) -> Result<Selection,int>:
+  let jobs = core.task_group.open_group()
+  let a = jobs.submit(locate,first)
+  if a < 0: ret Err<Selection,int>(a)
+  let b = jobs.submit(locate,last)
+  if b < 0: ret Err<Selection,int>(b)
+  let done = jobs.finish()
+  if result_is_err(done): ret Err<Selection,int>(result_error(done))
+  // Success means all tickets joined and all callbacks returned Ok.
+  let begin = result_value(result_value(jobs.outcome(a)))
+  let end = result_value(result_value(jobs.outcome(b)))
+  ret Ok<Selection,int>(Selection{first:begin,last:end})
+
+fn main() -> int:
+  let model = core.history.start(Selection{first:0,last:0})
+  let range = select_rows(3,9)
+  if result_is_err(range): ret 1
+  model.record(result_value(range))
+  let invalid = select_rows(-1,12)
+  if !result_is_err(invalid) || result_error(invalid) != 1: ret 2
+  if model.undo_count() != 1: ret 3
+  let previous = result_value(model.undo())
+  let restored = result_value(model.redo())
+  if previous.first != 0 || previous.last != 0: ret 4
+  if restored.first != 96 || restored.last != 288: ret 5
+  ret 0

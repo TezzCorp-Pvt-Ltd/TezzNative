@@ -1,0 +1,45 @@
+// Matched CPU reference for the D3D11 compute provider. The runner
+// specializes the three constants to each measured window size.
+import "gui.viewport"
+import "gui.optics"
+import "gui.kitglass"
+import "io.filesystem"
+import "time"
+
+static let first:[u32;1049088]
+static let second:[u32;1049088]
+static let output:[u32;1049088]
+static let times:[int;14]
+
+fn main() -> int:
+  let width = 1366
+  let height = 768
+  unsafe:
+    if gui.kitglass.aurora(&first[0],len(first),width,height) != 0: ret 1
+    // High frequency content, including corners and partial workgroups.
+    for i = 0; i < len(second); i++:
+      second[i] = (((i*1664525+1013904223) ^ (i*69877 >> 3)) & 0xffffff) as u32
+    let source = fopen("sources.xrgb","wb")
+    if source == 0: ret 2
+    if fwrite((&first[0]) as *char,1,sizeof(first),source) != sizeof(first): ret 3
+    if fwrite((&second[0]) as *char,1,sizeof(second),source) != sizeof(second): ret 4
+    if fflush(source) != 0: ret 5
+    fclose(source)
+    let frames = fopen("expected.xrgb","wb")
+    if frames == 0: ret 6
+    defer fclose(frames)
+    let box = GuiPixelBox{x:0,y:0,w:width,h:height}
+    for trial = 0; trial < len(times); trial++:
+      let dark = trial%2 == 0
+      src:*u32 = &first[0]
+      if !dark: src = &second[0]
+      let lens = GuiLens{radius:28,dark:dark,blur:7,bend:6}
+      let start = time.monotonic_ns()
+      // Pixels outside the rounded silhouette retain their original values.
+      memcpy((&output[0]) as *char,src as *char,sizeof(output))
+      gui.optics.raster(src,width,width,height,&output[0],width,box,box,lens,false)
+      times[trial] = time.monotonic_ns()-start
+      if trial < 2 && fwrite((&output[0]) as *char,1,sizeof(output),frames) != sizeof(output): ret 7
+    if fflush(frames) != 0: ret 8
+    if io.filesystem.write_all_bytes("cpu.ns",(&times[0]) as *char,sizeof(times)) != sizeof(times): ret 9
+  ret 0

@@ -1,0 +1,239 @@
+// Portable fixed-point outlines. All point and transform fields are
+// signed multiples of 1/256. Map once, then replay on any damaged tile.
+import "gui.frames"
+import "gui.tiles"
+
+struct GuiPathPoint:
+  x:int
+  y:int
+
+struct GuiAffine:
+  a:int
+  b:int
+  c:int
+  d:int
+  tx:int
+  ty:int
+
+struct GuiPathEdge:
+  low:GuiPathPoint
+  high:GuiPathPoint
+
+struct GuiVectorPath:
+  priv ready:bool
+  priv matrix:GuiAffine
+  priv open:bool
+  priv origin:GuiPathPoint
+  priv last:GuiPathPoint
+  priv used:int
+  priv edges:[GuiPathEdge;256]
+  priv top:int
+  priv bottom:int
+
+fn _coord(x:int) -> bool:
+  ret x >= -8388608 && x <= 8388608
+
+fn _linear(x:int) -> bool:
+  ret x >= -65536 && x <= 65536
+
+fn _valid_matrix(m:GuiAffine) -> bool:
+  ret _linear(m.a) && _linear(m.b) && _linear(m.c) && _linear(m.d) && _coord(m.tx) && _coord(m.ty)
+
+// Nearest integer, ties away from zero. All internal numerators fit i64.
+fn _round_div(n:int,d:int) -> int:
+  if n < 0: ret (n-d/2)/d
+  ret (n+d/2)/d
+
+fn identity() -> GuiAffine:
+  ret GuiAffine{a:256,d:256}
+
+fn map_point(m:GuiAffine,p:GuiPathPoint) -> Result<GuiPathPoint,int>:
+  if !_valid_matrix(m) || !_coord(p.x) || !_coord(p.y): ret Err<GuiPathPoint,int>(GUI_FRAME_INVALID)
+  let x = _round_div(m.a*p.x+m.c*p.y+256*m.tx,256)
+  let y = _round_div(m.b*p.x+m.d*p.y+256*m.ty,256)
+  if !_coord(x) || !_coord(y): ret Err<GuiPathPoint,int>(GUI_FRAME_LIMIT)
+  ret Ok<GuiPathPoint,int>(GuiPathPoint{x:x,y:y})
+
+// compose(outer,inner) applies inner first.
+fn compose(outer:GuiAffine,inner:GuiAffine) -> Result<GuiAffine,int>:
+  if !_valid_matrix(outer) || !_valid_matrix(inner): ret Err<GuiAffine,int>(GUI_FRAME_INVALID)
+  let m = GuiAffine{}
+  m.a = _round_div(outer.a*inner.a+outer.c*inner.b,256)
+  m.b = _round_div(outer.b*inner.a+outer.d*inner.b,256)
+  m.c = _round_div(outer.a*inner.c+outer.c*inner.d,256)
+  m.d = _round_div(outer.b*inner.c+outer.d*inner.d,256)
+  m.tx = _round_div(outer.a*inner.tx+outer.c*inner.ty+256*outer.tx,256)
+  m.ty = _round_div(outer.b*inner.tx+outer.d*inner.ty+256*outer.ty,256)
+  if !_valid_matrix(m): ret Err<GuiAffine,int>(GUI_FRAME_LIMIT)
+  ret Ok<GuiAffine,int>(m)
+
+fn inverse(m:GuiAffine) -> Result<GuiAffine,int>:
+  if !_valid_matrix(m): ret Err<GuiAffine,int>(GUI_FRAME_INVALID)
+  det:int = m.a*m.d-m.b*m.c
+  if det == 0: ret Err<GuiAffine,int>(GUI_FRAME_INVALID)
+  factor:int = 256
+  if det < 0:
+    factor = -256
+    det = -det
+  let inv = GuiAffine{}
+  inv.a = _round_div(m.d*factor*256,det)
+  inv.b = _round_div(-m.b*factor*256,det)
+  inv.c = _round_div(-m.c*factor*256,det)
+  inv.d = _round_div(m.a*factor*256,det)
+  inv.tx = _round_div((m.c*m.ty-m.d*m.tx)*factor,det)
+  inv.ty = _round_div((m.b*m.tx-m.a*m.ty)*factor,det)
+  if !_valid_matrix(inv) || inv.a*inv.d == inv.b*inv.c: ret Err<GuiAffine,int>(GUI_FRAME_LIMIT)
+  ret Ok<GuiAffine,int>(inv)
+
+// An invalid command leaves the earlier path intact. Close each contour
+// explicitly so an unfinished curve cannot silently fill a partial shape.
+unsafe fn start(path:*GuiVectorPath,m:GuiAffine) -> int:
+  if path == 0 || !_valid_matrix(m): ret GUI_FRAME_INVALID
+  path.matrix = m
+  path.ready = true
+  path.open = false
+  path.used = 0
+  path.top = 8388608
+  path.bottom = -8388608
+  ret 0
+
+unsafe fn move_to(path:*GuiVectorPath,p:GuiPathPoint) -> int:
+  if path == 0 || !path.ready || path.open: ret GUI_FRAME_INVALID
+  let mapped = map_point(path.matrix,p)
+  if result_is_err(mapped): ret result_error(mapped)
+  path.origin = result_value(mapped)
+  path.last = path.origin
+  path.open = true
+  ret 0
+
+unsafe fn _append(path:*GuiVectorPath,p:GuiPathPoint) -> int:
+  let a = path.last
+  if a.y != p.y:
+    if path.used >= len(path.edges): ret GUI_FRAME_LIMIT
+    let e = GuiPathEdge{low:a,high:p}
+    if a.y > p.y:
+      e.low = p
+      e.high = a
+    if e.low.y < path.top: path.top = e.low.y
+    if e.high.y > path.bottom: path.bottom = e.high.y
+    path.edges[path.used] = e
+    path.used += 1
+  path.last = p
+  ret 0
+
+unsafe fn line_to(path:*GuiVectorPath,p:GuiPathPoint) -> int:
+  if path == 0 || !path.open: ret GUI_FRAME_INVALID
+  let mapped = map_point(path.matrix,p)
+  if result_is_err(mapped): ret result_error(mapped)
+  ret _append(path,result_value(mapped))
+
+unsafe fn close_path(path:*GuiVectorPath) -> int:
+  if path == 0 || !path.open: ret GUI_FRAME_INVALID
+  let status = _append(path,path.origin)
+  if status == 0: path.open = false
+  ret status
+
+fn _curvature(a:GuiPathPoint,b:GuiPathPoint,c:GuiPathPoint) -> int:
+  x:int = a.x-2*b.x+c.x
+  y:int = a.y-2*b.y+c.y
+  if x < 0: x = -x
+  if y < 0: y = -y
+  if x > y: ret x
+  ret y
+
+// Bound linear interpolation error using the largest second difference
+// in device space. Work and capacity are checked before emitting any edge.
+unsafe fn _curve(path:*GuiVectorPath,p:GuiPathPoint,q:GuiPathPoint,end:GuiPathPoint,cubic:bool) -> int:
+  if path == 0 || !path.open: ret GUI_FRAME_INVALID
+  let a = path.last
+  let control = map_point(path.matrix,p)
+  if result_is_err(control): ret result_error(control)
+  let endpoint = map_point(path.matrix,end)
+  if result_is_err(endpoint): ret result_error(endpoint)
+  let b = result_value(control)
+  let d = result_value(endpoint)
+  c:GuiPathPoint = d
+  if cubic:
+    let second = map_point(path.matrix,q)
+    if result_is_err(second): ret result_error(second)
+    c = result_value(second)
+  curve:int = _curvature(a,b,c)
+  if cubic:
+    let alt = _curvature(b,c,d)
+    if alt > curve: curve = alt
+    curve = curve*3
+  n:int = 1
+  while n < 256 && curve > 120*n*n: n = n*2
+  if curve > 120*n*n || n > len(path.edges)-path.used: ret GUI_FRAME_LIMIT
+  for i = 1; i < n; i++:
+    let k = n-i
+    u:int = k*k
+    v:int = 2*k*i
+    w:int = 0
+    z:int = i*i
+    if cubic:
+      u = k*k*k
+      v = 3*k*k*i
+      w = 3*k*i*i
+      z = i*i*i
+    let denominator = u+v+w+z
+    let x = _round_div(u*a.x+v*b.x+w*c.x+z*d.x,denominator)
+    let y = _round_div(u*a.y+v*b.y+w*c.y+z*d.y,denominator)
+    _append(path,GuiPathPoint{x:x,y:y})
+  ret _append(path,d)
+
+unsafe fn quad_to(path:*GuiVectorPath,control:GuiPathPoint,end:GuiPathPoint) -> int:
+  ret _curve(path,control,control,end,false)
+
+unsafe fn cubic_to(path:*GuiVectorPath,c1:GuiPathPoint,c2:GuiPathPoint,end:GuiPathPoint) -> int:
+  ret _curve(path,c1,c2,end,true)
+
+// Even-odd scan conversion. Each edge toggles the first horizontal
+// sample on or to its right. Evaluate in global coordinates, even for
+// edges outside this tile. The product of two deltas fits in 49 bits.
+// Each nibble represents four horizontal samples in one subrow. XOR the
+// suffix at a crossing. A single prefix scan combines all four subrows.
+unsafe fn _scan(path:*GuiVectorPath,left:int,y:int,width:int,row:int,toggles:*int) -> void:
+  for k = 0; k < path.used; k++:
+    let e = &path.edges[k]
+    if y < e.low.y || y >= e.high.y: continue
+    let dy = e.high.y-e.low.y
+    let numerator = (e.low.x-left)*dy+(y-e.low.y)*(e.high.x-e.low.x)
+    bit:int = 0
+    if numerator > 0: bit = (numerator+64*dy-1)/(64*dy)
+    if bit < 4*width:
+      let col = bit >> 2
+      let suffix = (15 << (bit & 3)) & 15
+      toggles[col] = toggles[col] ^ (suffix << (row*4))
+
+fn _opacity(bits:int) -> u8:
+  if bits == 0: ret 0 as u8
+  if bits == 65535: ret 255 as u8
+  let pairs = bits-((bits >> 1) & 0x5555)
+  let quads = (pairs & 0x3333)+((pairs >> 2) & 0x3333)
+  let halves = (quads+(quads >> 4)) & 0x0f0f
+  let count = (halves+(halves >> 8)) & 31
+  ret ((count*255+8)/16) as u8
+
+unsafe fn fill(s:*GuiTileSurface,token:int,path:*GuiVectorPath,color:int,alpha:int) -> int:
+  let r = gui.tiles.bounds(s,token)
+  if r.w == 0: ret GUI_FRAME_STALE
+  if path == 0 || !path.ready || path.open || color < 0 || color > 0xffffff || alpha < 0 || alpha > 255: ret GUI_FRAME_INVALID
+  if alpha == 0 || path.used == 0: ret 0
+  mask:[u8;64]
+  toggles:[int;64]
+  written:int = 0
+  for y = r.y; y < r.y+r.h; y++:
+    if y*256+224 < path.top || y*256+32 >= path.bottom: continue
+    for x = 0; x < r.w; x++: toggles[x] = 0
+    for row = 0; row < 4; row++:
+      _scan(path,r.x*256+32,y*256+32+row*64,r.w,row,&toggles[0])
+    carry:int = 0
+    for x = 0; x < r.w; x++:
+      let bits = carry ^ toggles[x]
+      mask[x] = _opacity(bits)
+      carry = ((bits >> 3) & 0x1111)*15
+    let status = gui.tiles.coverage_row(s,token,r.x,y,&mask[0],r.w,color,alpha)
+    if status < 0: ret status
+    written += status
+  ret written

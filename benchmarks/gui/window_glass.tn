@@ -1,0 +1,98 @@
+// The runner specializes these fixed storage bounds before compilation.
+import "gui.frames"
+import "gui.tiles"
+import "gui.kit"
+import "gui.kitpaint"
+import "gui.kitglass"
+import "gui.kitbatch"
+import "gui.optics"
+import "io.filesystem"
+import "time"
+
+static let kit:GuiKit
+static let tiles:GuiTileSurface
+static let scratch:GuiLiquidScratch
+static let memo:GuiKitBackdrop
+static let items:[GuiKitPaint;24]
+static let artwork:[u32;1049088]
+static let scene:[u32;1049088]
+static let prepared:[u32;1049088]
+static let reference:[u32;1049088]
+static let output:[u32;1049088]
+static let expected:[u32;1049088]
+static let times:[int;48]
+
+unsafe fn compose(w:int,h:int) -> int:
+  if gui.kit.begin(&kit,1,len(items),1) != 0: ret 1
+  if gui.kit.label(&kit,1,1,GuiDamage{x:74,y:68,w:384,h:46},"Listening room",KIT_TITLE,32) != 0: ret 2
+  if gui.kit.label(&kit,1,2,GuiDamage{x:74,y:121,w:420,h:31},"Up next   /   Evening sessions",KIT_SUBTITLE,16) != 0: ret 3
+  if gui.kit.button(&kit,1,3,GuiDamage{x:w-218,y:76,w:144,h:44},"Shuffle",false,true) != 0: ret 4
+  if gui.kit.transport(&kit,1,4,GuiDamage{x:w-382,y:76,w:148,h:44},"Pause",true,true) != 0: ret 5
+  titles:[str;5] = ["Drifting in colour","Midnight tide","After the rain","Low orbit","First light"]
+  names:[str;5] = ["Sora","Mira Lane","Quiet Sea","Astrid","Kai Mori"]
+  lengths:[str;5] = ["03:12","04:38","02:54","03:43","05:01"]
+  for i = 0; i < 5; i++:
+    let y = 168+(h-228)*(2*i+1)/10
+    let id = i*4+5
+    if gui.kit.label(&kit,1,id,GuiDamage{x:74,y:y-18,w:w/3,h:36},titles[i],KIT_TITLE,21) != 0: ret 6
+    if gui.kit.label(&kit,1,id+1,GuiDamage{x:w/2-30,y:y-15,w:200,h:30},names[i],KIT_SUBTITLE,17) != 0: ret 7
+    if gui.kit.label(&kit,1,id+2,GuiDamage{x:w-355,y:y-15,w:100,h:30},lengths[i],KIT_SUBTITLE,16) != 0: ret 8
+    if gui.kit.button(&kit,1,id+3,GuiDamage{x:w-218,y:y-21,w:144,h:42},"Play next",false,true) != 0: ret 9
+  ret gui.kit.submit(&kit,1,1)
+
+unsafe fn draw(w:int,h:int,t:int,area:GuiDamage,style:GuiLiquid,retain:bool) -> int:
+  a:*u32 = &reference[0]
+  b:*u32 = &expected[0]
+  if retain:
+    a = &prepared[0]
+    b = &output[0]
+    if gui.kitbatch.refresh_glass(&memo,t,&tiles,&scratch,w,h,&scene[0],len(scene),a,len(prepared),style,area) != 0: ret 1
+    area = gui.kitbatch.glass_damage(&memo,t)
+  else:
+    if gui.kitbatch.prepare_glass(&tiles,&scratch,w,h,&scene[0],len(scene),a,len(reference),style) != 0: ret 2
+    area = GuiDamage{w:w,h:h}
+  style.prepared = true
+  ret gui.kitbatch.redraw_glass(&kit,1,len(items),&items[0],len(items),&tiles,w,h,b,w*4,sizeof(output),&scratch,a,len(prepared),style,area)
+
+fn main() -> int:
+  let w = 1366
+  let h = 768
+  unsafe:
+    if gui.kit.open(&kit,w,h,16) != 0: ret 1
+    defer gui.kit.close(&kit)
+    if compose(w,h) != 0: ret 2
+    if gui.kitglass.aurora(&artwork[0],len(artwork),w,h) != 0: ret 3
+    let style = GuiLiquid{tray:GuiDamage{x:28,y:28,w:w-56,h:h-56},dark:true,light_x:140}
+    let stream = fopen("frames.xrgb","wb")
+    if stream == 0: ret 4
+    defer fclose(stream)
+    old:int = 49
+    for f = 0; f < 24; f++:
+      let change = f%8 == 0
+      if change:
+        let shift = (f/8)*53
+        for y = 0; y < h; y++:
+          let line = &artwork[((y+shift)%h)*w]
+          memcpy((&scene[y*w]) as *char,line as *char,w*4)
+      let x = 49+f*37
+      let cy = 109+(f/8)*170
+      for y = cy-48; y < cy+48; y++:
+        for i = old-48; i < x+48; i++:
+          let d = (i-x)*(i-x)+(y-cy)*(y-cy)
+          let color = artwork[((y+(f/8)*53)%h)*w+i] as int
+          scene[y*w+i] = gui.optics._mix(color,0xffefb7,gui.kitglass._smooth((2304-d)/6)) as u32
+      area:GuiDamage = GuiDamage{x:old-48,y:cy-48,w:x-old+96,h:96}
+      if change: area = GuiDamage{w:w,h:h}
+      old = x
+      for j = 0; j < 2; j++:
+        let path = (f+j)%2
+        let begin = time.monotonic_ns()
+        if draw(w,h,f+1,area,style,path == 1) != 0: ret 5
+        times[2*f+path] = time.monotonic_ns()-begin
+      for i = 0; i < len(output); i++:
+        if prepared[i] != reference[i]: ret 6
+        if output[i] != expected[i]: ret 7
+      if f%8 == 7 && fwrite((&output[0]) as *char,1,sizeof(output),stream) != sizeof(output): ret 8
+    if fflush(stream) != 0: ret 9
+    if io.filesystem.write_all_bytes("timing.ns",(&times[0]) as *char,sizeof(times)) != sizeof(times): ret 10
+  ret 0

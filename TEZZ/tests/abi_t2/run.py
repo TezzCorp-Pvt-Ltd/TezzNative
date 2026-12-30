@@ -47,6 +47,24 @@ def programs():
     for row in json.loads((AUDIT / "cases.json").read_text()):
         if row["phase"] in ("T2", "T3"):
             yield row["id"], (AUDIT / row["source"]).read_text(), row["host"], b""
+    for pattern in ("generics/associated_bounds*.tn", "generics/trait_defaults*.tn",
+                    "ownership/*_after_move.tn", "ownership/await_during_*.tn",
+                    "ownership/pending_snapshot.tn", "ownership/parameter_borrow*.tn",
+                    "libraries/value_history*.tn", "libraries/preferences.tn", "libraries/local_messages.tn",
+                    "ownership/collection_contract*.tn", "libraries/graphics_tiles*.tn",
+                    "libraries/kit_controls.tn", "libraries/kit_damage.tn", "libraries/glass_interior.tn",
+                    "libraries/glyph_run.tn", "libraries/glyph_face.tn",
+                    "libraries/kit_widgets.tn", "libraries/kit_motion.tn", "libraries/kit_backdrop.tn",
+                    "libraries/reactive_state.tn", "libraries/reactive_owners.tn", "libraries/glyph_multiscript.tn",
+                    "libraries/glyph_marks.tn", "libraries/glyph_advanced.tn", "libraries/glyph_stacks.tn", "libraries/glass_motion*.tn",
+                    "libraries/ui_layout.tn", "libraries/ui_recycle.tn", "libraries/scene_*.tn",
+                    "libraries/gallery_*.tn", "libraries/acceleration.tn",
+                    "ownership/lifetime_*.tn"):
+        for source in sorted((HERE.parent / "regression").glob(pattern)):
+            if source.stem.startswith("lifetime_vector_"):  # requires the SDK vector import
+                continue
+            diag = source.with_suffix(".diag.txt")
+            yield source.stem, source.read_text(), diag.read_text().strip() if diag.exists() else 0, b""
     yield "record_layout", (ABI / "record_layout.tn").read_text(), 0, b""
     stable = HERE.parent / "conformance/stdlib/stable_modules.tn"
     yield "stable_modules", stable.read_text(), 0, b""
@@ -56,8 +74,9 @@ def programs():
     yield "effects", (T1 / "effects.tn").read_text(), 42, b"1234\n"
     packet = (ABI / "by_value.tn").read_text() + "\n" + (HERE / "packet_main.tn").read_text()
     yield "packet", packet, 42, b""
-    for case in ("array_result", "mixed_call", "aggregate_snapshot", "overlap",
-                 "fp_edges", "fp_globals", "reduced_float", "pow2_div"):
+    for case in ("array_result", "mixed_call", "aggregate_snapshot", "overlap", "reverse_blocks",
+                 "fp_edges", "fp_globals", "reduced_float", "pow2_div", "stride_mul", "packed_map", "packed_edges",
+                 "packed_product", "slot_branch"):
         yield case, (HERE / (case + ".tn")).read_text(), 42, b""
     for count in (7, 32):
         yield f"args{count}", arity(count), 42, b""
@@ -97,6 +116,13 @@ def verify(args, target, program):
     work.mkdir(parents=True)
     if name.startswith("import_"):
         shutil.copytree(AUDIT / "support", work / "support")
+    imports = {"associated_bounds_import": "bounded_source.tng", "trait_defaults_import": "defaults.tng"}
+    if name.startswith("trait_defaults_import_"):
+        imports[name] = "defaults.tng"
+    if name in imports:
+        module = Path("support/lib") / imports[name]
+        (work / module.parent).mkdir(parents=True)
+        shutil.copyfile(HERE.parent / "regression/generics" / module, work / module)
     if name == "effects":
         shutil.copyfile(T1 / "seed.tn", work / "seed.tn")
     (work / "input.tn").write_bytes(source.encode())
@@ -106,6 +132,11 @@ def verify(args, target, program):
     if target == n2.TARGET:
         modes["backend"] = ["--tezx-opt=all"]
         modes["combined"] = ["--ir-opt=all", "--tezx-opt=all"]
+        if name in ("packed_map", "packed_edges", "packed_product"):
+            opts = ["--tezx-opt=all", "--tezx-simd=sse2-tested"]
+            modes["vector"] = opts
+            modes["vector_all"] = ["--ir-opt=all", *opts]
+            modes["forced_scalar"] = [*opts, "--no-vectorize"]
     row = dict(input_sha256=sha256(source.encode()).hexdigest(), modes={})
     if isinstance(expected, int):
         row.update(exit=expected, stdout_hex=output.hex())

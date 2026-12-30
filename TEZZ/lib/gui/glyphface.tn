@@ -1,0 +1,43 @@
+// Bounded fallback for the bundled UI face. The atlas supplies only
+// single-scalar left-to-right clusters. Reject unsupported runs so a
+// caller can retry them with a shaper for the entire line.
+import "str.utf8"
+import "gui.typography"
+import "gui.face"
+import "gui.facedata"
+import "gui.glyphs"
+
+// The caller resolves the validated atlas record and its device-pixel pen.
+unsafe fn _emit(run:*GuiGlyphRun,atlas:str,g:GuiFaceGlyph,face_id:int,id:int,first:int,last:int) -> int:
+  if g.w == 0 || g.h == 0: ret 0
+  source:[u8;4096]
+  scaled:[u8;4096]
+  if g.w > 64 || g.h > 64 || g.source_w*g.source_h > len(source): ret GUI_TEXT_LIMIT
+  gui.face._decode(atlas,&g,&source[0])
+  for y = 0; y < g.h; y++:
+    for x = 0; x < g.w; x++:
+      let sample = gui.face._sample(&source[0],&g,x,y)
+      scaled[y*g.w+x] = ((sample*255+27)/54) as u8
+  let glyph = GuiGlyph{face:face_id,id:id,first:first,last:last,x:g.x,y:g.y,w:g.w,h:g.h}
+  ret gui.glyphs.emit(run,glyph,&scaled[0],g.w,g.w*g.h)
+
+fn provide(text:str,size:int,weight:int,family:str,offsets:*u16,count:int,edges:*i32,run:*GuiGlyphRun,context:*char) -> int:
+  if run == 0 || count < 2 || count > 513: ret GUI_TEXT_INVALID
+  let width = gui.face.edges(text,size,weight,family,offsets,count,edges,context)
+  if width < 0: ret GUI_TEXT_LAYOUT
+  unsafe:
+    let atlas = gui.facedata.strike(size,weight)
+    let face = GuiFaceRun{strike:atlas,size:gui.face._digit(atlas,0),px:size}
+    for i = 0; i < count-1; i++:
+      let offset = offsets[i] as int
+      let bytes = (offsets[i+1] as int)-offset
+      let code = str.utf8.decode((text as *char+offset) as str,bytes)
+      let id = gui.facedata.index(code.value)
+      if code.size != bytes || id < 0: ret GUI_TEXT_LAYOUT
+      let g = gui.face._glyph(&face,id,edges[i*2] as int)
+      let status = _emit(run,atlas,g,0,id,i,i+1)
+      if status != 0: ret status
+    ret width
+
+unsafe fn shape(run:*GuiGlyphRun,text:str,size:int,weight:int) -> int:
+  ret gui.glyphs.shape(run,text,size,weight,"ui",provide,0 as *char)

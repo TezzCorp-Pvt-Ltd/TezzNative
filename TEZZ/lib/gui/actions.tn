@@ -1,0 +1,172 @@
+// The UI owner translates worker reports and presented controls to state.
+// No file permissions, media handles or background work live in this module.
+import "gui.frames"
+import "gui.kit"
+
+enum GuiOperationPhase:
+  OP_RUNNING = 1
+  OP_PAUSED = 2
+  OP_CONFLICT = 3
+  OP_FAILED = 4
+  OP_CANCELED = 5
+  OP_COMPLETE = 6
+
+struct GuiOperation:
+  generation:int
+  phase:int
+  priv total:int
+  priv done:int
+
+unsafe fn start(s:*GuiOperation,total:int) -> int:
+  if s == 0 || total <= 0: ret GUI_FRAME_INVALID
+  if s.phase != 0 && s.phase != OP_CANCELED && s.phase != OP_COMPLETE && s.phase != OP_FAILED: ret GUI_FRAME_AGAIN
+  if s.generation == 9223372036854775807: ret GUI_FRAME_LIMIT
+  s.generation += 1
+  s.phase = OP_RUNNING
+  s.total = total
+  s.done = 0
+  ret s.generation
+
+unsafe fn _accept(s:*GuiOperation,generation:int) -> int:
+  if s == 0 || generation <= 0 || s.generation != generation: ret GUI_FRAME_STALE
+  if s.phase != OP_RUNNING: ret GUI_FRAME_AGAIN
+  ret 0
+
+unsafe fn advance(s:*GuiOperation,generation:int,done:int) -> int:
+  let rc = _accept(s,generation)
+  if rc != 0: ret rc
+  if done < s.done || done > s.total: ret GUI_FRAME_INVALID
+  s.done = done
+  if done == s.total: s.phase = OP_COMPLETE
+  ret 0
+
+unsafe fn conflict(s:*GuiOperation,generation:int) -> int:
+  let rc = _accept(s,generation)
+  if rc == 0: s.phase = OP_CONFLICT
+  ret rc
+
+unsafe fn fail(s:*GuiOperation,generation:int) -> int:
+  let rc = _accept(s,generation)
+  if rc == 0: s.phase = OP_FAILED
+  ret rc
+
+// Compare against ceil(total*p/100) without overflowing large byte counts.
+unsafe fn percent(s:*GuiOperation) -> int:
+  if s == 0 || s.total < 1: ret GUI_FRAME_INVALID
+  low:int = 0
+  high:int = 100
+  while low < high:
+    let p = (low+high+1)/2
+    let threshold = (s.total/100)*p+((s.total%100)*p+99)/100
+    if s.done >= threshold: low = p
+    else: high = p-1
+  ret low
+
+unsafe fn command(s:*GuiOperation,generation:int,base:int,id:int) -> int:
+  if s == 0 || generation <= 0 || s.generation != generation: ret GUI_FRAME_STALE
+  if base < 1 || base > 253: ret GUI_FRAME_INVALID
+  if id == base+2:
+    if s.phase == OP_COMPLETE || s.phase == OP_CANCELED: ret GUI_FRAME_INVALID
+    s.phase = OP_CANCELED
+    ret 0
+  if id != base+1: ret GUI_FRAME_INVALID
+  if s.phase == OP_RUNNING: s.phase = OP_PAUSED
+  else if s.phase == OP_PAUSED || s.phase == OP_CONFLICT: s.phase = OP_RUNNING
+  else:
+    let next = start(s,s.total)
+    if next < 1: ret next
+  ret 0
+
+// Reject a stale action even when a new worker report arrived before repaint.
+unsafe fn dispatch(s:*GuiOperation,view:*GuiKit,serial:int,base:int,id:int) -> int:
+  let info = gui.kit.target(view,serial,id)
+  if s == 0 || result_is_err(info): ret GUI_FRAME_STALE
+  let detail = result_value(info)
+  if detail.role != GUI_FRAME_BUTTON || detail.key != s.phase: ret GUI_FRAME_STALE
+  ret command(s,detail.group,base,id)
+
+unsafe fn _reject(view:*GuiKit,serial:int) -> int:
+  if gui.kit.cancel(view,serial) != 0: ret GUI_FRAME_STALE
+  ret GUI_FRAME_INVALID
+
+unsafe fn progress(view:*GuiKit,serial:int,id:int,box:GuiDamage,title:str,value:int) -> int:
+  if value < 0 || value > 100 || title == 0: ret _reject(view,serial)
+  label:[char;64]
+  digits:[char;4]
+  n:int = 0
+  while n < 59 && title[n] != 0 as char:
+    label[n] = title[n]
+    n += 1
+  if n == 0 || n > 58: ret _reject(view,serial)
+  label[n] = 32 as char
+  n += 1
+  pos:int = 0
+  if value == 100:
+    digits[pos] = 49 as char
+    pos += 1
+  if value >= 10:
+    digits[pos] = (48+value/10%10) as char
+    pos += 1
+  digits[pos] = (48+value%10) as char
+  digits[pos+1] = 0 as char
+  for i = 0; i <= pos; i++:
+    label[n+i] = digits[i]
+  label[n+pos+1] = 37 as char
+  label[n+pos+2] = 0 as char
+  ret gui.kit.control(view,serial,id,GUI_FRAME_PROGRESS,box,(&digits[0]) as str,(&label[0]) as str,0)
+
+// Always three slots. Disabled Cancel preserves the layout at completion.
+unsafe fn transfer(view:*GuiKit,serial:int,base:int,box:GuiDamage,s:*GuiOperation) -> int:
+  if s == 0 || s.phase < OP_RUNNING || s.phase > OP_COMPLETE: ret _reject(view,serial)
+  if base < 1 || base > 253 || box.w < 216 || box.h < 72 || result_is_err(gui.kit.column(box,1,0,0)): ret _reject(view,serial)
+  title:str = "Copying"
+  primary:str = "Pause"
+  if s.phase == OP_PAUSED:
+    title = "Paused"
+    primary = "Resume"
+  if s.phase == OP_CONFLICT:
+    title = "File exists"
+    primary = "Replace"
+  if s.phase == OP_FAILED:
+    title = "Failed"
+    primary = "Retry"
+  if s.phase == OP_CANCELED:
+    title = "Canceled"
+    primary = "Retry"
+  if s.phase == OP_COMPLETE:
+    title = "Complete"
+    primary = "Again"
+  let bar = GuiDamage{x:box.x,y:box.y,w:box.w,h:(box.h-8)/2}
+  let row = GuiDamage{x:box.x,y:box.y+bar.h+8,w:box.w,h:box.h-bar.h-8}
+  let rc = progress(view,serial,base,bar,title,percent(s))
+  if rc != 0: ret rc
+  let a = result_value(gui.kit.column(row,2,8,0))
+  let b = result_value(gui.kit.column(row,2,8,1))
+  let first = gui.kit.keyed_button(view,serial,base+1,a,primary,s.phase != OP_CONFLICT,true,s.generation,s.phase)
+  if first != 0: ret first
+  let active = s.phase != OP_COMPLETE && s.phase != OP_CANCELED
+  ret gui.kit.keyed_button(view,serial,base+2,b,"Cancel",s.phase == OP_CONFLICT,active,s.generation,s.phase)
+
+unsafe fn notice(view:*GuiKit,serial:int,base:int,box:GuiDamage,message:str) -> int:
+  if base < 1 || base > 254 || box.w < 160 || box.h < 28 || result_is_err(gui.kit.column(box,1,0,0)): ret _reject(view,serial)
+  let body = GuiDamage{x:box.x,y:box.y,w:box.w-104,h:box.h}
+  let close = GuiDamage{x:box.x+box.w-96,y:box.y,w:96,h:box.h}
+  let rc = gui.kit.control(view,serial,base,GUI_FRAME_LABEL,body,message,message,0)
+  if rc != 0: ret rc
+  ret gui.kit.button(view,serial,base+1,close,"Dismiss",false,true)
+
+unsafe fn media(view:*GuiKit,serial:int,base:int,box:GuiDamage,playing:bool,enabled:bool) -> int:
+  if base < 1 || base > 253 || box.w < 280 || box.h < 28 || result_is_err(gui.kit.column(box,3,8,0)): ret _reject(view,serial)
+  let first = gui.kit.button(view,serial,base,result_value(gui.kit.column(box,3,8,0)),"Previous",false,enabled)
+  if first != 0: ret first
+  toggle:str = "Play"
+  // Distinguish transport from a transfer's Pause on the same page.
+  name:str = "Play media"
+  if playing:
+    toggle = "Pause"
+    name = "Pause media"
+  flags:int = KIT_PRIMARY
+  if !enabled: flags |= KIT_DISABLED
+  let middle = gui.kit.control(view,serial,base+1,GUI_FRAME_BUTTON,result_value(gui.kit.column(box,3,8,1)),toggle,name,flags)
+  if middle != 0: ret middle
+  ret gui.kit.button(view,serial,base+2,result_value(gui.kit.column(box,3,8,2)),"Next",false,enabled)

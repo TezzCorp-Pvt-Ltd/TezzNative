@@ -1,0 +1,131 @@
+import "core.storage"
+import "core.preferences"
+import "core.atomic"
+import "task"
+
+static let started:int
+static let cleaned:int
+static let parent_ready:int
+static let cancelled_cleanly:int
+
+fn cleanup() -> void:
+  unsafe: core.atomic.fetch_add(&cleaned,1)
+
+fn provider(r:StorageRequest) -> StorageReply:
+  if r.capability == 2: ret StorageReply{status:-13}
+  if r.capability == 3: ret StorageReply{size:263}
+  if r.capability == 4: ret StorageReply{size:264}
+  if r.capability == 5: ret StorageReply{status:STORAGE_PENDING}
+  if r.capability == 6: ret StorageReply{status:1}
+  if r.capability == 7:
+    defer cleanup()
+    unsafe: core.atomic.store(&started,1)
+    while task.cancelled() == 0: sleep_ms(10)
+    ret StorageReply{status:STORAGE_CANCELLED}
+  if r.operation == STORAGE_WRITE:
+    if r.packet.bytes[8] != 42 as u8: ret StorageReply{status:-99}
+    ret StorageReply{size:264}
+  if r.packet.bytes[8] != 0 as u8: ret StorageReply{status:-98}
+  let copy = Preferences{}
+  copy.put(0,77)
+  ret StorageReply{size:264,packet:copy.snapshot()}
+
+fn abandon() -> int:
+  let p = Preferences{}
+  let service = core.storage.open_service()
+  let ticket = service.submit(provider,7,STORAGE_READ,p.snapshot())
+  if ticket != 1: ret 1
+  unsafe:
+    while result_value(core.atomic.load(&started)) == 0: sleep_ms(1)
+    if service.poll(ticket) != STORAGE_PENDING || service.apply(ticket,&p) != STORAGE_PENDING: ret 2
+  // The running provider must see cancellation and complete its defer
+  // before this scope can return.
+  ret 0
+
+async fn parent() -> bool:
+  let p = Preferences{}
+  p.put(0,42)
+  let service = core.storage.open_service()
+  let ticket = service.submit(provider,1,STORAGE_WRITE,p.snapshot())
+  if ticket != 1: ret false
+  while service.poll(ticket) == STORAGE_PENDING: sleep_ms(1)
+  unsafe:
+    core.atomic.store(&parent_ready,1)
+    while task.cancelled() == 0: sleep_ms(10)
+    if service.apply(ticket,&p) == STORAGE_CANCELLED && p.dirty():
+      core.atomic.store(&cancelled_cleanly,1)
+  ret true
+
+@ui
+fn main() -> int:
+  let p = Preferences{}
+  p.put(0,42)
+  let service = core.storage.open_service()
+  if service.submit(provider,0,STORAGE_WRITE,p.snapshot()) != STORAGE_INVALID: ret 1
+  for i = 1; i <= 8; i++:
+    cap:int = 1
+    if i >= 2 && i <= 4: cap = i
+    op:int = STORAGE_READ
+    if i == 1 || i == 6: op = STORAGE_WRITE
+    let ticket = service.submit(provider,cap,op,p.snapshot())
+    if ticket != i: ret 2
+    if service.submit(provider,1,op,p.snapshot()) != STORAGE_BUSY: ret 3
+    if service.cancel(ticket-1) != STORAGE_STALE: ret 4
+    if i == 1 || i == 7: p.put(1,i)
+    if i == 5 && service.cancel(ticket) != 0: ret 5
+    while service.poll(ticket) == STORAGE_PENDING: sleep_ms(1)
+    if !service.ready(ticket): ret 16
+    unsafe:
+      let rc = service.apply(ticket,&p)
+      if service.apply(ticket,&p) != STORAGE_STALE: ret 6
+      if (i == 1 || i == 7) && rc != STORAGE_STALE: ret 7
+      if i == 2 && rc != -13: ret 8
+      if i == 3 && rc != STORAGE_SHORT: ret 9
+      if i == 4 && rc != PREF_FORMAT: ret 10
+      if i == 5 && rc != STORAGE_CANCELLED: ret 11
+      if (i == 6 || i == 8) && (rc != 0 || p.dirty()): ret 12
+    if i < 8 && result_value(p.read(0)) != 42: ret 13
+    if i != 6 && i != 8 && !p.dirty(): ret 14
+  if result_value(p.read(0)) != 77: ret 15
+  let a = Preferences{}
+  let b = Preferences{}
+  a.put(0,42)
+  b.put(0,99)
+  if a.revision() != b.revision(): ret 17
+  let broken = a.snapshot()
+  broken.bytes[0] = 0 as u8
+  if service.submit(provider,1,STORAGE_WRITE,broken) != PREF_FORMAT: ret 18
+  let missing:fn(StorageRequest)->StorageReply
+  if service.submit(missing,1,STORAGE_WRITE,a.snapshot()) != STORAGE_INVALID: ret 19
+  for op = STORAGE_READ; op <= STORAGE_WRITE; op++:
+    let ticket = service.submit(provider,1,op,a.snapshot())
+    if ticket != 8 + op || service.poll(ticket-1) != STORAGE_STALE: ret 20
+    while service.poll(ticket) == STORAGE_PENDING: sleep_ms(1)
+    unsafe:
+      if service.apply(ticket,0 as *Preferences) != STORAGE_INVALID || !service.ready(ticket): ret 21
+      if service.apply(ticket,&b) != STORAGE_STALE || service.poll(ticket) != STORAGE_STALE: ret 22
+    if !b.dirty() || result_value(b.read(0)) != 99: ret 23
+
+  for cap = 5; cap <= 6; cap++:
+    let ticket = service.submit(provider,cap,STORAGE_READ,a.snapshot())
+    if ticket < 1: ret 24
+    while service.poll(ticket) == STORAGE_PENDING: sleep_ms(1)
+    unsafe:
+      if service.apply(ticket,&a) != STORAGE_PROTOCOL || service.ready(ticket): ret 25
+
+  let late = service.submit(provider,1,STORAGE_WRITE,a.snapshot())
+  if late < 1: ret 26
+  while service.poll(late) == STORAGE_PENDING: sleep_ms(1)
+  if service.cancel(late) != 0 || service.cancel(late) != 0: ret 27
+  unsafe:
+    if service.apply(late,&a) != STORAGE_CANCELLED || !a.dirty(): ret 28
+    if abandon() != 0 || result_value(core.atomic.load(&cleaned)) != 1: ret 29
+    let owner = parent()
+    while result_value(core.atomic.load(&parent_ready)) == 0:
+      if owner.status() != 0 && owner.status() != 1: ret 30
+      sleep_ms(1)
+    if owner.cancel() != 1: ret 31
+    let ended = await owner
+    if result_is_ok(ended) || result_error(ended) != STORAGE_CANCELLED: ret 32
+    if result_value(core.atomic.load(&cancelled_cleanly)) != 1: ret 33
+  ret 0

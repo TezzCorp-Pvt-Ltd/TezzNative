@@ -1,0 +1,86 @@
+// One model, one window, one cached outline and glyph run per control.
+// The example exercises real text, hit testing and a value-only worker
+// without depending on a display server or allocating a desktop window.
+import "core.ui_state"
+import "gui.frames"
+import "gui.kit"
+import "gui.kitpaint"
+import "gui.glyphface"
+import "gui.tiles"
+
+struct Options:
+  enabled:bool
+  answer:int
+
+@ui
+static let model:UIState<Options>
+static let view:GuiKit
+static let surface:GuiTileSurface
+static let paint:[GuiKitPaint;3]
+static let pixels:[u32;24576]
+
+@isolated
+async fn compute(snapshot:UISnapshot<Options>) -> Options:
+  let value = snapshot.value
+  if value.enabled: value.answer = 6*7
+  ret value
+
+@ui
+fn publish(revision:int,value:Options) -> bool:
+  let result = core.ui_state.replace(model,revision,value)
+  if result_is_err(result): ret false
+  model = result_value(result)
+  ret true
+
+@ui
+fn render(serial:int) -> int:
+  let data = core.ui_state.snapshot(model)
+  unsafe:
+    if gui.kit.begin(&view,serial,3,serial) != 0: ret 1
+    let header = GuiDamage{x:16,y:6,w:224,h:24}
+    if gui.kit.control(&view,serial,1,GUI_FRAME_LABEL,header,"Calculation","Calculation",0) != 0: ret 2
+    if gui.kit.toggle(&view,serial,2,GuiDamage{x:16,y:38,w:96,h:32},"Enable",data.value.enabled,true) != 0: ret 3
+    if gui.kit.button(&view,serial,3,GuiDamage{x:128,y:38,w:112,h:32},"Calculate",true,data.value.enabled) != 0: ret 4
+    if gui.kit.submit(&view,serial,serial) != 0: ret 5
+    for i = 0; i < 3; i++:
+      if gui.kitpaint.prepare(&paint[i],&view,serial,i,"ui",gui.glyphface.provide,0 as *char) != 0: ret 6
+    let generation = gui.tiles.configure(&surface,256,96)
+    if generation <= 0: ret 7
+    for j = 0; j < 8; j++:
+      let token = gui.tiles.begin(&surface,generation,j,0x112235)
+      if token <= 0: ret 8
+      if gui.kitpaint.paint(&paint[0],serial+1,&surface,token) != GUI_FRAME_STALE: ret 9
+      for k = 0; k < 3; k++:
+        if gui.kitpaint.paint(&paint[k],serial,&surface,token) != 0: ret 10
+      if gui.tiles.submit(&surface,token,&pixels[0],1024,sizeof(pixels),false) <= 0: ret 11
+    if gui.tiles.pending(&surface,generation) != 0 || gui.tiles.close(&surface,generation) != 0: ret 12
+    if gui.kit.presented(&view,serial,serial,true) != 0: ret 13
+    // No shadow beyond the outline. Corners have a transparent exterior.
+    if pixels[38*256+128] != 0x112235 || pixels[70*256+160] != 0x112235: ret 14
+    if pixels[62*256+160] == 0x112235 || pixels[65*256+160] == 0x112235: ret 15
+    count:int = 0
+    for y = 6; y < 30; y++:
+      for x = 16; x < 240; x++:
+        if pixels[y*256+x] != 0x112235: count += 1
+    if count < 40: ret 16
+  ret 0
+
+@ui
+fn main() -> int:
+  unsafe:
+    if gui.kit.open(&view,256,96,14) != 0: ret 20
+    let first = render(1)
+    if first != 0: ret first
+    if gui.kit.press(&view,1,140,46) != 0: ret 21
+    if gui.kit.press(&view,1,28,46) != 2 || gui.kit.release(&view,1,28,46) != 2: ret 22
+    if !publish(0,Options{enabled:true}): ret 23
+    let second = render(2)
+    if second != 0: ret second
+    if gui.kit.tab(&view,2,false) != 3 || gui.kit.activate(&view,2) != 3: ret 24
+    if gui.kit.close(&view) != 0: ret 25
+  let snapshot = core.ui_state.snapshot(model)
+  let job = compute(snapshot)
+  let result = await job
+  if result_is_err(result) || !publish(snapshot.revision,result_value(result)): ret 26
+  if core.ui_state.snapshot(model).value.answer != 42: ret 27
+  ret 0

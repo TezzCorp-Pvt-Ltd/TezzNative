@@ -1,0 +1,99 @@
+// A headless player. The provider sees an immutable request and never sees
+// the view. Each owner turn accepts at most one timeline result.
+import "gui.actions"
+import "gui.frames"
+import "gui.kit"
+
+struct Position:
+  generation:int
+  seconds:int
+
+static let timeline:GuiOperation
+static let view:GuiKit
+
+fn fixture(tick:int) -> int:
+  ret tick * 15
+
+fn denied(tick:int) -> int:
+  ret -13
+
+async fn sample(provider:fn(int)->int, generation:int, tick:int) -> Position:
+  ret Position{generation:generation,seconds:provider(tick)}
+
+@ui
+fn accept(p:Position) -> int:
+  unsafe:
+    if p.seconds < 0: ret gui.actions.fail(&timeline,p.generation)
+    ret gui.actions.advance(&timeline,p.generation,p.seconds)
+
+@ui
+fn show(serial:int,expected:str) -> int:
+  unsafe:
+    playing:bool = timeline.phase == OP_RUNNING
+    title:str = "Playing"
+    action:str = "Pause"
+    if !playing:
+      title = "Paused"
+      action = "Resume"
+    if timeline.phase == OP_CANCELED:
+      title = "Stopped"
+      action = "Replay"
+    if timeline.phase == OP_COMPLETE:
+      title = "Finished"
+      action = "Replay"
+    if timeline.phase == OP_FAILED:
+      title = "Unavailable"
+      action = "Retry"
+    if gui.kit.begin(&view,serial,3,serial) != 0: ret 1
+    let bar = GuiDamage{x:16,y:16,w:288,h:32}
+    if gui.actions.progress(&view,serial,1,bar,title,gui.actions.percent(&timeline)) != 0: ret 2
+    if gui.kit.keyed_button(&view,serial,2,GuiDamage{x:16,y:60,w:140,h:32},action,true,true,timeline.generation,timeline.phase) != 0: ret 3
+    let stoppable = playing || timeline.phase == OP_PAUSED
+    if gui.kit.keyed_button(&view,serial,3,GuiDamage{x:164,y:60,w:140,h:32},"Stop",false,stoppable,timeline.generation,timeline.phase) != 0: ret 4
+    if gui.kit.submit(&view,serial,serial) != 0: ret 5
+    item:GuiFrameItem
+    for i = 0; i < 3; i++:
+      if gui.kit.item(&view,serial,i,&item) != 0: ret 6
+      label:str = expected
+      if i == 1: label = action
+      if i == 2: label = "Stop"
+      if strcmp((&item.label[0]) as str,label) != 0: ret 7
+    ret gui.kit.presented(&view,serial,serial,true)
+
+@ui
+fn main() -> int:
+  unsafe:
+    if gui.kit.open(&view,320,108,14) != 0: ret 1
+    defer gui.kit.close(&view)
+    let first = gui.actions.start(&timeline,60)
+    if first <= 0 || show(1,"Playing 0%") != 0: ret 2
+    let initial = await sample(fixture,first,1)
+    if result_is_err(initial) || accept(result_value(initial)) != 0: ret 3
+    if accept(Position{generation:first,seconds:14}) != GUI_FRAME_INVALID: ret 4
+    if accept(Position{generation:first,seconds:61}) != GUI_FRAME_INVALID: ret 5
+    if show(2,"Playing 25%") != 0: ret 6
+    if gui.actions.dispatch(&timeline,&view,2,1,2) != 0 || show(3,"Paused 25%") != 0: ret 7
+    if accept(Position{generation:first,seconds:30}) != GUI_FRAME_AGAIN: ret 8
+    if gui.actions.dispatch(&timeline,&view,3,1,2) != 0 || show(4,"Playing 25%") != 0: ret 9
+
+    // Stop retires a request even if its provider wins the cancellation race.
+    let pending = sample(fixture,first,4)
+    let stop = gui.actions.dispatch(&timeline,&view,4,1,3)
+    pending.cancel()
+    let drained = await pending
+    if stop != 0 || show(5,"Stopped 25%") != 0: ret 10
+    if result_is_ok(drained):
+      if accept(result_value(drained)) != GUI_FRAME_AGAIN: ret 11
+    else if result_error(drained) != -125: ret 12
+    if gui.actions.dispatch(&timeline,&view,5,1,2) != 0: ret 13
+    let second = timeline.generation
+    if second <= first || accept(Position{generation:first,seconds:60}) != GUI_FRAME_STALE: ret 14
+    let rejected = await sample(denied,second,1)
+    if result_is_err(rejected) || accept(result_value(rejected)) != 0: ret 15
+    if show(6,"Unavailable 0%") != 0 || gui.actions.dispatch(&timeline,&view,6,1,2) != 0: ret 16
+    if gui.actions.dispatch(&timeline,&view,6,1,2) != GUI_FRAME_STALE: ret 17
+    for tick = 1; tick <= 4; tick++:
+      let next = await sample(fixture,timeline.generation,tick)
+      if result_is_err(next) || accept(result_value(next)) != 0: ret 18
+    if show(7,"Finished 100%") != 0: ret 19
+    ret 0

@@ -70,6 +70,8 @@ struct GuiRetainedSurface:
   priv started:int
   priv expected:int
   priv used:int
+  priv ids:[int;8]
+  priv styles:int
   priv error:int
   priv input:int
   priv submitted:int
@@ -164,6 +166,8 @@ unsafe fn begin(s:*GuiRetainedSurface,serial:int,count:int,input_us:int) -> int:
   s.input = input_us
   s.used = 0
   s.error = 0
+  s.styles = 0
+  for i = 0; i < len(s.ids); i++: s.ids[i] = 0
   ret 0
 
 unsafe fn cancel(s:*GuiRetainedSurface,serial:int) -> int:
@@ -186,14 +190,17 @@ unsafe fn _line(text:*char,size:int) -> bool:
 // survives this call. Version 1 follows Build 100's printable ASCII rule.
 unsafe fn _copy_text(version:int,out:*char,value:str,required:bool) -> int:
   if value == 0: ret GUI_FRAME_INVALID
+  needs_decode:bool = false
   for i = 0; i < 64; i++:
     let b = value[i] as u8 as int
     out[i] = value[i]
     if b == 0:
       if required && i == 0: ret GUI_FRAME_INVALID
-      if version == 2 && !_line(out,i): ret GUI_FRAME_INVALID
+      if needs_decode && !_line(out,i): ret GUI_FRAME_INVALID
       ret 0
-    if version == 1 && (b < 32 || b > 126): ret GUI_FRAME_INVALID
+    if b < 32 || b > 126:
+      if version == 1: ret GUI_FRAME_INVALID
+      needs_decode = true
   ret GUI_FRAME_LIMIT
 
 unsafe fn _same(a:*char,b:*char) -> bool:
@@ -209,14 +216,27 @@ unsafe fn _validate(s:*GuiRetainedSurface,p:*GuiFrameItem,text:str,label:str) ->
   if p.w < 1 || p.h < 1 || p.w > s.width-p.x || p.h > s.height-p.y: ret GUI_FRAME_INVALID
   let caption = _copy_text(s.version,&p.text[0],text,false)
   if caption < 0: ret caption
-  let name = _copy_text(s.version,&p.label[0],label,true)
-  if name < 0: ret name
+  // Rows normally use the same string for both fields. The caption is
+  // already validated and its unused bytes were zeroed by item().
+  if (label as int) == (text as int):
+    if p.text[0] == 0 as char: ret GUI_FRAME_INVALID
+    memcpy(&p.label[0],&p.text[0],len(p.text))
+  else:
+    let name = _copy_text(s.version,&p.label[0],label,true)
+    if name < 0: ret name
   if (p.style & 64) != 0:
     if p.kind != GUI_FRAME_BUTTON || !_same(&p.text[0],"Paste" as *char): ret GUI_FRAME_INVALID
-  for i = 0; i < s.used; i++:
-    let q = &s.stage[i]
-    if q.id == p.id || (q.style & p.style & 2) != 0: ret GUI_FRAME_INVALID
-    if ((q.style | p.style) & 64) != 0 && q.x < p.x+p.w && p.x < q.x+q.w && q.y < p.y+p.h && p.y < q.y+q.h: ret GUI_FRAME_INVALID
+  // IDs occupy 1..255. Keep control identity and focus checks constant
+  // time and visit earlier rectangles only when Paste is involved.
+  let word = p.id >> 5
+  let bit = 1 << (p.id & 31)
+  if (s.ids[word] & bit) != 0 || (s.styles & p.style & 2) != 0: ret GUI_FRAME_INVALID
+  if ((s.styles | p.style) & 64) != 0:
+    for i = 0; i < s.used; i++:
+      let q = &s.stage[i]
+      if ((q.style | p.style) & 64) != 0 && q.x < p.x+p.w && p.x < q.x+q.w && q.y < p.y+p.h && p.y < q.y+q.h: ret GUI_FRAME_INVALID
+  s.ids[word] = s.ids[word] | bit
+  s.styles = s.styles | p.style
   ret 0
 
 // The first malformed item poisons this transaction. Traffic for a stale
@@ -248,6 +268,7 @@ unsafe fn _mark(s:*GuiRetainedSurface,p:*GuiFrameItem) -> void:
     if r.x >= right || r.y >= bottom || x >= r.x+r.w || y >= r.y+r.h:
       i += 1
       continue
+    if r.x <= x && r.y <= y && r.x+r.w >= right && r.y+r.h >= bottom: ret
     if r.x < x: x = r.x
     if r.y < y: y = r.y
     if r.x+r.w > right: right = r.x+r.w
@@ -270,8 +291,8 @@ unsafe fn _decode(run:*GuiTextRun,text:*char) -> void:
     run.count += 1
     pos += scalar.size
 
-// Comparing paint slots also invalidates restacking. Changes confined to an
-// accessible name update the live row without damaging any pixels.
+// Comparing paint slots also invalidates restacking. Only progress bars
+// paint the accessible status alongside the value in the numeric caption.
 unsafe fn _commit(s:*GuiRetainedSurface) -> void:
   let count = s.info.count
   s.info.regions = 0
@@ -287,7 +308,8 @@ unsafe fn _commit(s:*GuiRetainedSurface) -> void:
     else:
       _decode(&s.cache[i],&p.text[0])
       s.info.misses += 1
-    if !hit || p.id != q.id || p.kind != q.kind || p.style != q.style || p.x != q.x || p.y != q.y || p.w != q.w || p.h != q.h:
+    let status_changed = p.kind == GUI_FRAME_PROGRESS && !_same(&p.label[0],&q.label[0])
+    if !hit || status_changed || p.id != q.id || p.kind != q.kind || p.style != q.style || p.x != q.x || p.y != q.y || p.w != q.w || p.h != q.h:
       if i < count: _mark(s,q)
       _mark(s,p)
     *q = *p

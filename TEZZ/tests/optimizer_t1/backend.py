@@ -47,6 +47,62 @@ def experiments():
 """
     for name, flags in (("divide", "none"), ("pow2", "imm")):
         yield name, source, ["--tezx-opt=" + flags], 42
+    source = b"""fn main() -> int:
+  a:int = 42
+  for x = -200000; x <= 200000; x++:
+    a += x * 256 + x * 3 + x * 5 + x * 9 + x * 2 + x * 1 + x * 0 + x * 7
+  ret a
+"""
+    for name, flags in (("multiply", "none"), ("strides", "imm")):
+        yield name, source, ["--tezx-opt=" + flags], 42
+    # Asymmetric range. Generate the seed separately, including the bit mask.
+    total = sum(256*x + 3*x + (255 & x) + (17 | x) + (128 ^ x) for x in range(200000))
+    source = f"""fn main() -> int:
+  a:int = {42-total}
+  for x = 0; x < 200000; x++:
+    a += 256*x + 3*x + (255 & x) + (17 | x) + (128 ^ x)
+  ret a
+""".encode()
+    for name, flags in (("literal", "none"), ("left", "imm")):
+        yield name, source, ["--tezx-opt=" + flags], 42
+    # The right-nested tree holds several distinct values simultaneously.
+    total = sum(sum((x ^ k) for k in range(1, 9)) for x in range(100000))
+    tree = "(x ^ 8)"
+    for k in range(7, 0, -1):
+        tree = f"(x ^ {k}) + ({tree})"
+    source = f"""fn main() -> int:
+  a:int = {42-total}
+  for x = 0; x < 100000; x++:
+    a += {tree}
+  ret a
+""".encode()
+    yield "pressure", source, ["--tezx-opt=reg,imm,copy"], 42
+    source = (ROOT / "TEZZ/tests/abi_t2/reverse_blocks.tn").read_bytes()
+    yield "reverse", source, ["--tezx-opt=vector", n3.SIMD], 42
+    source = (ROOT / "TEZZ/tests/abi_t2/packed_map.tn").read_bytes()
+    yield "map_scalar", source, ["--tezx-opt=vector"], 42
+    yield "map_vector", source, ["--tezx-opt=vector", n3.SIMD], 42
+    yield "map_optimized", source, ["--tezx-opt=all", n3.SIMD], 42
+    stream = b"""unsafe fn accumulate(d:*int,a:*int,b:*int,n:int) -> void:
+  for i = 0; i < n; i++:
+    d[i] = a[i] + b[i]
+
+fn main() -> int:
+  x:[int;1024]
+  y:[int;1024]
+  for i = 0; i < 1024; i++:
+    x[i] = i
+    y[i] = i+3
+  unsafe:
+    for k = 0; k < 1024; k++:
+      accumulate(&x[0],&x[0],&y[0],1023)
+  for j = 0; j < 1023; j++:
+    if x[j] != j+1024*(j+3): ret 1
+  if x[1023] != 1023: ret 2
+  ret 42
+"""
+    yield "stream_scalar", stream, ["--tezx-opt=all", n3.SIMD, "--no-vectorize"], 42
+    yield "stream_vector", stream, ["--tezx-opt=all", n3.SIMD], 42
     source = (n3.HERE / "copy.tn").read_bytes()
     expected = dict(n3.workloads())["copy"]
     for mode, flags in (("copy", ["--tezx-opt=none"]),
@@ -69,13 +125,14 @@ def count(work, image):
                 reloads=sum("[rbp-" in src for dst, src in moves),
                 branches=sum(op.startswith("j") for op, _ in instructions),
                 divisions=sum(op in ("idiv", "div") for op, _ in instructions),
+                multiplies=sum(op in ("imul", "mul") for op, _ in instructions),
                 xmm=sum("xmm" in args for _, args in instructions))
 
 
-def compare_division(work, reference, compiler, trials):
+def compare_immediates(work, reference, compiler, trials, case):
     """Use identical flags and alternate launch order to isolate codegen changes."""
     flags = ["--ir-opt=none", "--tezx-opt=reg,imm,copy"]
-    source = next(source for name, source, _, _ in experiments() if name == "pow2")
+    source = next(source for name, source, _, _ in experiments() if name == case)
     (work / "input.tn").write_bytes(source)
     images, rows = {}, {}
     for name, cc in (("reference", reference), ("candidate", compiler)):
@@ -84,7 +141,17 @@ def compare_division(work, reference, compiler, trials):
         images[name] = image
         rows[name] = dict(**count(work, image), compiler=sha256(cc.read_bytes()).hexdigest(),
                           flags=flags, run_ns=[])
-    assert rows["candidate"]["divisions"] == 0
+    if case == "pressure":
+        for key in ("stores", "reloads", "rx_bytes"):
+            assert rows["candidate"][key] <= rows["reference"][key], rows
+    elif case == "pow2":
+        assert rows["candidate"]["divisions"] == 0
+    elif case == "left":
+        assert rows["candidate"]["multiplies"] == 0, rows
+        assert rows["candidate"]["rx_bytes"] <= rows["reference"]["rx_bytes"], rows
+    else:
+        assert rows["candidate"]["multiplies"] == 1, rows
+        assert rows["candidate"]["rx_bytes"] <= rows["reference"]["rx_bytes"], rows
     for pair in range(trials + 1):
         order = reversed(images) if pair % 2 else images
         for name in order:
@@ -96,14 +163,19 @@ def compare_division(work, reference, compiler, trials):
     for name, row in rows.items():
         row["median_ns"] = median(row["run_ns"])
         print(name, row["median_ns"], "ns", flush=True)
-    (work / "division.json").write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
+    report = work / ("division.json" if case == "pow2" else case + ".json")
+    report.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--tezzc", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--compare-division", type=Path, metavar="REFERENCE_COMPILER")
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument("--compare-division", type=Path, metavar="REFERENCE_COMPILER")
+    comparison.add_argument("--compare-strides", type=Path, metavar="REFERENCE_COMPILER")
+    comparison.add_argument("--compare-left", type=Path, metavar="REFERENCE_COMPILER")
+    comparison.add_argument("--compare-pressure", type=Path, metavar="REFERENCE_COMPILER")
     parser.add_argument("--trials", type=int, default=5)
     args = parser.parse_args()
     if not __debug__ or args.trials < 3:
@@ -114,8 +186,11 @@ def main():
                       TEZZ_PACKAGE_CACHE=str(work / "cache"))
     (work / "launch.bin").write_bytes(n2.launch_record())
     n2.assemble(work, n3.HERE / "time.S", "timer")
-    if args.compare_division:
-        compare_division(work, args.compare_division.resolve(strict=True), compiler, args.trials)
+    reference = args.compare_division or args.compare_strides or args.compare_left or args.compare_pressure
+    if reference:
+        compare_immediates(work, reference.resolve(strict=True), compiler, args.trials,
+                           "pow2" if args.compare_division else "left" if args.compare_left else
+                           "pressure" if args.compare_pressure else "strides")
         return
     rng = Random(SEED)
     cases = list(experiments())
@@ -125,11 +200,36 @@ def main():
         for name, source, options, expected in rng.sample(cases, len(cases)):
             (work / "input.tn").write_bytes(source)
             (work / "result.tezx").unlink(missing_ok=True)
-            flags = ["--ir-opt=none", *options]
+            optimized = name == "map_optimized" or name.startswith("stream_")
+            flags = ["--ir-opt=all" if optimized else "--ir-opt=none", *options]
             image, cost = n3.build(work, compiler, flags)
             if not trial:
                 data[name] = dict(**count(work, image), sha256=sha256(image).hexdigest(),
                                   flags=flags, expected=expected, compile_ns=[], run_ns=[])
+                if name.startswith("stream_"):
+                    assert image.count(bytes.fromhex("660fd4c1")) == int(name == "stream_vector")
+                if name.startswith("map_"):
+                    enabled = name != "map_scalar"
+                    ops = {b"paddq": "d4", b"psubd": "fa", b"pmullw": "d5", b"pxor": "ef"}
+                    for code in ops.values():
+                        assert image.count(bytes.fromhex("660f"+code+"c1")) == int(enabled), (name, code)
+                    n2.link_fixture(work, image, n2.BASES[0], ["timer.o"], {})
+                    for cpu in ("qemu64", "qemu64,-sse2"):
+                        qemu = n2.runner() or ["qemu-x86_64"]
+                        trace = work / (name + "-" + cpu + ".log")
+                        raw = n2.run([*qemu, "-cpu", cpu, "-d", "in_asm", "-D", trace.name, "./probe"], work)
+                        assert struct.unpack("<qq", raw)[1] == expected, (name, cpu, raw)
+                        listing = trace.read_bytes().lower().replace(b"\nobjd-t: ", b"")
+                        for op, code in ops.items():
+                            present = op in listing or ("660f"+code+"c1").encode() in listing
+                            assert present == (enabled and cpu == "qemu64"), (name, cpu, op)
+                if name == "reverse":
+                    assert b"\xf3\x0f\x6f\x04\x16\xf3\x0f\x7f\x04\x17" in image
+                    n2.link_fixture(work, image, n2.BASES[0], ["timer.o"], {})
+                    for cpu in ("qemu64", "qemu64,-sse2"):
+                        qemu = n2.runner() or ["qemu-x86_64"]
+                        raw = n2.run([*qemu, "-cpu", cpu, "./probe"], work)
+                        assert struct.unpack("<qq", raw)[1] == expected
             row = data[name]
             assert row["sha256"] == sha256(image).hexdigest(), name
             n2.link_fixture(work, image, n2.BASES[0], ["timer.o"], {})
@@ -142,6 +242,10 @@ def main():
     for key in ("stores", "reloads"):
         assert data["registers"][key] < data["scalar"][key], data
     assert data["pow2"]["divisions"] + 2 == data["divide"]["divisions"]
+    assert data["strides"]["multiplies"] + 7 == data["multiply"]["multiplies"]
+    assert data["strides"]["rx_bytes"] < data["multiply"]["rx_bytes"]
+    assert data["left"]["multiplies"] == 0 and data["literal"]["multiplies"] == 2
+    assert data["left"]["rx_bytes"] < data["literal"]["rx_bytes"]
     assert not data["copy"]["xmm"] and data["guarded"]["xmm"]
     assert len({v["sha256"] for v in data.values()}) == len(data)
     assert digest == sha256(compiler.read_bytes()).hexdigest()

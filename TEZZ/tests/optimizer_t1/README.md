@@ -59,3 +59,50 @@ case as well to check individual signed and unsigned results.
 python -B TEZZ/tests/optimizer_t1/backend.py --tezzc $env:TEZZC --compare-division $env:TEZZC_REFERENCE --trials 9 --out build/division-compare
 python -B TEZZ/tests/abi_t2/run.py --tezzc $env:TEZZC --case pow2_div --out build/division-abi
 ```
+
+The multiplication loop uses eight integer constants. Under `--tezx-opt=imm`
+the compiler handles 0, 1, positive powers of two fitting a signed 32-bit
+immediate and the address scales 3, 5 and 9 without IMUL. The remaining
+factor 7 exercises the ordinary multiply path. Check the numerical outcome
+in `stride_mul` as well as the count. The symmetric timing loop alone would
+also produce 42 if every product were zero.
+
+```powershell
+python -B TEZZ/tests/optimizer_t1/backend.py --tezzc $env:TEZZC --compare-strides $env:TEZZC_REFERENCE --trials 9 --out build/stride-compare
+python -B TEZZ/tests/abi_t2/run.py --tezzc $env:TEZZC --case stride_mul --full --out build/stride-abi
+```
+
+The paired report in `strides.json` uses the same flags and alternating
+launch order as the division comparison.
+
+## Left-hand integer literals
+
+The `literal` and `left` workloads check the same arithmetic against a separate oracle. The immediate pass may commute a single-use integer literal for addition, multiplication and bitwise AND, OR or XOR. Use the asymmetric `stride_mul` fixture to check operand order, side effects and boundary values as well.
+
+```powershell
+python -B TEZZ/tests/optimizer_t1/backend.py --tezzc $env:TEZZC --compare-left $env:TEZZC_REFERENCE --trials 9 --out build/left-compare
+python -B TEZZ/tests/abi_t2/run.py --tezzc $env:TEZZC --case stride_mul --full --out build/left-abi
+```
+
+The paired run alternates launch order with `--ir-opt=none --tezx-opt=reg,imm,copy` for both compilers. Compare executable bytes and static instruction counts separately from the emulated loop timings in `left.json`.
+
+## Register pressure and overlapping moves
+
+The `pressure` workload keeps independent integer terms live in a right-nested expression. Use the compiler from before the linear-scan change as the reference. Inspect static frame traffic and code size in `pressure.json` independently of timing.
+
+```powershell
+python -B TEZZ/tests/optimizer_t1/backend.py --tezzc $env:TEZZC --compare-pressure $env:TEZZC_REFERENCE --trials 9 --out build/pressure-ab
+python -B TEZZ/tests/optimizer_t1/backend.py --tezzc $env:TEZZC --trials 5 --out build/backend-gate
+```
+
+The allocator assigns single-definition intervals inside one basic block. Two volatile registers can feed outgoing calls. Four more are available for values whose last read precedes any call. The planner may return a less useful interval to its original frame slot before emission. Frame sizes stay fixed.
+
+The `reverse` workload checks every byte around overlapping moves for 18 offsets and 97 sizes. The runner verifies the guarded reverse MOVDQU pair in the image and exercises the same image with QEMU SSE2 enabled and disabled. It needs `qemu-x86_64` even on a native Linux x64 machine. This optimization targets the memory helper. General loop vectorization is independent.
+
+The TEZX backend recognizes a whole function consisting of one forward integer loop over three same-width buffers and a signed count. The supported operations are add, subtract, AND, OR, XOR and 16-bit multiply. Use `--tezx-opt=vector --tezx-simd=sse2-tested` only on targets with SIMD context support. The default build stays scalar. Exact aliases permit packed reads before the store. Partial destination overlap, short or unsupported counts and missing SSE2 take the original scalar path. The original loop also processes the tail.
+
+The `map_*` cases assert the packed opcodes in the image and inspect QEMU translation traces for both CPU profiles. The `stream_*` pair uses the same optimized 1,023-element in-place kernel for 1,024 calls, varying only `--no-vectorize`. Compare medians in report.json separately from compile times and code size. Run `abi_t2/run.py` with `--case packed_map --case packed_edges --full` for additional overlap, narrowing, stride and branch oracles.
+
+### Native x64 qualification
+
+Run `python -B TEZZ/tests/optimizer_t1/native_maps.py prepare build/native-maps --tezzc COMPILER --report build/backend-gate/report.json` with the exact compiler used for the completed backend gate. The builder verifies each TEZX image against that report and wraps the trusted code in the existing Linux timer. On x86-64 Linux or WSL run `python3 -B TEZZ/tests/optimizer_t1/native_maps.py measure build/native-maps`. Only use probes you prepared locally. For a separate host transfer the script, maps.json and the five executables listed in the manifest, verifying their hashes independently. The harness alternates order and checks every result, recording 15 samples after warmup. Its timer covers payload entry through the exit trap, excluding host process startup.

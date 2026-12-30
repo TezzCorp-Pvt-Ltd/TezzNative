@@ -1,0 +1,71 @@
+// The runner builds both paths and alternates launches in fresh processes.
+import "gui.frames"
+import "gui.tiles"
+import "gui.kitglass"
+import "gui.kitbatch"
+import "gui.hostglass"
+import "time"
+import "io.filesystem"
+
+static let tiles:GuiTileSurface
+static let scratch:GuiLiquidScratch
+static let cache:GuiKitBackdrop
+static let src:[u32;106624]
+static let dst:[u32;106624]
+static let reference:[u32;106624]
+static let ns:[int;6]
+
+unsafe fn draw(serial:int,blocking:bool) -> int:
+  let w = 392
+  let h = 272
+  let all = GuiDamage{w:w,h:h}
+  let style = GuiLiquid{tray:GuiDamage{x:6,y:6,w:w-12,h:h-12},dark:true,light_x:52}
+  if serial == 0:
+    ret gui.kitbatch.prepare_glass(&tiles,&scratch,w,h,&src[0],len(src),&reference[0],len(dst),style)
+  if blocking:
+    ret gui.hostglass.refresh(&cache,serial,&tiles,&scratch,w,h,&src[0],len(src),&dst[0],len(dst),style,all)
+  ret gui.hostglass.refresh_ready(&cache,serial,&tiles,&scratch,w,h,&src[0],len(src),&dst[0],len(dst),style,all)
+
+unsafe fn verify() -> bool:
+  for i = 0; i < len(dst); i++:
+    if dst[i] != reference[i]: ret false
+  ret true
+
+fn main() -> int:
+  unsafe:
+    let blocking = false
+    let w = 392
+    let h = 272
+    let tray = GuiDamage{x:6,y:6,w:w-12,h:h-12}
+    let policy = gui.hostglass.parallel_start(w,h,GuiLiquid{tray:tray})
+    if policy != (w == 392): ret 8
+    if gui.hostglass.parallel_start(w,h,GuiLiquid{tray:tray,contrast:true}): ret 9
+    if gui.hostglass.parallel_start(w,h,GuiLiquid{tray:tray,economy:true}): ret 10
+    defer gui.hostglass.close()
+    for i = 0; i < len(src); i++: src[i] = ((i*7319)%16777216) as u32
+    if gui.hostglass.ready(): ret 1
+    let start = time.monotonic_ns()
+    status:int = 0
+    if blocking:
+      status = draw(1,true)
+      ns[0] = time.monotonic_ns()-start
+    else:
+      let job = offload(gui.hostglass.warm())
+      ns[1] = time.monotonic_ns()-start
+      status = draw(1,false)
+      ns[0] = time.monotonic_ns()-start
+      let result = await job
+    ns[2] = time.monotonic_ns()-start
+    if status != 0: ret 2
+    if draw(0,false) != 0 || !verify(): ret 3
+    let a = gui.kitbatch.glass_stats(&cache)
+    ns[3] = a.accelerated
+    if a.fallback != 0 || a.suspended: ret 4
+    let again = time.monotonic_ns()
+    if draw(2,false) != 0: ret 5
+    ns[4] = time.monotonic_ns()-again
+    let b = gui.kitbatch.glass_stats(&cache)
+    ns[5] = b.accelerated-a.accelerated
+    if !verify() || b.suspended: ret 6
+    if io.filesystem.write_all_bytes("cold.ns",(&ns[0]) as *char,sizeof(ns)) != sizeof(ns): ret 7
+  ret 0

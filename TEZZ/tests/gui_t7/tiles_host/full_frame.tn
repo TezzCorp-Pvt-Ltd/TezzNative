@@ -1,0 +1,51 @@
+// Native host test. Deliberately larger than the SDK guest image budget.
+import "gui.frames"
+import "gui.tiles"
+
+static let pixels:[u32;8294402]
+static let view:GuiTileSurface
+
+unsafe fn frame(w:int,h:int) -> int:
+  let generation = gui.tiles.configure(&view,w,h)
+  if generation <= 0: ret 1
+  let clip = GuiDamage{x:1,y:2,w:w-2,h:h-4}
+  let capacity = w*h*4
+  pixels[0] = 25
+  pixels[1+w*h] = 37
+  submitted:int = 0
+  while gui.tiles.pending(&view,generation) > 0:
+    let i = gui.tiles.next_tile(&view,generation)
+    let token = gui.tiles.begin(&view,generation,i,0xffffff)
+    if token <= 0: ret 2
+    if gui.tiles.fill(&view,token,clip,i,255) < 0: ret 3
+    if i%17 == 0:
+      // A short provider mapping must neither publish nor retire the tile.
+      let offset = (i/((w+63)/64))*64*w+(i%((w+63)/64))*64+1
+      let before = pixels[offset]
+      if gui.tiles.submit(&view,token,&pixels[1],w*4,capacity-1,false) != GUI_FRAME_LIMIT: ret 7
+      if pixels[offset] != before: ret 8
+    let count = gui.tiles.submit(&view,token,&pixels[1],w*4,capacity,false)
+    if count <= 0: ret 4
+    submitted += count
+  if submitted != w*h || pixels[0] != 25 || pixels[w*h+1] != 37: ret 5
+  for y = 0; y < h; y++:
+    for x = 0; x < w; x++:
+      expected:int = 0xffffff
+      if x >= 1 && x < w-1 && y >= 2 && y < h-2: expected = (y/64)*((w+63)/64)+x/64
+      if pixels[1+y*w+x] as int != expected: ret 6
+  // A bottom-right damage rectangle straddles a tile boundary and clips to
+  // the display. Repeated invalidation must not duplicate work.
+  let corner = GuiDamage{x:((w-1)/64)*64-1,y:h-1,w:68,h:3}
+  if gui.tiles.invalidate(&view,generation,corner) != 2: ret 9
+  if gui.tiles.invalidate(&view,generation,corner) != 0: ret 10
+  let old = gui.tiles.begin(&view,generation,gui.tiles.next_tile(&view,generation),0)
+  if old <= 0 || gui.tiles.configure(&view,w,h) <= generation: ret 11
+  if gui.tiles.submit(&view,old,&pixels[1],w*4,capacity,false) != GUI_FRAME_STALE: ret 12
+  ret 0
+
+fn main() -> int:
+  unsafe:
+    if frame(1366,768) != 0: ret 1
+    if frame(1920,1080) != 0: ret 2
+    if frame(3840,2160) != 0: ret 3
+  ret 0

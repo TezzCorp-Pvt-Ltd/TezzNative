@@ -1,0 +1,47 @@
+// Use only the public SDK. Compare the entire output, including outside the tray.
+import "gui.frames"
+import "gui.tiles"
+import "gui.kitglass"
+import "gui.kitbatch"
+import "gui.hostglass"
+import "time"
+import "io.filesystem"
+
+static let tiles:GuiTileSurface
+static let scratch:GuiLiquidScratch
+static let cache:GuiKitBackdrop
+static let src:[u32;1049088]
+static let out_pixels:[u32;1049088]
+static let cpu:[u32;1049088]
+static let samples:[int;32]
+
+fn main() -> int:
+  let w = 1366
+  let h = 768
+  unsafe:
+    defer gui.hostglass.close()
+    let all = GuiDamage{w:w,h:h}
+    for f = 0; f < 14; f++:
+      let tray = all
+      if f%4 >= 2: tray = GuiDamage{x:13,y:7,w:w-24,h:h-26}
+      let style = GuiLiquid{tray:tray,dark:f%2 == 0,light_x:(f%7)*256/6}
+      for i = 0; i < len(src); i++:
+        src[i] = ((i*17927+f*9833)%16777216) as u32
+      for k = 0; k < 2; k++:
+        let path = (f/2+k)%2
+        let start = time.monotonic_ns()
+        if path == 0:
+          if gui.kitbatch.prepare_glass(&tiles,&scratch,w,h,&src[0],len(src),&cpu[0],len(cpu),style) != 0: ret 1
+        else:
+          if gui.hostglass.refresh(&cache,f+1,&tiles,&scratch,w,h,&src[0],len(src),&out_pixels[0],len(out_pixels),style,all) != 0: ret 2
+        samples[2*f+path] = time.monotonic_ns()-start
+      for i = 0; i < len(src); i++:
+        if src[i] != ((i*17927+f*9833)%16777216) as u32: ret 3
+        if out_pixels[i] != cpu[i]: ret 10+f
+    let stats = gui.kitbatch.glass_stats(&cache)
+    samples[28] = stats.accelerated
+    samples[29] = stats.software
+    samples[30] = stats.fallback
+    samples[31] = stats.reused
+    if io.filesystem.write_all_bytes("timing.ns",(&samples[0]) as *char,sizeof(samples)) != sizeof(samples): ret 4
+  ret 0
